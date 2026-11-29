@@ -119,6 +119,94 @@ def cmd_dry_run(args) -> int:
     return 0
 
 
+def _kuma(url: str, status: str, msg: str) -> None:
+    if not url:
+        return
+    import httpx
+    try:
+        httpx.get(url, params={"status": status, "msg": msg[:250]}, timeout=20)
+    except httpx.HTTPError as e:
+        log.warning("could not reach Kuma: %s", e)
+
+
+def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False) -> dict:
+    from . import act, lifecycle
+    kind = "dry-run" if dry_run else "run"
+    run_id = db.start_run(kind)
+    try:
+        pre = act.preflight(cfg, c.radarr, c.sonarr)
+        snap = collect(cfg, c, db)
+        db.save_snapshot(run_id, snap)
+        life = lifecycle.update(cfg, db, snap, c.radarr, c.sonarr, dry_run)
+        llm = None if no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb)
+        results = run_cycle(cfg, snap, c.tmdb, db, llm)
+        added = [] if dry_run else act.add_picks(cfg, results, c.radarr, c.sonarr, db, run_id, pre)
+    except Exception as e:
+        db.finish_run(run_id, "failed", {"error": str(e)})
+        raise
+    when = snap["collected_at"][:10]
+    text = render_cycle(cfg, results, when, dry_run=dry_run)
+    text += "\n## This run\n\n" + f"Lifecycle: {json.dumps(life)}\n\n" + (
+        "Added: " + "; ".join(f"{a['title']} ({a['year']}) -> {a['app']} [{a['profile']}]" for a in added)
+        if added else "Added: nothing") + "\n"
+    out = cfg.data_dir / "reports" / f"{kind}-{when}-run{run_id}.md"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text(text)
+    summary = {"added": added, "lifecycle": life, "report": str(out),
+               "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,
+                                              "sources": sorted(p.c.sources), "features": p.features,
+                                              "reason": p.reason} for p in r.picks],
+                                  "drops": r.drops, "candidates": r.candidates, "llm": r.llm} for r in results}}
+    db.finish_run(run_id, "ok", summary)
+    log.info("run %s (%s) done: %d added; report %s", run_id, kind, len(added), out)
+    return summary
+
+
+def cmd_run(args) -> int:
+    cfg, db, c = _setup(args)
+    secrets = Secrets.from_env()
+    dry = cfg.dry_run or args.dry_run
+    try:
+        s = run_once(cfg, db, c, secrets, dry, args.no_llm)
+    except Exception as e:
+        _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
+        raise
+    picks = sum(len(v["picks"]) for v in s["lanes"].values())
+    _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if dry else ''}{len(s['added'])} added, {picks} picked")
+    return 0
+
+
+def _next_run(cfg, now=None):
+    import datetime as dt
+    now = now or dt.datetime.now().astimezone()
+    hh, mm = map(int, cfg.schedule.time.split(":"))
+    t = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    t += dt.timedelta(days=(cfg.schedule.weekday - t.weekday()) % 7)
+    if t <= now:
+        t += dt.timedelta(days=7)
+    return t
+
+
+def cmd_serve(args) -> int:
+    """Long-running: wait for the weekly slot, run, repeat. A failed run is logged and retried next week."""
+    import datetime as dt
+    import time as _time
+    cfg, db, c = _setup(args)
+    secrets = Secrets.from_env()
+    while True:
+        nxt = _next_run(cfg)
+        log.info("next run %s", nxt.isoformat())
+        while (left := (nxt - dt.datetime.now().astimezone()).total_seconds()) > 0:
+            _time.sleep(min(left, 300))
+        try:
+            s = run_once(cfg, db, c, secrets, cfg.dry_run)
+            picks = sum(len(v["picks"]) for v in s["lanes"].values())
+            _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked")
+        except Exception as e:  # noqa: BLE001 - keep the service alive; Kuma alerts
+            log.exception("run failed")
+            _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="recommender")
     ap.add_argument("-c", "--config", help="config.yaml (default $RECOMMENDER_CONFIG or /data/config.yaml)")
@@ -134,6 +222,11 @@ def main(argv=None) -> int:
     d.add_argument("--snapshot", type=int, help="replay from this snapshot run id")
     d.add_argument("--no-llm", action="store_true")
     d.set_defaults(fn=cmd_dry_run)
+    r = sub.add_parser("run", help="one full cycle now (adds titles unless dry_run is set)")
+    r.add_argument("--dry-run", action="store_true")
+    r.add_argument("--no-llm", action="store_true")
+    r.set_defaults(fn=cmd_run)
+    sub.add_parser("serve", help="run weekly on the configured schedule").set_defaults(fn=cmd_serve)
     args = ap.parse_args(argv)
     return args.fn(args)
 

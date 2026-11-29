@@ -93,3 +93,14 @@ def test_anticipated_sequel():
     assert anticipated_sequel(d, FakeTmdb(), watched_by(3), TODAY, f)            # 16 days out, 3 watchers
     assert not anticipated_sequel(d, FakeTmdb(), watched_by(2), TODAY, f)        # not enough interest
     assert not anticipated_sequel(d, FakeTmdb(), watched_by(5), dt.date(2026, 10, 1), f)  # too early
+
+
+def test_next_run_is_next_monday_10am():
+    import datetime as dt
+    from types import SimpleNamespace
+    from recommender.cli import _next_run
+    cfg = SimpleNamespace(schedule=SimpleNamespace(weekday=0, time="10:00"))
+    tz = dt.timezone(dt.timedelta(hours=-6))
+    assert _next_run(cfg, dt.datetime(2026, 11, 29, 12, 0, tzinfo=tz)) == dt.datetime(2026, 11, 30, 10, 0, tzinfo=tz)  # Sun -> Mon
+    assert _next_run(cfg, dt.datetime(2026, 11, 30, 10, 0, tzinfo=tz)) == dt.datetime(2026, 12, 7, 10, 0, tzinfo=tz)   # at slot -> next week
+    assert _next_run(cfg, dt.datetime(2026, 11, 30, 9, 59, tzinfo=tz)) == dt.datetime(2026, 11, 30, 10, 0, tzinfo=tz)

@@ -1,6 +1,7 @@
-# Copy to <data_dir>/config.yaml. Secrets come from env vars, never this file.
-# URLs below are the in-Swarm names; for development on the LAN use config.dev.yaml.
-dry_run: true
+# Production config: /servarrData/plex-recommender/config.yaml on nuc8-2 (mounted at /data).
+# Secrets come from env vars (media.yaml), never this file. Everything not listed uses the
+# defaults in src/recommender/config.py (lanes, caps, weights, filters).
+dry_run: false
 data_dir: /data
 urls:
   tautulli: http://media_tautulli:8181
@@ -12,7 +13,11 @@ urls:
 plex_sections:          # Plex library section id -> role
   "1": movies
   "2": tv
-  "3": anime            # collected for dedup, excluded from taste
+  "3": anime
   "4": anime_movies
-history:
-  days: 730
+schedule:
+  weekday: 0            # Monday
+  time: "10:00"         # America/Chicago (TZ in media.yaml)
+output:
+  collection_size: 10
+  uhd_shows: []         # TMDB IDs of shows to get WEB-DL (2160p) instead of 1080p

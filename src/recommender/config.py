@@ -123,6 +123,16 @@ class Secrets(BaseModel):
         return cls(**values)
 
 
+class Lifecycle(BaseModel):
+    conversion_window_days: int = 60
+    download_grace_days: int = 30
+
+
+class Schedule(BaseModel):
+    weekday: int = 0          # Monday = 0 (local time, TZ env)
+    time: str = "10:00"
+
+
 class Config(BaseModel):
     dry_run: bool = True
     data_dir: Path = Path("/data")
@@ -135,6 +145,8 @@ class Config(BaseModel):
     filters: Filters = Filters()
     scoring: Scoring = Scoring()
     output: Output = Output()
+    lifecycle: Lifecycle = Lifecycle()
+    schedule: Schedule = Schedule()
 
     @property
     def db_path(self) -> Path:
