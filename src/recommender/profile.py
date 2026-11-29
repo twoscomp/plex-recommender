@@ -7,7 +7,9 @@ Steps (design §4.2):
   3. per-user normalization: every user's vectors sum to 1; users weighted by sqrt(total engagement),
      capped so no one is above `user_cap` of the total.
   4. genre / language / decade weights + a seed set of the titles the server engaged with most.
-Anime (Japanese animation, or anything from the anime libraries) is excluded.
+Computed separately for each lane (movie, tv, anime_movie, anime_tv), so anime taste drives anime picks.
+Seeds are ranked by strength x sqrt(1 + number of users who engaged), so broadly liked titles beat one
+person's binge; stand-up specials are never seeds.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 
 from .clients.tmdb import Tmdb
+from .lanes import LANES, keyword_ids, lane_of_details
 
 log = logging.getLogger(__name__)
 
@@ -38,7 +41,7 @@ GENRE_NAMES = {
 LANG_BUCKETS = {"en": "en", "ko": "ko", "zh": "zh", "cn": "zh", "ja": "ja", "hi": "hi", "es": "es",
                 "fr": "fr", "th": "th", "ta": "hi", "te": "hi"}
 ASIAN = {"ko", "zh", "ja", "th", "hi"}
-ANIME_ROLES = {"anime", "anime_movies"}
+STANDUP_KEYWORD = 9716
 
 
 def genres_of(details: dict) -> list[int]:
@@ -57,10 +60,6 @@ def lang_bucket(details: dict) -> str:
 def year_of(details: dict) -> int | None:
     d = details.get("release_date") or details.get("first_air_date") or ""
     return int(d[:4]) if d[:4].isdigit() else None
-
-
-def is_anime(details: dict) -> bool:
-    return details.get("original_language") == "ja" and 16 in genres_of(details)
 
 
 def episodes_aired(details: dict) -> int:
@@ -82,14 +81,17 @@ class Seed:
     media_type: str
     title: str
     year: int | None
-    strength: float          # share of the server's total engagement (sums to <=1 over all titles)
+    strength: float          # share of the lane's total engagement
     finishers: int           # distinct users who finished it, ever
+    engagers: int            # distinct users with any engagement
+    rank_score: float        # strength * sqrt(1 + engagers): what seeds are ordered by
     genres: list[str]
     language: str
 
 
 @dataclass
 class TasteProfile:
+    lane: str
     generated_at: str
     users_counted: int
     genres: dict[str, float]            # genre name -> weight, sums to 1
@@ -126,8 +128,9 @@ def _cap_shares(raw: dict[str, float], cap: float) -> dict[str, float]:
     return shares
 
 
-def build_profile(snap: dict, tmdb: Tmdb, *, half_life_days: float = 120, user_cap: float = 0.15,
-                  seeds_movies: int = 25, seeds_tv: int = 15, now: float | None = None) -> TasteProfile:
+def build_profiles(snap: dict, tmdb: Tmdb, *, half_life_days: float = 240, user_cap: float = 0.15,
+                   seeds_per_lane: dict[str, int] | None = None, now: float | None = None) -> dict[str, TasteProfile]:
+    seeds_per_lane = seeds_per_lane or {"movie": 25, "tv": 15, "anime_movie": 10, "anime_tv": 15}
     now = now or dt.datetime.fromisoformat(snap["collected_at"]).timestamp()
 
     def decay(ts: float) -> float:
@@ -141,14 +144,9 @@ def build_profile(snap: dict, tmdb: Tmdb, *, half_life_days: float = 120, user_c
         return details[(mt, tid)]
 
     # --- 1+2: engagement per (user, title), decayed by last activity ---------------
-    movie_best: dict[tuple, tuple[int, float]] = {}            # (user, id) -> (max pct, last date)
-    show_eps: dict[tuple, dict[str, float]] = defaultdict(dict)  # (user, id) -> {episode_key: date}
-    anime_titles: set[tuple[str, int]] = set()
+    movie_best: dict[tuple, tuple[int, float]] = {}
+    show_eps: dict[tuple, dict[str, float]] = defaultdict(dict)
     for p in snap["plays"]:
-        key = (p["media_type"], p["tmdb_id"])
-        if p["role"] in ANIME_ROLES:
-            anime_titles.add(key)
-            continue
         uk = (p["user"], p["media_type"], p["tmdb_id"])
         if p["media_type"] == "movie":
             pct, last = movie_best.get(uk, (0, 0.0))
@@ -157,7 +155,7 @@ def build_profile(snap: dict, tmdb: Tmdb, *, half_life_days: float = 120, user_c
             eps = show_eps[uk]
             eps[p["episode_key"]] = max(eps.get(p["episode_key"], 0.0), p["date"])
 
-    raw: dict[tuple, float] = defaultdict(float)   # (user, mt, id) -> decayed engagement
+    raw: dict[tuple, float] = defaultdict(float)
     finished: dict[tuple[str, int], set[str]] = defaultdict(set)
     for (user, mt, tid), (pct, last) in movie_best.items():
         if pct >= 50:
@@ -173,25 +171,28 @@ def build_profile(snap: dict, tmdb: Tmdb, *, half_life_days: float = 120, user_c
     for r in snap["requests"]:
         ts = dt.datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")).timestamp()
         raw[(r["user"], r["media_type"], r["tmdb_id"])] += 0.5 * decay(ts)
-    for role, mt in (("movies", "movie"), ("tv", "tv")):
+    for role, mt in (("movies", "movie"), ("tv", "tv"), ("anime", "tv"), ("anime_movies", "movie")):
         for it in snap["library"].get(role, []):
             rating = it.get("user_rating")
             if rating is not None and it.get("tmdb_id"):
                 raw[("__owner_rating__", mt, it["tmdb_id"])] += 1.0 if rating >= 8 else (-1.0 if rating <= 4 else 0.0)
 
-    # drop anime and non-positive entries
-    eng: dict[str, dict[tuple[str, int], float]] = defaultdict(dict)
+    # split by lane; drop non-positive and unknown titles
+    by_lane: dict[str, dict[str, dict[tuple[str, int], float]]] = {l: defaultdict(dict) for l in LANES}
     for (user, mt, tid), w in raw.items():
-        if w <= 0 or (mt, tid) in anime_titles or not det(mt, tid) or is_anime(det(mt, tid)):
+        if w <= 0 or not det(mt, tid):
             continue
-        eng[user][(mt, tid)] = w
+        by_lane[lane_of_details(mt, det(mt, tid))][user][(mt, tid)] = w
 
-    # --- 3: user shares ---------------------------------------------------------------
+    return {lane: _lane_profile(lane, eng, det, finished, user_cap, seeds_per_lane.get(lane, 15), snap["collected_at"])
+            for lane, eng in by_lane.items()}
+
+
+def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at) -> TasteProfile:
     shares = _cap_shares({u: math.sqrt(sum(t.values())) for u, t in eng.items()}, user_cap)
-
-    # --- 4: aggregate -----------------------------------------------------------------
     genres, langs, decades, media = defaultdict(float), defaultdict(float), defaultdict(float), defaultdict(float)
     title_strength: dict[tuple[str, int], float] = defaultdict(float)
+    engagers: dict[tuple[str, int], int] = defaultdict(int)
     live_action_asian = live_action_total = 0.0
     for user, titles in eng.items():
         total = sum(titles.values())
@@ -199,6 +200,8 @@ def build_profile(snap: dict, tmdb: Tmdb, *, half_life_days: float = 120, user_c
             share = shares[user] * w / total
             d = det(*key)
             title_strength[key] += share
+            if user != "__owner_rating__":
+                engagers[key] += 1
             media[key[0]] += share
             gs = genres_of(d) or [0]
             for g in gs:
@@ -212,33 +215,31 @@ def build_profile(snap: dict, tmdb: Tmdb, *, half_life_days: float = 120, user_c
                 if lb in ASIAN:
                     live_action_asian += share
 
-    def seeds_for(mt: str, n: int) -> list[Seed]:
-        ranked = sorted((k for k in title_strength if k[0] == mt),
-                        key=lambda k: (-title_strength[k], k[1]))[:n]
-        out = []
-        for k in ranked:
-            d = det(*k)
-            out.append(Seed(
-                tmdb_id=k[1], media_type=mt, title=d.get("title") or d.get("name") or "?", year=year_of(d),
-                strength=round(title_strength[k], 5), finishers=len(finished.get(k, ())),
-                genres=[GENRE_NAMES.get(g, str(g)) for g in genres_of(d)], language=lang_bucket(d),
-            ))
-        return out
+    rank = {k: v * math.sqrt(1 + engagers[k]) for k, v in title_strength.items()
+            if STANDUP_KEYWORD not in keyword_ids(det(*k))}
+    seeds = []
+    for k in sorted(rank, key=lambda k: (-rank[k], k[1]))[:n_seeds]:
+        d = det(*k)
+        seeds.append(Seed(
+            tmdb_id=k[1], media_type=k[0], title=d.get("title") or d.get("name") or "?", year=year_of(d),
+            strength=round(title_strength[k], 5), finishers=len(finished.get(k, ())), engagers=engagers[k],
+            rank_score=round(rank[k], 5),
+            genres=[GENRE_NAMES.get(g, str(g)) for g in genres_of(d)], language=lang_bucket(d),
+        ))
 
     r = lambda d: {k: round(v, 4) for k, v in sorted(_normalize(d).items(), key=lambda kv: (-kv[1], kv[0]))}
     return TasteProfile(
-        generated_at=snap["collected_at"],
-        users_counted=len(eng),
+        lane=lane, generated_at=generated_at, users_counted=len(eng),
         genres=r(genres), languages=r(langs), decades=r(decades),
         asian_affinity=round(live_action_asian / live_action_total, 4) if live_action_total else 0.0,
         media_mix=r(media),
         user_shares=sorted((round(v, 4) for v in shares.values()), reverse=True),
-        seeds=seeds_for("movie", seeds_movies) + seeds_for("tv", seeds_tv),
+        seeds=seeds,
     )
 
 
 def render(p: TasteProfile) -> str:
-    lines = [f"# Taste profile ({p.generated_at[:10]})", "",
+    lines = [f"# Taste profile: {p.lane} ({p.generated_at[:10]})", "",
              f"Users counted: {p.users_counted}. Top user shares: "
              + ", ".join(f"{s:.0%}" for s in p.user_shares[:8]),
              f"Media mix: " + ", ".join(f"{k} {v:.0%}" for k, v in p.media_mix.items()),
@@ -246,8 +247,8 @@ def render(p: TasteProfile) -> str:
     lines += [f"- {k}: {v:.1%}" for k, v in p.genres.items() if v >= 0.005]
     lines += ["", "## Languages", ""] + [f"- {k}: {v:.1%}" for k, v in p.languages.items()]
     lines += ["", "## Decades", ""] + [f"- {k}: {v:.1%}" for k, v in sorted(p.decades.items(), reverse=True) if v >= 0.005]
-    for mt, label in (("movie", "Movie seeds"), ("tv", "TV seeds")):
-        lines += ["", f"## {label}", "", "| # | Title | Year | Strength | Finished by | Genres | Lang |", "|---|---|---|---|---|---|---|"]
-        for i, s in enumerate((s for s in p.seeds if s.media_type == mt), 1):
-            lines.append(f"| {i} | {s.title} | {s.year or ''} | {s.strength:.2%} | {s.finishers} | {', '.join(s.genres)} | {s.language} |")
+    lines += ["", "## Seeds", "", "| # | Title | Year | Strength | Watched by | Finished by | Genres | Lang |",
+              "|---|---|---|---|---|---|---|---|"]
+    for i, s in enumerate(p.seeds, 1):
+        lines.append(f"| {i} | {s.title} | {s.year or ''} | {s.strength:.2%} | {s.engagers} | {s.finishers} | {', '.join(s.genres)} | {s.language} |")
     return "\n".join(lines) + "\n"

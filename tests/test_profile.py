@@ -1,6 +1,6 @@
 import pytest
 
-from recommender.profile import _cap_shares, build_profile, episodes_aired, genres_of
+from recommender.profile import _cap_shares, build_profiles, episodes_aired, genres_of
 
 DAY = 86400
 NOW = 2_000_000_000
@@ -51,19 +51,21 @@ DET = {
 }
 
 
-def test_profile_is_deterministic_and_excludes_anime_and_abandoned():
+def test_profile_is_deterministic_splits_lanes_and_ignores_abandoned():
     plays = [play("a", "movie", 1), play("b", "movie", 2), play("b", "movie", 3),
              play("c", "movie", 2, pct=20)]  # abandoned: no signal
-    p1 = build_profile(snap(plays), FakeTmdb(DET), now=NOW)
-    p2 = build_profile(snap(plays), FakeTmdb(DET), now=NOW)
-    assert p1.to_dict() == p2.to_dict()
-    assert {s.tmdb_id for s in p1.seeds} == {1, 2}
-    assert p1.users_counted == 2
-    assert p1.genres == {"Drama": 0.5, "Science Fiction": 0.5}
-    assert p1.asian_affinity == 0.5
+    p1 = build_profiles(snap(plays), FakeTmdb(DET), now=NOW)
+    p2 = build_profiles(snap(plays), FakeTmdb(DET), now=NOW)
+    assert {k: v.to_dict() for k, v in p1.items()} == {k: v.to_dict() for k, v in p2.items()}
+    movie, anime = p1["movie"], p1["anime_movie"]
+    assert {s.tmdb_id for s in movie.seeds} == {1, 2}
+    assert [s.tmdb_id for s in anime.seeds] == [3]      # anime goes to its own lane
+    assert movie.users_counted == 2
+    assert movie.genres == {"Drama": 0.5, "Science Fiction": 0.5}
+    assert movie.asian_affinity == 0.5
 
 
 def test_recency_decay_shifts_weight():
     plays = [play("a", "movie", 1, date=NOW), play("a", "movie", 2, date=NOW - 240 * DAY)]
-    p = build_profile(snap(plays), FakeTmdb(DET), now=NOW, half_life_days=120)
+    p = build_profiles(snap(plays), FakeTmdb(DET), now=NOW, half_life_days=120)["movie"]
     assert p.genres["Science Fiction"] == pytest.approx(0.8, abs=1e-3)  # 1 vs 0.25

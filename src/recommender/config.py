@@ -20,6 +20,76 @@ class Urls(BaseModel):
 
 class History(BaseModel):
     days: int = 730
+    half_life_days: float = 240
+    user_cap: float = 0.15
+    seeds_per_lane: dict[str, int] = Field(default_factory=lambda: {
+        "movie": 25, "tv": 15, "anime_movie": 10, "anime_tv": 15})
+
+
+class Lane(BaseModel):
+    cap: int
+    app: str                      # radarr | sonarr
+    root: str
+    profile: str
+    series_type: str | None = None
+    monitor: str | None = None    # sonarr only
+
+
+class Llm(BaseModel):
+    enabled: bool = True
+    model: str = "qwen3.6-35b-a3b"
+    suggestions: int = 30         # per lane
+    timeout_s: float = 300
+    retry_after_s: float = 180
+
+
+class Discover(BaseModel):
+    max_candidates_per_lane: int = 300
+    seed_rec_pages: int = 2
+    discover_genres: int = 6
+    discover_languages: int = 3
+    trending_pages: int = 2
+
+
+class Filters(BaseModel):
+    min_votes_movie: int = 50
+    min_votes_tv: int = 30
+    min_bayes: float = 6.3
+    min_rating: float = 6.8        # raw TMDB vote average, live action
+    min_rating_anime: float = 7.0  # anime ratings on TMDB run higher
+    watched_pct: int = 10
+    min_runtime_movie: int = 60
+    theatrical_grace_days: int = 120
+    exclude_genres: list[int] = Field(default_factory=lambda: [10763, 10764, 10766, 10767])  # news, reality, soap, talk
+    exclude_keywords: list[int] = Field(default_factory=lambda: [9716, 12197, 194008])  # stand-up, compilation, edited from tv series
+    franchise_rule: bool = True   # movies: only the first film of a franchise unless the server has/watched part of it
+
+
+class Scoring(BaseModel):
+    weights: dict[str, float] = Field(default_factory=lambda: {
+        "seed_affinity": 0.20, "taste": 0.25, "quality": 0.35, "breadth": 0.05,
+        "freshness": 0.05, "discovery": 0.10})
+    diversity_lambda: float = 0.3
+    bayes_m: float | None = None   # None: median vote count of the lane's candidates (anime has far fewer votes)
+    bayes_c: float = 6.8
+
+
+DEFAULT_LANES = {
+    "movie": Lane(cap=3, app="radarr", root="/data/media/movies", profile="UHD Bluray + WEB"),
+    "tv": Lane(cap=2, app="sonarr", root="/data/media/tv", profile="WEB-DL (1080p/720p)",
+               series_type="standard", monitor="firstSeason"),
+    "anime_movie": Lane(cap=1, app="radarr", root="/data/media/movies-anime", profile="UHD Bluray + WEB"),
+    "anime_tv": Lane(cap=1, app="sonarr", root="/data/media/tv-anime", profile="Remux-1080p - Anime",
+                     series_type="anime", monitor="firstSeason"),
+}
+
+
+class Output(BaseModel):
+    tags: list[str] = Field(default_factory=lambda: ["recommended"])
+    collection_size: int = 10
+    uhd_shows: list[int] = Field(default_factory=list)
+    uhd_show_profile: str = "WEB-DL (2160p)"
+    lanes: dict[str, Lane] = Field(default_factory=lambda: dict(DEFAULT_LANES))
 
 
 class Secrets(BaseModel):
@@ -49,6 +119,11 @@ class Config(BaseModel):
     # Plex section id -> role (movies | tv | anime | anime_movies)
     plex_sections: dict[str, str] = Field(default_factory=dict)
     history: History = History()
+    llm: Llm = Llm()
+    discover: Discover = Discover()
+    filters: Filters = Filters()
+    scoring: Scoring = Scoring()
+    output: Output = Output()
 
     @property
     def db_path(self) -> Path:

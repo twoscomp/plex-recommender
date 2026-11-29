@@ -1,0 +1,260 @@
+"""Phase 3b: hard filters, feature scores, reasons, and per-lane selection (design §4.4-4.6).
+
+Deterministic: the same snapshot, TMDB cache and LLM answers give the same picks (ties -> TMDB ID).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import math
+from collections import Counter
+from dataclasses import dataclass, field
+
+from .clients.tmdb import Tmdb
+from .config import Config
+from .discover import Candidate
+from .lanes import keyword_ids, lane_of_details
+from .profile import GENRE_NAMES, TasteProfile, genres_of, lang_bucket, year_of
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class Scored:
+    c: Candidate
+    details: dict
+    features: dict[str, float]
+    score: float
+    reason: str
+    genres: list[str] = field(default_factory=list)
+
+
+# --- exclusion sets from the snapshot ------------------------------------------------
+@dataclass
+class Exclusions:
+    have: set[tuple[str, int]]          # in Radarr/Sonarr/Plex/Seerr/exclusions
+    have_tvdb: set[int]
+    watched: set[tuple[str, int]]
+    recommended: set[tuple[str, int]]   # ever picked by the engine (live runs only)
+
+
+def build_exclusions(snap: dict, recommended: set[tuple[str, int]], watched_pct: int) -> Exclusions:
+    have: set[tuple[str, int]] = set()
+    have_tvdb: set[int] = set()
+    for m in snap["radarr"]:
+        have.add(("movie", m["tmdb_id"]))
+    for s in snap["sonarr"]:
+        if s["tmdb_id"]:
+            have.add(("tv", s["tmdb_id"]))
+        have_tvdb.add(s["tvdb_id"])
+    for role, mt in (("movies", "movie"), ("anime_movies", "movie"), ("tv", "tv"), ("anime", "tv")):
+        for it in snap["library"].get(role, []):
+            if it.get("tmdb_id"):
+                have.add((mt, it["tmdb_id"]))
+            if mt == "tv" and str(it.get("tvdb_id") or "").isdigit():
+                have_tvdb.add(int(it["tvdb_id"]))
+    for r in snap["requests"]:
+        have.add((r["media_type"], r["tmdb_id"]))
+    have |= {("movie", t) for t in snap["exclusions"]["movie"]}
+    have_tvdb |= set(snap["exclusions"]["tv_tvdb"])
+    watched = {(p["media_type"], p["tmdb_id"]) for p in snap["plays"]
+               if p["media_type"] == "tv" or p["percent_complete"] >= watched_pct}
+    return Exclusions(have, have_tvdb, watched, recommended)
+
+
+# --- release checks -------------------------------------------------------------------
+def movie_released(d: dict, today: dt.date, grace_days: int) -> bool:
+    found_any = False
+    for country in (d.get("release_dates") or {}).get("results", []):
+        for rd in country.get("release_dates", []):
+            found_any = True
+            day = dt.date.fromisoformat(rd["release_date"][:10])
+            if rd.get("type") in (4, 5, 6) and day <= today:
+                return True
+            if rd.get("type") in (2, 3) and day <= today - dt.timedelta(days=grace_days):
+                return True
+    if not found_any and d.get("release_date"):
+        return dt.date.fromisoformat(d["release_date"]) <= today - dt.timedelta(days=365)
+    return False
+
+
+def season1_aired(d: dict) -> bool:
+    last = d.get("last_episode_to_air")
+    if not last:
+        return False
+    if d.get("status") in ("Ended", "Canceled") or last.get("season_number", 0) > 1:
+        return True
+    s1 = next((s for s in d.get("seasons", []) if s.get("season_number") == 1), None)
+    return bool(s1) and last.get("season_number") == 1 and last.get("episode_number", 0) >= s1.get("episode_count", 1)
+
+
+def franchise_ok(d: dict, tmdb: Tmdb, ex: Exclusions) -> bool:
+    """A franchise entry is fine if it's the first film, or the server already has/watched any part."""
+    coll = d.get("belongs_to_collection")
+    if not coll:
+        return True
+    parts = tmdb.cached(f"/collection/{coll['id']}", 30 * 86400).get("parts", [])
+    if any(("movie", p["id"]) in ex.have or ("movie", p["id"]) in ex.watched for p in parts):
+        return True
+    dated = sorted((p.get("release_date") or "9999", p["id"]) for p in parts if p.get("release_date"))
+    return not dated or dated[0][1] == d["id"]
+
+
+# --- scoring --------------------------------------------------------------------------
+def bayes(vote_avg: float, votes: int, m: float, prior: float) -> float:
+    return (votes * vote_avg + m * prior) / (votes + m)
+
+
+def taste_match(genres: list[int], lang: str, p: TasteProfile) -> float:
+    names = [GENRE_NAMES.get(g) for g in genres if GENRE_NAMES.get(g)]
+    if names and p.genres:
+        pnorm = math.sqrt(sum(v * v for v in p.genres.values()))
+        dot = sum(p.genres.get(n, 0) for n in names) / len(names)
+        cos = dot / (pnorm * math.sqrt(1 / len(names))) if pnorm else 0.0
+    else:
+        cos = 0.0
+    top = max(p.languages.values(), default=1) or 1
+    lang_fit = math.sqrt(p.languages.get(lang, 0) / top)
+    return 0.7 * min(1.0, cos) + 0.3 * lang_fit
+
+
+def reason_for(s_feats: dict, c: Candidate, seed_titles: dict[int, tuple[str, int]], top_genre: str | None) -> str:
+    if c.seeds:
+        best = max(c.seeds, key=lambda k: (c.seeds[k], -k))
+        title, n = seed_titles.get(best, ("a favourite", 0))
+        who = f"{n} people watched" if n > 1 else "someone watched"
+        others = len(c.seeds) - 1
+        tail = f" (and {others} other favourite{'s' if others > 1 else ''})" if others else ""
+        return f"Because {who} {title}{tail}"
+    if "llm" in c.sources and c.llm_why:
+        return c.llm_why.strip().rstrip(".")
+    if "discover" in c.sources:
+        decade = f"{c.year // 10 * 10}s " if c.year else ""
+        return f"Highly rated {top_genre or ''} from the {decade}".replace("  ", " ").strip()
+    if "trending" in c.sources:
+        return "Trending this week"
+    return ""
+
+
+def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: Tmdb, ex: Exclusions,
+               cfg: Config, today: dt.date) -> tuple[list[Scored], Counter]:
+    f, sc = cfg.filters, cfg.scoring
+    drops: Counter = Counter()
+    survivors: list[tuple[Candidate, dict]] = []
+    for c in cands:
+        # cheap checks first (no TMDB call)
+        if c.adult:
+            drops["adult"] += 1; continue
+        if c.key in ex.have:
+            drops["already_have"] += 1; continue
+        if c.key in ex.recommended:
+            drops["recommended_before"] += 1; continue
+        if c.key in ex.watched:
+            drops["watched"] += 1; continue
+        if set(c.genre_ids) & set(f.exclude_genres):
+            drops["excluded_genre"] += 1; continue
+        min_votes = f.min_votes_movie if c.media_type == "movie" else f.min_votes_tv
+        if c.vote_count < min_votes:
+            drops["too_few_votes"] += 1; continue
+        floor = f.min_rating_anime if lane.startswith("anime") else f.min_rating
+        if c.vote_average < floor or bayes(c.vote_average, c.vote_count, 50, sc.bayes_c) < f.min_bayes:
+            drops["low_rating"] += 1; continue
+        d = tmdb.details(c.media_type, c.tmdb_id)
+        if not d:
+            drops["tmdb_missing"] += 1; continue
+        if d.get("adult"):
+            drops["adult"] += 1; continue
+        if lane_of_details(c.media_type, d) != lane:
+            drops["lane_mismatch"] += 1; continue
+        if keyword_ids(d) & set(f.exclude_keywords):
+            drops["excluded_keyword"] += 1; continue
+        if c.media_type == "movie":
+            if f.franchise_rule and not franchise_ok(d, tmdb, ex):
+                drops["mid_franchise"] += 1; continue
+            if (d.get("runtime") or 999) < f.min_runtime_movie:
+                drops["short"] += 1; continue
+            if not movie_released(d, today, f.theatrical_grace_days):
+                drops["not_released"] += 1; continue
+        else:
+            tvdb = (d.get("external_ids") or {}).get("tvdb_id")
+            if not tvdb:
+                drops["no_tvdb_id"] += 1; continue
+            if tvdb in ex.have_tvdb:
+                drops["already_have"] += 1; continue
+            if not season1_aired(d):
+                drops["not_released"] += 1; continue
+        survivors.append((c, d))
+
+    # Reverse affinity: does the candidate's own TMDB recommendation list contain the server's
+    # favourites? Gives titles found by discover/trending/LLM the same footing as seed_recs ones.
+    seed_rank = {(s.media_type, s.tmdb_id): s.rank_score for s in profile.seeds}
+    for c, _ in survivors:
+        recs = tmdb.recommendations(c.media_type, c.tmdb_id, 1)
+        hits = [(pos, r["id"]) for pos, r in enumerate(recs) if (c.media_type, r["id"]) in seed_rank]
+        if not recs or not hits:
+            continue
+        norm = sum(1 / (1 + pos / 20) for pos in range(len(recs)))
+        for pos, sid in hits:
+            share = seed_rank[(c.media_type, sid)] * (1 / (1 + pos / 20)) / norm
+            c.seed_affinity += share
+            c.seeds[sid] = c.seeds.get(sid, 0) + share
+
+    seed_titles = {s.tmdb_id: (s.title, s.engagers) for s in profile.seeds}
+    seed_engagers = {s.tmdb_id: s.engagers for s in profile.seeds}
+    # sqrt compresses the gap between the strongest favourite's recommendations and the rest
+    top_aff = max((math.sqrt(c.seed_affinity) for c, _ in survivors), default=0) or 1
+    votes = sorted((d.get("vote_count") or c.vote_count) for c, d in survivors)
+    m = sc.bayes_m or max(50.0, float(votes[len(votes) // 2]) if votes else 50.0)
+    top_votes = max((math.log1p(v) for v in votes), default=0) or 1
+    breadth_raw = {c.key: math.log1p(sum(seed_engagers.get(k, 0) for k in c.seeds)) for c, _ in survivors}
+    top_breadth = max(breadth_raw.values(), default=0) or 1
+    top_genre = next(iter(profile.genres), None)
+
+    out = []
+    for c, d in survivors:
+        g = genres_of(d)
+        y = year_of(d) or today.year
+        nvotes = d.get("vote_count") or c.vote_count
+        q = bayes(d.get("vote_average") or c.vote_average, nvotes, m, sc.bayes_c)
+        feats = {
+            "seed_affinity": math.sqrt(c.seed_affinity) / top_aff,
+            "taste": taste_match(g, lang_bucket(d), profile),
+            "quality": min(1.0, max(0.0, (q - 5) / 4)),
+            "breadth": breadth_raw[c.key] / top_breadth,
+            "freshness": 0.5 ** (max(0, today.year - y) / 4),
+            # hidden gem: fewer votes (less likely seen elsewhere), but only as much as the quality earns
+            "discovery": (1 - math.log1p(nvotes) / top_votes) * min(1.0, max(0.0, (q - 5) / 4)),
+        }
+        score = sum(sc.weights.get(k, 0) * v for k, v in feats.items())
+        main_genre = next((GENRE_NAMES[x] for x in g if GENRE_NAMES.get(x) in profile.genres), top_genre)
+        out.append(Scored(c=c, details=d, features={k: round(v, 4) for k, v in feats.items()},
+                          score=round(score, 5), reason=reason_for(feats, c, seed_titles, main_genre),
+                          genres=[GENRE_NAMES.get(x, str(x)) for x in g]))
+    out.sort(key=lambda s: (-s.score, s.c.tmdb_id))
+    return out, drops
+
+
+def _similarity(a: Scored, b: Scored) -> float:
+    """Half genre overlap, half shared top seeds (so picks don't all come from one favourite)."""
+    top = lambda s: set(sorted(s.c.seeds, key=lambda k: (-s.c.seeds[k], k))[:3])
+    return 0.5 * _jaccard(a.genres, b.genres) + 0.5 * _jaccard(list(top(a)), list(top(b)))
+
+
+def select(scored: list[Scored], cap: int, diversity_lambda: float) -> list[Scored]:
+    """Greedy MMR: next pick = argmax(score - lambda * max similarity to the picks so far)."""
+    picks: list[Scored] = []
+    pool = list(scored)
+    while pool and len(picks) < cap:
+        def mmr(s: Scored) -> tuple[float, int]:
+            sim = max((_similarity(s, p) for p in picks), default=0.0)
+            return (-(s.score - diversity_lambda * sim), s.c.tmdb_id)
+        best = min(pool, key=mmr)
+        picks.append(best)
+        pool.remove(best)
+    return picks
+
+
+def _jaccard(a: list[str], b: list[str]) -> float:
+    sa, sb = set(a), set(b)
+    return len(sa & sb) / len(sa | sb) if sa | sb else 0.0

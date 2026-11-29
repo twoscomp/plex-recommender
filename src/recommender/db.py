@@ -36,6 +36,28 @@ SCHEMA = [
         body   TEXT NOT NULL            -- JSON of the collected inputs, for replay
     );
     """,
+    # v2: picks the engine actually added (live runs only; dry runs never write here)
+    """
+    CREATE TABLE recommendation (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id       INTEGER NOT NULL REFERENCES run(id),
+        lane         TEXT NOT NULL,
+        media_type   TEXT NOT NULL,
+        tmdb_id      INTEGER NOT NULL,
+        tvdb_id      INTEGER,
+        title        TEXT NOT NULL,
+        year         INTEGER,
+        score        REAL NOT NULL,
+        sources      TEXT NOT NULL,     -- JSON list
+        reason       TEXT,
+        features     TEXT NOT NULL,     -- JSON
+        added_at     REAL NOT NULL,
+        arr_id       INTEGER,
+        imported_at  REAL,
+        status       TEXT NOT NULL,     -- added | imported | converted | not_converted | failed_download
+        UNIQUE (media_type, tmdb_id)
+    );
+    """,
 ]
 
 
@@ -78,6 +100,10 @@ class DB:
             "INSERT OR REPLACE INTO http_cache VALUES (?, ?, ?)", (key, json.dumps(value), time.time())
         )
         self.conn.commit()
+
+    # --- recommendations ------------------------------------------------------------
+    def recommended_keys(self) -> set[tuple[str, int]]:
+        return {(r["media_type"], r["tmdb_id"]) for r in self.conn.execute("SELECT media_type, tmdb_id FROM recommendation")}
 
     # --- runs -----------------------------------------------------------------
     def start_run(self, kind: str) -> int:

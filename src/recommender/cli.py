@@ -9,7 +9,10 @@ from .baseline import watch_rate
 from .collect import Clients, collect
 from .config import Secrets, load_config, load_dotenv
 from .db import DB
-from .profile import build_profile, render
+from .llm import LlmSource
+from .pipeline import run_cycle
+from .profile import build_profiles, render
+from .report import render_cycle
 
 log = logging.getLogger("recommender")
 
@@ -69,13 +72,50 @@ def _latest_snapshot(db: DB) -> tuple[int, dict]:
 def cmd_profile(args) -> int:
     cfg, db, c = _setup(args)
     run_id, snap = _latest_snapshot(db)
-    p = build_profile(snap, c.tmdb)
-    text = render(p)
-    out = cfg.data_dir / "reports" / f"profile-{p.generated_at[:10]}.md"
+    h = cfg.history
+    ps = build_profiles(snap, c.tmdb, half_life_days=h.half_life_days, user_cap=h.user_cap,
+                        seeds_per_lane=h.seeds_per_lane)
+    text = "\n".join(render(p) for p in ps.values())
+    out = cfg.data_dir / "reports" / f"profile-{snap['collected_at'][:10]}.md"
     out.parent.mkdir(exist_ok=True)
     out.write_text(text)
     print(text)
     log.info("written to %s (snapshot run %s)", out, run_id)
+    return 0
+
+
+def cmd_dry_run(args) -> int:
+    cfg, db, c = _setup(args)
+    secrets = Secrets.from_env()
+    if args.snapshot:
+        run_snap, snap = args.snapshot, db.load_snapshot(args.snapshot)
+    elif args.fresh:
+        run_snap = db.start_run("collect")
+        snap = collect(cfg, c, db)
+        db.save_snapshot(run_snap, snap)
+        db.finish_run(run_snap, "ok", {"plays": len(snap["plays"])})
+    else:
+        run_snap, snap = _latest_snapshot(db)
+    run_id = db.start_run("dry-run")
+    try:
+        llm = None if args.no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb)
+        results = run_cycle(cfg, snap, c.tmdb, db, llm)
+    except Exception:
+        db.finish_run(run_id, "failed")
+        raise
+    when = snap["collected_at"][:10]
+    text = render_cycle(cfg, results, when, dry_run=True)
+    out = cfg.data_dir / "reports" / f"dry-run-{when}-run{run_id}.md"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text(text)
+    db.finish_run(run_id, "ok", {
+        "snapshot_run": run_snap,
+        "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,
+                                       "sources": sorted(p.c.sources), "features": p.features, "reason": p.reason}
+                                      for p in r.picks],
+                           "drops": r.drops, "candidates": r.candidates, "llm": r.llm} for r in results}})
+    print(text)
+    log.info("written to %s", out)
     return 0
 
 
@@ -88,7 +128,12 @@ def main(argv=None) -> int:
     b = sub.add_parser("baseline", help="watch rate of Kometa-added vs other movies from the latest snapshot")
     b.add_argument("--window", type=int, default=60)
     b.set_defaults(fn=cmd_baseline)
-    sub.add_parser("profile", help="taste profile from the latest snapshot").set_defaults(fn=cmd_profile)
+    sub.add_parser("profile", help="taste profiles (per lane) from the latest snapshot").set_defaults(fn=cmd_profile)
+    d = sub.add_parser("dry-run", help="full cycle without adding anything; writes a report")
+    d.add_argument("--fresh", action="store_true", help="collect a new snapshot first")
+    d.add_argument("--snapshot", type=int, help="replay from this snapshot run id")
+    d.add_argument("--no-llm", action="store_true")
+    d.set_defaults(fn=cmd_dry_run)
     args = ap.parse_args(argv)
     return args.fn(args)
 

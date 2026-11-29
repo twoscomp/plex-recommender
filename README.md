@@ -11,8 +11,8 @@ Weekly "AI Recommended" picks for the twosclub Plex server. It learns the server
 |---|---|
 | 0. Scaffold | done |
 | 1. Collect + ID resolution + baseline | done: 98.7% of watch time resolves to TMDB IDs; baseline 40.6% (see below) |
-| 2. Taste profile | next |
-| 3. Discover, score, select (dry run) | |
+| 2. Taste profile | done: per library, 240-day half-life, seeds ranked by breadth |
+| 3. Discover, score, select (dry run) | done; picks under review (`recommender dry-run`) |
 | 4. Add to Radarr/Sonarr, Kometa collection, Swarm service | |
 | 5. Lifecycle and feedback | |
 
@@ -23,6 +23,9 @@ cp .env.example .env            # fill in keys (or pull them from the Kometa/See
 uv sync
 uv run recommender -c config.dev.yaml collect     # snapshot + ID resolution report
 uv run recommender -c config.dev.yaml baseline    # watch rate of Kometa-added vs requested movies
+uv run recommender -c config.dev.yaml profile     # taste profile per library
+uv run recommender -c config.dev.yaml dry-run     # full cycle, nothing added; report in data/reports/
+uv run recommender -c config.dev.yaml dry-run --snapshot 1   # replay a snapshot (same picks)
 uv run pytest
 ```
 
