@@ -12,9 +12,9 @@ Weekly "AI Recommended" picks for the twosclub Plex server. It learns the server
 | 0. Scaffold | done |
 | 1. Collect + ID resolution + baseline | done: 98.7% of watch time resolves to TMDB IDs; baseline 40.6% (see below) |
 | 2. Taste profile | done: per library, 240-day half-life, seeds ranked by breadth |
-| 3. Discover, score, select (dry run) | done; picks under review (`recommender dry-run`) |
-| 4. Add to Radarr/Sonarr, Kometa collection, Swarm service | |
-| 5. Lifecycle and feedback | |
+| 3. Discover, score, select (dry run) | done |
+| 4. Add to Radarr/Sonarr, Kometa collection, Swarm service | live 2026-11-29 (`media_plex-recommender` on nuc8-2) |
+| 5. Lifecycle and feedback | import tracking, conversion, TV promotion, rotation done; feedback multipliers wait for data |
 
 ## Development
 
