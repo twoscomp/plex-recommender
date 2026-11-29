@@ -9,6 +9,7 @@ from .baseline import watch_rate
 from .collect import Clients, collect
 from .config import Secrets, load_config, load_dotenv
 from .db import DB
+from .profile import build_profile, render
 
 log = logging.getLogger("recommender")
 
@@ -58,6 +59,26 @@ def cmd_baseline(args) -> int:
     return 0
 
 
+def _latest_snapshot(db: DB) -> tuple[int, dict]:
+    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
+    if row is None:
+        raise SystemExit("no snapshot yet: run `recommender collect` first")
+    return row["run_id"], db.load_snapshot(row["run_id"])
+
+
+def cmd_profile(args) -> int:
+    cfg, db, c = _setup(args)
+    run_id, snap = _latest_snapshot(db)
+    p = build_profile(snap, c.tmdb)
+    text = render(p)
+    out = cfg.data_dir / "reports" / f"profile-{p.generated_at[:10]}.md"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text(text)
+    print(text)
+    log.info("written to %s (snapshot run %s)", out, run_id)
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="recommender")
     ap.add_argument("-c", "--config", help="config.yaml (default $RECOMMENDER_CONFIG or /data/config.yaml)")
@@ -67,6 +88,7 @@ def main(argv=None) -> int:
     b = sub.add_parser("baseline", help="watch rate of Kometa-added vs other movies from the latest snapshot")
     b.add_argument("--window", type=int, default=60)
     b.set_defaults(fn=cmd_baseline)
+    sub.add_parser("profile", help="taste profile from the latest snapshot").set_defaults(fn=cmd_profile)
     args = ap.parse_args(argv)
     return args.fn(args)
 

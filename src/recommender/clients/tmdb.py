@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .base import BaseClient
+from .base import ApiError, BaseClient
 
 DAY = 86400
 
@@ -28,8 +28,16 @@ class Tmdb(BaseClient):
 
     def details(self, media_type: str, tmdb_id: int) -> dict:
         """movie|tv details with external ids and release dates; cached 30 days."""
+        """Returns {} for IDs TMDB no longer knows (merged or deleted entries); that answer is cached too."""
         extra = "external_ids,release_dates" if media_type == "movie" else "external_ids,content_ratings"
-        return self.cached(f"/{media_type}/{tmdb_id}", 30 * DAY, append_to_response=extra)
+        try:
+            return self.cached(f"/{media_type}/{tmdb_id}", 30 * DAY, append_to_response=extra)
+        except ApiError as e:
+            if "HTTP 404" not in str(e):
+                raise
+            key = "tmdb:" + f"/{media_type}/{tmdb_id}" + "?" + json.dumps({"append_to_response": extra}, sort_keys=True)
+            self.db.cache_put(key, {})
+            return {}
 
     def find_by_imdb(self, imdb_id: str) -> dict:
         return self.cached(f"/find/{imdb_id}", None, external_source="imdb_id")
