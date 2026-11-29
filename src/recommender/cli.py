@@ -198,6 +198,12 @@ def cmd_serve(args) -> int:
         log.info("next run %s", nxt.isoformat())
         while (left := (nxt - dt.datetime.now().astimezone()).total_seconds()) > 0:
             _time.sleep(min(left, 300))
+        last = db.conn.execute("SELECT MAX(started_at) FROM run WHERE kind='run' AND status='ok'").fetchone()[0]
+        if not cfg.dry_run and last and _time.time() - last < 4 * 86400:
+            log.info("skipping this slot: a live run finished %.1f days ago (manual run?)", (_time.time() - last) / 86400)
+            _kuma(secrets.kuma_push_url, "up", "skipped: ran recently")
+            _time.sleep(60)
+            continue
         try:
             s = run_once(cfg, db, c, secrets, cfg.dry_run)
             picks = sum(len(v["picks"]) for v in s["lanes"].values())
