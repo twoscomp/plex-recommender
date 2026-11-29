@@ -1,0 +1,48 @@
+# plex-recommender
+
+Weekly "AI Recommended" picks for the twosclub Plex server. It learns the server's taste from what people finish (Tautulli), finds titles they haven't seen (TMDB + the local LLM), adds a few to Radarr/Sonarr with the tag `ai-rec`, and Kometa shows them as a collection.
+
+- Requirements (PRD): `smarthomeserver/docs/recommendation-engine-requirements.md`
+- Design and build plan: `smarthomeserver/docs/recommendation-engine-design.md`
+
+## Status
+
+| Phase | State |
+|---|---|
+| 0. Scaffold | done |
+| 1. Collect + ID resolution + baseline | done: 98.7% of watch time resolves to TMDB IDs; baseline 40.6% (see below) |
+| 2. Taste profile | next |
+| 3. Discover, score, select (dry run) | |
+| 4. Add to Radarr/Sonarr, Kometa collection, Swarm service | |
+| 5. Lifecycle and feedback | |
+
+## Development
+
+```bash
+cp .env.example .env            # fill in keys (or pull them from the Kometa/Seerr configs on nuc8-1)
+uv sync
+uv run recommender -c config.dev.yaml collect     # snapshot + ID resolution report
+uv run recommender -c config.dev.yaml baseline    # watch rate of Kometa-added vs requested movies
+uv run pytest
+```
+
+State lives in `<data_dir>/engine.db` (SQLite): ID mappings and API responses are cached there, so the first `collect` takes ~1 minute and later ones are faster.
+
+## Baseline (2026-11-29)
+
+Movies finished (≥50%) by at least one user within 60 days of the first import:
+
+| Group | Resolved | In 60 days | Ever |
+|---|---|---|---|
+| Kometa-added (`pmm` tag, mostly Steven Lu) | 69 | **40.6%** | 47.8% |
+| Requested via Seerr / other | 279 | 33.7% | 46.6% |
+
+This flatters the baseline: Maintainerr deletes unwatched movies from Radarr, so they drop out of the denominator. AI picks are tracked in the engine's own DB, deletions included, so the comparison is biased *against* the engine.
+
+## Deployment
+
+Swarm service on nuc8-2, defined in `smarthomeserver/media.yaml` (phase 4). The image is built on nuc8-2:
+
+```bash
+ssh nuc8-2 'cd ~/plex-recommender && git pull && docker build -t plex-recommender:$(git rev-parse --short HEAD) -t plex-recommender:latest .'
+```

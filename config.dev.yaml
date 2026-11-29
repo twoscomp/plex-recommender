@@ -1,0 +1,18 @@
+# Copy to <data_dir>/config.yaml. Secrets come from env vars, never this file.
+# Development config: LAN hostnames via NPM.
+dry_run: true
+data_dir: ./data
+urls:
+  tautulli: http://tautulli.swarm.localdomain
+  plex: http://192.168.0.196:32400
+  seerr: http://overseerr.swarm.localdomain
+  radarr: http://radarr.swarm.localdomain
+  sonarr: http://sonarr.swarm.localdomain
+  litellm: http://192.168.0.196:30528/v1
+plex_sections:          # Plex library section id -> role
+  "1": movies
+  "2": tv
+  "3": anime            # collected for dedup, excluded from taste
+  "4": anime_movies
+history:
+  days: 730
