@@ -176,6 +176,21 @@ def cmd_run(args) -> int:
     return 0
 
 
+def cmd_topoff(args) -> int:
+    """One-time fill: raise each library's cap so its collection reaches the target size."""
+    cfg, db, c = _setup(args)
+    secrets = Secrets.from_env()
+    targets = dict(t.split("=") for t in args.to)
+    for lane, l in cfg.output.lanes.items():
+        have = db.conn.execute("SELECT COUNT(*) FROM recommendation WHERE lane=?", (lane,)).fetchone()[0]
+        want = int(targets.get(lane, have))
+        l.cap = max(0, want - have)
+        log.info("topoff %s: have %d, target %d -> %d more", lane, have, want, l.cap)
+    s = run_once(cfg, db, c, secrets, args.dry_run)
+    _kuma(secrets.kuma_push_url, "up", f"topoff{' (dry run)' if args.dry_run else ''}: {len(s['added'])} added")
+    return 0
+
+
 def _next_run(cfg, now=None):
     import datetime as dt
     now = now or dt.datetime.now().astimezone()
@@ -233,6 +248,10 @@ def main(argv=None) -> int:
     r.add_argument("--no-llm", action="store_true")
     r.set_defaults(fn=cmd_run)
     sub.add_parser("serve", help="run weekly on the configured schedule").set_defaults(fn=cmd_serve)
+    t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
+    t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")
+    t.add_argument("--dry-run", action="store_true")
+    t.set_defaults(fn=cmd_topoff)
     args = ap.parse_args(argv)
     return args.fn(args)
 
