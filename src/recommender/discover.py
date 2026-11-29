@@ -76,7 +76,7 @@ def _bayes(c: Candidate, m: float = 500, prior: float = 6.8) -> float:
 
 
 def discover_lane(lane: str, profile: TasteProfile, tmdb: Tmdb, cfg: Config,
-                  llm_suggestions: list[dict] | None = None) -> list[Candidate]:
+                  llm_suggestions: list[dict] | None = None, today=None) -> list[Candidate]:
     mt = media_type_of(lane)
     pool = Pool(lane)
     d = cfg.discover
@@ -114,6 +114,23 @@ def discover_lane(lane: str, profile: TasteProfile, tmdb: Tmdb, cfg: Config,
                                        include_adult="false", page=1):
                     pool.add(r, mt, "discover")
 
+    # new releases: big titles enter the pool as soon as they can be downloaded
+    import datetime as _dt
+    today = today or _dt.date.today()
+    if mt == "movie":
+        since = (today - _dt.timedelta(days=d.new_release_days_movie)).isoformat()
+        q = {"release_date.gte": since, "release_date.lte": today.isoformat(), "with_release_type": "4|5",
+             "sort_by": "popularity.desc", "vote_count.gte": 50, "include_adult": "false"}
+    else:
+        since = (today - _dt.timedelta(days=d.new_release_days_tv)).isoformat()
+        q = {"first_air_date.gte": since, "first_air_date.lte": today.isoformat(),
+             "sort_by": "popularity.desc", "vote_count.gte": 20}
+    if anime:
+        q["with_genres"] = "16"
+    for page in range(1, d.new_release_pages + 1):
+        for r in tmdb.discover(mt, page=page, **q):
+            pool.add(r, mt, "new_release")
+
     # trending this week
     for page in range(1, d.trending_pages + 1):
         for r in tmdb.trending(mt, page):
@@ -128,8 +145,9 @@ def discover_lane(lane: str, profile: TasteProfile, tmdb: Tmdb, cfg: Config,
     items = list(pool.items.values())
     if len(items) > d.max_candidates_per_lane:
         top_aff = max((c.seed_affinity for c in items), default=1) or 1
-        pre = lambda c: (0.6 * c.seed_affinity / top_aff + 0.4 * (_bayes(c) - 5) / 4 + (1 if "llm" in c.sources else 0))
+        pre = lambda c: (0.6 * c.seed_affinity / top_aff + 0.4 * (_bayes(c) - 5) / 4
+                         + (1 if {"llm", "new_release"} & c.sources else 0))
         items = sorted(items, key=lambda c: (-pre(c), c.tmdb_id))[: d.max_candidates_per_lane]
     log.info("lane %s: %d candidates (%s)", lane, len(items),
-             ", ".join(f"{s} {sum(s in c.sources for c in items)}" for s in ("seed_recs", "discover", "trending", "llm")))
+             ", ".join(f"{s} {sum(s in c.sources for c in items)}" for s in ("seed_recs", "discover", "new_release", "trending", "llm")))
     return sorted(items, key=lambda c: c.tmdb_id)

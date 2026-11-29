@@ -82,3 +82,14 @@ def test_llm_resolve_requires_title_and_year():
     assert src.resolve("movie", "Moon", 2005) is None
     assert src.resolve("movie", "Sun", 2009) is None
     assert src.resolve("movie", "Moon", "unknown") is None
+
+
+def test_anticipated_sequel():
+    from types import SimpleNamespace
+    from recommender.score import anticipated_sequel
+    f = SimpleNamespace(anticipated_days_before=30, anticipated_min_watchers=3)
+    d = {"id": 3, "belongs_to_collection": {"id": 99}, "release_date": "2026-12-15"}
+    watched_by = lambda n: Exclusions(set(), set(), set(), set(), {("movie", 1): n})
+    assert anticipated_sequel(d, FakeTmdb(), watched_by(3), TODAY, f)            # 16 days out, 3 watchers
+    assert not anticipated_sequel(d, FakeTmdb(), watched_by(2), TODAY, f)        # not enough interest
+    assert not anticipated_sequel(d, FakeTmdb(), watched_by(5), dt.date(2026, 10, 1), f)  # too early

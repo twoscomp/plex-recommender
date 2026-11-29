@@ -28,6 +28,7 @@ class History(BaseModel):
 
 class Lane(BaseModel):
     cap: int
+    new_release_slots: int = 0    # picks reserved for the best new release, if one qualifies
     app: str                      # radarr | sonarr
     root: str
     profile: str
@@ -45,6 +46,9 @@ class Llm(BaseModel):
 
 class Discover(BaseModel):
     max_candidates_per_lane: int = 300
+    new_release_days_movie: int = 180     # digital/physical release within this window
+    new_release_days_tv: int = 365        # first aired within this window (season 1 must be complete)
+    new_release_pages: int = 2
     seed_rec_pages: int = 2
     discover_genres: int = 6
     discover_languages: int = 3
@@ -62,21 +66,28 @@ class Filters(BaseModel):
     theatrical_grace_days: int = 120
     exclude_genres: list[int] = Field(default_factory=lambda: [10763, 10764, 10766, 10767])  # news, reality, soap, talk
     exclude_keywords: list[int] = Field(default_factory=lambda: [9716, 12197, 194008])  # stand-up, compilation, edited from tv series
+    anticipated_sequels: bool = True   # allow an unreleased sequel if >= N users watched an earlier part
+    anticipated_min_watchers: int = 3
+    anticipated_days_before: int = 30  # ...and theatrical release is at most this many days away (or past)
     franchise_rule: bool = True   # movies: only the first film of a franchise unless the server has/watched part of it
 
 
 class Scoring(BaseModel):
     weights: dict[str, float] = Field(default_factory=lambda: {
         "seed_affinity": 0.20, "taste": 0.25, "quality": 0.35, "breadth": 0.05,
-        "freshness": 0.05, "discovery": 0.10})
+        "freshness": 0.05, "discovery": 0.10, "saturation": -0.10})  # light tie-breaker; phase 5 feedback learns the rest
+    # "probably seen elsewhere": log-ramp between these vote counts, x age ramp (0 when new)
+    saturation_votes: dict[str, list[int]] = Field(default_factory=lambda: {
+        "movie": [3000, 20000], "tv": [1000, 8000], "anime_movie": [2000, 10000], "anime_tv": [1500, 8000]})
+    saturation_age_years: list[float] = Field(default_factory=lambda: [1.5, 3.0])
     diversity_lambda: float = 0.3
     bayes_m: float | None = None   # None: median vote count of the lane's candidates (anime has far fewer votes)
     bayes_c: float = 6.8
 
 
 DEFAULT_LANES = {
-    "movie": Lane(cap=3, app="radarr", root="/data/media/movies", profile="UHD Bluray + WEB"),
-    "tv": Lane(cap=2, app="sonarr", root="/data/media/tv", profile="WEB-DL (1080p/720p)",
+    "movie": Lane(cap=3, new_release_slots=1, app="radarr", root="/data/media/movies", profile="UHD Bluray + WEB"),
+    "tv": Lane(cap=2, new_release_slots=1, app="sonarr", root="/data/media/tv", profile="WEB-DL (1080p/720p)",
                series_type="standard", monitor="firstSeason"),
     "anime_movie": Lane(cap=1, app="radarr", root="/data/media/movies-anime", profile="UHD Bluray + WEB"),
     "anime_tv": Lane(cap=1, app="sonarr", root="/data/media/tv-anime", profile="Remux-1080p - Anime",

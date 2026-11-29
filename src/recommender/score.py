@@ -28,6 +28,7 @@ class Scored:
     score: float
     reason: str
     genres: list[str] = field(default_factory=list)
+    new_release: bool = False
 
 
 # --- exclusion sets from the snapshot ------------------------------------------------
@@ -37,6 +38,7 @@ class Exclusions:
     have_tvdb: set[int]
     watched: set[tuple[str, int]]
     recommended: set[tuple[str, int]]   # ever picked by the engine (live runs only)
+    watchers: dict[tuple[str, int], int] = field(default_factory=dict)  # distinct users per title
 
 
 def build_exclusions(snap: dict, recommended: set[tuple[str, int]], watched_pct: int) -> Exclusions:
@@ -60,7 +62,11 @@ def build_exclusions(snap: dict, recommended: set[tuple[str, int]], watched_pct:
     have_tvdb |= set(snap["exclusions"]["tv_tvdb"])
     watched = {(p["media_type"], p["tmdb_id"]) for p in snap["plays"]
                if p["media_type"] == "tv" or p["percent_complete"] >= watched_pct}
-    return Exclusions(have, have_tvdb, watched, recommended)
+    users: dict[tuple[str, int], set] = {}
+    for p in snap["plays"]:
+        if p["media_type"] == "tv" or p["percent_complete"] >= 50:
+            users.setdefault((p["media_type"], p["tmdb_id"]), set()).add(p["user"])
+    return Exclusions(have, have_tvdb, watched, recommended, {k: len(v) for k, v in users.items()})
 
 
 # --- release checks -------------------------------------------------------------------
@@ -101,6 +107,19 @@ def franchise_ok(d: dict, tmdb: Tmdb, ex: Exclusions) -> bool:
     return not dated or dated[0][1] == d["id"]
 
 
+def anticipated_sequel(d: dict, tmdb: Tmdb, ex: Exclusions, today: dt.date, f) -> bool:
+    """Unreleased sequel worth adding early: an earlier part was watched by enough people here,
+    and the theatrical release is near or past. Radarr waits for a real release before grabbing."""
+    coll, rel = d.get("belongs_to_collection"), d.get("release_date")
+    if not coll or not rel:
+        return False
+    if dt.date.fromisoformat(rel) > today + dt.timedelta(days=f.anticipated_days_before):
+        return False
+    parts = tmdb.cached(f"/collection/{coll['id']}", 30 * 86400).get("parts", [])
+    earlier = [p for p in parts if p["id"] != d["id"] and (p.get("release_date") or "9999") < rel]
+    return any(ex.watchers.get(("movie", p["id"]), 0) >= f.anticipated_min_watchers for p in earlier)
+
+
 # --- scoring --------------------------------------------------------------------------
 def bayes(vote_avg: float, votes: int, m: float, prior: float) -> float:
     return (votes * vote_avg + m * prior) / (votes + m)
@@ -132,6 +151,10 @@ def reason_for(s_feats: dict, c: Candidate, seed_titles: dict[int, tuple[str, in
     if "discover" in c.sources:
         decade = f"{c.year // 10 * 10}s " if c.year else ""
         return f"Highly rated {top_genre or ''} from the {decade}".replace("  ", " ").strip()
+    if "anticipated" in c.sources:
+        return "Coming soon: the next part of a series people here watched"
+    if "new_release" in c.sources:
+        return "New this year"
     if "trending" in c.sources:
         return "Trending this week"
     return ""
@@ -175,7 +198,9 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
             if (d.get("runtime") or 999) < f.min_runtime_movie:
                 drops["short"] += 1; continue
             if not movie_released(d, today, f.theatrical_grace_days):
-                drops["not_released"] += 1; continue
+                if not (f.anticipated_sequels and anticipated_sequel(d, tmdb, ex, today, f)):
+                    drops["not_released"] += 1; continue
+                c.sources.add("anticipated")
         else:
             tvdb = (d.get("external_ids") or {}).get("tvdb_id")
             if not tvdb:
@@ -211,6 +236,19 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
     top_breadth = max(breadth_raw.values(), default=0) or 1
     top_genre = next(iter(profile.genres), None)
 
+    lo, hi = sc.saturation_votes.get(lane, [3000, 20000])
+    a0, a1 = sc.saturation_age_years
+
+    def released_on(c: Candidate, d: dict) -> dt.date | None:
+        if c.media_type == "movie":
+            days = [dt.date.fromisoformat(rd["release_date"][:10])
+                    for ctry in (d.get("release_dates") or {}).get("results", [])
+                    for rd in ctry.get("release_dates", []) if rd.get("type") in (4, 5)]
+            if days:
+                return min(days)
+        date = d.get("release_date") or d.get("first_air_date")
+        return dt.date.fromisoformat(date) if date else None
+
     out = []
     for c, d in survivors:
         g = genres_of(d)
@@ -226,11 +264,17 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
             # hidden gem: fewer votes (less likely seen elsewhere), but only as much as the quality earns
             "discovery": (1 - math.log1p(nvotes) / top_votes) * min(1.0, max(0.0, (q - 5) / 4)),
         }
+        rel = released_on(c, d)
+        age = (today - rel).days / 365.25 if rel else 99
+        vote_ramp = min(1.0, max(0.0, math.log(max(nvotes, 1) / lo) / math.log(hi / lo)))
+        feats["saturation"] = vote_ramp * min(1.0, max(0.0, (age - a0) / (a1 - a0)))
+        window = cfg.discover.new_release_days_movie if c.media_type == "movie" else cfg.discover.new_release_days_tv
+        is_new = (rel is not None and 0 <= (today - rel).days <= window) or "anticipated" in c.sources
         score = sum(sc.weights.get(k, 0) * v for k, v in feats.items())
         main_genre = next((GENRE_NAMES[x] for x in g if GENRE_NAMES.get(x) in profile.genres), top_genre)
         out.append(Scored(c=c, details=d, features={k: round(v, 4) for k, v in feats.items()},
                           score=round(score, 5), reason=reason_for(feats, c, seed_titles, main_genre),
-                          genres=[GENRE_NAMES.get(x, str(x)) for x in g]))
+                          genres=[GENRE_NAMES.get(x, str(x)) for x in g], new_release=is_new))
     out.sort(key=lambda s: (-s.score, s.c.tmdb_id))
     return out, drops
 
@@ -241,10 +285,11 @@ def _similarity(a: Scored, b: Scored) -> float:
     return 0.5 * _jaccard(a.genres, b.genres) + 0.5 * _jaccard(list(top(a)), list(top(b)))
 
 
-def select(scored: list[Scored], cap: int, diversity_lambda: float) -> list[Scored]:
-    """Greedy MMR: next pick = argmax(score - lambda * max similarity to the picks so far)."""
-    picks: list[Scored] = []
-    pool = list(scored)
+def select(scored: list[Scored], cap: int, diversity_lambda: float, new_release_slots: int = 0) -> list[Scored]:
+    """Reserved slots first: the best new releases (if any qualify). Then greedy MMR:
+    next pick = argmax(score - lambda * max similarity to the picks so far)."""
+    picks: list[Scored] = [s for s in scored if s.new_release][: min(new_release_slots, cap)]
+    pool = [s for s in scored if s not in picks]
     while pool and len(picks) < cap:
         def mmr(s: Scored) -> tuple[float, int]:
             sim = max((_similarity(s, p) for p in picks), default=0.0)

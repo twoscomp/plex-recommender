@@ -6,7 +6,7 @@ from .config import Config
 from .pipeline import LaneResult, quality_profile
 
 LANE_TITLES = {"movie": "Movies", "tv": "TV", "anime_movie": "Anime Movies", "anime_tv": "Anime"}
-SRC = {"seed_recs": "recs", "discover": "disc", "trending": "trend", "llm": "llm"}
+SRC = {"seed_recs": "recs", "discover": "disc", "new_release": "new", "trending": "trend", "llm": "llm", "anticipated": "soon"}
 
 
 def render_cycle(cfg: Config, results: list[LaneResult], when: str, dry_run: bool, top_n: int = 20) -> str:
@@ -25,13 +25,14 @@ def render_cycle(cfg: Config, results: list[LaneResult], when: str, dry_run: boo
         out += ["Picks (would be added): " + "; ".join(
             f"**{p.c.title}** ({p.c.year}), {quality_profile(cfg, p)}" for p in r.picks) or "none", ""]
         out += [f"Top {top_n} by score (**bold** = picked; diversity re-ranking can skip a higher score):", "",
-                "| # | Title | Year | Score | Source | Genres | Lang | Reason | seed / taste / qual / breadth / fresh / disc |",
+                "| # | Title | Year | Score | Source | Genres | Lang | Reason | seed / taste / qual / breadth / fresh / disc / sat |",
                 "|---|---|---|---|---|---|---|---|---|"]
         for i, s in enumerate(r.ranked[:top_n], 1):
             f = s.features
             t = f"**{s.c.title}**" if s.c.key in pick_ids else s.c.title
+            t += " (new)" if s.new_release else ""
             src = ", ".join(SRC[x] for x in sorted(s.c.sources))
-            feats = " / ".join(f"{f[k]:.2f}" for k in ("seed_affinity", "taste", "quality", "breadth", "freshness", "discovery"))
+            feats = " / ".join(f"{f[k]:.2f}" for k in ("seed_affinity", "taste", "quality", "breadth", "freshness", "discovery", "saturation"))
             tm = f"[{t}](https://www.themoviedb.org/{s.c.media_type}/{s.c.tmdb_id})"
             out.append(f"| {i} | {tm} | {s.c.year or ''} | {s.score:.3f} | {src} | {', '.join(s.genres[:3])} | "
                        f"{s.details.get('original_language', '')} | {s.reason} | {feats} |")

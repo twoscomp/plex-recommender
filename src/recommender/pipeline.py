@@ -43,9 +43,9 @@ def run_cycle(cfg: Config, snap: dict, tmdb: Tmdb, db: DB, llm: LlmSource | None
             continue
         profile = profiles[lane]
         sugg, llm_stats = llm.suggestions(lane, profile) if llm else ([], {"error": "disabled"})
-        cands = discover_lane(lane, profile, tmdb, cfg, sugg)
+        cands = discover_lane(lane, profile, tmdb, cfg, sugg, today)
         ranked, drops = score_lane(lane, cands, profile, tmdb, ex, cfg, today)
-        picks = select(ranked, lane_cfg.cap, cfg.scoring.diversity_lambda)
+        picks = select(ranked, lane_cfg.cap, cfg.scoring.diversity_lambda, lane_cfg.new_release_slots)
         llm_stats["survived_filters"] = sum("llm" in s.c.sources for s in ranked)
         llm_stats["picked"] = sum("llm" in s.c.sources for s in picks)
         log.info("lane %s: %d candidates -> %d after filters -> %d picks", lane, len(cands), len(ranked), len(picks))
