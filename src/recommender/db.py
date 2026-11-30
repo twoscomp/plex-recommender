@@ -271,7 +271,7 @@ SCHEMA = [
         run_id          INTEGER NOT NULL,
         key             TEXT NOT NULL,
         hash            TEXT NOT NULL,
-        fetched_at      REAL,
+        archived_at     REAL,                         -- when the run's archive was saved (not the fetch time)
         PRIMARY KEY (run_id, key)
     );
     CREATE TABLE run_followup (                       -- digest and summaries outcomes per run

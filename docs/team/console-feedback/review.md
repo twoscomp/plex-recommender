@@ -1,18 +1,21 @@
-# Review: T12 persist_cycle, run inputs and triggers
+# Review: T13 response archive and archive-mode clients
 
-**Final verdict: PASS** (two re-checks by the same reviewer; suite 474/474)
+**Final verdict: PASS** (re-checked by the same reviewer; suite 504/504)
 
-## Second re-check: PASS
-No findings.
+## Re-check: PASS
+All six fixes verified, nothing new. Notes applied: the 86/94 MB figures are now in plan §5's Memory row too. Dev DBs: `data/engine.db` is still v2 and checks use fresh copies, so the renamed `archived_at` column is created new; a DB already migrated to the old v4 would need its pre-v4 copy restored.
 
-## First re-check: PASS, one minor (fixed)
-- The gap-mark guard (`IS NOT 'native'`) could still downgrade a complete backfill record. **Fixed:** only `lineage IS NULL OR lineage = 'none'` is marked. Test: `test_gap_mark_never_downgrades_a_backfilled_run`. The busy-DB test now checks the connection is clean and `finish_run` works. `NON_ENGINE_SECTIONS` + `test_every_config_section_is_classified_for_the_hash`; T28/T31/T35 notes in tasks.md. Owner-facing behaviour change: `topoff` honours config `dry_run`.
+## First review: CHANGES REQUESTED (all fixed)
 
-## First review: PASS, three minors (fixed) plus notes
-- Dry-run rotation was under-reported (rotate read only DB imports; a dry run no longer writes them). **Fixed:** `rotate(..., found_imports)` merges imports found this pass. Test: `test_dry_run_rotation_counts_imports_found_this_pass`.
-- Re-recording a run wasn't idempotent (also the tester's first-pass FAIL: a retry hit the PK and the failure handler then marked complete lineage 'none'). **Fixed:** `persist_cycle` deletes the run's lineage rows first (same transaction); the gap mark never downgrades a `native` run. Tester's `test_record_lineage_retry_does_not_mark_good_lineage_none` passes.
-- `config_hash` covered console/deployment settings (emptying the DM allowlist would look like a config change). **Fixed:** the hash covers `ENGINE_SECTIONS` only; the full config is still stored. Test: `test_config_hash_ignores_console_settings_but_not_engine_ones`.
+1. **[major] The recorder kept every parsed body alive for the whole run** (several times the 25.6 MB of JSON), risking an OOM kill of the Monday run against the engine's 256 MB, which no "best effort" catch survives. **Fixed:** `Recorder.add` compresses at once and keeps one blob per distinct content (also immune to later in-place mutation). **Measured** on the dev DB copy (snapshot 10): peak RSS 86 MB for the cycle alone, 94 MB with recording, lineage and the archive save. In R10 and §5. Test: `test_recorder_holds_compressed_bodies_and_isnt_affected_by_later_mutation`.
+2. **[minor] prune kept mappings whose run row is gone.** **Fixed:** `OR run_id NOT IN (SELECT id FROM run)`. Test: `test_prune_drops_orphan_mappings`.
+3. **[minor] The cache key formula was duplicated** (drift → every replay misses). **Fixed:** `Tmdb.cache_key`, used by the client (incl. both 404 branches) and `ArchiveTmdb`. Test: `test_cache_key_is_shared_by_client_and_archive`.
+4. **[minor] `fetched_at` was the save time.** **Fixed:** column renamed `archived_at` (v4 still editable).
+5. **[minor] `archive-prune --older-than 0` would drop everything; "400days" crashed.** **Fixed:** < 30 days needs `--force`; "d"/"days" accepted; malformed input is a clean error. Test: `test_archive_prune_refuses_small_or_malformed_values`.
+6. **[minor] The plan still promised `ArchiveLlm`.** **Fixed:** plan rows updated (replays and previews use `run_input`'s suggestions).
 
-Notes taken: the gap-mark write uses a 2 s busy wait (`write_now(busy_ms=)`), bounding a busy-DB worst case; `run_inputs` has `"v": 1`; `persist_cycle(lineage=, gaps=)` for T16; pre-existing bug fixed: `topoff` now honours config `dry_run` (test `test_topoff_honours_config_dry_run`). Carried to tasks.md: T14 replay overrides `data_dir`/`dry_run` and reads `v`; T19 selects `run_trigger IN ('schedule','manual')`; T23 never renders the raw config and joins `recommendation` for "added". Left as is: `lineage.py` uses `feedback.store.FeedbackStore` (generic; a neutral home can come later).
+Missing tests added: run_once writes the archive (`test_run_once_writes_the_archive`); details 404 recorded live then replayed; the end-to-end replay now provably hits 404s (`NOT_FOUND` asserted). The tester covered non-404 errors and the recorder reset.
 
-Missing tests: `cmd_dry_run` lineage (the tester added it), real lock contention (tester added; now runs in ~2 s with a shortened timeout), `run_inputs` with no lanes (added).
+Notes carried to tasks.md: T14 says "no archive for this run" when there are no rows; T16's cache-only recording client, the 404-vs-never-fetched question, and the immutable source DB.
+
+The tester's first pass: PASS (497); its one skip-guard was removed (the dry-run test now asserts the archive was written).

@@ -480,7 +480,7 @@ V4_COLUMNS = {
     "candidate_seed": ["run_id", "lane", "media_type", "cand_tmdb_id", "seed_tmdb_id", "direction", "weight"],
     "recommendation_event": ["rec_id", "at", "status", "detail"],
     "response_blob": ["hash", "body"],
-    "run_response": ["run_id", "key", "hash", "fetched_at"],
+    "run_response": ["run_id", "key", "hash", "archived_at"],
     "run_followup": ["run_id", "kind", "status", "detail", "at"],
 }
 V4_PKS = {

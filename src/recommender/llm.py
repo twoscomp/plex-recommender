@@ -57,8 +57,9 @@ Return: {{"suggestions": [{{"title": "...", "year": 2004, "why": "one short sent
 
 
 class LlmSource:
-    def __init__(self, cfg: Config, api_key: str, db: DB, tmdb: Tmdb):
+    def __init__(self, cfg: Config, api_key: str, db: DB, tmdb: Tmdb, recorder=None):
         self.cfg, self.key, self.db, self.tmdb = cfg, api_key, db, tmdb
+        self.recorder = recorder      # archive.Recorder while a run's cycle is being recorded
 
     def _chat(self, prompt: str) -> dict:
         body = {
@@ -98,6 +99,8 @@ class LlmSource:
                 stats["error"] = "unavailable"
                 return [], stats
             self.db.cache_put(ck, answer)
+        if self.recorder is not None:
+            self.recorder.add(ck, answer)
         raw = answer.get("suggestions", []) if isinstance(answer, dict) else []
         stats["returned"] = len(raw)
         out = []

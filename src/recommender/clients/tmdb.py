@@ -19,14 +19,30 @@ class Tmdb(BaseClient):
     def __init__(self, api_key: str, db, url: str = "https://api.themoviedb.org/3", **kw):
         super().__init__(url, params={"api_key": api_key}, **kw)
         self.db = db
+        self.recorder = None          # archive.Recorder while a run's cycle is being recorded
+
+    @staticmethod
+    def cache_key(path: str, **params) -> str:
+        """The one place the cache/archive key is built (replays depend on it matching)."""
+        return "tmdb:" + path + "?" + json.dumps(params, sort_keys=True)
 
     def cached(self, path: str, max_age_s: float | None = 7 * DAY, **params) -> Any:
-        key = "tmdb:" + path + "?" + json.dumps(params, sort_keys=True)
+        key = self.cache_key(path, **params)
         hit = self.db.cache_get(key, max_age_s)
         if hit is not None:
+            if self.recorder is not None:
+                self.recorder.add(key, hit)
             return hit
-        body = self.get(path, **params)
+        try:
+            body = self.get(path, **params)
+        except ApiError as e:
+            if self.recorder is not None and e.status == 404:   # some callers turn this into [] uncached
+                from ..archive import NOT_FOUND
+                self.recorder.add(key, NOT_FOUND)
+            raise
         self.db.cache_put(key, body)
+        if self.recorder is not None:
+            self.recorder.add(key, body)
         return body
 
     def details(self, media_type: str, tmdb_id: int) -> dict:
@@ -38,8 +54,7 @@ class Tmdb(BaseClient):
         except ApiError as e:
             if "HTTP 404" not in str(e):
                 raise
-            key = "tmdb:" + f"/{media_type}/{tmdb_id}" + "?" + json.dumps({"append_to_response": extra}, sort_keys=True)
-            self.db.cache_put(key, {})
+            self.db.cache_put(self.cache_key(f"/{media_type}/{tmdb_id}", append_to_response=extra), {})
             return {}
 
     def find_by_imdb(self, imdb_id: str) -> dict:
@@ -71,7 +86,7 @@ class Tmdb(BaseClient):
         except ApiError as e:
             if e.status != 404:
                 raise
-            self.db.cache_put("tmdb:" + f"/tv/{tmdb_id}" + "?" + json.dumps({}, sort_keys=True), {})
+            self.db.cache_put(self.cache_key(f"/tv/{tmdb_id}"), {})
             return {}
 
     def search(self, media_type: str, query: str, year: int | None = None) -> list[dict]:

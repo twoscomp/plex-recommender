@@ -1,222 +1,25 @@
-diff --git a/src/recommender/cli.py b/src/recommender/cli.py
-index fc50b2f..fd7c03a 100644
---- a/src/recommender/cli.py
-+++ b/src/recommender/cli.py
-@@ -9,6 +9,7 @@ from .baseline import watch_rate
- from .collect import Clients, collect
- from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
- from .db import DB
-+from .lineage import record_lineage
- from .llm import LlmSource
- from .pipeline import run_cycle
- from .profile import build_profiles, render
-@@ -103,8 +104,11 @@ def cmd_dry_run(args) -> int:
-     except Exception:
-         db.finish_run(run_id, "failed")
-         raise
-+    lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_snap, trigger=None)
-     when = snap["collected_at"][:10]
-     text = render_cycle(cfg, results, when, dry_run=True)
-+    if lineage_err:
-+        text += f"\n**{lineage_err}**\n"
-     out = cfg.data_dir / "reports" / f"dry-run-{when}-run{run_id}.md"
-     out.parent.mkdir(exist_ok=True)
-     out.write_text(text)
-@@ -129,7 +133,8 @@ def _kuma(url: str, status: str, msg: str) -> None:
-         log.warning("could not reach Kuma: %s", e)
- 
- 
--def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False) -> dict:
-+def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: str = "manual") -> dict:
-+    """One cycle. `trigger` (schedule | manual | topoff) is recorded for live runs; dry runs have none."""
-     from . import act, lifecycle
-     kind = "dry-run" if dry_run else "run"
-     run_id = db.start_run(kind)
-@@ -144,15 +149,19 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False) -> dict:
-     except Exception as e:
-         db.finish_run(run_id, "failed", {"error": str(e)})
-         raise
-+    lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_id,
-+                                 trigger=None if dry_run else trigger)
-     when = snap["collected_at"][:10]
-     text = render_cycle(cfg, results, when, dry_run=dry_run)
-+    if lineage_err:
-+        text += f"\n**{lineage_err}**\n"
-     text += "\n## This run\n\n" + f"Lifecycle: {json.dumps(life)}\n\n" + (
-         "Added: " + "; ".join(f"{a['title']} ({a['year']}) -> {a['app']} [{a['profile']}]" for a in added)
-         if added else "Added: nothing") + "\n"
-     out = cfg.data_dir / "reports" / f"{kind}-{when}-run{run_id}.md"
-     out.parent.mkdir(exist_ok=True)
-     out.write_text(text)
--    summary = {"added": added, "lifecycle": life, "report": str(out),
-+    summary = {"added": added, "lifecycle": life, "report": str(out), "lineage": lineage_err or "recorded",
-                "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,
-                                               "sources": sorted(p.c.sources), "features": p.features,
-                                               "reason": p.reason} for p in r.picks],
-@@ -167,7 +176,7 @@ def cmd_run(args) -> int:
-     secrets = Secrets.from_env()
-     dry = cfg.dry_run or args.dry_run
-     try:
--        s = run_once(cfg, db, c, secrets, dry, args.no_llm)
-+        s = run_once(cfg, db, c, secrets, dry, args.no_llm, trigger="manual")
-     except Exception as e:
-         _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
-         raise
-@@ -186,8 +195,9 @@ def cmd_topoff(args) -> int:
-         want = int(targets.get(lane, have))
-         l.cap = max(0, want - have)
-         log.info("topoff %s: have %d, target %d -> %d more", lane, have, want, l.cap)
--    s = run_once(cfg, db, c, secrets, args.dry_run)
--    _kuma(secrets.kuma_push_url, "up", f"topoff{' (dry run)' if args.dry_run else ''}: {len(s['added'])} added")
-+    dry = cfg.dry_run or args.dry_run            # like `run`: config dry_run wins
-+    s = run_once(cfg, db, c, secrets, dry, trigger="topoff")
-+    _kuma(secrets.kuma_push_url, "up", f"topoff{' (dry run)' if dry else ''}: {len(s['added'])} added")
-     return 0
- 
- 
-@@ -220,7 +230,7 @@ def cmd_serve(args) -> int:
-             _time.sleep(60)
-             continue
-         try:
--            s = run_once(cfg, db, c, secrets, cfg.dry_run)
-+            s = run_once(cfg, db, c, secrets, cfg.dry_run, trigger="schedule")
-             picks = sum(len(v["picks"]) for v in s["lanes"].values())
-             _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked")
-         except Exception as e:  # noqa: BLE001 - keep the service alive; Kuma alerts
-diff --git a/src/recommender/feedback/store.py b/src/recommender/feedback/store.py
-index 1d2307b..cd03028 100644
---- a/src/recommender/feedback/store.py
-+++ b/src/recommender/feedback/store.py
-@@ -147,9 +147,10 @@ class FeedbackStore:
-             if previous_ms is not None:
-                 conn.execute(f"PRAGMA busy_timeout = {int(previous_ms)}")
- 
--    def write_now(self, fn: WriteFn) -> Any:
--        """Run `fn(conn)` in one transaction and return its value. Raises on busy; never queues."""
--        return self._run(fn)
-+    def write_now(self, fn: WriteFn, busy_ms: int | None = None) -> Any:
-+        """Run `fn(conn)` in one transaction and return its value. Raises on busy (after `busy_ms`, or
-+        the connection's 30 s); never queues."""
-+        return self._run(fn, busy_ms)
- 
-     def save_or_queue(self, label: str, fn: WriteFn) -> WriteResult:
-         """Write viewer input now, or queue it if the DB stays busy. `fn` must be safe to run later
-diff --git a/src/recommender/lifecycle.py b/src/recommender/lifecycle.py
-index 39befee..05767b3 100644
---- a/src/recommender/lifecycle.py
-+++ b/src/recommender/lifecycle.py
-@@ -22,8 +22,11 @@ def _ts(iso: str | None) -> float | None:
-     return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() if iso else None
- 
- 
--def _write(db: DB, sql: str, params: tuple) -> None:
--    """One statement, committed at once: never hold the write lock across the Arr calls in this loop."""
-+def _write(db: DB, sql: str, params: tuple, dry_run: bool = False) -> None:
-+    """One statement, committed at once: never hold the write lock across the Arr calls in this loop.
-+    A dry run computes and reports everything but writes no status change."""
-+    if dry_run:
-+        return
-     db.conn.execute(sql, params)
-     db.conn.commit()
- 
-@@ -35,6 +38,7 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
-     radarr_by_id = {m["id"]: m for m in snap["radarr"]}
-     sonarr_by_id = {s["id"]: s for s in snap["sonarr"]}
-     stats = defaultdict(int)
-+    found_imports: dict[int, float] = {}         # imports found this pass (a dry run doesn't write them)
- 
-     # finishes per title: movie >= 50%; show: episode plays >= 50% grouped by season 1 episode
-     movie_finish = defaultdict(list)
-@@ -48,8 +52,8 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
-     for r in rows:
-         rid, status = r["id"], r["status"]
-         # 1. import tracking
-+        imported = None
-         if r["imported_at"] is None:
--            imported = None
-             if r["media_type"] == "movie":
-                 m = radarr_by_id.get(r["arr_id"])
-                 if m and (m["has_file"] or m["file_added"]):
-@@ -64,14 +68,15 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
-                     dates = [_ts(f["dateAdded"]) for f in files if f.get("dateAdded")]
-                     imported = min(dates) if dates else None
-             if imported:
--                _write(db, "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid))
-+                _write(db, "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid), dry_run)
-                 status = "imported"
-                 stats["newly_imported"] += 1
-+                found_imports[rid] = imported
-             elif status == "added" and now - r["added_at"] > lc.download_grace_days * DAY:
--                _write(db, "UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,))
-+                _write(db, "UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,), dry_run)
-                 status = "failed_download"
-                 stats["failed_download"] += 1
--        imp = db.conn.execute("SELECT imported_at FROM recommendation WHERE id=?", (rid,)).fetchone()[0]
-+        imp = imported or r["imported_at"]   # carried locally: a dry run doesn't write it
- 
-         # 2. conversion within the window
-         if imp and status == "imported":
-@@ -89,13 +94,13 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
-                 if r["media_type"] == "tv" and not dry_run:
-                     _promote(sonarr, r["arr_id"], r["title"])
-                     stats["promoted"] += 1
--                _write(db, "UPDATE recommendation SET status='converted' WHERE id=?", (rid,))
-+                _write(db, "UPDATE recommendation SET status='converted' WHERE id=?", (rid,), dry_run)
-                 stats["converted"] += 1
-             elif now > window_end:
--                _write(db, "UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,))
-+                _write(db, "UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,), dry_run)
-                 stats["not_converted"] += 1
- 
--    stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run))
-+    stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run, found_imports))
-     return dict(stats)
- 
- 
-@@ -122,13 +127,19 @@ def _promote(sonarr: Sonarr, series_id: int, title: str) -> None:
-         log.error("could not promote %s: %s", title, e)
- 
- 
--def rotate(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool) -> dict:
--    """Keep the `recommended` tag on the newest N imported picks per library; older -> recommended-past."""
-+def rotate(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool,
-+           found_imports: dict[int, float] | None = None) -> dict:
-+    """Keep the `recommended` tag on the newest N imported picks per library; older -> recommended-past.
-+    `found_imports` (id -> imported_at) adds imports found this pass, so a dry run reports what a live
-+    run would rotate (live runs have already written them)."""
-     tag = cfg.output.tags[0]
-     have_tag = {("movie", m["id"]) for m in snap["radarr"] if tag in m["tags"]} | \
-                {("tv", s["id"]) for s in snap["sonarr"] if tag in s["tags"]}
--    rows = db.conn.execute(
--        "SELECT lane, media_type, arr_id, title, imported_at FROM recommendation WHERE imported_at IS NOT NULL").fetchall()
-+    found_imports = found_imports or {}
-+    rows = [{"lane": r["lane"], "media_type": r["media_type"], "arr_id": r["arr_id"], "title": r["title"],
-+             "imported_at": r["imported_at"] or found_imports.get(r["id"])}
-+            for r in db.conn.execute("SELECT id, lane, media_type, arr_id, title, imported_at FROM recommendation")]
-+    rows = [r for r in rows if r["imported_at"] is not None]
-     by_lane = defaultdict(list)
-     for r in rows:
-         by_lane[r["lane"]].append(r)
-diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
+diff --git a/src/recommender/archive.py b/src/recommender/archive.py
 new file mode 100644
-index 0000000..129ccd8
+index 0000000..70f12c0
 --- /dev/null
-+++ b/src/recommender/lineage.py
-@@ -0,0 +1,140 @@
-+"""Persist a cycle's lineage (M2.1, M2.2): what each run saw, chose and why, in one short transaction.
++++ b/src/recommender/archive.py
+@@ -0,0 +1,150 @@
++"""The response archive (M2.3): exactly the TMDB and LLM bodies a run read, so it can be replayed
++without the network even after `http_cache` has moved on.
 +
-+Written for live runs and dry runs, after the cycle:
-+- `run`: trigger (schedule | manual | topoff; NULL for dry runs), the snapshot it used, lineage = native;
-+- `run_input`: the effective config (and its hash) and every non-snapshot input the cycle used:
-+  the `recommended` keys and `today` it actually used (`LaneResult.inputs`, never re-read after
-+  this run added its own picks), and for every enabled lane the full resolved LLM suggestions
-+  (TMDB result + why) and the LLM stats, so a replay or preview doesn't depend on the LLM cache;
-+- `profile`, `seed`, `seed_user` (viewers, never the owner-rating pseudo-user);
-+- `candidate` for every candidate the lane saw (picked, ranked or dropped with its reason), and
-+  `candidate_seed` edges in both directions.
++During a cycle, `Tmdb.cached` and `LlmSource.suggestions` tell a `Recorder` every key they read and
++the body the run got (from the cache or the network). A 404 is recorded too, as a "not found" marker,
++because some callers (e.g. `Tmdb.recommendations`) turn it into `[]` without caching it.
 +
-+Recording a run again replaces its rows (one transaction). Recording lineage must never fail a run: `record_lineage` logs a failure and returns a message
-+for the report ("lineage not recorded: …") instead of raising.
++`record_run` stores them at the end of the run, deduplicated: `response_blob` holds each distinct
++body once (zlib-compressed JSON, keyed by the SHA-256 of the JSON), `run_response` maps the run's
++keys to them. Best effort, like lineage: a failure is reported, never raised.
++
++`ArchiveTmdb` serves a replay from one run's archive only: a key the run didn't read raises
++`ArchiveMiss` (it never fetches), and a 404 marker raises the same 404 the live client saw.
++`prune(older_than_days)` drops old runs' mappings (and mappings whose run is gone) and the bodies no
++longer referenced. Replays take LLM suggestions from `run_input` (T12), so there's no archive-mode LLM
++client; the archived `llm:` answers are kept for inspection.
 +"""
 +
 +from __future__ import annotations
@@ -225,218 +28,334 @@ index 0000000..129ccd8
 +import json
 +import logging
 +import sqlite3
++import time
++import zlib
 +from typing import Any
 +
-+from .config import Config
++from .clients.base import ApiError
++from .clients.tmdb import Tmdb
 +from .db import DB
 +from .feedback.store import FeedbackStore
 +
 +log = logging.getLogger(__name__)
 +
-+
-+LINEAGE_TABLES = ("profile", "seed", "seed_user", "candidate", "candidate_seed")
-+
-+
-+def config_json(cfg: Config) -> str:
-+    """The effective config as canonical JSON (no secrets live in Config)."""
-+    return json.dumps(cfg.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
++NOT_FOUND = {"__archive__": "not_found", "status": 404}
 +
 +
-+# The config sections that decide picks. The hash covers only these, so console-only or deployment
-+# settings (discord, console, summaries, feedback, data_dir, dry_run, urls) don't look like a change.
-+ENGINE_SECTIONS = ("plex_sections", "history", "llm", "discover", "filters", "scoring", "output", "lifecycle")
-+# Everything else in Config, deliberately left out of the hash (a new top-level field must be put in one list).
-+NON_ENGINE_SECTIONS = ("dry_run", "data_dir", "urls", "schedule", "console", "discord", "summaries", "feedback")
++class ArchiveMiss(LookupError):
++    """A replay asked for a response the recorded run never read."""
 +
 +
-+def config_hash(cfg: Config) -> str:
-+    full = cfg.model_dump(mode="json")
-+    engine = {k: full[k] for k in ENGINE_SECTIONS}
-+    return hashlib.sha256(json.dumps(engine, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
++def _encode(body: Any) -> tuple[str, bytes]:
++    raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
++    return hashlib.sha256(raw).hexdigest(), zlib.compress(raw, 6)
 +
 +
-+def run_inputs(results: list[Any]) -> dict:
-+    """The non-snapshot inputs of a cycle, as stored in `run_input.inputs`."""
-+    shared = dict(results[0].inputs) if results else {}
-+    return {
-+        "v": 1,                               # later versions add rules, kids, multipliers, removals
-+        "today": shared.get("today"),
-+        "recommended": [list(k) for k in shared.get("recommended", [])],
-+        "lanes": [r.lane for r in results],
-+        "llm": {r.lane: {"suggestions": list(r.suggestions), "stats": dict(r.llm)} for r in results},
-+    }
++class Recorder:
++    """Collects the responses one run reads. The first body seen for a key is the one kept.
++
++    Each body is compressed the moment it's recorded and kept once per distinct content, so a run
++    holds about the archive's size in memory (~10 MB), not every parsed response (several times the
++    25 MB of JSON), and a later in-place change to a returned object can't alter the archive."""
++
++    def __init__(self) -> None:
++        self.keys: dict[str, str] = {}        # cache key -> content hash
++        self.blobs: dict[str, bytes] = {}     # content hash -> zlib(JSON)
++
++    def add(self, key: str, body: Any) -> None:
++        if key in self.keys:
++            return
++        h, blob = _encode(body)
++        self.keys[key] = h
++        self.blobs.setdefault(h, blob)
++
++    @property
++    def bodies(self) -> dict[str, Any]:
++        """Decoded view, for tests and debugging (decompresses everything)."""
++        return {k: json.loads(zlib.decompress(self.blobs[h])) for k, h in self.keys.items()}
 +
 +
-+def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
-+                  trigger: str | None, lineage: str = "native", gaps: list[str] | tuple = ()) -> dict[str, int]:
-+    """Write the cycle's lineage in one `write_now` transaction. Returns row counts."""
-+    inputs = json.dumps(run_inputs(results), sort_keys=True)
-+    cfg_json, cfg_hash = config_json(cfg), config_hash(cfg)
++def save(db: DB, run_id: int, recorder: Recorder, now: float | None = None) -> dict[str, int]:
++    """Store the run's responses in one transaction. Returns counts (keys, new blobs)."""
++    now = now if now is not None else time.time()
++    rows = sorted(recorder.keys.items())
 +
 +    def write(c: sqlite3.Connection) -> dict[str, int]:
-+        n = {"seed": 0, "seed_user": 0, "candidate": 0, "candidate_seed": 0}
-+        for table in LINEAGE_TABLES:          # re-recording a run replaces it (backfill, retries)
-+            c.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
-+        c.execute("UPDATE run SET run_trigger = ?, snapshot_run_id = ?, lineage = ?, lineage_gaps = ?"
-+                  " WHERE id = ?", (trigger, snapshot_run_id, lineage, json.dumps(list(gaps)), run_id))
-+        c.execute("INSERT INTO run_input (run_id, config, config_hash, inputs) VALUES (?, ?, ?, ?)"
-+                  " ON CONFLICT (run_id) DO UPDATE SET config = excluded.config,"
-+                  " config_hash = excluded.config_hash, inputs = excluded.inputs",
-+                  (run_id, cfg_json, cfg_hash, inputs))
-+        for r in results:
-+            p = r.profile
-+            c.execute("INSERT OR REPLACE INTO profile (run_id, lane, body) VALUES (?, ?, ?)",
-+                      (run_id, r.lane, json.dumps(p.to_dict(), sort_keys=True)))
-+            for rank, s in enumerate(p.seeds, 1):
-+                c.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, year, rank, strength,"
-+                          " rank_score, finishers, engagers, genres, excluded_by)"
-+                          " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-+                          (run_id, r.lane, s.media_type, s.tmdb_id, s.title, s.year, rank, s.strength,
-+                           s.rank_score, s.finishers, s.engagers, json.dumps(s.genres)))
-+                n["seed"] += 1
-+                for v in s.viewers:
-+                    c.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name,"
-+                              " engagement, finished, share) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-+                              (run_id, r.lane, s.media_type, s.tmdb_id, v.plex_user_id, v.user_name,
-+                               v.engagement, int(v.finished), v.share))
-+                    n["seed_user"] += 1
-+            for cand, outcome, sc in r.outcomes():
-+                c.execute(
-+                    "INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, year, sources, outcome,"
-+                    " drop_reason, score, base_score, rank, features, multipliers, mmr_penalty, new_release, reason,"
-+                    " pick_rank, slot, main_genre, genres)"
-+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)",
-+                    (run_id, r.lane, cand.media_type, cand.tmdb_id, cand.title, cand.year,
-+                     json.dumps(sorted(cand.sources)), outcome, cand.drop_reason,
-+                     sc.score if sc else None, sc.score if sc else None, sc.rank if sc else None,
-+                     json.dumps(sc.features, sort_keys=True) if sc else None,
-+                     sc.mmr_penalty if sc else None, int(sc.new_release) if sc else None,
-+                     sc.reason if sc else None, sc.pick_rank if sc else None, sc.slot if sc else None,
-+                     sc.main_genre if sc else None, json.dumps(sc.genres) if sc else None))
-+                n["candidate"] += 1
-+                for direction, weights in (("forward", cand.seeds_fwd), ("reverse", cand.seeds_rev)):
-+                    for seed_id, w in weights.items():
-+                        c.execute("INSERT INTO candidate_seed (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id,"
-+                                  " direction, weight) VALUES (?, ?, ?, ?, ?, ?, ?)",
-+                                  (run_id, r.lane, cand.media_type, cand.tmdb_id, seed_id, direction, w))
-+                        n["candidate_seed"] += 1
-+        return n
++        new = 0
++        c.execute("DELETE FROM run_response WHERE run_id = ?", (run_id,))
++        for h, blob in recorder.blobs.items():
++            new += c.execute("INSERT INTO response_blob (hash, body) VALUES (?, ?) ON CONFLICT (hash) DO NOTHING",
++                             (h, blob)).rowcount
++        c.executemany("INSERT INTO run_response (run_id, key, hash, archived_at) VALUES (?, ?, ?, ?)",
++                      [(run_id, key, h, now) for key, h in rows])
++        return {"keys": len(rows), "new_blobs": new}
 +
 +    return FeedbackStore(db).write_now(write)
 +
 +
-+def record_lineage(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
-+                   trigger: str | None) -> str | None:
-+    """`persist_cycle`, but a failure is logged and returned (for the report), never raised."""
++def record_run(db: DB, run_id: int, recorder: Recorder | None) -> str | None:
++    """`save`, but a failure is logged and returned (for the report), never raised."""
++    if recorder is None:
++        return None
 +    try:
-+        counts = persist_cycle(db, run_id, results, cfg=cfg, snapshot_run_id=snapshot_run_id, trigger=trigger)
-+    except Exception as e:  # noqa: BLE001 - the run itself succeeded; lineage is best effort
-+        log.exception("lineage for run %s not recorded", run_id)
-+        try:                                  # at least mark the gap, so explain says so
-+            # never downgrade a run whose earlier recording (native or backfill) is complete
-+            FeedbackStore(db).write_now(lambda c: c.execute(
-+                "UPDATE run SET run_trigger = ?, snapshot_run_id = ?, lineage = 'none', lineage_gaps = ?"
-+                " WHERE id = ? AND (lineage IS NULL OR lineage = 'none')",
-+                (trigger, snapshot_run_id, json.dumps(["lineage not recorded"]), run_id)), busy_ms=2000)
-+        except Exception:  # noqa: BLE001 - nothing more to do; the log has the first error
-+            log.warning("couldn't mark run %s as missing lineage", run_id)
-+        return f"lineage not recorded: {type(e).__name__}: {e}"[:300]
-+    log.info("lineage for run %s: %s", run_id, counts)
++        counts = save(db, run_id, recorder)
++    except Exception as e:  # noqa: BLE001 - the run itself succeeded; the archive is best effort
++        log.exception("response archive for run %s not recorded", run_id)
++        return f"response archive not recorded: {type(e).__name__}: {e}"[:300]
++    log.info("response archive for run %s: %s", run_id, counts)
 +    return None
-diff --git a/tests/test_lifecycle.py b/tests/test_lifecycle.py
-index 0385fe6..4c7595a 100644
---- a/tests/test_lifecycle.py
-+++ b/tests/test_lifecycle.py
-@@ -82,7 +82,7 @@ def test_writer_not_blocked_during_lifecycle(tmp_path):
-     radarr = FakeRadarr(other_process_writes)
-     snap = {"radarr": [{"id": 20 + i, "has_file": True, "file_added": None, "tags": []} for i in range(2)],
-             "sonarr": [], "plays": []}
--    stats = update(cfg, db, snap, radarr, FakeArr(), dry_run=True, now=now)
-+    stats = update(cfg, db, snap, radarr, FakeArr(), dry_run=False, now=now)
-     assert other_writes == [1, 2]
-     assert stats["newly_imported"] == 2
-     statuses = [r[0] for r in db.conn.execute("SELECT status FROM recommendation ORDER BY id")]
-@@ -113,10 +113,10 @@ def test_failure_midway_keeps_progress_and_rerun_finishes(tmp_path):
-             raise RuntimeError("Radarr went away")
++
++
++def load(db: DB, run_id: int) -> dict[str, Any]:
++    """The bodies a run read, by cache key."""
++    return {r[0]: json.loads(zlib.decompress(r[1]))
++            for r in db.conn.execute("SELECT rr.key, rb.body FROM run_response rr JOIN response_blob rb"
++                                     " ON rb.hash = rr.hash WHERE rr.run_id = ?", (run_id,))}
++
++
++class _NoWriteCache:
++    """What ArchiveTmdb's cache-write paths (e.g. details' 404 branch) touch: writes go nowhere."""
++
++    def cache_get(self, key: str, max_age_s: float | None) -> None:
++        return None
++
++    def cache_put(self, key: str, value: Any) -> None:
++        pass
++
++
++class ArchiveTmdb(Tmdb):
++    """A TMDB client that answers only from one run's archive and never touches the network."""
++
++    def __init__(self, bodies: dict[str, Any]):
++        super().__init__("archive", _NoWriteCache(), url="http://archive.invalid")
++        self.bodies = bodies
++
++    def cached(self, path: str, max_age_s: float | None = None, **params) -> Any:
++        key = Tmdb.cache_key(path, **params)
++        if key not in self.bodies:
++            raise ArchiveMiss(key)
++        body = self.bodies[key]
++        if body == NOT_FOUND:
++            raise ApiError(f"archive: GET {path}: HTTP 404", status=404)
++        return body
++
++    def get(self, path: str, **params) -> Any:
++        raise ArchiveMiss(f"network request in archive mode: {path}")
++
++
++def prune(db: DB, older_than_days: float, now: float | None = None) -> dict[str, int]:
++    """Drop archived responses of runs started more than `older_than_days` ago, then orphan bodies."""
++    cutoff = (now if now is not None else time.time()) - older_than_days * 86400
++
++    def write(c: sqlite3.Connection) -> dict[str, int]:
++        gone = c.execute("DELETE FROM run_response WHERE run_id IN (SELECT id FROM run WHERE started_at < ?)"
++                         " OR run_id NOT IN (SELECT id FROM run)", (cutoff,)).rowcount   # incl. orphans
++        blobs = c.execute("DELETE FROM response_blob WHERE hash NOT IN (SELECT hash FROM run_response)").rowcount
++        return {"responses": gone, "blobs": blobs}
++
++    return FeedbackStore(db).write_now(write)
+diff --git a/src/recommender/cli.py b/src/recommender/cli.py
+index fd7c03a..d7059bd 100644
+--- a/src/recommender/cli.py
++++ b/src/recommender/cli.py
+@@ -9,6 +9,7 @@ from .baseline import watch_rate
+ from .collect import Clients, collect
+ from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
+ from .db import DB
++from . import archive
+ from .lineage import record_lineage
+ from .llm import LlmSource
+ from .pipeline import run_cycle
+@@ -98,13 +99,18 @@ def cmd_dry_run(args) -> int:
+     else:
+         run_snap, snap = _latest_snapshot(db)
+     run_id = db.start_run("dry-run")
++    rec = archive.Recorder()
+     try:
+-        llm = None if args.no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb)
++        llm = None if args.no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
++        c.tmdb.recorder = rec
+         results = run_cycle(cfg, snap, c.tmdb, db, llm)
+     except Exception:
+         db.finish_run(run_id, "failed")
+         raise
++    finally:
++        c.tmdb.recorder = None
+     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_snap, trigger=None)
++    lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
+     when = snap["collected_at"][:10]
+     text = render_cycle(cfg, results, when, dry_run=True)
+     if lineage_err:
+@@ -143,14 +149,20 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
+         snap = collect(cfg, c, db)
+         db.save_snapshot(run_id, snap)
+         life = lifecycle.update(cfg, db, snap, c.radarr, c.sonarr, dry_run)
+-        llm = None if no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb)
+-        results = run_cycle(cfg, snap, c.tmdb, db, llm)
++        rec = archive.Recorder()              # exactly what the cycle reads, for replay (M2.3)
++        llm = None if no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
++        c.tmdb.recorder = rec
++        try:
++            results = run_cycle(cfg, snap, c.tmdb, db, llm)
++        finally:
++            c.tmdb.recorder = None
+         added = [] if dry_run else act.add_picks(cfg, results, c.radarr, c.sonarr, db, run_id, pre)
+     except Exception as e:
+         db.finish_run(run_id, "failed", {"error": str(e)})
+         raise
+     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_id,
+                                  trigger=None if dry_run else trigger)
++    lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
+     when = snap["collected_at"][:10]
+     text = render_cycle(cfg, results, when, dry_run=dry_run)
+     if lineage_err:
+@@ -250,6 +262,23 @@ def cmd_console(args) -> int:
+     return run(cfg, secrets)
  
-     with pytest.raises(RuntimeError):
--        update(_cfg(), db, snap, FakeRadarr(boom_on_second), FakeArr(), dry_run=True, now=now)
-+        update(_cfg(), db, snap, FakeRadarr(boom_on_second), FakeArr(), dry_run=False, now=now)
-     fresh = DB(tmp_path / "e.db")  # what the next run sees
-     assert [r[0] for r in fresh.conn.execute("SELECT status FROM recommendation ORDER BY id")] == ["imported", "added"]
--    stats = update(_cfg(), fresh, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=True, now=now)
-+    stats = update(_cfg(), fresh, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=False, now=now)
-     assert stats["newly_imported"] == 1
+ 
++def cmd_archive_prune(args) -> int:
++    """Drop archived responses of runs older than N days (and bodies nothing references any more)."""
++    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
++    load_dotenv()
++    cfg = load_config(args.config)
++    raw = str(args.older_than).strip().lower().removesuffix("days").removesuffix("d")
++    try:
++        days = float(raw)
++    except ValueError:
++        raise SystemExit(f"--older-than: expected a number of days like 400d, got {args.older_than!r}")
++    if days < 30 and not args.force:
++        raise SystemExit("--older-than under 30 days would drop recent runs' archives; add --force to mean it")
++    out = archive.prune(DB(cfg.db_path), days)
++    print(json.dumps(out))
++    return 0
++
++
+ def main(argv=None) -> int:
+     ap = argparse.ArgumentParser(prog="recommender")
+     ap.add_argument("-c", "--config", help="config.yaml (default $RECOMMENDER_CONFIG or /data/config.yaml)")
+@@ -270,6 +299,10 @@ def main(argv=None) -> int:
+     r.add_argument("--no-llm", action="store_true")
+     r.set_defaults(fn=cmd_run)
+     sub.add_parser("serve", help="run weekly on the configured schedule").set_defaults(fn=cmd_serve)
++    ap_prune = sub.add_parser("archive-prune", help="drop archived TMDB/LLM responses of old runs, e.g. --older-than 400d")
++    ap_prune.add_argument("--older-than", required=True, metavar="DAYS")
++    ap_prune.add_argument("--force", action="store_true", help="allow less than 30 days")
++    ap_prune.set_defaults(fn=cmd_archive_prune)
+     sub.add_parser("console", help="console service: web pages on :8080, Discord bot, feedback loops").set_defaults(fn=cmd_console)
+     t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
+     t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")
+diff --git a/src/recommender/clients/tmdb.py b/src/recommender/clients/tmdb.py
+index 2460664..697d1a8 100644
+--- a/src/recommender/clients/tmdb.py
++++ b/src/recommender/clients/tmdb.py
+@@ -19,14 +19,30 @@ class Tmdb(BaseClient):
+     def __init__(self, api_key: str, db, url: str = "https://api.themoviedb.org/3", **kw):
+         super().__init__(url, params={"api_key": api_key}, **kw)
+         self.db = db
++        self.recorder = None          # archive.Recorder while a run's cycle is being recorded
++
++    @staticmethod
++    def cache_key(path: str, **params) -> str:
++        """The one place the cache/archive key is built (replays depend on it matching)."""
++        return "tmdb:" + path + "?" + json.dumps(params, sort_keys=True)
+ 
+     def cached(self, path: str, max_age_s: float | None = 7 * DAY, **params) -> Any:
+-        key = "tmdb:" + path + "?" + json.dumps(params, sort_keys=True)
++        key = self.cache_key(path, **params)
+         hit = self.db.cache_get(key, max_age_s)
+         if hit is not None:
++            if self.recorder is not None:
++                self.recorder.add(key, hit)
+             return hit
+-        body = self.get(path, **params)
++        try:
++            body = self.get(path, **params)
++        except ApiError as e:
++            if self.recorder is not None and e.status == 404:   # some callers turn this into [] uncached
++                from ..archive import NOT_FOUND
++                self.recorder.add(key, NOT_FOUND)
++            raise
+         self.db.cache_put(key, body)
++        if self.recorder is not None:
++            self.recorder.add(key, body)
+         return body
+ 
+     def details(self, media_type: str, tmdb_id: int) -> dict:
+@@ -38,8 +54,7 @@ class Tmdb(BaseClient):
+         except ApiError as e:
+             if "HTTP 404" not in str(e):
+                 raise
+-            key = "tmdb:" + f"/{media_type}/{tmdb_id}" + "?" + json.dumps({"append_to_response": extra}, sort_keys=True)
+-            self.db.cache_put(key, {})
++            self.db.cache_put(self.cache_key(f"/{media_type}/{tmdb_id}", append_to_response=extra), {})
+             return {}
+ 
+     def find_by_imdb(self, imdb_id: str) -> dict:
+@@ -71,7 +86,7 @@ class Tmdb(BaseClient):
+         except ApiError as e:
+             if e.status != 404:
+                 raise
+-            self.db.cache_put("tmdb:" + f"/tv/{tmdb_id}" + "?" + json.dumps({}, sort_keys=True), {})
++            self.db.cache_put(self.cache_key(f"/tv/{tmdb_id}"), {})
+             return {}
+ 
+     def search(self, media_type: str, query: str, year: int | None = None) -> list[dict]:
+diff --git a/src/recommender/db.py b/src/recommender/db.py
+index 32fa4a7..11a1de7 100644
+--- a/src/recommender/db.py
++++ b/src/recommender/db.py
+@@ -271,7 +271,7 @@ SCHEMA = [
+         run_id          INTEGER NOT NULL,
+         key             TEXT NOT NULL,
+         hash            TEXT NOT NULL,
+-        fetched_at      REAL,
++        archived_at     REAL,                         -- when the run's archive was saved (not the fetch time)
+         PRIMARY KEY (run_id, key)
+     );
+     CREATE TABLE run_followup (                       -- digest and summaries outcomes per run
+diff --git a/src/recommender/llm.py b/src/recommender/llm.py
+index 4e94d02..d09524b 100644
+--- a/src/recommender/llm.py
++++ b/src/recommender/llm.py
+@@ -57,8 +57,9 @@ Return: {{"suggestions": [{{"title": "...", "year": 2004, "why": "one short sent
  
  
-@@ -176,3 +176,52 @@ def test_failed_promote_leaves_status_for_retry(tmp_path):
-     with pytest.raises(RuntimeError):
-         update(_cfg(), db, snap, FakeArr(), BrokenSonarr(), dry_run=False, now=now)
-     assert DB(tmp_path / "e.db").conn.execute("SELECT status FROM recommendation").fetchone()[0] == "imported"
-+
-+
-+def test_dry_run_writes_no_lifecycle_status(tmp_path):
-+    """A dry run reports what would change (imports, failures, conversions) but writes none of it."""
-+    from recommender.lifecycle import update
-+    db = DB(tmp_path / "e.db")
-+    now = 1_800_000_000.0
-+    db.conn.execute("INSERT INTO run (id, started_at, kind, status) VALUES (1, 0, 'run', 'ok')")
-+    rows = [(1, "movie", 300, "imp", now - DAY, 30),                    # its file arrived: would be imported
-+            (2, "movie", 301, "stale", now - 40 * DAY, 31)]              # no file for 40 days: failed download
-+    for rid, mt, tmdb, title, added, arr in rows:
-+        db.conn.execute(
-+            "INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+            " added_at, arr_id, status) VALUES (?, 1, 'movie', ?, ?, ?, 0.5, '[]', '{}', ?, ?, 'added')",
-+            (rid, mt, tmdb, title, added, arr))
-+    db.conn.commit()
-+    snap = {"radarr": [{"id": 30, "has_file": True, "file_added": None, "tags": []},
-+                       {"id": 31, "has_file": False, "file_added": None, "tags": []}],
-+            "sonarr": [], "plays": [{"media_type": "movie", "tmdb_id": 300, "percent_complete": 90,
-+                                     "date": now - 3600}]}
-+    before = [tuple(r) for r in db.conn.execute("SELECT id, status, imported_at FROM recommendation ORDER BY id")]
-+    stats = update(_cfg(), db, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=True, now=now)
-+    assert stats["newly_imported"] == 1 and stats["failed_download"] == 1
-+    assert stats["converted"] == 1                     # carried locally: a just-imported title still converts
-+    after = [tuple(r) for r in db.conn.execute("SELECT id, status, imported_at FROM recommendation ORDER BY id")]
-+    assert after == before
-+
-+
-+def test_dry_run_rotation_counts_imports_found_this_pass(tmp_path):
-+    from recommender.lifecycle import update
-+    db = DB(tmp_path / "e.db")
-+    now = 1_800_000_000.0
-+    db.conn.execute("INSERT INTO run (id, started_at, kind, status) VALUES (1, 0, 'run', 'ok')")
-+    cfg = _cfg()
-+    cfg.output.collection_size = 1
-+    # one already imported and tagged; a second one's file arrives now (a dry run won't write it)
-+    db.conn.execute("INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources,"
-+                    " features, added_at, arr_id, status, imported_at) VALUES"
-+                    " (1, 1, 'movie', 'movie', 300, 'old', 0.5, '[]', '{}', ?, 30, 'imported', ?)",
-+                    (now - 90 * DAY, now - 80 * DAY))
-+    db.conn.execute("INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources,"
-+                    " features, added_at, arr_id, status) VALUES (2, 1, 'movie', 'movie', 301, 'new', 0.5, '[]',"
-+                    " '{}', ?, 31, 'added')", (now - DAY,))
-+    db.conn.commit()
-+    snap = {"radarr": [{"id": 30, "has_file": True, "file_added": None, "tags": ["recommended"]},
-+                       {"id": 31, "has_file": True, "file_added": None, "tags": []}],
-+            "sonarr": [], "plays": []}
-+    stats = update(cfg, db, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=True, now=now)
-+    assert stats["newly_imported"] == 1 and stats["rotated_out"] == 1    # what a live run would rotate
-diff --git a/tests/test_lineage.py b/tests/test_lineage.py
+ class LlmSource:
+-    def __init__(self, cfg: Config, api_key: str, db: DB, tmdb: Tmdb):
++    def __init__(self, cfg: Config, api_key: str, db: DB, tmdb: Tmdb, recorder=None):
+         self.cfg, self.key, self.db, self.tmdb = cfg, api_key, db, tmdb
++        self.recorder = recorder      # archive.Recorder while a run's cycle is being recorded
+ 
+     def _chat(self, prompt: str) -> dict:
+         body = {
+@@ -98,6 +99,8 @@ class LlmSource:
+                 stats["error"] = "unavailable"
+                 return [], stats
+             self.db.cache_put(ck, answer)
++        if self.recorder is not None:
++            self.recorder.add(ck, answer)
+         raw = answer.get("suggestions", []) if isinstance(answer, dict) else []
+         stats["returned"] = len(raw)
+         out = []
+diff --git a/tests/test_archive.py b/tests/test_archive.py
 new file mode 100644
-index 0000000..03a3e4f
+index 0000000..76f1379
 --- /dev/null
-+++ b/tests/test_lineage.py
-@@ -0,0 +1,384 @@
-+"""Persisting a cycle's lineage (T12). The cycle runs on the synthetic world from cycle_fixture."""
++++ b/tests/test_archive.py
+@@ -0,0 +1,508 @@
++"""The response archive (T13): record what a run read, replay from it without the network."""
 +
 +import json
-+from types import SimpleNamespace
++import re
++import zlib
 +
++import httpx
 +import pytest
-+from cycle_fixture import TODAY, FakeTmdb, llm_suggestions, recommended, snapshot
++from cycle_fixture import MOVIE_IDS, TODAY, TV_IDS, FakeTmdb, llm_suggestions, recommended, snapshot
 +
-+from recommender import cli, lineage
++from recommender import archive
++from recommender.archive import NOT_FOUND, ArchiveMiss, ArchiveTmdb, Recorder
++from recommender.clients.tmdb import Tmdb
 +from recommender.config import Config
 +from recommender.db import DB
 +from recommender.pipeline import run_cycle
@@ -446,369 +365,515 @@ index 0000000..03a3e4f
 +    return Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
 +
 +
-+def cycle(c=None):
-+    return run_cycle(c or cfg(), snapshot(), FakeTmdb(), None, None, today=TODAY,
-+                     recommended=recommended(), llm_suggestions=llm_suggestions())
++def fixture_transport(calls):
++    """Serves the synthetic world over HTTP, as TMDB would (404 for unknown titles)."""
++    fake = FakeTmdb()
++
++    def handler(req: httpx.Request) -> httpx.Response:
++        calls.append(req.url.path)
++        q = {k: v for k, v in req.url.params.items() if k != "api_key"}
++        path = req.url.path.removeprefix("/3")
++        if m := re.fullmatch(r"/(movie|tv)/(\d+)", path):
++            d = fake.details(m.group(1), int(m.group(2)))
++            return httpx.Response(200, json=d) if d else httpx.Response(404, json={"status_code": 34})
++        if m := re.fullmatch(r"/(movie|tv)/(\d+)/recommendations", path):
++            mt, tid = m.group(1), int(m.group(2))
++            if tid not in (MOVIE_IDS if mt == "movie" else TV_IDS) or tid % 41 == 0:   # some real 404s
++                return httpx.Response(404, json={"status_code": 34})
++            return httpx.Response(200, json={"results": fake.recommendations(mt, tid, int(q.get("page", 1)))})
++        if m := re.fullmatch(r"/discover/(movie|tv)", path):
++            return httpx.Response(200, json={"results": fake.discover(m.group(1), **q)})
++        if m := re.fullmatch(r"/trending/(movie|tv)/week", path):
++            return httpx.Response(200, json={"results": fake.trending(m.group(1), int(q.get("page", 1)))})
++        if path.startswith("/collection/"):
++            return httpx.Response(200, json=fake.cached(path))
++        return httpx.Response(404, json={})
++
++    return httpx.MockTransport(handler)
 +
 +
-+def _db(tmp_path):
-+    d = DB(tmp_path / "engine.db")
++def capture(res):
++    return {r.lane: [[p.c.tmdb_id, p.score, p.reason] for p in r.picks] + [[s.c.tmdb_id, s.score] for s in r.ranked]
++            for r in res}
++
++
++def test_keys_read_during_run_archived_zlib_dedup(tmp_path):
++    d = DB(tmp_path / "e.db")
 +    run = d.start_run("run")
-+    return d, run
++    calls = []
++    tmdb = Tmdb("k", d, transport=fixture_transport(calls), retries=0)
++    tmdb.cached("/movie/1001", 30 * 86400)                       # read before recording: not archived
++    rec = Recorder()
++    tmdb.recorder = rec
++    tmdb.details("movie", 1001)                                   # different params: a network read
++    tmdb.cached("/movie/1001", 30 * 86400)                        # a cache hit is archived too
++    assert tmdb.recommendations("movie", 99999, 1) == []          # a 404 turned into [] (uncached)
++    d.cache_put('tmdb:/collection/50?{"x": 1}', {"parts": []})
++    d.cache_put('tmdb:/collection/51?{"x": 1}', {"parts": []})   # same body under two keys
++    tmdb.cached("/collection/50", None, x=1)
++    tmdb.cached("/collection/51", None, x=1)
++    tmdb.recorder = None
++    tmdb.details("movie", 1002)                                   # after recording: not archived
++    counts = archive.save(d, run, rec)
++    keys = {r[0] for r in d.conn.execute("SELECT key FROM run_response WHERE run_id = ?", (run,))}
++    assert keys == set(rec.bodies) and len(keys) == 5
++    assert not any("1002" in k for k in keys)
++    assert rec.bodies['tmdb:/movie/99999/recommendations?{"page": 1}'] == NOT_FOUND
++    assert counts == {"keys": 5, "new_blobs": 3}                  # identical bodies share a blob: the two
++    #                                                               details reads, and the two collections
++    for blob, in d.conn.execute("SELECT body FROM response_blob"):
++        json.loads(zlib.decompress(blob))                         # zlib(JSON)
++    run2 = d.start_run("run")
++    assert archive.save(d, run2, rec) == {"keys": 5, "new_blobs": 0}   # a later run reuses the blobs
++    assert archive.load(d, run) == rec.bodies
 +
 +
-+def test_seed_edges_and_seed_users_persisted(tmp_path):
-+    d, run = _db(tmp_path)
-+    res = cycle()
-+    counts = lineage.persist_cycle(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
-+    q = lambda sql, *a: d.conn.execute(sql, a).fetchall()
-+    assert counts["candidate"] == sum(len(r.all_candidates) for r in res) == q("SELECT COUNT(*) FROM candidate")[0][0]
-+    assert counts["seed"] == sum(len(r.profile.seeds) for r in res)
-+    assert counts["seed_user"] == sum(len(s.viewers) for r in res for s in r.profile.seeds) > 0
-+    assert not q("SELECT 1 FROM seed_user WHERE user_name = '__owner_rating__'")
-+    directions = {row[0] for row in q("SELECT direction FROM candidate_seed")}
-+    assert directions == {"forward", "reverse"}
-+    for r in res:
-+        for cand, outcome, sc in r.outcomes():
-+            row = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND lane = ? AND media_type = ? AND tmdb_id = ?",
-+                                 (run, r.lane, cand.media_type, cand.tmdb_id)).fetchone()
-+            assert row["outcome"] == outcome and row["drop_reason"] == cand.drop_reason
-+            assert json.loads(row["sources"]) == sorted(cand.sources)
-+            if outcome == "picked":
-+                assert row["pick_rank"] == sc.pick_rank and row["slot"] == sc.slot and row["mmr_penalty"] is not None
-+                assert row["reason"] == sc.reason and row["score"] == sc.score == row["base_score"]
-+            else:
-+                assert row["pick_rank"] is None and row["slot"] is None and row["mmr_penalty"] is None
-+            if sc:
-+                assert row["rank"] == sc.rank and row["main_genre"] == sc.main_genre
-+                assert json.loads(row["genres"]) == sc.genres and json.loads(row["features"]) == sc.features
-+            else:
-+                assert row["score"] is None and row["features"] is None
-+            edges = {(e["seed_tmdb_id"], e["direction"]): e["weight"] for e in d.conn.execute(
-+                "SELECT * FROM candidate_seed WHERE run_id = ? AND lane = ? AND cand_tmdb_id = ?",
-+                (run, r.lane, cand.tmdb_id))}
-+            assert edges == {**{(k, "forward"): v for k, v in cand.seeds_fwd.items()},
-+                             **{(k, "reverse"): v for k, v in cand.seeds_rev.items()}}
-+    shares = q("SELECT share FROM seed_user")
-+    assert all(s[0] is not None and s[0] >= 0 for s in shares)
-+    meta = d.conn.execute("SELECT run_trigger, snapshot_run_id, lineage, lineage_gaps FROM run WHERE id = ?", (run,)).fetchone()
-+    assert tuple(meta) == ("manual", run, "native", "[]")
-+    body = json.loads(q("SELECT body FROM profile WHERE lane = 'movie'")[0][0])
-+    assert body["lane"] == "movie" and body["seeds"]
++def test_archive_tmdb_never_hits_network():
++    bodies = {'tmdb:/movie/1?{"append_to_response": "external_ids,release_dates,keywords"}': {"id": 1, "title": "A"},
++              'tmdb:/movie/2/recommendations?{"page": 1}': NOT_FOUND,
++              'tmdb:/movie/3?{"append_to_response": "external_ids,release_dates,keywords"}': NOT_FOUND}
++    t = ArchiveTmdb(bodies)
++    t.http = None                                                 # any network use would crash
++    assert t.details("movie", 1) == {"id": 1, "title": "A"}
++    assert t.recommendations("movie", 2, 1) == []                 # the live code's 404 handling, replayed
++    assert t.details("movie", 3) == {}                            # ...and details' 404 branch writes nothing
++    with pytest.raises(ArchiveMiss):
++        t.details("movie", 4)                                     # never read by the run: refuse, don't fetch
++    with pytest.raises(ArchiveMiss):
++        t.get("/movie/4")
 +
 +
-+def test_run_input_config_hash(tmp_path):
-+    d, run = _db(tmp_path)
++def test_replay_from_archive_matches_and_ignores_later_cache(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    calls = []
++    tmdb = Tmdb("k", d, transport=fixture_transport(calls), retries=0)
++    rec = Recorder()
++    tmdb.recorder = rec
++    kw = dict(today=TODAY, recommended=recommended(), llm_suggestions=llm_suggestions())
++    live = run_cycle(cfg(), snapshot(), tmdb, None, None, **kw)
++    tmdb.recorder = None
++    archive.save(d, run, rec)
++    assert calls and len(rec.bodies) > 50
++    assert NOT_FOUND in rec.bodies.values()                      # the negative-answer path really ran
++    d.conn.execute("UPDATE http_cache SET body = '{}'")           # the cache moves on (next week's run)
++    d.conn.commit()
++    replay = run_cycle(cfg(), snapshot(), ArchiveTmdb(archive.load(d, run)), None, None, **kw)
++    assert capture(replay) == capture(live)
++
++
++def test_prune_older_than(tmp_path):
++    d = DB(tmp_path / "e.db")
++    now = 1_800_000_000.0
++    old = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, 'run', 'ok')", (now - 500 * 86400,)).lastrowid
++    new = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, 'run', 'ok')", (now - 10 * 86400,)).lastrowid
++    d.conn.commit()
++    r_old, r_new = Recorder(), Recorder()
++    r_old.add("k:only-old", {"a": 1})
++    r_old.add("k:shared", {"b": 2})
++    r_new.add("k:shared", {"b": 2})
++    archive.save(d, old, r_old)
++    archive.save(d, new, r_new)
++    out = archive.prune(d, 400, now=now)
++    assert out == {"responses": 2, "blobs": 1}                    # the shared body stays
++    assert archive.load(d, old) == {} and archive.load(d, new) == {"k:shared": {"b": 2}}
++
++
++def test_record_run_failure_is_reported_not_raised(tmp_path, monkeypatch):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    rec = Recorder()
++    rec.add("k", {"x": 1})
++    monkeypatch.setattr(archive, "save", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("disk full")))
++    assert archive.record_run(d, run, rec).startswith("response archive not recorded: RuntimeError")
++    assert archive.record_run(d, run, None) is None
++
++
++def test_llm_answer_recorded_under_its_cache_key(tmp_path):
++    from recommender.llm import LlmSource
++    from recommender.profile import Seed, TasteProfile
++    d = DB(tmp_path / "e.db")
 +    c = cfg()
-+    res = cycle(c)
-+    lineage.persist_cycle(d, run, res, cfg=c, snapshot_run_id=run, trigger="schedule")
-+    row = d.conn.execute("SELECT * FROM run_input WHERE run_id = ?", (run,)).fetchone()
-+    assert row["config_hash"] == lineage.config_hash(c) and json.loads(row["config"]) == c.model_dump(mode="json")
-+    inputs = json.loads(row["inputs"])
-+    assert inputs["today"] == TODAY.isoformat()
-+    assert sorted(tuple(k) for k in inputs["recommended"]) == sorted(recommended())
-+    assert inputs["lanes"] == [r.lane for r in res]
-+    for r in res:                                               # every lane, with the full suggestions
-+        assert inputs["llm"][r.lane]["suggestions"] == llm_suggestions()[r.lane]
-+        assert inputs["llm"][r.lane]["stats"]["resolved"] == len(llm_suggestions()[r.lane])
-+    c2 = cfg()
-+    c2.output.lanes["movie"].cap = 9                            # e.g. a topoff's raised cap
-+    assert lineage.config_hash(c2) != lineage.config_hash(c)
-+    assert lineage.config_hash(cfg()) == lineage.config_hash(c)  # stable for the same config
++    c.urls.litellm = "http://llm"
++    rec = Recorder()
++    llm = LlmSource(c, "key", d, Tmdb("k", d, transport=httpx.MockTransport(
++        lambda r: httpx.Response(200, json={"results": []}))), recorder=rec)
++    llm.tmdb.recorder = rec
++    p = TasteProfile("movie", "2026-11-29", 1, {"Drama": 1.0}, {"en": 1.0}, {}, 0.0, {}, [1.0],
++                     seeds=[Seed(1, "movie", "A", 2000, 1.0, 1, 1, 1.0, ["Drama"], "en")])
++    from recommender import llm as llmmod
++    ck = "llm:" + llmmod.hashlib.sha256((c.llm.model + llmmod.build_prompt("movie", p, c.llm.suggestions)).encode()).hexdigest()
++    d.cache_put(ck, {"suggestions": [{"title": "B", "year": 2001, "why": "x"}]})
++    llm.suggestions("movie", p)
++    assert rec.bodies[ck] == {"suggestions": [{"title": "B", "year": 2001, "why": "x"}]}
++    assert any(k.startswith("tmdb:/search/movie") for k in rec.bodies)   # its TMDB lookups too
 +
 +
-+def test_lanes_without_suggestions_are_still_written(tmp_path):
-+    d, run = _db(tmp_path)
-+    res = run_cycle(cfg(), snapshot(), FakeTmdb(), None, None, today=TODAY, recommended=recommended(),
-+                    llm_suggestions={})
-+    lineage.persist_cycle(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
-+    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input").fetchone()[0])
-+    assert set(inputs["llm"]) == {r.lane for r in res} and all(v["suggestions"] == [] for v in inputs["llm"].values())
++# --- T13 test pass: wiring, failure paths, boundaries, secrets ------------------------------------
++from types import SimpleNamespace  # noqa: E402
++
++from recommender import cli, lineage  # noqa: E402
++from recommender.clients.base import ApiError  # noqa: E402
 +
 +
-+def test_persist_is_one_transaction(tmp_path, monkeypatch):
-+    d, run = _db(tmp_path)
-+    res = cycle()
-+    real = res[1].outcomes
-+
-+    def broken():
-+        out = real()
-+        out[0][0].tmdb_id = None                               # a NOT NULL key: fails mid-way
-+        return out
-+
-+    monkeypatch.setattr(res[1], "outcomes", broken)
-+    with pytest.raises(Exception):
-+        lineage.persist_cycle(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
-+    for t in ("run_input", "profile", "seed", "seed_user", "candidate", "candidate_seed"):
-+        assert d.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] == 0
-+    assert d.conn.execute("SELECT lineage FROM run WHERE id = ?", (run,)).fetchone()[0] is None
-+
-+
-+# --- run_once / CLI wiring ----------------------------------------------------------------------
-+def _fake_run_once_env(tmp_path, monkeypatch, *, persist_error=None):
++def _run_once_env(tmp_path, monkeypatch, tmdb, cycle_fn):
 +    from recommender import act, lifecycle
 +    c = cfg()
 +    c.data_dir = tmp_path
 +    d = DB(tmp_path / "engine.db")
-+    monkeypatch.setattr(cli, "collect", lambda cfg_, clients, db: snapshot())
 +    monkeypatch.setattr(act, "preflight", lambda *a: {})
 +    monkeypatch.setattr(act, "add_picks", lambda *a: [])
 +    monkeypatch.setattr(lifecycle, "update", lambda *a, **k: {})
-+    monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: cycle())
-+    if persist_error:
-+        def boom(*a, **k):
-+            raise persist_error
-+        monkeypatch.setattr(lineage, "persist_cycle", boom)
-+    return c, d, SimpleNamespace(radarr=None, sonarr=None, tmdb=None), SimpleNamespace(litellm_api_key="")
++    monkeypatch.setattr(cli, "run_cycle", cycle_fn)
++    return c, d, SimpleNamespace(radarr=None, sonarr=None, tmdb=tmdb), SimpleNamespace(litellm_api_key="")
 +
 +
-+def test_persist_failure_does_not_fail_run(tmp_path, monkeypatch):
-+    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch, persist_error=RuntimeError("disk full"))
-+    s = cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True, trigger="manual")
-+    assert s["lineage"].startswith("lineage not recorded: RuntimeError: disk full")
-+    run = d.conn.execute("SELECT * FROM run ORDER BY id DESC LIMIT 1").fetchone()
-+    assert run["status"] == "ok" and run["lineage"] == "none"
-+    assert json.loads(run["lineage_gaps"]) == ["lineage not recorded"] and run["run_trigger"] == "manual"
-+    assert "lineage not recorded" in open(s["report"]).read()
++def _real_cycle(*a, **k):
++    return run_cycle(cfg(), snapshot(), FakeTmdb(), None, None, today=TODAY,
++                     recommended=recommended(), llm_suggestions=llm_suggestions())
 +
 +
-+@pytest.mark.parametrize("dry_run,trigger,expected", [(False, "manual", "manual"), (False, "schedule", "schedule"),
-+                                                       (False, "topoff", "topoff"), (True, "schedule", None)])
-+def test_trigger_recorded_schedule_manual_topoff(tmp_path, monkeypatch, dry_run, trigger, expected):
-+    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
-+    s = cli.run_once(c, d, clients, secrets, dry_run=dry_run, no_llm=True, trigger=trigger)
-+    assert s["lineage"] == "recorded"
-+    run = d.conn.execute("SELECT * FROM run ORDER BY id DESC LIMIT 1").fetchone()
-+    assert run["run_trigger"] == expected and run["kind"] == ("dry-run" if dry_run else "run")
-+    assert run["snapshot_run_id"] == run["id"] and run["lineage"] == "native"
++def test_recorder_reset_when_run_cycle_raises(tmp_path, monkeypatch):
++    tmdb = Tmdb("k", DB(tmp_path / "x.db"), transport=fixture_transport([]), retries=0)
++
++    def boom(cfg_, snap, t, *a, **k):
++        assert t.recorder is not None                          # it was recording while the cycle ran
++        t.details("movie", 1001)
++        raise RuntimeError("cycle blew up")
++
++    monkeypatch.setattr(cli, "collect", lambda *a: snapshot())
++    c, d, clients, secrets = _run_once_env(tmp_path, monkeypatch, tmdb, boom)
++    with pytest.raises(RuntimeError):
++        cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True)
++    assert tmdb.recorder is None                               # no leak into later calls on the shared client
++    assert d.conn.execute("SELECT status FROM run").fetchone()[0] == "failed"
++    assert d.conn.execute("SELECT COUNT(*) FROM run_response").fetchone()[0] == 0   # nothing half-archived
 +
 +
-+def test_cli_commands_pass_their_trigger(tmp_path, monkeypatch):
-+    seen = []
++def test_run_once_archives_cycle_reads_only_not_collect(tmp_path, monkeypatch):
++    d0 = DB(tmp_path / "engine.db")
++    tmdb = Tmdb("k", d0, transport=fixture_transport([]), retries=0)
 +
-+    def fake_run_once(cfg_, db, c, secrets, dry_run, no_llm=False, trigger="manual"):
-+        seen.append(trigger)
-+        if trigger == "schedule":
-+            raise SystemExit                                   # leave serve's endless loop
-+        return {"added": [], "lanes": {}}
++    def collect(cfg_, clients, db):
++        clients.tmdb.details("movie", 1003)                    # collect-phase read
++        assert clients.tmdb.recorder is None
++        return snapshot()
 +
-+    c = cfg()
-+    c.dry_run = False
-+    d = DB(tmp_path / "engine.db")
-+    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, None))
-+    monkeypatch.setattr(cli, "run_once", fake_run_once)
-+    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))
-+    monkeypatch.setattr(cli, "_next_run", lambda cfg_, now=None: __import__("datetime").datetime(2000, 1, 1).astimezone())
-+    args = SimpleNamespace(dry_run=False, no_llm=True, to=["movie=3"])
-+    cli.cmd_run(args)
-+    cli.cmd_topoff(args)
-+    with pytest.raises(SystemExit):
-+        cli.cmd_serve(args)
-+    assert seen == ["manual", "topoff", "schedule"]
++    def cyc(cfg_, snap, t, *a, **k):
++        t.details("movie", 1001)
++        return _real_cycle()
++
++    monkeypatch.setattr(cli, "collect", collect)
++    c, _, clients, secrets = _run_once_env(tmp_path, monkeypatch, tmdb, cyc)
++    s = cli.run_once(c, d0, clients, secrets, dry_run=False, no_llm=True)
++    run = d0.conn.execute("SELECT id FROM run ORDER BY id DESC LIMIT 1").fetchone()[0]
++    keys = set(archive.load(d0, run))
++    assert any("/movie/1001" in k for k in keys) and not any("/movie/1003" in k for k in keys)
++    assert tmdb.recorder is None and s["lineage"] == "recorded"
 +
 +
-+# --- T12 (tester additions) -----------------------------------------------------------------------
-+def test_persist_twice_same_run_is_clean(tmp_path):
-+    """A retry for the same run must either be idempotent or fail leaving the first write intact."""
-+    d, run = _db(tmp_path)
-+    res = cycle()
-+    lineage.persist_cycle(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
-+    count = lambda: [d.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-+                     for t in ("run_input", "profile", "seed", "seed_user", "candidate", "candidate_seed")]
-+    first = count()
-+    try:
-+        lineage.persist_cycle(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
-+    except Exception:
-+        pass
-+    assert count() == first
-+    assert d.conn.execute("SELECT lineage FROM run WHERE id = ?", (run,)).fetchone()[0] == "native"
++def test_report_joins_lineage_and_archive_messages(tmp_path, monkeypatch):
++    d0 = DB(tmp_path / "engine.db")
++    tmdb = Tmdb("k", d0, transport=fixture_transport([]), retries=0)
++    monkeypatch.setattr(cli, "collect", lambda *a: snapshot())
++    c, _, clients, secrets = _run_once_env(tmp_path, monkeypatch, tmdb, _real_cycle)
++    monkeypatch.setattr(lineage, "persist_cycle", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("lineage down")))
++    monkeypatch.setattr(archive, "save", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("archive down")))
++    s = cli.run_once(c, d0, clients, secrets, dry_run=False, no_llm=True)
++    assert "lineage not recorded: RuntimeError: lineage down" in s["lineage"]
++    assert "; response archive not recorded: RuntimeError: archive down" in s["lineage"]
++    text = open(s["report"]).read()
++    assert "lineage down" in text and "archive down" in text
++    assert d0.conn.execute("SELECT status FROM run").fetchone()[0] == "ok"      # the run itself still succeeded
 +
 +
-+def test_record_lineage_retry_does_not_mark_good_lineage_none(tmp_path):
-+    """record_lineage on a run that already has native lineage must not downgrade it to 'none'."""
-+    d, run = _db(tmp_path)
-+    res = cycle()
-+    assert lineage.record_lineage(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual") is None
-+    lineage.record_lineage(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
-+    assert d.conn.execute("SELECT lineage FROM run WHERE id = ?", (run,)).fetchone()[0] == "native"
++def test_archive_failure_alone_reported_lineage_still_recorded(tmp_path, monkeypatch):
++    d0 = DB(tmp_path / "engine.db")
++    tmdb = Tmdb("k", d0, transport=fixture_transport([]), retries=0)
++    monkeypatch.setattr(cli, "collect", lambda *a: snapshot())
++    c, _, clients, secrets = _run_once_env(tmp_path, monkeypatch, tmdb, _real_cycle)
++    monkeypatch.setattr(archive, "save", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("archive down")))
++    s = cli.run_once(c, d0, clients, secrets, dry_run=False, no_llm=True)
++    assert s["lineage"].startswith("response archive not recorded") and "lineage" not in s["lineage"].split(":")[0]
++    assert d0.conn.execute("SELECT lineage FROM run").fetchone()[0] == "native"
 +
 +
-+def test_busy_db_fails_safe_without_raising(tmp_path, monkeypatch):
-+    """Another writer holds the lock: record_lineage reports instead of raising, leaving no partial rows."""
++def test_busy_db_archive_fails_safe(tmp_path, monkeypatch):
 +    import sqlite3
 +
 +    from recommender import db as dbmod
-+    monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_S", 0.2)      # the real 30 s would make this test take a minute
-+    d, run = _db(tmp_path)
-+    res = cycle()
-+    other = sqlite3.connect(tmp_path / "engine.db", timeout=0.1, isolation_level=None)
++    monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_S", 0.2)
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    rec = Recorder()
++    rec.add("k", {"x": 1})
++    other = sqlite3.connect(tmp_path / "e.db", timeout=0.1, isolation_level=None)
 +    other.execute("BEGIN IMMEDIATE")
 +    try:
-+        msg = lineage.record_lineage(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
++        msg = archive.record_run(d, run, rec)
 +    finally:
 +        other.execute("ROLLBACK")
 +        other.close()
-+    assert msg and msg.startswith("lineage not recorded")
-+    assert not d.conn.in_transaction                         # the engine connection is clean...
-+    d.finish_run(run, "ok", {})                              # ...so run_once can finish the run
-+    assert d.conn.execute("SELECT COUNT(*) FROM candidate").fetchone()[0] == 0
++    assert msg and msg.startswith("response archive not recorded") and len(msg) <= 300
++    assert not d.conn.in_transaction
++    assert d.conn.execute("SELECT COUNT(*) FROM run_response").fetchone()[0] == 0
++    assert d.conn.execute("SELECT COUNT(*) FROM response_blob").fetchone()[0] == 0
 +
 +
-+def test_lineage_message_is_bounded(tmp_path):
-+    d, run = _db(tmp_path)
-+    res = cycle()
-+    res[0].outcomes = lambda: (_ for _ in ()).throw(RuntimeError("x" * 5000))
-+    msg = lineage.record_lineage(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
-+    assert msg.startswith("lineage not recorded: RuntimeError") and len(msg) <= 300
-+
-+
-+def test_config_json_holds_no_secret_fields():
-+    blob = lineage.config_json(cfg()).lower()
-+    for word in ("api_key", "apikey", "token", "password", "secret"):
-+        assert word not in blob
-+
-+
-+def test_topoff_raised_caps_in_run_input_config(tmp_path, monkeypatch):
-+    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
-+    c.output.lanes["movie"].cap = 17
-+    cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True, trigger="topoff")
-+    row = d.conn.execute("SELECT config, config_hash FROM run_input ORDER BY run_id DESC LIMIT 1").fetchone()
-+    assert json.loads(row["config"])["output"]["lanes"]["movie"]["cap"] == 17
-+    assert row["config_hash"] == lineage.config_hash(c)
-+
-+
-+def test_cmd_topoff_records_raised_caps(tmp_path, monkeypatch):
++def test_dry_run_command_resets_recorder_and_archives(tmp_path, monkeypatch):
 +    c = cfg()
 +    c.data_dir = tmp_path
 +    d = DB(tmp_path / "engine.db")
-+    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, None))
-+    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))
++    tmdb = Tmdb("k", d, transport=fixture_transport([]), retries=0)
 +    seen = {}
 +
-+    def fake_run_once(cfg_, db, cl, secrets, dry_run, no_llm=False, trigger="manual"):
-+        seen["caps"] = {k: v.cap for k, v in cfg_.output.lanes.items()}
-+        seen["hash"] = lineage.config_hash(cfg_)
-+        return {"added": [], "lanes": {}}
++    def cyc(cfg_, snap, t, *a, **k):
++        seen["rec"] = t.recorder
++        t.details("movie", 1001)
++        return _real_cycle()
 +
-+    monkeypatch.setattr(cli, "run_once", fake_run_once)
-+    cli.cmd_topoff(SimpleNamespace(dry_run=False, to=["movie=40"]))
-+    assert seen["caps"]["movie"] == 40                          # nothing recommended yet: cap = target
-+    assert seen["hash"] != lineage.config_hash(cfg())
-+
-+
-+def test_serve_four_day_guard_counts_a_topoff_run(tmp_path, monkeypatch):
-+    """A topoff is a kind='run' row, so the Monday slot after it is skipped, as before T12."""
-+    import time
-+    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
-+    cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True, trigger="topoff")
-+    assert d.conn.execute("SELECT run_trigger FROM run WHERE kind = 'run'").fetchone()[0] == "topoff"
-+    c.dry_run = False
-+    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, None))
-+    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))
-+    monkeypatch.setattr(cli, "_next_run", lambda cfg_, now=None: __import__("datetime").datetime(2000, 1, 1).astimezone())
-+    monkeypatch.setattr(cli, "_kuma", lambda *a: None)
-+    ran = []
-+    monkeypatch.setattr(cli, "run_once", lambda *a, **k: ran.append(1))
-+
-+    def stop(_):
-+        raise SystemExit
-+    monkeypatch.setattr(time, "sleep", stop)
-+    with pytest.raises(SystemExit):
-+        cli.cmd_serve(SimpleNamespace())
-+    assert ran == []                                            # skipped, not run
++    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, SimpleNamespace(tmdb=tmdb)))
++    monkeypatch.setattr(cli, "_latest_snapshot", lambda db: (1, snapshot()), raising=False)
++    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(litellm_api_key="")))
++    monkeypatch.setattr(cli, "run_cycle", cyc)
++    (tmp_path / "reports").mkdir()
++    args = SimpleNamespace(no_llm=True, snapshot=None, fresh=False, config=None)
++    cli.cmd_dry_run(args)                                         # a setup break must fail, not skip
++    assert seen["rec"] is not None and tmdb.recorder is None
++    run = d.conn.execute("SELECT id FROM run WHERE kind = 'dry-run'").fetchone()[0]
++    assert archive.load(d, run)                                  # the dry run's reads were archived
 +
 +
-+def test_dry_run_command_records_replayed_snapshot_and_no_trigger(tmp_path, monkeypatch):
-+    d = DB(tmp_path / "engine.db")
-+    snap_run = d.start_run("collect")
-+    d.save_snapshot(snap_run, snapshot())
++def test_non_404_error_not_recorded_and_404_reraised():
++    calls = []
++
++    def handler(req):
++        calls.append(req.url.path)
++        return httpx.Response(500 if "boom" in req.url.path else 404, json={})
++
++    class _Mem:
++        def cache_get(self, k, a):
++            return None
++
++        def cache_put(self, k, v):
++            pass
++
++    t = Tmdb("k", _Mem(), transport=httpx.MockTransport(handler), retries=0)
++    t.recorder = rec = Recorder()
++    with pytest.raises(ApiError):
++        t.cached("/boom")
++    assert rec.bodies == {}
++    with pytest.raises(ApiError) as ei:
++        t.cached("/gone")
++    assert ei.value.status == 404 and list(rec.bodies.values()) == [NOT_FOUND]
++
++
++def test_details_404_replays_as_empty_dict_identically(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    tmdb = Tmdb("k", d, transport=fixture_transport([]), retries=0)
++    tmdb.recorder = rec = Recorder()
++    live = tmdb.details("movie", 99999)
++    assert live == {}
++    assert d.cache_get('tmdb:/movie/99999?{"append_to_response": "external_ids,release_dates,keywords"}', None) == {}
++    tmdb.recorder = None
++    archive.save(d, run, rec)
++    t = ArchiveTmdb(archive.load(d, run))
++    assert t.details("movie", 99999) == live
++    assert d.cache_get("tmdb:/never", None) is None              # replay wrote nothing to the cache
++
++
++def test_recorder_first_body_wins():
++    r = Recorder()
++    r.add("k", NOT_FOUND)
++    r.add("k", {"later": 1})
++    assert r.bodies["k"] == NOT_FOUND
++
++
++def test_save_replaces_a_runs_mapping(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    a, b = Recorder(), Recorder()
++    a.add("k1", {"v": 1})
++    b.add("k2", {"v": 2})
++    archive.save(d, run, a)
++    archive.save(d, run, b)
++    assert archive.load(d, run) == {"k2": {"v": 2}}
++
++
++def test_llm_resolve_uses_archive_search_and_misses_raise():
++    from recommender.llm import LlmSource
++    c = cfg()
++    key = 'tmdb:/search/movie?{"query": "Alpha", "year": 2000}'
++    hit = {"id": 7, "title": "Alpha", "release_date": "2000-05-01"}
++    t = ArchiveTmdb({key: {"results": [hit]}})
++    t.http = None
++    llm = LlmSource(c, "k", None, t)
++    assert llm.resolve("movie", "Alpha", 2000) == hit
++    with pytest.raises(ArchiveMiss):
++        llm.resolve("movie", "Beta", 2001)                       # not read by the run: no network, no guess
++
++
++def test_prune_boundaries_and_empty(tmp_path):
++    d = DB(tmp_path / "e.db")
++    now = 1_800_000_000.0
++    assert archive.prune(d, 400, now=now) == {"responses": 0, "blobs": 0}
++    ids = {}
++    for name, age in (("exact", 400), ("just_over", 400 * 86400 + 1), ("just_under", 400 * 86400 - 1)):
++        started = now - (age if name != "exact" else 400 * 86400)
++        ids[name] = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, 'run', 'ok')",
++                                   (started,)).lastrowid
++        r = Recorder()
++        r.add("k:" + name, {"n": name})
++        d.conn.commit()
++        archive.save(d, ids[name], r)
++    out = archive.prune(d, 400, now=now)
++    assert out == {"responses": 1, "blobs": 1}                   # only the strictly older run goes
++    assert archive.load(d, ids["just_over"]) == {}
++    assert archive.load(d, ids["exact"]) and archive.load(d, ids["just_under"])
++    assert archive.prune(d, 400, now=now) == {"responses": 0, "blobs": 0}   # idempotent
++
++
++@pytest.mark.parametrize("arg,days", [("400d", 400.0), ("400", 400.0), ("400days", 400.0), ("0.5d", 0.5)])
++def test_archive_prune_cli_parsing(tmp_path, monkeypatch, capsys, arg, days):
 +    c = cfg()
 +    c.data_dir = tmp_path
-+    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, SimpleNamespace(tmdb=FakeTmdb())))
-+    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(litellm_api_key="")))
-+    cli.cmd_dry_run(SimpleNamespace(snapshot=snap_run, fresh=False, no_llm=True))
-+    row = d.conn.execute("SELECT * FROM run WHERE kind = 'dry-run'").fetchone()
-+    assert row["snapshot_run_id"] == snap_run and row["run_trigger"] is None and row["lineage"] == "native"
-+    assert d.conn.execute("SELECT COUNT(*) FROM run_input WHERE run_id = ?", (row["id"],)).fetchone()[0] == 1
++    seen = {}
++    monkeypatch.setattr(cli, "load_config", lambda p: c)
++    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **k: None)
++    monkeypatch.setattr(archive, "prune", lambda db, n, now=None: seen.setdefault("days", n) and {"responses": 0, "blobs": 0})
++    extra = ["--force"] if days < 30 else []                     # under 30 days needs --force
++    assert cli.main(["archive-prune", "--older-than", arg, *extra]) == 0
++    assert seen["days"] == days
++    assert json.loads(capsys.readouterr().out) == {"responses": 0, "blobs": 0}
 +
 +
-+def test_dry_run_summary_and_report_on_lineage_failure(tmp_path, monkeypatch):
-+    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch, persist_error=RuntimeError("boom"))
-+    s = cli.run_once(c, d, clients, secrets, dry_run=True, no_llm=True, trigger="manual")
-+    assert s["lineage"].startswith("lineage not recorded")
-+    run = d.conn.execute("SELECT status, run_trigger, lineage FROM run WHERE kind = 'dry-run'").fetchone()
-+    assert tuple(run) == ("ok", None, "none")
-+    json.dumps(s["lineage"])
++def test_archive_prune_requires_older_than():
++    with pytest.raises(SystemExit):
++        cli.main(["archive-prune"])
 +
 +
-+def test_old_engine_runs_on_db_with_lineage_rows(tmp_path):
-+    """The prod engine's db.py (accc5a7) keeps working on a v4 DB that holds lineage rows."""
-+    from test_db import _load_engine_v2_db
-+    d, run = _db(tmp_path)
-+    lineage.persist_cycle(d, run, cycle(), cfg=cfg(), snapshot_run_id=run, trigger="schedule")
-+    d.conn.commit()
-+    old = _load_engine_v2_db().DB(tmp_path / "engine.db")
-+    nxt = old.start_run("run")
-+    old.finish_run(nxt, "ok", {"added": 0})
-+    old.save_snapshot(nxt, {"x": 1})
-+    assert old.load_snapshot(nxt) == {"x": 1}
-+    assert old.conn.execute("SELECT COUNT(*) FROM candidate").fetchone()[0] > 0
-+    assert d.conn.execute("SELECT run_trigger FROM run WHERE id = ?", (nxt,)).fetchone()[0] is None
++def test_api_key_never_in_archived_keys_or_bodies(tmp_path):
++    secret = "SECRET-TMDB-KEY-0123"
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    seen_urls = []
++
++    def spy(req):
++        seen_urls.append(str(req.url))
++        return fixture_transport([]).handle_request(req)
++
++    tmdb = Tmdb(secret, d, transport=httpx.MockTransport(spy), retries=0)
++    tmdb.recorder = rec = Recorder()
++    run_cycle(cfg(), snapshot(), tmdb, None, None, today=TODAY, recommended=recommended(),
++              llm_suggestions=llm_suggestions())
++    tmdb.recorder = None
++    archive.save(d, run, rec)
++    assert any(secret in u for u in seen_urls)                    # the client does send it (query param)...
++    for key, body in archive.load(d, run).items():                # ...but it never reaches the archive
++        assert secret not in key and secret not in json.dumps(body)
++    for key, h, blob in d.conn.execute("SELECT rr.key, rb.hash, rb.body FROM run_response rr JOIN response_blob rb USING (hash)"):
++        assert secret not in key and secret.encode() not in zlib.decompress(blob)
 +
 +
-+# --- T12 review fixes -----------------------------------------------------------------------------
-+def test_config_hash_ignores_console_settings_but_not_engine_ones():
-+    base = lineage.config_hash(cfg())
++
++# --- T13 review fixes -----------------------------------------------------------------------------
++def test_archive_prune_refuses_small_or_malformed_values(tmp_path, monkeypatch):
 +    c = cfg()
-+    c.discord.dm_allowlist = [123]                       # the T9 staging change
-+    c.console.allowed_hosts = ["x"]
-+    c.dry_run = not c.dry_run
-+    assert lineage.config_hash(c) == base
-+    c.scoring.diversity_lambda = 0.31
-+    assert lineage.config_hash(c) != base
++    c.data_dir = tmp_path
++    monkeypatch.setattr(cli, "load_config", lambda p: c)
++    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **k: None)
++    called = []
++    monkeypatch.setattr(archive, "prune", lambda *a, **k: called.append(1) or {})
++    for bad in ("0", "-5", "29d", "lots"):
++        with pytest.raises(SystemExit):
++            cli.main(["archive-prune", "--older-than", bad])
++    assert called == []
 +
 +
-+def test_run_inputs_versioned_and_empty_cycle():
-+    assert lineage.run_inputs([]) == {"v": 1, "today": None, "recommended": [], "lanes": [], "llm": {}}
-+    assert lineage.run_inputs(cycle())["v"] == 1
++def test_recorder_holds_compressed_bodies_and_isnt_affected_by_later_mutation():
++    rec = Recorder()
++    body = {"results": [{"id": 1, "title": "A"}]}
++    rec.add("k1", body)
++    rec.add("k2", {"results": [{"id": 1, "title": "A"}]})        # same content: one blob
++    body["results"].append({"id": 2})                           # a caller mutating its object later
++    rec.add("k1", {"other": True})                               # first body per key wins
++    assert len(rec.blobs) == 1 and all(isinstance(b, bytes) for b in rec.blobs.values())
++    assert rec.bodies == {"k1": {"results": [{"id": 1, "title": "A"}]}, "k2": {"results": [{"id": 1, "title": "A"}]}}
 +
 +
-+def test_persist_backfill_lineage_and_gaps(tmp_path):
-+    d, run = _db(tmp_path)
-+    lineage.persist_cycle(d, run, cycle(), cfg=cfg(), snapshot_run_id=run, trigger="manual",
-+                          lineage="backfill", gaps=["seed weights not recorded"])
-+    row = d.conn.execute("SELECT lineage, lineage_gaps FROM run WHERE id = ?", (run,)).fetchone()
-+    assert row[0] == "backfill" and json.loads(row[1]) == ["seed weights not recorded"]
++def test_prune_drops_orphan_mappings(tmp_path):
++    d = DB(tmp_path / "e.db")
++    rec = Recorder()
++    rec.add("k", {"x": 1})
++    archive.save(d, 999, rec)                                    # no run row 999 (e.g. a deleted preview)
++    assert archive.prune(d, 400) == {"responses": 1, "blobs": 1}
 +
 +
-+def test_topoff_honours_config_dry_run(tmp_path, monkeypatch):
-+    seen = []
++def test_details_404_recorded_live_then_replayed(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    tmdb = Tmdb("k", d, transport=fixture_transport([]), retries=0)
++    rec = Recorder()
++    tmdb.recorder = rec
++    assert tmdb.details("movie", 99999) == {}                    # 404 live: cached as {} by the client
++    tmdb.recorder = None
++    archive.save(d, run, rec)
++    assert ArchiveTmdb(archive.load(d, run)).details("movie", 99999) == {}
++
++
++def test_cache_key_is_shared_by_client_and_archive():
++    assert Tmdb.cache_key("/movie/1", page=2, a="b") == 'tmdb:/movie/1?{"a": "b", "page": 2}'
++    t = ArchiveTmdb({Tmdb.cache_key("/movie/1", page=2): {"ok": 1}})
++    assert t.cached("/movie/1", page=2) == {"ok": 1}
++
++
++def test_run_once_writes_the_archive(tmp_path, monkeypatch):
++    from types import SimpleNamespace
++
++    from recommender import act, lifecycle
 +    c = cfg()
-+    c.dry_run = True
++    c.data_dir = tmp_path
 +    d = DB(tmp_path / "engine.db")
-+    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, None))
-+    monkeypatch.setattr(cli, "run_once", lambda cfg_, db, cl, secrets, dry_run, no_llm=False, trigger="manual":
-+                        seen.append(dry_run) or {"added": [], "lanes": {}})
-+    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))
-+    cli.cmd_topoff(SimpleNamespace(dry_run=False, to=["movie=3"]))
-+    assert seen == [True]                                # adds nothing while config says dry_run
++    tmdb = SimpleNamespace(recorder=None)
 +
++    def cyc(*a, **k):
++        tmdb.recorder.add('tmdb:/movie/1?{}', {"id": 1})           # what a real cycle's reads do
++        return _real_cycle()
 +
-+
-+def test_every_config_section_is_classified_for_the_hash():
-+    """A new pick-deciding section (rules T28, multipliers T35) must be added to ENGINE_SECTIONS."""
-+    fields = set(Config.model_fields)
-+    assert fields == set(lineage.ENGINE_SECTIONS) | set(lineage.NON_ENGINE_SECTIONS)
-+    assert not set(lineage.ENGINE_SECTIONS) & set(lineage.NON_ENGINE_SECTIONS)
-+
-+
-+def test_gap_mark_never_downgrades_a_backfilled_run(tmp_path, monkeypatch):
-+    d, run = _db(tmp_path)
-+    lineage.persist_cycle(d, run, cycle(), cfg=cfg(), snapshot_run_id=run, trigger="manual", lineage="backfill")
-+
-+    def boom(*a, **k):
-+        raise RuntimeError("retry failed")
-+
-+    monkeypatch.setattr(lineage, "persist_cycle", boom)
-+    assert lineage.record_lineage(d, run, cycle(), cfg=cfg(), snapshot_run_id=run, trigger="manual")
-+    assert d.conn.execute("SELECT lineage FROM run WHERE id = ?", (run,)).fetchone()[0] == "backfill"
++    monkeypatch.setattr(cli, "collect", lambda *a: snapshot())
++    monkeypatch.setattr(act, "preflight", lambda *a: {})
++    monkeypatch.setattr(act, "add_picks", lambda *a: [])
++    monkeypatch.setattr(lifecycle, "update", lambda *a, **k: {})
++    monkeypatch.setattr(cli, "run_cycle", cyc)
++    s = cli.run_once(c, d, SimpleNamespace(radarr=None, sonarr=None, tmdb=tmdb), SimpleNamespace(litellm_api_key=""),
++                     dry_run=False, no_llm=True, trigger="manual")
++    run = d.conn.execute("SELECT id FROM run ORDER BY id DESC LIMIT 1").fetchone()[0]
++    assert archive.load(d, run) == {'tmdb:/movie/1?{}': {"id": 1}} and tmdb.recorder is None
++    assert s["lineage"] == "recorded"
+diff --git a/tests/test_db.py b/tests/test_db.py
+index a506d5b..c7dcce8 100644
+--- a/tests/test_db.py
++++ b/tests/test_db.py
+@@ -480,7 +480,7 @@ V4_COLUMNS = {
+     "candidate_seed": ["run_id", "lane", "media_type", "cand_tmdb_id", "seed_tmdb_id", "direction", "weight"],
+     "recommendation_event": ["rec_id", "at", "status", "detail"],
+     "response_blob": ["hash", "body"],
+-    "run_response": ["run_id", "key", "hash", "fetched_at"],
++    "run_response": ["run_id", "key", "hash", "archived_at"],
+     "run_followup": ["run_id", "kind", "status", "detail", "at"],
+ }
+ V4_PKS = {
+diff --git a/tests/test_lineage.py b/tests/test_lineage.py
+index 03a3e4f..72535dc 100644
+--- a/tests/test_lineage.py
++++ b/tests/test_lineage.py
+@@ -129,7 +129,7 @@ def _fake_run_once_env(tmp_path, monkeypatch, *, persist_error=None):
+         def boom(*a, **k):
+             raise persist_error
+         monkeypatch.setattr(lineage, "persist_cycle", boom)
+-    return c, d, SimpleNamespace(radarr=None, sonarr=None, tmdb=None), SimpleNamespace(litellm_api_key="")
++    return c, d, SimpleNamespace(radarr=None, sonarr=None, tmdb=SimpleNamespace(recorder=None)), SimpleNamespace(litellm_api_key="")
+ 
+ 
+ def test_persist_failure_does_not_fail_run(tmp_path, monkeypatch):

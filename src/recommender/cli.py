@@ -9,6 +9,7 @@ from .baseline import watch_rate
 from .collect import Clients, collect
 from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
 from .db import DB
+from . import archive
 from .lineage import record_lineage
 from .llm import LlmSource
 from .pipeline import run_cycle
@@ -98,13 +99,18 @@ def cmd_dry_run(args) -> int:
     else:
         run_snap, snap = _latest_snapshot(db)
     run_id = db.start_run("dry-run")
+    rec = archive.Recorder()
     try:
-        llm = None if args.no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb)
+        llm = None if args.no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
+        c.tmdb.recorder = rec
         results = run_cycle(cfg, snap, c.tmdb, db, llm)
     except Exception:
         db.finish_run(run_id, "failed")
         raise
+    finally:
+        c.tmdb.recorder = None
     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_snap, trigger=None)
+    lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
     when = snap["collected_at"][:10]
     text = render_cycle(cfg, results, when, dry_run=True)
     if lineage_err:
@@ -143,14 +149,20 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
         snap = collect(cfg, c, db)
         db.save_snapshot(run_id, snap)
         life = lifecycle.update(cfg, db, snap, c.radarr, c.sonarr, dry_run)
-        llm = None if no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb)
-        results = run_cycle(cfg, snap, c.tmdb, db, llm)
+        rec = archive.Recorder()              # exactly what the cycle reads, for replay (M2.3)
+        llm = None if no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
+        c.tmdb.recorder = rec
+        try:
+            results = run_cycle(cfg, snap, c.tmdb, db, llm)
+        finally:
+            c.tmdb.recorder = None
         added = [] if dry_run else act.add_picks(cfg, results, c.radarr, c.sonarr, db, run_id, pre)
     except Exception as e:
         db.finish_run(run_id, "failed", {"error": str(e)})
         raise
     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_id,
                                  trigger=None if dry_run else trigger)
+    lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
     when = snap["collected_at"][:10]
     text = render_cycle(cfg, results, when, dry_run=dry_run)
     if lineage_err:
@@ -250,6 +262,23 @@ def cmd_console(args) -> int:
     return run(cfg, secrets)
 
 
+def cmd_archive_prune(args) -> int:
+    """Drop archived responses of runs older than N days (and bodies nothing references any more)."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+    load_dotenv()
+    cfg = load_config(args.config)
+    raw = str(args.older_than).strip().lower().removesuffix("days").removesuffix("d")
+    try:
+        days = float(raw)
+    except ValueError:
+        raise SystemExit(f"--older-than: expected a number of days like 400d, got {args.older_than!r}")
+    if days < 30 and not args.force:
+        raise SystemExit("--older-than under 30 days would drop recent runs' archives; add --force to mean it")
+    out = archive.prune(DB(cfg.db_path), days)
+    print(json.dumps(out))
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="recommender")
     ap.add_argument("-c", "--config", help="config.yaml (default $RECOMMENDER_CONFIG or /data/config.yaml)")
@@ -270,6 +299,10 @@ def main(argv=None) -> int:
     r.add_argument("--no-llm", action="store_true")
     r.set_defaults(fn=cmd_run)
     sub.add_parser("serve", help="run weekly on the configured schedule").set_defaults(fn=cmd_serve)
+    ap_prune = sub.add_parser("archive-prune", help="drop archived TMDB/LLM responses of old runs, e.g. --older-than 400d")
+    ap_prune.add_argument("--older-than", required=True, metavar="DAYS")
+    ap_prune.add_argument("--force", action="store_true", help="allow less than 30 days")
+    ap_prune.set_defaults(fn=cmd_archive_prune)
     sub.add_parser("console", help="console service: web pages on :8080, Discord bot, feedback loops").set_defaults(fn=cmd_console)
     t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
     t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")

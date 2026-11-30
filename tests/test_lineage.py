@@ -129,7 +129,7 @@ def _fake_run_once_env(tmp_path, monkeypatch, *, persist_error=None):
         def boom(*a, **k):
             raise persist_error
         monkeypatch.setattr(lineage, "persist_cycle", boom)
-    return c, d, SimpleNamespace(radarr=None, sonarr=None, tmdb=None), SimpleNamespace(litellm_api_key="")
+    return c, d, SimpleNamespace(radarr=None, sonarr=None, tmdb=SimpleNamespace(recorder=None)), SimpleNamespace(litellm_api_key="")
 
 
 def test_persist_failure_does_not_fail_run(tmp_path, monkeypatch):
