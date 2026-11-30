@@ -505,7 +505,7 @@ def test_console_registers_retry_loop_and_reports_queue(tmp_path):
     assert "feedback_retry" in sup.states()
     body = TestClient(app, base_url="http://localhost").get("/healthz").json()
     assert body["feedback_queue"] == {"pending": 0, "refused": 0, "failed": 0}
-    assert body["schema"] == 3
+    assert body["schema"] == len(dbmod.SCHEMA)
 
 
 def test_healthz_503_when_feedback_lost(tmp_path):

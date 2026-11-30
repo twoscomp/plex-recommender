@@ -7,8 +7,10 @@ when a new class of bug gets past the first review.
 ## Data and SQLite
 - [ ] NULLs: a composite `PRIMARY KEY` or `UNIQUE` accepts NULLs (they're distinct). Key columns `NOT NULL`; nullable parts of a uniqueness rule need an expression index (`IFNULL(x, 0)`).
 - [ ] `INTEGER PRIMARY KEY` is a rowid alias: a NULL insert invents an id, even with `NOT NULL`. Use `INT NOT NULL PRIMARY KEY` when the id comes from outside.
+- [ ] A single-column `TEXT` (any non-INTEGER) `PRIMARY KEY` also accepts NULLs (an SQLite legacy quirk): declare it `NOT NULL`.
 - [ ] `INSERT OR IGNORE` also swallows NOT NULL/CHECK violations. Use `ON CONFLICT (cols) DO NOTHING`.
 - [ ] A migration that's deployed is frozen. Status columns: free TEXT, values in comments (widening a CHECK means a table rebuild).
+- [ ] Never `ADD COLUMN` to `id_map`, `http_cache` or `snapshot`: old and current code insert into them positionally. Avoid SQL keywords as column names (`trigger` only works through a parser fallback).
 - [ ] Old-engine compatibility: today's engine image (db.py at accc5a7) must still run on the new schema.
 
 ## Transactions and the shared DB

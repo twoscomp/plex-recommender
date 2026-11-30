@@ -1,5 +1,8 @@
 # Runbook T9: DMs go live, engine untouched
 
+> **Build from the T8 commit `923d3f4`**, not `main`'s head: later commits add schema v4 (lineage, T10), which the console would apply to prod on start, freezing v4 before T11–T16 are done. A later commit is fine only if `SCHEMA` in `src/recommender/db.py` still has 3 entries. Check: `git show <sha>:src/recommender/db.py | grep -c '^    # v'` (or count the SCHEMA entries) before building.
+> Check out the T8 commit for the pre-deploy tests and the rsync (`git worktree add ../plex-recommender-t8 923d3f4`, so `HEAD == <SHA>` holds). Before step 6, check the **built image** too, not only the source: `docker run --rm --network none --entrypoint python plex-recommender:$SHA -c 'from recommender.db import SCHEMA; print(len(SCHEMA))'` must print `3`. Any console hotfix before T17 is built from a branch off `923d3f4`, not from `main`.
+
 Task: T9 in `tasks.md` ([OPS, owner]). Sources: plan §2.6, §2.10 and §5 (including O2–O4 and O8), `owner-answers.md`, `config.example.yaml`, `Dockerfile`, `src/recommender/{config.py,db.py,cli.py,console/main.py,console/health.py,console/web.py}`, smarthomeserver `AGENTS.md`, `media.yaml`, `monitoring.yaml`, `.env.orig`, `docs/{media,services,monitoring,operations,gotchas,backups}.md`, and `ops-log.md` (entries from 2026-11-29).
 
 The main session runs these steps one at a time. A step marked **[OWNER OK]** changes something live and needs the owner's explicit OK first. Every other step is read-only or only touches scratch/backup files.

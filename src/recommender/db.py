@@ -171,6 +171,114 @@ SCHEMA = [
     );
     CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);  -- poll cursors, launch timestamps, health stickies
     """,
+    # v4: lineage (engine; first deployed with the engine in T17). Additive: the engine image in prod
+    # until then (db.py at accc5a7) and the T8 console keep working on it. Frozen once deployed.
+    """
+    ALTER TABLE run ADD COLUMN run_trigger TEXT;      -- schedule | manual | topoff (NULL: dry-run, preview, collect)
+    ALTER TABLE run ADD COLUMN snapshot_run_id INTEGER;
+    ALTER TABLE run ADD COLUMN lineage TEXT;          -- native | backfill | none (NULL = none: runs before v4)
+    ALTER TABLE run ADD COLUMN lineage_gaps TEXT;     -- JSON list, e.g. ["seed weights not recorded"]
+    -- run.kind gains 'preview'
+    CREATE TABLE run_input (
+        run_id          INT NOT NULL PRIMARY KEY,     -- = run.id; INT, not a rowid alias: NULL must fail
+        config          TEXT NOT NULL,                -- JSON: the effective config
+        config_hash     TEXT NOT NULL,
+        inputs          TEXT NOT NULL                 -- JSON: recommended keys, rules, kids keys, multipliers,
+    );                                                --   feedback exclusions, LLM suggestion keys
+    CREATE TABLE profile (
+        run_id          INTEGER NOT NULL,
+        lane            TEXT NOT NULL,
+        body            TEXT NOT NULL,                -- JSON
+        PRIMARY KEY (run_id, lane)
+    );
+    CREATE TABLE seed (
+        run_id          INTEGER NOT NULL,
+        lane            TEXT NOT NULL,
+        media_type      TEXT NOT NULL,
+        tmdb_id         INTEGER NOT NULL,
+        title           TEXT,
+        year            INTEGER,
+        rank            INTEGER,
+        strength        REAL,
+        rank_score      REAL,
+        finishers       INTEGER,
+        engagers        INTEGER,
+        genres          TEXT,                         -- JSON list
+        excluded_by     TEXT,                         -- NULL, or the rule/kids reason it was left out
+        PRIMARY KEY (run_id, lane, media_type, tmdb_id)
+    );
+    CREATE INDEX seed_title ON seed (media_type, tmdb_id);
+    CREATE TABLE seed_user (                          -- keyed by name: the profile keys engagement by Tautulli user
+        run_id          INTEGER NOT NULL,
+        lane            TEXT NOT NULL,
+        media_type      TEXT NOT NULL,
+        tmdb_id         INTEGER NOT NULL,
+        plex_user_id    INTEGER,                      -- where plays give it
+        user_name       TEXT NOT NULL,
+        engagement      REAL,
+        finished        INTEGER,
+        PRIMARY KEY (run_id, lane, media_type, tmdb_id, user_name)
+    );
+    CREATE INDEX seed_user_viewer ON seed_user (plex_user_id);   -- a viewer across runs (console views)
+    CREATE TABLE candidate (
+        run_id          INTEGER NOT NULL,
+        lane            TEXT NOT NULL,
+        media_type      TEXT NOT NULL,
+        tmdb_id         INTEGER NOT NULL,
+        title           TEXT,
+        year            INTEGER,
+        sources         TEXT,                         -- JSON list
+        outcome         TEXT NOT NULL,                -- picked | ranked | dropped | pinned | displaced_by_pin
+        drop_reason     TEXT,
+        score           REAL,
+        base_score      REAL,
+        rank            INTEGER,
+        features        TEXT,                         -- JSON
+        multipliers     TEXT,                         -- JSON
+        mmr_penalty     REAL,
+        new_release     INTEGER,
+        reason          TEXT,
+        PRIMARY KEY (run_id, lane, media_type, tmdb_id)
+    );
+    CREATE INDEX candidate_outcome ON candidate (run_id, lane, outcome);
+    CREATE TABLE candidate_seed (
+        run_id          INTEGER NOT NULL,
+        lane            TEXT NOT NULL,
+        media_type      TEXT NOT NULL,
+        cand_tmdb_id    INTEGER NOT NULL,
+        seed_tmdb_id    INTEGER NOT NULL,
+        direction       TEXT NOT NULL,                -- forward | reverse
+        weight          REAL,
+        PRIMARY KEY (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id, direction)
+    );
+    CREATE TABLE recommendation_event (
+        rec_id          INTEGER NOT NULL,
+        at              REAL NOT NULL,
+        status          TEXT NOT NULL,
+        detail          TEXT
+    );
+    CREATE INDEX recommendation_event_rec ON recommendation_event (rec_id, at);
+    CREATE TABLE response_blob (
+        hash            TEXT NOT NULL PRIMARY KEY,    -- non-INTEGER PKs accept NULL unless told not to
+        body            BLOB NOT NULL                 -- zlib(JSON)
+    );
+    CREATE TABLE run_response (
+        run_id          INTEGER NOT NULL,
+        key             TEXT NOT NULL,
+        hash            TEXT NOT NULL,
+        fetched_at      REAL,
+        PRIMARY KEY (run_id, key)
+    );
+    CREATE TABLE run_followup (                       -- digest and summaries outcomes per run
+        run_id          INTEGER NOT NULL,
+        kind            TEXT NOT NULL,                -- digest | summaries
+        status          TEXT NOT NULL,
+        detail          TEXT,
+        at              REAL NOT NULL
+    );
+    -- one row per run and kind, its latest status (upserted); the daily summaries drift check logs in kv
+    CREATE UNIQUE INDEX run_followup_one ON run_followup (run_id, kind);
+    """,
 ]
 
 

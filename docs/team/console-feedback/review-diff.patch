@@ -1,1424 +1,408 @@
-diff --git a/README.md b/README.md
-index 47b86b0..857fb6e 100644
---- a/README.md
-+++ b/README.md
-@@ -44,8 +44,13 @@ This flatters the baseline: Maintainerr deletes unwatched movies from Radarr, so
+diff --git a/src/recommender/db.py b/src/recommender/db.py
+index f405ef5..d578304 100644
+--- a/src/recommender/db.py
++++ b/src/recommender/db.py
+@@ -171,6 +171,114 @@ SCHEMA = [
+     );
+     CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);  -- poll cursors, launch timestamps, health stickies
+     """,
++    # v4: lineage (engine; first deployed with the engine in T17). Additive: the engine image in prod
++    # until then (db.py at accc5a7) and the T8 console keep working on it. Frozen once deployed.
++    """
++    ALTER TABLE run ADD COLUMN run_trigger TEXT;      -- schedule | manual | topoff (NULL: dry-run, preview, collect)
++    ALTER TABLE run ADD COLUMN snapshot_run_id INTEGER;
++    ALTER TABLE run ADD COLUMN lineage TEXT;          -- native | backfill | none (NULL = none: runs before v4)
++    ALTER TABLE run ADD COLUMN lineage_gaps TEXT;     -- JSON list, e.g. ["seed weights not recorded"]
++    -- run.kind gains 'preview'
++    CREATE TABLE run_input (
++        run_id          INT NOT NULL PRIMARY KEY,     -- = run.id; INT, not a rowid alias: NULL must fail
++        config          TEXT NOT NULL,                -- JSON: the effective config
++        config_hash     TEXT NOT NULL,
++        inputs          TEXT NOT NULL                 -- JSON: recommended keys, rules, kids keys, multipliers,
++    );                                                --   feedback exclusions, LLM suggestion keys
++    CREATE TABLE profile (
++        run_id          INTEGER NOT NULL,
++        lane            TEXT NOT NULL,
++        body            TEXT NOT NULL,                -- JSON
++        PRIMARY KEY (run_id, lane)
++    );
++    CREATE TABLE seed (
++        run_id          INTEGER NOT NULL,
++        lane            TEXT NOT NULL,
++        media_type      TEXT NOT NULL,
++        tmdb_id         INTEGER NOT NULL,
++        title           TEXT,
++        year            INTEGER,
++        rank            INTEGER,
++        strength        REAL,
++        rank_score      REAL,
++        finishers       INTEGER,
++        engagers        INTEGER,
++        genres          TEXT,                         -- JSON list
++        excluded_by     TEXT,                         -- NULL, or the rule/kids reason it was left out
++        PRIMARY KEY (run_id, lane, media_type, tmdb_id)
++    );
++    CREATE INDEX seed_title ON seed (media_type, tmdb_id);
++    CREATE TABLE seed_user (                          -- keyed by name: the profile keys engagement by Tautulli user
++        run_id          INTEGER NOT NULL,
++        lane            TEXT NOT NULL,
++        media_type      TEXT NOT NULL,
++        tmdb_id         INTEGER NOT NULL,
++        plex_user_id    INTEGER,                      -- where plays give it
++        user_name       TEXT NOT NULL,
++        engagement      REAL,
++        finished        INTEGER,
++        PRIMARY KEY (run_id, lane, media_type, tmdb_id, user_name)
++    );
++    CREATE INDEX seed_user_viewer ON seed_user (plex_user_id);   -- a viewer across runs (console views)
++    CREATE TABLE candidate (
++        run_id          INTEGER NOT NULL,
++        lane            TEXT NOT NULL,
++        media_type      TEXT NOT NULL,
++        tmdb_id         INTEGER NOT NULL,
++        title           TEXT,
++        year            INTEGER,
++        sources         TEXT,                         -- JSON list
++        outcome         TEXT NOT NULL,                -- picked | ranked | dropped | pinned | displaced_by_pin
++        drop_reason     TEXT,
++        score           REAL,
++        base_score      REAL,
++        rank            INTEGER,
++        features        TEXT,                         -- JSON
++        multipliers     TEXT,                         -- JSON
++        mmr_penalty     REAL,
++        new_release     INTEGER,
++        reason          TEXT,
++        PRIMARY KEY (run_id, lane, media_type, tmdb_id)
++    );
++    CREATE INDEX candidate_outcome ON candidate (run_id, lane, outcome);
++    CREATE TABLE candidate_seed (
++        run_id          INTEGER NOT NULL,
++        lane            TEXT NOT NULL,
++        media_type      TEXT NOT NULL,
++        cand_tmdb_id    INTEGER NOT NULL,
++        seed_tmdb_id    INTEGER NOT NULL,
++        direction       TEXT NOT NULL,                -- forward | reverse
++        weight          REAL,
++        PRIMARY KEY (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id, direction)
++    );
++    CREATE TABLE recommendation_event (
++        rec_id          INTEGER NOT NULL,
++        at              REAL NOT NULL,
++        status          TEXT NOT NULL,
++        detail          TEXT
++    );
++    CREATE INDEX recommendation_event_rec ON recommendation_event (rec_id, at);
++    CREATE TABLE response_blob (
++        hash            TEXT NOT NULL PRIMARY KEY,    -- non-INTEGER PKs accept NULL unless told not to
++        body            BLOB NOT NULL                 -- zlib(JSON)
++    );
++    CREATE TABLE run_response (
++        run_id          INTEGER NOT NULL,
++        key             TEXT NOT NULL,
++        hash            TEXT NOT NULL,
++        fetched_at      REAL,
++        PRIMARY KEY (run_id, key)
++    );
++    CREATE TABLE run_followup (                       -- digest and summaries outcomes per run
++        run_id          INTEGER NOT NULL,
++        kind            TEXT NOT NULL,                -- digest | summaries
++        status          TEXT NOT NULL,
++        detail          TEXT,
++        at              REAL NOT NULL
++    );
++    -- one row per run and kind, its latest status (upserted); the daily summaries drift check logs in kv
++    CREATE UNIQUE INDEX run_followup_one ON run_followup (run_id, kind);
++    """,
+ ]
  
- ## Deployment
  
--Swarm service on nuc8-2, defined in `smarthomeserver/media.yaml` (phase 4). The image is built on nuc8-2:
-+Swarm service on nuc8-2, defined in `smarthomeserver/media.yaml` (phase 4). The image is built on nuc8-2,
-+tagged with the commit only:
- 
- ```bash
--ssh nuc8-2 'cd ~/plex-recommender && git pull && docker build -t plex-recommender:$(git rev-parse --short HEAD) -t plex-recommender:latest .'
-+ssh nuc8-2 'cd ~/plex-recommender && git pull && docker build -t plex-recommender:$(git rev-parse --short HEAD) .'
- ```
-+
-+**Don't tag `:latest`.** Until the engine deploy in console-feedback T17, the engine service runs today's
-+`:latest` and must not change (owner decision P-2); retagging it would swap the engine's code at its next
-+restart. From T17 on, both services pin an explicit `<sha>` in `media.yaml`.
-diff --git a/src/recommender/console/health.py b/src/recommender/console/health.py
-index 243c818..806fc5a 100644
---- a/src/recommender/console/health.py
-+++ b/src/recommender/console/health.py
-@@ -6,7 +6,7 @@ for the length of an outage and clears by itself when it's over (G3: one alert p
- - the DB doesn't answer;
- - the Discord gateway has been down for more than 15 minutes, or the bot can't log in;
- - the Tautulli poller (T6) hasn't completed a pass for 30 minutes, or the kids list hasn't
--  reloaded for 13 hours;
-+  reloaded for 13 hours, or the DM sender has failed for 30 minutes;
- - a digest post failed (sticky in kv until the next successful post, T19);
- - the identity sync hasn't succeeded for 3 hours, holds links for users missing from Seerr, or
-   can't read some users' Seerr settings;
-@@ -31,7 +31,8 @@ from .supervisor import Supervisor
- IDENTITY_STALE_S = 3 * 3600
- DIGEST_FAILED_KEY = "health_digest_failed"
- LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a problem
--                "kids_refresh": 13 * 3600}   # two 6-hourly refreshes missed: the kids list is going stale
-+                "kids_refresh": 13 * 3600,   # two 6-hourly refreshes missed: the kids list is going stale
-+                "dm_send": 30 * 60}          # DMs stuck (only when the bot token is set)
- 
- 
- def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:
-diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
-index b0495f1..c0203fb 100644
---- a/src/recommender/console/main.py
-+++ b/src/recommender/console/main.py
-@@ -1,8 +1,8 @@
- """`recommender console`: one asyncio loop running the web server and the supervised background loops.
- 
- The Discord client runs on this loop too (off without a token). Background loops:
--feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6); later the DM
--sender and the digest follow-up.
-+feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
-+dm_expire (T8, with a bot token); later the digest follow-up.
- Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
- """
- 
-@@ -23,6 +23,7 @@ from ..clients.tautulli import Tautulli
- from ..clients.tmdb import ConsoleCacheView, Tmdb
- from ..feedback.identity import sync_from_seerr
- from ..feedback.store import FeedbackStore
-+from ..feedback.dm import DmService
- from ..feedback.watch import WatchPoller
- from .bot import BotHolder, BotState, run_bot
- from .health import Health
-@@ -50,9 +51,10 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
-     supervisor.every("feedback_retry", 15, lambda: store.flush(busy_ms=1000))
-     seerr = Seerr(cfg.urls.seerr, secrets.seerr_api_key)
-     supervisor.every("identity_sync", 3600, lambda: sync_from_seerr(seerr, store), initial_delay=60)
-+    tmdb = Tmdb(secrets.tmdb_api_key, ConsoleCacheView(db))
-     poller = WatchPoller(db=db, store=store, tautulli=Tautulli(cfg.urls.tautulli, secrets.tautulli_api_key),
-                          plex=Plex(cfg.urls.plex, secrets.plex_token), provider=PlexProvider(secrets.plex_token),
--                         tmdb=Tmdb(secrets.tmdb_api_key, ConsoleCacheView(db)), sections=dict(cfg.plex_sections))
-+                         tmdb=tmdb, sections=dict(cfg.plex_sections))
-     supervisor.every("tautulli_poll", 600, poller.poll, initial_delay=30)
-     supervisor.every("kids_refresh", 6 * 3600, poller.refresh, initial_delay=6 * 3600)
-     token = secrets.discord_bot_token
-@@ -60,7 +62,14 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
-     health = Health(db=db, supervisor=supervisor, store=store, discord_enabled=bool(token), bot=bot_state)
-     app = create_app(cfg, db, health)
-     app.state.store = store
--    app.state.bot = BotHolder(bot_state) if bot_state else None   # handlers are added by T8/T20
-+    holder = BotHolder(bot_state) if bot_state else None
-+    app.state.bot = holder
-+    if holder is not None:                      # DMs need the bot; dm_enabled gates every send
-+        dms = DmService(db=db, store=store, cfg=cfg, holder=holder, tmdb=tmdb, kids=lambda: poller.kids)
-+        holder.handlers["dm"] = dms.handle
-+        supervisor.every("dm_send", 60, dms.send_pass, initial_delay=90)
-+        supervisor.every("dm_expire", 3600, dms.expire_pass, initial_delay=300)
-+        app.state.dms = dms
-     return app, supervisor, health
- 
- 
-diff --git a/src/recommender/feedback/dm.py b/src/recommender/feedback/dm.py
-new file mode 100644
-index 0000000..ea1dc57
---- /dev/null
-+++ b/src/recommender/feedback/dm.py
-@@ -0,0 +1,488 @@
-+"""Post-watch DMs: sending them, and the viewer's answers (M5.5–M5.9, M4.6).
-+
-+Every minute, if `discord.dm_enabled` and the bot can send right now:
-+
-+1. load the `new` watch events, the links (minus links the identity sync only holds), opt-outs and
-+   recent prompts, and let `schedule.decide` choose (the allowlist is passed explicitly);
-+2. write its drops (`watch_event.state = 'dropped'`, counted in the log);
-+3. for each send: re-check the poller's in-memory kids list; **claim** it in one transaction (compare-
-+   and-set the event `new → prompted`, re-count the viewer's prompts in the 7-day window so two
-+   deciders can't both send, upsert the prompt row as `sending`); fetch the user and open the DM
-+   (a failure here reverts the claim: nothing was sent); then `send`, the point of no return:
-+   Forbidden/NotFound → `undeliverable`, never retried (M5.9); any other failure → stays `sending`
-+   (unknown outcome: counted, never retried); success → `sent`, answerable for 7 days.
-+
-+The DM (M5.5/M5.6) is a Components V2 message: a section with the text and the TMDB poster, and one
-+row of buttons (Loved it, It was OK, Not for me, Stop these, plus Not me on the first DM to that
-+Discord user for that Plex account). Handlers defer, write, then edit the message:
-+- answers go through `save_or_queue` (the latest replaces the earlier one, M5.8);
-+- Stop / Not me / turning DMs back on write their opt-out state and `dm_event` together in one
-+  `write_now`, and are confirmed only if that saved (M5.7). "Turn back on" only undoes a Stop:
-+  after "Not me" the link is wrong, and only the owner can fix it.
-+Answers close after `dm_answer_days` (for a prompt never recorded as sent, counted from its claim);
-+an hourly pass removes the buttons (best effort). Recording a delivered DM as sent may wait in the
-+store's retry queue: it's idempotent, and its interim state already counts toward the cap.
-+"""
-+
-+from __future__ import annotations
-+
-+import asyncio
-+import datetime as dt
-+import logging
-+import re
-+import sqlite3
-+import time
-+from collections import Counter
-+from dataclasses import dataclass, field
-+from typing import Any, Callable
-+
-+import discord
-+
-+from ..clients.base import ApiError
-+from ..clients.tmdb import Tmdb
-+from ..config import Config
-+from ..console.bot import NOT_ACTIVE, BotHolder, DmButton
-+from ..db import DB
-+from . import identity
-+from .schedule import COUNTED_STATUSES, TZ, WINDOW_S, Event, Rules, SentPrompt, decide
-+from .store import FeedbackStore, record_dm_event, save_answer
-+from .watch import ROW_SPECIFIC_STATUS
-+
-+log = logging.getLogger(__name__)
-+
-+ANSWERS = {"loved": "Loved it", "ok": "It was OK", "not_for_me": "Not for me"}
-+POSTER_BASE = "https://image.tmdb.org/t/p/w342"
-+NOT_YOURS = "This message isn't for you."
-+
-+
-+class NoTitle(Exception):
-+    """TMDB has nothing to say about this title (a 404, or a request it refuses for this title)."""
-+UNSAVED = "Sorry, that didn't save. Please try again in a minute."
-+
-+
-+# --- content and layout (pure) ----------------------------------------------------------------
-+
-+@dataclass
-+class Content:
-+    prompt_id: int
-+    title: str
-+    media_type: str
-+    season: int
-+    is_pick: bool
-+    plex_name: str | None
-+    first_contact: bool
-+    poster_url: str | None = None
-+
-+
-+def _safe(text: str) -> str:
-+    return discord.utils.escape_mentions(discord.utils.escape_markdown(text))
-+
-+
-+def prompt_text(c: Content) -> str:
-+    what = f"*{_safe(c.title)}*" + (f" S{c.season}" if c.media_type == "tv" else "")
-+    line = f"You finished {what} on twosclub. How was it?"
-+    if c.is_pick:
-+        line += " (a twosclub Collection pick)"
-+    if c.first_contact:
-+        intro = (f"Hi! This is the twosclub server's recommender. This message is about the Plex account "
-+                 f"**{_safe(c.plex_name or '?')}**. If that isn't you, tap **Not me** and we'll stop.")
-+        return intro + "\n\n" + line
-+    return line
-+
-+
-+def _until(ts: float) -> str:
-+    return dt.datetime.fromtimestamp(ts, TZ).strftime("%a %d %b")
-+
-+
-+def build_view(c: Content, *, note: str | None = None, buttons: bool = True, resume: bool = False) -> discord.ui.LayoutView:
-+    """The DM. `note` is appended (an answer, a confirmation); `resume` shows only "Turn DMs back on"."""
-+    text = prompt_text(c) + (f"\n\n{note}" if note else "")
-+    view = discord.ui.LayoutView(timeout=None)
-+    body = discord.ui.TextDisplay(text)
-+    if c.poster_url:
-+        view.add_item(discord.ui.Section(body, accessory=discord.ui.Thumbnail(c.poster_url)))
-+    else:
-+        view.add_item(body)
-+    pid = c.prompt_id
-+    row: list[discord.ui.Item] = []
-+    if resume:
-+        row = [DmButton(f"{pid}:resume", label="Turn DMs back on", style=discord.ButtonStyle.primary)]
-+    elif buttons:
-+        row = [DmButton(f"{pid}:loved", label="Loved it", style=discord.ButtonStyle.success),
-+               DmButton(f"{pid}:ok", label="It was OK"),
-+               DmButton(f"{pid}:not_for_me", label="Not for me"),
-+               DmButton(f"{pid}:stop", label="Stop these")]
-+        if c.first_contact:
-+            row.append(DmButton(f"{pid}:not_me", label="Not me", style=discord.ButtonStyle.danger))
-+    if row:
-+        view.add_item(discord.ui.ActionRow(*row))
-+    return view
-+
-+
-+# --- the service ------------------------------------------------------------------------------
-+
-+@dataclass
-+class SendReport:
-+    decided: int = 0
-+    sent: int = 0
-+    undeliverable: int = 0
-+    unknown: int = 0
-+    reverted: int = 0
-+    skipped: int = 0
-+    failed: int = 0                  # couldn't prepare (TMDB) or open the DM: service trouble, retried
-+    drops: Counter = field(default_factory=Counter)
-+
-+
-+@dataclass
-+class DmService:
-+    db: DB
-+    store: FeedbackStore
-+    cfg: Config
-+    holder: BotHolder
-+    tmdb: Tmdb                       # over a ConsoleCacheView
-+    kids: Callable[[], set[tuple[str, int]] | None] = lambda: None   # the poller's in-memory kids list
-+    clock: Callable[[], float] = time.time
-+
-+    @property
-+    def rules(self) -> Rules:
-+        d = self.cfg.discord
-+        return Rules.from_config(d.quiet_hours, d.dm_cap_per_7d)
-+
-+    # --- sending ------------------------------------------------------------------------------
-+    async def send_pass(self) -> SendReport:
-+        rep = SendReport()
-+        if not self.cfg.discord.dm_enabled:
-+            return rep
-+        if self.holder.ready_client() is None:       # decide only when we can send at once
-+            return rep
-+        if self.kids() is None:                      # kids list not loaded yet: fail closed
-+            return rep
-+        now = self.clock()
-+        events, links, optouts, sent = await asyncio.to_thread(self._inputs, now)
-+        d = decide(events, links, optouts, sent, now, allowlist=set(self.cfg.discord.dm_allowlist), rules=self.rules)
-+        rep.decided = len(d.sends)
-+        if d.drops:
-+            await asyncio.to_thread(self.store.write_now, lambda c: self._drop(c, [e for e, _ in d.drops]))
-+            rep.drops.update(r for _, r in d.drops)
-+            log.info("dm: dropped %s", dict(rep.drops))
-+        rules = self.rules
-+        for ev, discord_id in d.sends:
-+            if rules.quiet(self.clock()):             # the pass ran into quiet hours: the rest wait for 09:00
-+                break
-+            await self._send_one(ev, discord_id, self.clock(), rep)
-+        if d.sends:
-+            log.info("dm: %d decided, %d sent, %d undeliverable, %d unknown, %d reverted, %d skipped",
-+                     rep.decided, rep.sent, rep.undeliverable, rep.unknown, rep.reverted, rep.skipped)
-+        if rep.failed and rep.failed == rep.decided:  # every send hit TMDB/Discord trouble: make it visible
-+            raise RuntimeError(f"dm: all {rep.failed} decided DMs failed to prepare or open (see the log)")
-+        return rep
-+
-+    def _inputs(self, now: float) -> tuple[list[Event], dict[int, str], set[str], list[SentPrompt]]:
-+        conn = self.db.conn
-+        events = [Event(r["plex_user_id"], r["media_type"], r["tmdb_id"], r["season"], r["finished_at"],
-+                        r["rec_id"], bool(r["kids"]))
-+                  for r in conn.execute("SELECT * FROM watch_event WHERE state = 'new'")]
-+        links = {r["plex_user_id"]: r["discord_user_id"]
-+                 for r in conn.execute("SELECT plex_user_id, discord_user_id, flagged FROM identity"
-+                                       " WHERE discord_user_id IS NOT NULL")
-+                 if not identity.has_flag(r["flagged"], identity.HELD)}
-+        optouts = {r[0] for r in conn.execute("SELECT discord_user_id FROM discord_optout")}
-+        statuses = sorted(COUNTED_STATUSES)
-+        sent = [SentPrompt(r[0], r[1], r[2]) for r in conn.execute(
-+            f"SELECT discord_user_id, COALESCE(sent_at, due_at), status FROM prompt WHERE status IN"
-+            f" ({','.join('?' * len(statuses))}) AND COALESCE(sent_at, due_at) > ?", (*statuses, now - WINDOW_S))]
-+        return events, links, optouts, sent
-+
-+    @staticmethod
-+    def _drop(c: sqlite3.Connection, events: list[Event]) -> None:
-+        c.executemany("UPDATE watch_event SET state = 'dropped' WHERE plex_user_id = ? AND media_type = ?"
-+                      " AND tmdb_id = ? AND season = ? AND state = 'new'", [e.key for e in events])
-+
-+    async def _send_one(self, ev: Event, discord_id: str, now: float, rep: SendReport) -> None:
-+        kids = self.kids()
-+        if kids is not None and (ev.media_type, ev.tmdb_id) in kids:   # labelled since the last re-flag
-+            await asyncio.to_thread(self.store.write_now, lambda c: c.execute(
-+                "UPDATE watch_event SET kids = 1, state = 'ineligible' WHERE plex_user_id = ? AND media_type = ?"
-+                " AND tmdb_id = ? AND season = ? AND state = 'new'", ev.key))
-+            rep.skipped += 1
-+            return
-+        try:
-+            content = await asyncio.to_thread(self._content, ev, 0, False)
-+        except (NoTitle, ApiError) as e:
-+            if isinstance(e, ApiError) and e.status not in ROW_SPECIFIC_STATUS:
-+                log.warning("dm: couldn't prepare a DM (%s); retrying next pass", type(e).__name__)
-+                rep.failed += 1
-+                return
-+            # TMDB doesn't know or refuses this one title: nothing to say about it, ever
-+            await asyncio.to_thread(self.store.write_now, lambda c: self._drop(c, [ev]))
-+            rep.drops["no_title"] += 1
-+            return
-+        except Exception as e:  # noqa: BLE001 - TMDB down: nothing claimed, decided again next pass
-+            log.warning("dm: couldn't prepare a DM (%s); retrying next pass", type(e).__name__)
-+            rep.failed += 1
-+            return
-+        claim = await asyncio.to_thread(self.store.write_now, lambda c: self._claim(
-+            c, ev, discord_id, now, has_name=bool(content.plex_name)))
-+        if claim == "no_name":                       # M5.6: a first DM must name the account
-+            log.warning("dm: a first-contact DM skipped: the Plex account has no name")
-+            rep.drops["no_name"] += 1
-+            return
-+        if claim is None:
-+            rep.skipped += 1
-+            return
-+        prompt_id, first = claim
-+        content.prompt_id, content.first_contact = prompt_id, first
-+        client = self.holder.ready_client()
-+        try:
-+            if client is None:
-+                raise ConnectionError("bot not ready")
-+            user = await client.fetch_user(int(discord_id))
-+            channel = await user.create_dm()
-+        except discord.NotFound:
-+            await asyncio.to_thread(self.store.write_now, lambda c: self._mark(c, prompt_id, "undeliverable"))
-+            rep.undeliverable += 1
-+            return
-+        except Exception as e:  # noqa: BLE001 - nothing was sent yet: give the finish back
-+            log.warning("dm: couldn't open the DM (%s); claim reverted", type(e).__name__)
-+            await asyncio.to_thread(self.store.write_now, lambda c: self._revert(c, prompt_id, ev))
-+            rep.reverted += 1
-+            rep.failed += 1
-+            return
-+        try:                                         # the point of no return
-+            msg = await channel.send(view=build_view(content), allowed_mentions=discord.AllowedMentions.none())
-+        except (discord.Forbidden, discord.NotFound):
-+            await asyncio.to_thread(self.store.write_now, lambda c: self._mark(c, prompt_id, "undeliverable"))
-+            rep.undeliverable += 1
-+            return
-+        except Exception as e:  # noqa: BLE001 - unknown outcome: stays 'sending' (counted), never retried
-+            log.warning("dm: send of prompt %d failed with unknown outcome (%s)", prompt_id, type(e).__name__)
-+            rep.unknown += 1
-+            return
-+        sent_at = self.clock()
-+        expires = sent_at + self.cfg.discord.dm_answer_days * 86400
-+        # Delivered: recording it must not be lost to a busy DB, and it's an idempotent update whose
-+        # interim state ('sending') already counts toward the cap, so it may wait in the retry queue.
-+        res = await asyncio.to_thread(self.store.save_or_queue, f"dm sent {prompt_id}", lambda c: c.execute(
-+            "UPDATE prompt SET status = 'sent', sent_at = ?, channel_id = ?, message_id = ?, expires_at = ?"
-+            " WHERE id = ? AND status = 'sending'", (sent_at, str(msg.channel.id), str(msg.id), expires, prompt_id)))
-+        if not res.saved:
-+            log.error("dm: prompt %d was delivered but couldn't be recorded as sent (stays 'sending')", prompt_id)
-+        rep.sent += 1
-+
-+    def _claim(self, c: sqlite3.Connection, ev: Event, discord_id: str, now: float,
-+               has_name: bool = True) -> tuple[int, bool] | str | None:
-+        cur = c.execute("UPDATE watch_event SET state = 'prompted' WHERE plex_user_id = ? AND media_type = ?"
-+                        " AND tmdb_id = ? AND season = ? AND state = 'new' AND kids = 0", ev.key)
-+        if cur.rowcount != 1:
-+            return None                              # another decider, a re-flag or a drop got there first
-+        link = c.execute("SELECT discord_user_id, flagged FROM identity WHERE plex_user_id = ?",
-+                         (ev.plex_user_id,)).fetchone()
-+        if link is None or link[0] != discord_id or identity.has_flag(link[1], identity.HELD):
-+            c.execute("UPDATE watch_event SET state = 'new' WHERE plex_user_id = ? AND media_type = ?"
-+                      " AND tmdb_id = ? AND season = ?", ev.key)
-+            return None                              # relinked, unlinked or held since the decision: decide again
-+        if c.execute("SELECT 1 FROM discord_optout WHERE discord_user_id = ?", (discord_id,)).fetchone():
-+            c.execute("UPDATE watch_event SET state = 'dropped' WHERE plex_user_id = ? AND media_type = ?"
-+                      " AND tmdb_id = ? AND season = ?", ev.key)
-+            return None                              # a Stop or Not me since the decision
-+        statuses = sorted(COUNTED_STATUSES)
-+        n = c.execute(f"SELECT COUNT(*) FROM prompt WHERE discord_user_id = ? AND status IN"
-+                      f" ({','.join('?' * len(statuses))}) AND COALESCE(sent_at, due_at) > ?",
-+                      (discord_id, *statuses, now - WINDOW_S)).fetchone()[0]
-+        if n >= self.cfg.discord.dm_cap_per_7d:
-+            c.execute("UPDATE watch_event SET state = 'dropped' WHERE plex_user_id = ? AND media_type = ?"
-+                      " AND tmdb_id = ? AND season = ?", ev.key)
-+            return None
-+        # first contact unless a DM to this pair was recorded as delivered (an unknown-outcome one that
-+        # later expired doesn't count: introducing twice is the safe direction)
-+        first = c.execute("SELECT 1 FROM prompt WHERE plex_user_id = ? AND discord_user_id = ? AND status IN"
-+                          " ('sent', 'expired') AND sent_at IS NOT NULL", (ev.plex_user_id, discord_id)).fetchone() is None
-+        if first and not has_name:               # decided in the same transaction: no slot used
-+            c.execute("UPDATE watch_event SET state = 'dropped' WHERE plex_user_id = ? AND media_type = ?"
-+                      " AND tmdb_id = ? AND season = ?", ev.key)
-+            return "no_name"
-+        row = c.execute(
-+            "INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, rec_id, first_contact,"
-+            " due_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'sending')"
-+            " ON CONFLICT (plex_user_id, media_type, tmdb_id, season) DO UPDATE SET"
-+            " discord_user_id = excluded.discord_user_id, rec_id = excluded.rec_id,"
-+            " first_contact = excluded.first_contact, due_at = excluded.due_at, status = 'sending', sent_at = NULL"
-+            " WHERE prompt.status = 'dropped' RETURNING id",
-+            (ev.plex_user_id, discord_id, ev.media_type, ev.tmdb_id, ev.season, ev.rec_id, int(first), now)).fetchone()
-+        if row is None:                              # a prompt that isn't reusable already exists
-+            c.execute("UPDATE watch_event SET state = 'dropped' WHERE plex_user_id = ? AND media_type = ?"
-+                      " AND tmdb_id = ? AND season = ?", ev.key)
-+            return None
-+        return int(row[0]), first
-+
-+    @staticmethod
-+    def _revert(c: sqlite3.Connection, prompt_id: int, ev: Event) -> None:
-+        c.execute("UPDATE prompt SET status = 'dropped' WHERE id = ? AND status = 'sending'", (prompt_id,))
-+        c.execute("UPDATE watch_event SET state = 'new' WHERE plex_user_id = ? AND media_type = ? AND tmdb_id = ?"
-+                  " AND season = ? AND state = 'prompted'", ev.key)
-+
-+    @staticmethod
-+    def _mark(c: sqlite3.Connection, prompt_id: int, status: str) -> None:
-+        c.execute("UPDATE prompt SET status = ? WHERE id = ?", (status, prompt_id))
-+
-+    def _content(self, ev: Event | sqlite3.Row, prompt_id: int, first_contact: bool) -> Content:
-+        get = (lambda k: getattr(ev, k)) if isinstance(ev, Event) else (lambda k: ev[k])
-+        media_type, tmdb_id = get("media_type"), get("tmdb_id")
-+        details = self.tmdb.details(media_type, tmdb_id)
-+        title = details.get("title") or details.get("name")
-+        if not title and get("rec_id"):
-+            row = self.db.conn.execute("SELECT title FROM recommendation WHERE id = ?", (get("rec_id"),)).fetchone()
-+            title = row[0] if row else None
-+        if not title:
-+            raise NoTitle("no title")
-+        name = self.db.conn.execute("SELECT plex_name FROM identity WHERE plex_user_id = ?",
-+                                    (get("plex_user_id"),)).fetchone()
-+        poster = details.get("poster_path")
-+        return Content(prompt_id=prompt_id, title=title, media_type=media_type, season=get("season"),
-+                       is_pick=get("rec_id") is not None, plex_name=(name[0] if name else None) or None,
-+                       first_contact=first_contact, poster_url=f"{POSTER_BASE}{poster}" if poster else None)
-+
-+    # --- answers --------------------------------------------------------------------------------
-+    async def handle(self, interaction: discord.Interaction, rest: str) -> None:
-+        await interaction.response.defer()           # first: within 3 s, before any DB work
-+        m = re.fullmatch(r"([0-9]{1,18}):([a-z_]{1,20})", rest)
-+        pid_s, action = (m.group(1), m.group(2)) if m else ("", "")
-+        prompt = await asyncio.to_thread(self._prompt, int(pid_s)) if pid_s else None
-+        if prompt is None or str(interaction.user.id) != prompt["discord_user_id"]:
-+            await interaction.followup.send(NOT_YOURS, ephemeral=True)
-+            return
-+        if action not in (*ANSWERS, "stop", "not_me", "resume"):
-+            await interaction.followup.send(NOT_ACTIVE, ephemeral=True)
-+            return
-+        now = self.clock()
-+        closed = self._closed(prompt, now)
-+        if action in ANSWERS and closed:
-+            await self._reply(interaction, prompt, "Answers have closed.", buttons=False)
-+            return
-+        if action in ANSWERS:                        # saved first: the message edit needs TMDB, the answer doesn't
-+            res = await asyncio.to_thread(self.store.save_or_queue, f"dm answer {prompt['id']}",
-+                                          lambda c: save_answer(
-+                                              c, source="dm", ref_id=prompt["id"], rec_id=prompt["rec_id"],
-+                                              discord_user_id=prompt["discord_user_id"],
-+                                              plex_user_id=prompt["plex_user_id"], answer=action, now=now,
-+                                              media_type=prompt["media_type"], tmdb_id=prompt["tmdb_id"],
-+                                              season=prompt["season"]))
-+            if not res.saved:
-+                await interaction.followup.send(UNSAVED, ephemeral=True)
-+                return
-+            deadline = self._deadline(prompt)
-+            until = f" You can change it until {_until(deadline)}." if deadline else ""
-+            await self._reply(interaction, prompt, f"Your answer: **{ANSWERS[action]}**.{until} Thanks!")
-+            return
-+        try:
-+            outcome = await asyncio.to_thread(self.store.write_now, lambda c: self._optout(c, prompt, action, now))
-+        except sqlite3.OperationalError:            # never confirm a Stop that didn't save
-+            await interaction.followup.send(UNSAVED, ephemeral=True)
-+            return
-+        if outcome == "not_me":                       # after a Not me, only the owner can turn DMs back on
-+            await self._reply(interaction, prompt, "DMs stay off: the server owner is checking which account "
-+                                                   "this is.", buttons=False)
-+        elif action == "stop":
-+            await self._reply(interaction, prompt, "Okay, no more of these. You can turn them back on any time.",
-+                              resume=True)
-+        elif action == "not_me":
-+            await self._reply(interaction, prompt, "Thanks for telling us. You won't get these again, and the server "
-+                                                   "owner will fix the link.", buttons=False)
-+        elif outcome == "resumed":
-+            await self._reply(interaction, prompt, "DMs are back on. Thanks!", buttons=not closed)
-+        else:
-+            await self._reply(interaction, prompt, "DMs are on.", buttons=not closed)
-+
-+    async def _reply(self, interaction: discord.Interaction, prompt: sqlite3.Row, note: str, **kw: Any) -> None:
-+        """Edit the DM with the note; if it can't be rebuilt (TMDB down), confirm privately instead."""
-+        try:
-+            content = await asyncio.to_thread(self._content, prompt, prompt["id"], bool(prompt["first_contact"]))
-+        except Exception as e:  # noqa: BLE001 - what was saved is saved; only the message edit is skipped
-+            log.info("dm: couldn't rebuild prompt %d for an edit (%s)", prompt["id"], type(e).__name__)
-+            await interaction.followup.send(note.replace("**", ""), ephemeral=True)
-+            return
-+        await interaction.edit_original_response(view=build_view(content, note=note, **kw))
-+
-+    def _deadline(self, prompt: sqlite3.Row) -> float | None:
-+        """When answers close: `expires_at`, or for a prompt never marked sent (unknown outcome), its claim
-+        time plus the answer window."""
-+        if prompt["expires_at"]:
-+            return float(prompt["expires_at"])
-+        if prompt["due_at"]:
-+            return float(prompt["due_at"]) + self.cfg.discord.dm_answer_days * 86400
-+        return None
-+
-+    def _closed(self, prompt: sqlite3.Row, now: float) -> bool:
-+        deadline = self._deadline(prompt)
-+        return deadline is not None and now > deadline
-+
-+    def _prompt(self, prompt_id: int) -> sqlite3.Row | None:
-+        return self.db.conn.execute("SELECT * FROM prompt WHERE id = ?", (prompt_id,)).fetchone()
-+
-+    @staticmethod
-+    def _optout(c: sqlite3.Connection, prompt: sqlite3.Row, action: str, now: float) -> str:
-+        """Opt-out state and its history row, together (one `write_now`). History is recorded only for
-+        real changes (M1.9 counts stops). Returns what happened: resumed | not_me | on | stopped."""
-+        did, pid = prompt["discord_user_id"], prompt["plex_user_id"]
-+        current = c.execute("SELECT reason FROM discord_optout WHERE discord_user_id = ?", (did,)).fetchone()
-+        current = current[0] if current else None
-+        if action == "resume":
-+            if current != "stop":
-+                return current or "on"            # not_me: only the owner can lift it
-+            c.execute("DELETE FROM discord_optout WHERE discord_user_id = ?", (did,))
-+            record_dm_event(c, discord_user_id=did, plex_user_id=pid, prompt_id=prompt["id"], kind="resume", at=now)
-+            return "resumed"
-+        if current == "not_me":
-+            return "not_me"                       # already off for a stronger reason: nothing new
-+        if current == action:
-+            return "stopped"                      # already stopped: nothing new
-+        c.execute("INSERT INTO discord_optout (discord_user_id, reason, at) VALUES (?, ?, ?)"
-+                  " ON CONFLICT (discord_user_id) DO UPDATE SET reason = excluded.reason, at = excluded.at",
-+                  (did, action, now))
-+        record_dm_event(c, discord_user_id=did, plex_user_id=pid, prompt_id=prompt["id"], kind=action, at=now)
-+        if action == "not_me":                  # flag the link only if it's still this Discord user's
-+            row = c.execute("SELECT flagged FROM identity WHERE plex_user_id = ? AND discord_user_id = ?",
-+                            (pid, did)).fetchone()
-+            if row is not None:
-+                c.execute("UPDATE identity SET flagged = ?, updated_at = ? WHERE plex_user_id = ?",
-+                          (identity.add_flag(row[0], "not_me"), now, pid))
-+        return "stopped"
-+
-+    # --- closing answers ------------------------------------------------------------------------
-+    def _closing_note(self, p: sqlite3.Row) -> tuple[str, bool]:
-+        """The note for a closed DM (with the saved answer), and whether to keep "Turn DMs back on"
-+        (the viewer stopped DMs: M5.7 says they can turn them back on themselves)."""
-+        conn = self.db.conn
-+        ans = conn.execute("SELECT answer FROM feedback WHERE source = 'dm' AND ref_id = ?", (p["id"],)).fetchone()
-+        stop = conn.execute("SELECT reason FROM discord_optout WHERE discord_user_id = ?",
-+                            (p["discord_user_id"],)).fetchone()
-+        note = (f"Your answer: **{ANSWERS.get(ans[0], ans[0])}**. " if ans else "") + "Answers have closed."
-+        if stop and stop[0] == "stop":
-+            note += " DMs are off; you can turn them back on any time."
-+        return note, bool(stop and stop[0] == "stop")
-+
-+    async def expire_pass(self) -> int:
-+        """Mark prompts past their answer window `expired` and remove their buttons (best effort)."""
-+        now = self.clock()
-+        window = self.cfg.discord.dm_answer_days * 86400
-+        rows = await asyncio.to_thread(lambda: self.db.conn.execute(
-+            "SELECT * FROM prompt WHERE status IN ('sent', 'sending')"
-+            " AND COALESCE(expires_at, due_at + ?) < ?", (window, now)).fetchall())
-+        client = self.holder.ready_client()
-+        done = 0
-+        for p in rows:
-+            if client is not None and p["channel_id"] and p["message_id"]:
-+                try:
-+                    content = await asyncio.to_thread(self._content, p, p["id"], bool(p["first_contact"]))
-+                    note, stopped = await asyncio.to_thread(self._closing_note, p)
-+                    msg = client.get_partial_messageable(int(p["channel_id"])).get_partial_message(int(p["message_id"]))
-+                    await msg.edit(view=build_view(content, note=note, buttons=False, resume=stopped))
-+                except Exception as e:  # noqa: BLE001 - best effort; the buttons already refuse late answers
-+                    log.info("dm: couldn't remove buttons from prompt %d (%s)", p["id"], type(e).__name__)
-+            await asyncio.to_thread(self.store.write_now, lambda c, pid=p["id"]: c.execute(
-+                "UPDATE prompt SET status = 'expired' WHERE id = ? AND status IN ('sent', 'sending')", (pid,)))
-+            done += 1
-+        return done
-+
-+
-+__all__ = ["ANSWERS", "Content", "DmService", "build_view", "prompt_text"]
-diff --git a/tests/test_dm.py b/tests/test_dm.py
-new file mode 100644
-index 0000000..9a6184b
---- /dev/null
-+++ b/tests/test_dm.py
-@@ -0,0 +1,830 @@
-+"""Post-watch DMs (T8): sending, claims, answers, Stop/Not me, expiry. Discord and TMDB are fakes."""
-+
-+import asyncio
-+import datetime as dt
-+import sqlite3
-+from types import SimpleNamespace
-+
-+import discord
-+import pytest
-+
-+from recommender import db as dbmod
-+from recommender.config import Config
-+from recommender.console.bot import BotState, DmButton
-+from recommender.db import DB
-+from recommender.feedback import dm as dmmod
-+from recommender.feedback import identity
-+from recommender.feedback.dm import Content, DmService, build_view, prompt_text
-+from recommender.feedback.schedule import TZ
-+from recommender.feedback.store import FeedbackStore
-+
-+NOON = dt.datetime(2026, 12, 2, 12, 0, tzinfo=TZ).timestamp()     # Wednesday, outside quiet hours
-+ALEX, SAM = "111111111111111111", "222222222222222222"
-+
-+
-+# --- fakes --------------------------------------------------------------------------------------------
-+def http_error(cls, status, code=0, msg="error"):
-+    return cls(SimpleNamespace(status=status, reason=msg), {"code": code, "message": msg})
-+
-+
-+class FakeChannel:
-+    def __init__(self, world, cid):
-+        self.world, self.id = world, cid
-+
-+    async def send(self, view=None, allowed_mentions=None):
-+        if self.world.send_error:
-+            raise self.world.send_error
-+        self.world.sent.append(SimpleNamespace(channel=self.id, view=view, allowed_mentions=allowed_mentions))
-+        return SimpleNamespace(id=1000 + len(self.world.sent), channel=self)
-+
-+
-+class FakeUser:
-+    def __init__(self, world, uid):
-+        self.world, self.id = world, uid
-+
-+    async def create_dm(self):
-+        return FakeChannel(self.world, 500 + self.id % 100)
-+
-+
-+class FakeClient:
-+    def __init__(self, world):
-+        self.world = world
-+
-+    async def fetch_user(self, uid):
-+        if self.world.fetch_error:
-+            raise self.world.fetch_error
-+        return FakeUser(self.world, uid)
-+
-+    def get_partial_messageable(self, cid):
-+        world = self.world
-+
-+        class PM:
-+            def get_partial_message(self, mid):
-+                class M:
-+                    async def edit(self, view=None):
-+                        world.edits.append((cid, mid, view))
-+                return M()
-+        return PM()
-+
-+
-+class FakeHolder:
-+    def __init__(self, world):
-+        self.world, self.handlers, self.state = world, {}, BotState(enabled=True)
-+
-+    def ready_client(self):
-+        return FakeClient(self.world) if self.world.ready else None
-+
-+
-+class FakeTmdb:
-+    def __init__(self):
-+        self.calls, self.fail = [], False
-+
-+    def details(self, media_type, tmdb_id):
-+        if self.fail:
-+            raise RuntimeError("tmdb down")
-+        self.calls.append((media_type, tmdb_id))
-+        return {"title" if media_type == "movie" else "name": f"Title {tmdb_id}", "poster_path": f"/p{tmdb_id}.jpg"}
-+
-+
-+class Interaction:
-+    def __init__(self, user_id):
-+        self.user = SimpleNamespace(id=int(user_id))
-+        self.deferred, self.messages, self.edits, self.followups = False, [], [], []
-+        outer = self
-+
-+        class Resp:
-+            async def defer(self, ephemeral=False, thinking=False):
-+                outer.deferred = True
-+
-+            async def send_message(self, content, ephemeral=False):
-+                outer.messages.append((content, ephemeral))
-+
-+            def is_done(self):
-+                return outer.deferred
-+
-+        class Follow:
-+            async def send(self, content, ephemeral=False):
-+                outer.followups.append((content, ephemeral))
-+
-+        self.response, self.followup = Resp(), Follow()
-+
-+    async def edit_original_response(self, view=None):
-+        self.edits.append(view)
-+
-+
-+class World:
-+    def __init__(self, tmp_path, enabled=True, allowlist=(), kids=frozenset()):
-+        self.db = DB(tmp_path / "engine.db")
-+        self.store = FeedbackStore(self.db)
-+        self.sent, self.edits = [], []
-+        self.ready, self.send_error, self.fetch_error = True, None, None
-+        self.now = NOON
-+        self.kids = kids
-+        self.cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
-+                                          "discord": {"dm_enabled": enabled, "dm_allowlist": list(allowlist)}})
-+        self.tmdb = FakeTmdb()
-+        self.holder = FakeHolder(self)
-+        self.svc = DmService(db=self.db, store=self.store, cfg=self.cfg, holder=self.holder, tmdb=self.tmdb,
-+                             kids=lambda: self.kids, clock=lambda: self.now)
-+        self.db.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES"
-+                             " (7, 'alex', ?, 'seerr'), (8, 'sam', ?, 'seerr')", (ALEX, SAM))
-+        self.db.conn.commit()
-+
-+    def finish(self, user=7, tmdb=100, mt="movie", season=0, ago=3600, rec=None):
-+        self.db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, rec_id,"
-+                             " kids, state) VALUES (?, ?, ?, ?, ?, ?, 0, 'new')",
-+                             (user, mt, tmdb, season, self.now - ago, rec))
-+        self.db.conn.commit()
-+
-+    def run(self, coro):
-+        return asyncio.run(coro)
-+
-+    def prompts(self):
-+        return [dict(r) for r in self.db.conn.execute("SELECT * FROM prompt ORDER BY id")]
-+
-+    def state(self, user=7, tmdb=100):
-+        return self.db.conn.execute("SELECT state FROM watch_event WHERE plex_user_id = ? AND tmdb_id = ?",
-+                                    (user, tmdb)).fetchone()[0]
-+
-+
-+def _labels(view):
-+    return [i.item.label for i in view.walk_children() if isinstance(i, DmButton)]
-+
-+
-+def _text(view):
-+    return "\n".join(i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay))
-+
-+
-+# --- layout -------------------------------------------------------------------------------------------
-+def test_layout_9_components_poster_and_pick_note():
-+    c = Content(prompt_id=5, title="The Capture", media_type="tv", season=1, is_pick=True, plex_name="alex",
-+                first_contact=True, poster_url="https://image.tmdb.org/t/p/w342/x.jpg")
-+    v = build_view(c)
-+    assert v.total_children_count == 9                       # section 3 + row with 5 buttons 6
-+    assert "You finished *The Capture* S1 on twosclub. How was it? (a twosclub Collection pick)" in _text(v)
-+    assert any(isinstance(i, discord.ui.Thumbnail) for i in v.walk_children())
-+    assert _labels(v) == ["Loved it", "It was OK", "Not for me", "Stop these", "Not me"]
-+    c2 = Content(prompt_id=5, title="Movie", media_type="movie", season=0, is_pick=False, plex_name="alex",
-+                 first_contact=False, poster_url=None)
-+    v2 = build_view(c2)
-+    assert v2.total_children_count == 6 and "S0" not in _text(v2) and "pick" not in _text(v2)
-+    assert all(len(i.item.custom_id) <= 100 for i in v.walk_children() if isinstance(i, DmButton))
-+
-+
-+def test_first_contact_names_account_and_not_me(tmp_path):
-+    w = World(tmp_path)
-+    w.finish()
-+    rep = w.run(w.svc.send_pass())
-+    assert rep.sent == 1
-+    view = w.sent[0].view
-+    assert "**alex**" in _text(view) and "twosclub server's recommender" in _text(view)
-+    assert "Not me" in _labels(view)
-+    assert w.prompts()[0]["status"] == "sent" and w.prompts()[0]["first_contact"] == 1
-+    assert w.state() == "prompted"
-+    w.now += 2 * 86400                                        # a later finish: not first contact any more
-+    w.finish(tmdb=101)
-+    w.run(w.svc.send_pass())
-+    assert "Not me" not in _labels(w.sent[1].view) and "**alex**" not in _text(w.sent[1].view)
-+
-+
-+def test_mentions_escaped_and_allowed_mentions_none(tmp_path):
-+    c = Content(prompt_id=1, title="@everyone *bold* <@1>", media_type="movie", season=0, is_pick=False,
-+                plex_name="_x_", first_contact=True)
-+    t = prompt_text(c)
-+    assert "@everyone" not in t.replace("@​everyone", "") and "\\*bold\\*" in t and "\\_x\\_" in t
-+    w = World(tmp_path)
-+    w.finish()
-+    w.run(w.svc.send_pass())
-+    m = w.sent[0].allowed_mentions
-+    assert (m.everyone, m.users, m.roles) == (False, False, False)
-+
-+
-+# --- gating -------------------------------------------------------------------------------------------
-+def test_dm_disabled_flag_sends_nothing(tmp_path):
-+    w = World(tmp_path, enabled=False)
-+    w.finish()
-+    rep = w.run(w.svc.send_pass())
-+    assert rep.decided == 0 and w.sent == [] and w.state() == "new" and w.prompts() == []
-+
-+
-+def test_allowlist_limits_recipients(tmp_path):
-+    w = World(tmp_path, allowlist=[8])
-+    w.finish(user=7, tmdb=100)
-+    w.finish(user=8, tmdb=200)
-+    w.run(w.svc.send_pass())
-+    assert [p["discord_user_id"] for p in w.prompts()] == [SAM]
-+    assert w.state(7, 100) == "new"                           # waits: not allowlisted
-+
-+
-+def test_not_ready_client_decides_nothing(tmp_path):
-+    w = World(tmp_path)
-+    w.ready = False
-+    w.finish()
-+    w.finish(user=7, tmdb=101, ago=7200)
-+    w.run(w.svc.send_pass())
-+    assert w.prompts() == [] and w.state(7, 100) == "new" and w.state(7, 101) == "new"   # nothing dropped either
-+
-+
-+def test_held_link_excluded(tmp_path):
-+    w = World(tmp_path)
-+    w.db.conn.execute("UPDATE identity SET flagged = ? WHERE plex_user_id = 7", (identity.HELD,))
-+    w.db.conn.commit()
-+    w.finish()
-+    w.run(w.svc.send_pass())
-+    assert w.sent == [] and w.state() == "new"
-+
-+
-+def test_kids_in_memory_check_skips(tmp_path):
-+    w = World(tmp_path, kids={("movie", 100)})
-+    w.finish()
-+    rep = w.run(w.svc.send_pass())
-+    assert w.sent == [] and rep.skipped == 1 and w.state() == "ineligible"
-+
-+
-+# --- claims and delivery --------------------------------------------------------------------------
-+def test_forbidden_marks_undeliverable_no_retry(tmp_path):
-+    w = World(tmp_path)
-+    w.send_error = http_error(discord.Forbidden, 403, 50007, "Cannot send messages to this user")
-+    w.finish()
-+    rep = w.run(w.svc.send_pass())
-+    assert rep.undeliverable == 1 and w.prompts()[0]["status"] == "undeliverable" and w.state() == "prompted"
-+    w.send_error = None
-+    w.run(w.svc.send_pass())
-+    assert w.sent == [] and len(w.prompts()) == 1                # never retried
-+
-+
-+def test_unknown_send_outcome_stays_counted(tmp_path):
-+    w = World(tmp_path)
-+    w.send_error = http_error(discord.HTTPException, 500, 0, "server error")
-+    w.finish()
-+    rep = w.run(w.svc.send_pass())
-+    assert rep.unknown == 1 and w.prompts()[0]["status"] == "sending"
-+    w.send_error = None
-+    w.now += 3600
-+    w.finish(tmdb=101, ago=600)
-+    w.db.conn.execute("INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, status, sent_at)"
-+                      " VALUES (7, ?, 'movie', 999, 0, 'sent', ?)", (ALEX, w.now - 86400))
-+    w.db.conn.commit()
-+    w.run(w.svc.send_pass())                                      # sending + sent = 2 in 7 days: capped
-+    assert w.sent == [] and w.state(7, 101) == "dropped"
-+
-+
-+def test_reverted_claim_reclaimed_by_upsert(tmp_path):
-+    w = World(tmp_path)
-+    w.fetch_error = ConnectionError("gateway blip")
-+    w.finish()
-+    with pytest.raises(RuntimeError, match="failed to prepare or open"):   # the only send failed: visible
-+        w.run(w.svc.send_pass())
-+    assert w.prompts()[0]["status"] == "dropped" and w.state() == "new"
-+    first_id = w.prompts()[0]["id"]
-+    w.fetch_error = None
-+    w.run(w.svc.send_pass())
-+    assert len(w.prompts()) == 1 and w.prompts()[0]["id"] == first_id and w.prompts()[0]["status"] == "sent"
-+
-+
-+def test_unknown_user_is_undeliverable(tmp_path):
-+    w = World(tmp_path)
-+    w.fetch_error = http_error(discord.NotFound, 404, 10013, "Unknown User")
-+    w.finish()
-+    w.run(w.svc.send_pass())
-+    assert w.prompts()[0]["status"] == "undeliverable"
-+
-+
-+def test_claim_recounts_so_a_second_decider_cant_exceed_the_cap(tmp_path):
-+    w = World(tmp_path)
-+    w.finish()
-+    for tmdb in (900, 901):                                      # another decider sent 2 meanwhile
-+        w.db.conn.execute("INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, status,"
-+                          " due_at) VALUES (7, ?, 'movie', ?, 0, 'sending', ?)", (ALEX, tmdb, w.now - 60))
-+    w.db.conn.commit()
-+    ev = dmmod.Event(7, "movie", 100, 0, w.now - 3600)
-+    assert w.store.write_now(lambda c: w.svc._claim(c, ev, ALEX, w.now)) is None
-+    assert w.state() == "dropped"
-+
-+
-+def test_claim_is_compare_and_set(tmp_path):
-+    w = World(tmp_path)
-+    w.finish()
-+    ev = dmmod.Event(7, "movie", 100, 0, w.now - 3600)
-+    assert w.store.write_now(lambda c: w.svc._claim(c, ev, ALEX, w.now)) is not None
-+    assert w.store.write_now(lambda c: w.svc._claim(c, ev, ALEX, w.now)) is None   # already claimed
-+
-+
-+def test_tmdb_failure_claims_nothing(tmp_path):
-+    w = World(tmp_path)
-+    w.tmdb.fail = True
-+    w.finish()
-+    with pytest.raises(RuntimeError, match="failed to prepare or open"):
-+        w.run(w.svc.send_pass())
-+    assert w.prompts() == [] and w.state() == "new"
-+
-+
-+def test_drops_are_written(tmp_path):
-+    w = World(tmp_path)
-+    w.finish(tmdb=100, ago=3600)
-+    w.finish(tmdb=101, ago=7200)                                  # loses to the more recent one
-+    w.finish(tmdb=102, ago=30 * 3600)                             # too old
-+    rep = w.run(w.svc.send_pass())
-+    assert rep.sent == 1 and w.state(7, 101) == "dropped" and w.state(7, 102) == "dropped"
-+    assert rep.drops == {"lower_priority": 1, "too_old": 1}
-+
-+
-+# --- answers ------------------------------------------------------------------------------------------
-+def _sent_prompt(w):
-+    w.finish()
-+    w.run(w.svc.send_pass())
-+    return w.prompts()[0]["id"]
-+
-+
-+def test_change_within_7_days_then_expired(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    for answer in ("loved", "ok"):
-+        it = Interaction(ALEX)
-+        w.run(w.svc.handle(it, f"{pid}:{answer}"))
-+        assert it.deferred and "Your answer" in _text(it.edits[-1])
-+    rows = [tuple(r) for r in w.db.conn.execute("SELECT source, ref_id, answer FROM feedback")]
-+    assert rows == [("dm", pid, "ok")]                          # the latest replaced the first
-+    w.now += 7 * 86400 + 60
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:not_for_me"))
-+    assert "Answers have closed" in _text(it.edits[-1]) and _labels(it.edits[-1]) == []
-+    assert [tuple(r) for r in w.db.conn.execute("SELECT answer FROM feedback")] == [("ok",)]
-+    assert w.run(w.svc.expire_pass()) == 1
-+    assert w.prompts()[0]["status"] == "expired" and len(w.edits) == 1 and _labels(w.edits[0][2]) == []
-+
-+
-+def test_answer_saved_while_db_busy_is_queued(tmp_path, monkeypatch):
-+    monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_S", 0.2)
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    other = sqlite3.connect(w.db.path, isolation_level=None)
-+    other.execute("BEGIN IMMEDIATE")
+diff --git a/tests/test_db.py b/tests/test_db.py
+index b5f9db0..8b0d54e 100644
+--- a/tests/test_db.py
++++ b/tests/test_db.py
+@@ -290,7 +290,7 @@ def test_v2_to_v3_on_fixture_db(tmp_path):
+     p = tmp_path / "e.db"
+     _make_v2_with_data(p)
+     d = DB(p)
+-    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 3
++    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
+     assert V3_TABLES <= _tables(d.conn)
+     assert d.conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == 1   # v2 data kept
+     assert sqlite3.connect(tmp_path / "e.db.pre-v3").execute("PRAGMA user_version").fetchone()[0] == 2
+@@ -334,7 +334,7 @@ def test_old_engine_schema_v2_code_runs_on_v3(tmp_path):
+     p = tmp_path / "e.db"
+     DB(p).conn.execute("INSERT INTO kv VALUES ('console', 'was here')").connection.commit()
+     e = old.DB(p)                                       # its _migrate slices SCHEMA[3:]: nothing to do
+-    assert e.conn.execute("PRAGMA user_version").fetchone()[0] == 3     # and it doesn't downgrade
++    assert e.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)   # and it doesn't downgrade
+     run = e.start_run("run")
+     e.put_id("plex:1", 603, "movie", "tmdb")
+     assert e.get_id("plex:1")["tmdb_id"] == 603
+@@ -356,3 +356,253 @@ def test_old_engine_schema_v2_code_runs_on_v3(tmp_path):
+     n = DB(p)
+     assert n.conn.execute("SELECT value FROM kv WHERE key='console'").fetchone()[0] == "was here"
+     assert n.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"
++
++
++# --- T10: migration v4 (lineage) ------------------------------------------------------------------
++V4_TABLES = {"run_input", "profile", "seed", "seed_user", "candidate", "candidate_seed", "recommendation_event",
++             "response_blob", "run_response", "run_followup"}
++
++
++def _make_v3_with_feedback(path):
++    real = dbmod.SCHEMA
++    dbmod.SCHEMA = SCHEMA[:3]
 +    try:
-+        it = Interaction(ALEX)
-+        w.run(w.svc.handle(it, f"{pid}:loved"))
-+        assert "Your answer" in _text(it.edits[-1]) and w.store.pending() == 1   # saved for the viewer
++        d = DB(path)
 +    finally:
-+        other.execute("COMMIT")
-+    w.store.flush()
-+    assert [tuple(r) for r in w.db.conn.execute("SELECT answer FROM feedback")] == [("loved",)]
-+
-+
-+def test_stop_immediate_and_reenable(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:stop"))
-+    assert _labels(it.edits[-1]) == ["Turn DMs back on"] and "no more of these" in _text(it.edits[-1])
-+    assert w.db.conn.execute("SELECT reason FROM discord_optout WHERE discord_user_id = ?", (ALEX,)).fetchone()[0] == "stop"
-+    w.now += 3 * 86400
-+    w.finish(tmdb=101, ago=600)
-+    rep = w.run(w.svc.send_pass())
-+    assert rep.drops == {"opted_out": 1} and len(w.sent) == 1     # takes effect at once
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:resume"))
-+    assert "back on" in _text(it.edits[-1])
-+    assert w.db.conn.execute("SELECT COUNT(*) FROM discord_optout").fetchone()[0] == 0
-+    kinds = [r[0] for r in w.db.conn.execute("SELECT kind FROM dm_event ORDER BY id")]
-+    assert kinds == ["stop", "resume"]
-+
-+
-+def test_not_me_optout_and_flag(tmp_path):
-+    w = World(tmp_path)
-+    w.db.conn.execute("UPDATE identity SET flagged = 'seerr: something' WHERE plex_user_id = 7")
-+    w.db.conn.commit()
-+    pid = _sent_prompt(w)
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:not_me"))
-+    assert _labels(it.edits[-1]) == [] and "server owner" in _text(it.edits[-1])
-+    assert w.db.conn.execute("SELECT reason FROM discord_optout").fetchone()[0] == "not_me"
-+    flagged = w.db.conn.execute("SELECT flagged FROM identity WHERE plex_user_id = 7").fetchone()[0]
-+    assert identity.has_flag(flagged, "not_me") and identity.has_flag(flagged, "seerr: something")
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:resume"))          # can't undo a "Not me"
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:stop"))            # nor downgrade it to a stop
-+    assert w.db.conn.execute("SELECT reason FROM discord_optout").fetchone()[0] == "not_me"
-+
-+
-+def test_stop_under_held_lock_reported_unsaved_never_split(tmp_path, monkeypatch):
-+    monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_S", 0.2)
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    other = sqlite3.connect(w.db.path, isolation_level=None)
-+    other.execute("BEGIN IMMEDIATE")
-+    try:
-+        it = Interaction(ALEX)
-+        w.run(w.svc.handle(it, f"{pid}:stop"))
-+    finally:
-+        other.execute("COMMIT")
-+    assert it.followups == [(dmmod.UNSAVED, True)] and it.edits == []        # not confirmed
-+    assert w.db.conn.execute("SELECT COUNT(*) FROM discord_optout").fetchone()[0] == 0
-+    assert w.db.conn.execute("SELECT COUNT(*) FROM dm_event").fetchone()[0] == 0   # not split either
-+
-+
-+def test_handler_rejects_other_users_and_unknown_actions(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    it = Interaction(SAM)
-+    w.run(w.svc.handle(it, f"{pid}:loved"))
-+    assert it.deferred and it.followups == [(dmmod.NOT_YOURS, True)] and it.edits == []
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:explode"))
-+    assert it.followups and it.followups[0][1] is True
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, "999:loved"))
-+    assert it.followups == [(dmmod.NOT_YOURS, True)]
-+
-+
-+def test_console_wires_dm_handler_and_loops(tmp_path):
-+    from recommender.config import ConsoleSecrets
-+    from recommender.console.main import build
-+    cfg = Config.model_validate({"data_dir": str(tmp_path),
-+                                 "urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
-+    app, sup, _h = build(cfg, ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="t", plex_token="t",
-+                                             seerr_api_key="t", discord_bot_token="tok"))
-+    assert app.state.bot.handlers["dm"] == app.state.dms.handle
-+    assert sup.states()["dm_send"].every == 60 and sup.states()["dm_expire"].every == 3600
-+    app2, sup2, _ = build(cfg, ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="t", plex_token="t",
-+                                              seerr_api_key="t"))
-+    assert "dm_send" not in sup2.states()                          # no bot token: no DMs at all
-+
-+
-+def test_answer_saved_even_when_tmdb_is_down(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    w.tmdb.fail = True
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:loved"))
-+    assert [tuple(r) for r in w.db.conn.execute("SELECT answer FROM feedback")] == [("loved",)]
-+    assert it.edits == [] and it.followups and "Your answer: Loved it" in it.followups[0][0]
-+
-+
-+def test_dm_sender_silence_alerts():
-+    from recommender.console.health import LOOP_MAX_AGE
-+    assert LOOP_MAX_AGE["dm_send"] == 30 * 60
-+
-+
-+# --- extra probes (tester pass on T8) ---------------------------------------------------------------
-+def test_quiet_hours_send_nothing_and_drop_nothing(tmp_path):
-+    w = World(tmp_path)
-+    w.now = dt.datetime(2026, 12, 2, 23, 0, tzinfo=TZ).timestamp()
-+    w.finish(ago=1800)
-+    rep = w.run(w.svc.send_pass())
-+    assert w.sent == [] and w.prompts() == [] and w.state() == "new" and not rep.drops
-+    w.now = dt.datetime(2026, 12, 3, 10, 0, tzinfo=TZ).timestamp()      # morning: goes out
-+    w.run(w.svc.send_pass())
-+    assert len(w.sent) == 1
-+
-+
-+def test_second_pass_after_success_sends_no_duplicate(tmp_path):
-+    w = World(tmp_path)
-+    w.finish()
-+    w.run(w.svc.send_pass())
-+    w.now += 60
-+    w.run(w.svc.send_pass())
-+    assert len(w.sent) == 1 and len(w.prompts()) == 1
-+
-+
-+def test_kids_flag_set_between_decide_and_claim(tmp_path):
-+    w = World(tmp_path)
-+    w.finish()
-+    w.db.conn.execute("UPDATE watch_event SET kids = 1")             # the poller re-flagged it
-+    w.db.conn.commit()
-+    ev = dmmod.Event(7, "movie", 100, 0, w.now - 3600)
-+    assert w.store.write_now(lambda c: w.svc._claim(c, ev, ALEX, w.now)) is None
-+    assert w.prompts() == []
-+
-+
-+def test_optout_written_between_decide_and_claim(tmp_path):
-+    w = World(tmp_path)
-+    w.finish()
-+    w.db.conn.execute("INSERT INTO discord_optout (discord_user_id, reason, at) VALUES (?, 'stop', ?)", (ALEX, w.now))
-+    w.db.conn.commit()
-+    ev = dmmod.Event(7, "movie", 100, 0, w.now - 3600)
-+    assert w.store.write_now(lambda c: w.svc._claim(c, ev, ALEX, w.now)) is None
-+    assert w.state() == "dropped" and w.prompts() == []
-+
-+
-+def test_not_me_after_relink_only_flags_identity_still_linked_to_that_user(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    w.db.conn.execute("UPDATE identity SET discord_user_id = ? WHERE plex_user_id = 7", ("333333333333333333",))   # owner relinked
-+    w.db.conn.commit()
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:not_me"))
-+    flagged = w.db.conn.execute("SELECT flagged FROM identity WHERE plex_user_id = 7").fetchone()[0]
-+    assert not identity.has_flag(flagged, "not_me")                    # the new link isn't Alex's to veto
-+
-+
-+def test_expire_pass_without_client_still_marks_expired(tmp_path):
-+    w = World(tmp_path)
-+    _sent_prompt(w)
-+    w.now += 8 * 86400
-+    w.ready = False
-+    assert w.run(w.svc.expire_pass()) == 1
-+    assert w.prompts()[0]["status"] == "expired" and w.edits == []
-+
-+
-+def test_expire_pass_edit_failure_still_marks_expired(tmp_path):
-+    w = World(tmp_path)
-+    _sent_prompt(w)
-+    w.now += 8 * 86400
-+    w.tmdb.fail = True
-+    assert w.run(w.svc.expire_pass()) == 1 and w.prompts()[0]["status"] == "expired"
-+
-+
-+def _busy_after_each_send(w, monkeypatch):
-+    """The DB turns busy right after a DM goes out, for the store's next write (the mark-sent)."""
-+    state = {"busy": False}
-+    real_send, real_run = FakeChannel.send, w.store._run
-+
-+    async def send(self, view=None, allowed_mentions=None):
-+        out = await real_send(self, view=view, allowed_mentions=allowed_mentions)
-+        state["busy"] = True
-+        return out
-+
-+    def run(fn, busy_ms=None):
-+        if state["busy"]:
-+            state["busy"] = False
-+            raise sqlite3.OperationalError("database is locked")
-+        return real_run(fn, busy_ms)
-+
-+    monkeypatch.setattr(FakeChannel, "send", send)
-+    monkeypatch.setattr(w.store, "_run", run)
-+
-+
-+def test_mark_sent_write_failing_after_send_is_queued_not_lost(tmp_path, monkeypatch):
-+    w = World(tmp_path)
-+    w.finish()
-+    _busy_after_each_send(w, monkeypatch)
-+    rep = w.run(w.svc.send_pass())
-+    assert rep.sent == 1 and len(w.sent) == 1
-+    p = w.prompts()[0]
-+    assert p["status"] == "sending" and w.store.pending() == 1     # counted meanwhile; recording queued
-+    w.store.flush()
-+    p = w.prompts()[0]
-+    assert p["status"] == "sent" and p["message_id"] and p["expires_at"]
-+    w.now += 60
-+    w.run(w.svc.send_pass())
-+    assert len(w.sent) == 1                                           # no duplicate
-+
-+
-+def test_mark_sent_failure_does_not_abort_later_sends(tmp_path, monkeypatch):
-+    w = World(tmp_path)
-+    w.finish(user=7, tmdb=100)
-+    w.finish(user=8, tmdb=200)
-+    _busy_after_each_send(w, monkeypatch)
-+    w.run(w.svc.send_pass())
-+    assert len(w.sent) == 2                                           # the second viewer still got theirs
-+
-+
-+def test_unrecorded_send_still_closes_after_the_window(tmp_path):
-+    w = World(tmp_path)
-+    w.send_error = http_error(discord.HTTPException, 500, 0, "server error")
-+    w.finish()
-+    w.run(w.svc.send_pass())                                          # unknown outcome: stays 'sending'
-+    pid = w.prompts()[0]["id"]
-+    w.now += 7 * 86400 + 120
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:loved"))
-+    assert "Answers have closed" in _text(it.edits[-1])
-+    assert w.run(w.svc.expire_pass()) == 1 and w.prompts()[0]["status"] == "expired"
-+
-+
-+def test_answer_on_undeliverable_prompt_is_harmless(tmp_path):
-+    w = World(tmp_path)
-+    w.send_error = http_error(discord.Forbidden, 403, 50007, "no")
-+    w.finish()
-+    w.run(w.svc.send_pass())
-+    pid = w.prompts()[0]["id"]
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:loved"))                           # can't happen in practice; must not crash
-+    assert it.deferred
-+
-+
-+def test_answer_window_boundary(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    expires = w.prompts()[0]["expires_at"]
-+    assert expires == w.now + 7 * 86400
-+    w.now = expires                                                   # exactly at the edge: still open
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:loved"))
-+    assert "Your answer" in _text(it.edits[-1])
-+    w.now = expires + 1
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:ok"))
-+    assert "Answers have closed" in _text(it.edits[-1])
-+
-+
-+def test_first_contact_survives_an_undeliverable_earlier_prompt(tmp_path):
-+    w = World(tmp_path)
-+    w.send_error = http_error(discord.Forbidden, 403, 50007, "no")
-+    w.finish()
-+    w.run(w.svc.send_pass())
-+    w.send_error = None
-+    w.now += 2 * 86400
-+    w.finish(tmdb=101, ago=600)
-+    w.run(w.svc.send_pass())
-+    assert "Not me" in _labels(w.sent[0].view) and w.prompts()[1]["first_contact"] == 1
-+
-+
-+ODD_OK = ["", ":", "abc:loved", "-1:loved", "1:2:3", "1:", ":loved", "1:LOVED", "1: loved"]
-+ODD_CRASH = ["²:loved", "99999999999999999999:loved"]
-+
-+
-+@pytest.mark.parametrize("rest", ODD_OK + ODD_CRASH)
-+def test_odd_custom_ids_never_crash(tmp_path, rest):
-+    w = World(tmp_path)
-+    _sent_prompt(w)
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, rest))
-+    assert it.deferred and it.followups and it.followups[0][1] is True   # deferred, then a private refusal
-+    assert w.db.conn.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 0
-+
-+
-+def test_resume_without_stop_writes_nothing(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:resume"))
-+    assert w.db.conn.execute("SELECT COUNT(*) FROM dm_event").fetchone()[0] == 0
-+
-+
-+def test_not_me_and_stop_write_dm_event_together(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:not_me"))
-+    assert [r[0] for r in w.db.conn.execute("SELECT kind FROM dm_event")] == ["not_me"]
-+
-+
-+def test_poster_thumbnail_url_in_sent_dm(tmp_path):
-+    w = World(tmp_path)
-+    w.finish()
-+    w.run(w.svc.send_pass())
-+    thumbs = [i for i in w.sent[0].view.walk_children() if isinstance(i, discord.ui.Thumbnail)]
-+    assert thumbs and thumbs[0].media.url == "https://image.tmdb.org/t/p/w342/p100.jpg"
-+
-+
-+# --- T8 review fixes ------------------------------------------------------------------------------------
-+@pytest.mark.parametrize("change", ["relinked", "unlinked", "held"])
-+def test_link_changed_between_decide_and_claim_sends_nothing(tmp_path, change):
-+    w = World(tmp_path)
-+    w.finish()
-+    if change == "relinked":
-+        w.db.conn.execute("UPDATE identity SET discord_user_id = '333333333333333333' WHERE plex_user_id = 7")
-+    elif change == "unlinked":
-+        w.db.conn.execute("UPDATE identity SET discord_user_id = NULL WHERE plex_user_id = 7")
-+    else:
-+        w.db.conn.execute("UPDATE identity SET flagged = ? WHERE plex_user_id = 7", (identity.HELD,))
-+    w.db.conn.commit()
-+    ev = dmmod.Event(7, "movie", 100, 0, w.now - 3600)
-+    assert w.store.write_now(lambda c: w.svc._claim(c, ev, ALEX, w.now)) is None    # decided for ALEX earlier
-+    assert w.state() == "new" and w.prompts() == []                                  # decided again next pass
-+
-+
-+def test_stopped_viewer_keeps_turn_back_on_after_closing(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:loved"))
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:stop"))
-+    w.now += 8 * 86400
-+    assert w.run(w.svc.expire_pass()) == 1
-+    closed = w.edits[-1][2]
-+    assert _labels(closed) == ["Turn DMs back on"]
-+    assert "Your answer: **Loved it**" in _text(closed) and "Answers have closed" in _text(closed)
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:resume"))                      # still works after closing
-+    assert "back on" in _text(it.edits[-1]) and _labels(it.edits[-1]) == []
-+    assert w.db.conn.execute("SELECT COUNT(*) FROM discord_optout").fetchone()[0] == 0
-+
-+
-+def test_closing_note_keeps_the_answer_and_drops_buttons(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:not_for_me"))
-+    w.now += 8 * 86400
-+    w.run(w.svc.expire_pass())
-+    closed = w.edits[-1][2]
-+    assert _labels(closed) == [] and "Your answer: **Not for me**. Answers have closed." in _text(closed)
-+
-+
-+def test_first_contact_after_an_unconfirmed_first_dm_expired(tmp_path):
-+    w = World(tmp_path)
-+    w.send_error = http_error(discord.HTTPException, 500, 0, "server error")
-+    w.finish()
-+    w.run(w.svc.send_pass())                                      # unknown outcome: 'sending', no sent_at
-+    w.send_error = None
-+    w.now += 8 * 86400
-+    w.run(w.svc.expire_pass())
-+    assert w.prompts()[0]["status"] == "expired"
-+    w.finish(tmdb=101, ago=600)
-+    w.run(w.svc.send_pass())
-+    assert "Not me" in _labels(w.sent[0].view) and "**alex**" in _text(w.sent[0].view)
-+
-+
-+def test_quiet_hours_starting_mid_pass(tmp_path, monkeypatch):
-+    w = World(tmp_path)
-+    w.now = dt.datetime(2026, 12, 2, 21, 59, 30, tzinfo=TZ).timestamp()
-+    w.finish(user=7, tmdb=100, ago=600)
-+    w.finish(user=8, tmdb=200, ago=600)
-+    real_send = FakeChannel.send
-+
-+    async def slow_send(self, view=None, allowed_mentions=None):
-+        out = await real_send(self, view=view, allowed_mentions=allowed_mentions)
-+        w.now += 60                                               # the first send runs past 22:00
-+        return out
-+
-+    monkeypatch.setattr(FakeChannel, "send", slow_send)
-+    w.run(w.svc.send_pass())
-+    assert len(w.sent) == 1 and w.state(8, 200) == "new"          # the second waits for 09:00
-+
-+
-+def test_nothing_sent_until_the_kids_list_has_loaded(tmp_path):
-+    w = World(tmp_path, kids=None)
-+    w.finish()
-+    rep = w.run(w.svc.send_pass())
-+    assert rep.decided == 0 and w.sent == [] and w.state() == "new"
-+
-+
-+def test_resume_after_not_me_is_truthful(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:not_me"))
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:resume"))
-+    assert "DMs stay off" in _text(it.edits[-1]) and _labels(it.edits[-1]) == []
-+    assert [r[0] for r in w.db.conn.execute("SELECT kind FROM dm_event")] == ["not_me"]
-+
-+
-+def test_repeated_stop_records_one_event(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
++        dbmod.SCHEMA = real
++    run = d.start_run("run")
++    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id) VALUES (7, 'alex', '1')")
++    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, state)"
++                   " VALUES (7, 'movie', 603, 0, 1.0, 'new')")
++    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, answer, created_at, updated_at)"
++                   " VALUES ('dm', 1, NULL, '1', 'loved', 1.0, 1.0)")
++    d.conn.commit()
++    d.finish_run(run, "ok", {"added": 0})
++    d.conn.close()
++    return run
++
++
++def test_v3_to_v4_on_fixture_db(tmp_path):
++    p = tmp_path / "e.db"
++    run = _make_v3_with_feedback(p)
++    d = DB(p)
++    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
++    assert V4_TABLES <= _tables(d.conn)
++    cols = {r[1] for r in d.conn.execute("PRAGMA table_info(run)")}
++    assert {"run_trigger", "snapshot_run_id", "lineage", "lineage_gaps"} <= cols
++    row = d.conn.execute("SELECT kind, status, run_trigger, lineage FROM run WHERE id = ?", (run,)).fetchone()
++    assert tuple(row) == ("run", "ok", None, None)                      # existing runs: no lineage, no trigger
++    assert d.conn.execute("SELECT answer FROM feedback").fetchone()[0] == "loved"   # v3 data kept
++    assert d.conn.execute("SELECT COUNT(*) FROM watch_event").fetchone()[0] == 1
++    pre = sqlite3.connect(tmp_path / "e.db.pre-v4")
++    assert pre.execute("PRAGMA user_version").fetchone()[0] == 3
++    idx = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
++    assert {"candidate_outcome", "seed_title", "seed_user_viewer", "run_followup_one"} <= idx
++
++
++def test_v4_idempotent(tmp_path):
++    p = tmp_path / "e.db"
++    _make_v3_with_feedback(p)
++    DB(p)
++    schema_before = sorted(tuple(r) for r in sqlite3.connect(p).execute("SELECT type, name, sql FROM sqlite_master"))
++    copy_mtime = (tmp_path / "e.db.pre-v4").stat().st_mtime
 +    for _ in range(3):
-+        w.run(w.svc.handle(Interaction(ALEX), f"{pid}:stop"))
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:not_me"))
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:stop"))        # can't downgrade not_me to stop
-+    assert [r[0] for r in w.db.conn.execute("SELECT kind FROM dm_event ORDER BY id")] == ["stop", "not_me"]
-+    assert w.db.conn.execute("SELECT reason FROM discord_optout").fetchone()[0] == "not_me"
++        d = DB(p)
++        assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
++    assert sorted(tuple(r) for r in sqlite3.connect(p).execute("SELECT type, name, sql FROM sqlite_master")) == schema_before
++    assert (tmp_path / "e.db.pre-v4").stat().st_mtime == copy_mtime
++    assert not list(tmp_path.glob("e.db.pre-v5"))
 +
 +
-+def test_first_contact_without_an_account_name_is_not_sent(tmp_path):
-+    w = World(tmp_path)
-+    w.db.conn.execute("UPDATE identity SET plex_name = NULL WHERE plex_user_id = 7")
-+    w.db.conn.commit()
-+    w.finish()
-+    rep = w.run(w.svc.send_pass())
-+    assert w.sent == [] and rep.drops == {"no_name": 1}
-+    assert w.state() == "dropped" and w.prompts() == []          # decided in the claim: no slot used
++def test_v4_key_columns_refuse_nulls(tmp_path):
++    d = DB(tmp_path / "e.db")
++    for sql in ("INSERT INTO run_input (run_id, config, config_hash, inputs) VALUES (NULL, '{}', 'h', '{}')",
++                "INSERT INTO seed (run_id, lane, media_type, tmdb_id) VALUES (1, 'movie', 'movie', NULL)",
++                "INSERT INTO candidate (run_id, lane, media_type, tmdb_id, outcome) VALUES (1, 'movie', 'movie', 1, NULL)",
++                "INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, user_name) VALUES (1, 'tv', 'tv', 1, NULL)",
++                "INSERT INTO candidate_seed (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id, direction)"
++                " VALUES (1, 'movie', 'movie', 1, 2, NULL)",
++                "INSERT INTO candidate_seed (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id, direction)"
++                " VALUES (1, 'movie', 'movie', 1, NULL, 'forward')",
++                "INSERT INTO profile (run_id, lane, body) VALUES (1, 'movie', NULL)",
++                "INSERT INTO run_response (run_id, key, hash) VALUES (1, 'k', NULL)",
++                "INSERT INTO recommendation_event (rec_id, at, status) VALUES (NULL, 1, 'imported')",
++                "INSERT INTO run_followup (run_id, kind, status, at) VALUES (1, NULL, 'ok', 1)",
++                "INSERT INTO response_blob (hash, body) VALUES (NULL, x'00')"):
++        with pytest.raises(sqlite3.IntegrityError):
++            d.conn.execute(sql)
++    d.conn.rollback()
 +
 +
-+def test_title_tmdb_doesnt_know_is_dropped_once(tmp_path):
-+    w = World(tmp_path)
-+    w.tmdb.details = lambda mt, tid: {}                           # a 404, cached as {}
-+    w.finish()
-+    rep = w.run(w.svc.send_pass())
-+    assert rep.drops == {"no_title": 1} and w.state() == "dropped" and w.prompts() == []
++def test_old_queries_still_work(tmp_path):
++    """The prod engine (db.py at accc5a7) and the T8 console code paths on a v4 DB."""
++    from recommender.feedback import store as st
++    from recommender.feedback.identity import SeerrUser, apply_sync
++    from recommender.feedback.store import FeedbackStore
++    p = tmp_path / "e.db"
++    _make_v3_with_feedback(p)
++    DB(p)                                                   # migrate to v4
++    old = _load_engine_v2_db()
++    e = old.DB(p)
++    assert e.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)   # opened, not downgraded
++    run = e.start_run("run")                                # INSERT with the old column list
++    e.conn.execute(
++        """INSERT OR IGNORE INTO recommendation
++           (run_id, lane, media_type, tmdb_id, tvdb_id, title, year, score, sources, reason, features,
++            added_at, arr_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'added')""",
++        (run, "movie", "movie", 27205, None, "Inception", 2010, 0.9, "[]", "r", "{}", time.time(), 2))
++    e.conn.commit()
++    e.finish_run(run, "ok", {"added": 1})
++    assert ("movie", 27205) in e.recommended_keys()
++    n = DB(p)
++    s = FeedbackStore(n)
++    assert s.write_now(lambda c: st.record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=1, season=1,
++                                                 finished_at=2.0, tautulli_row_id=5, rec_id=None, kids=False))
++    s.save_or_queue("dm answer", lambda c: st.save_answer(c, source="dm", ref_id=2, rec_id=None,
++                                                          discord_user_id="1", plex_user_id=7, answer="ok", now=3.0))
++    s.write_now(lambda c: apply_sync(c, [SeerrUser(7, "alex", ["111111111111111111"])], 4.0))
++    assert n.conn.execute("SELECT run_trigger FROM run WHERE id = ?", (run,)).fetchone()[0] is None
++    assert n.conn.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 2
 +
 +
-+def test_answer_deadline_shown_on_chicago_time():
-+    ts = dt.datetime(2026, 12, 9, 23, 30, tzinfo=TZ).timestamp()   # 05:30 UTC on the 10th
-+    assert dmmod._until(ts) == "Wed 09 Dec"
++# --- T10 (tester additions) -----------------------------------------------------------------------
++V4_COLUMNS = {
++    "run": {"run_trigger", "snapshot_run_id", "lineage", "lineage_gaps"},
++    "run_input": ["run_id", "config", "config_hash", "inputs"],
++    "profile": ["run_id", "lane", "body"],
++    "seed": ["run_id", "lane", "media_type", "tmdb_id", "title", "year", "rank", "strength", "rank_score",
++             "finishers", "engagers", "genres", "excluded_by"],
++    "seed_user": ["run_id", "lane", "media_type", "tmdb_id", "plex_user_id", "user_name", "engagement", "finished"],
++    "candidate": ["run_id", "lane", "media_type", "tmdb_id", "title", "year", "sources", "outcome", "drop_reason",
++                  "score", "base_score", "rank", "features", "multipliers", "mmr_penalty", "new_release", "reason"],
++    "candidate_seed": ["run_id", "lane", "media_type", "cand_tmdb_id", "seed_tmdb_id", "direction", "weight"],
++    "recommendation_event": ["rec_id", "at", "status", "detail"],
++    "response_blob": ["hash", "body"],
++    "run_response": ["run_id", "key", "hash", "fetched_at"],
++    "run_followup": ["run_id", "kind", "status", "detail", "at"],
++}
++V4_PKS = {
++    "run_input": ["run_id"], "profile": ["run_id", "lane"],
++    "seed": ["run_id", "lane", "media_type", "tmdb_id"],
++    "seed_user": ["run_id", "lane", "media_type", "tmdb_id", "user_name"],
++    "candidate": ["run_id", "lane", "media_type", "tmdb_id"],
++    "candidate_seed": ["run_id", "lane", "media_type", "cand_tmdb_id", "seed_tmdb_id", "direction"],
++    "response_blob": ["hash"], "run_response": ["run_id", "key"],
++}
++V4_INDEXES = {"candidate_outcome": ("candidate", ["run_id", "lane", "outcome"]),
++              "seed_title": ("seed", ["media_type", "tmdb_id"]),
++              "seed_user_viewer": ("seed_user", ["plex_user_id"]),
++              "recommendation_event_rec": ("recommendation_event", ["rec_id", "at"]),
++              "run_followup_one": ("run_followup", ["run_id", "kind"])}
 +
 +
-+# --- T8 re-check minors ---------------------------------------------------------------------------------
-+@pytest.mark.parametrize("status", [400, 422, 404])
-+def test_title_specific_tmdb_error_drops_without_failing_the_pass(tmp_path, status):
-+    from recommender.clients.base import ApiError
-+    w = World(tmp_path)
-+
-+    def refuse(mt, tid):
-+        raise ApiError(f"tmdb: GET /movie/{tid}: HTTP {status}", status=status)
-+
-+    w.tmdb.details = refuse
-+    w.finish()
-+    rep = w.run(w.svc.send_pass())                                # no RuntimeError
-+    assert rep.drops == {"no_title": 1} and w.state() == "dropped"
-+
-+
-+def test_parse_bugs_are_not_mistaken_for_missing_titles(tmp_path):
-+    w = World(tmp_path)
-+    w.tmdb.details = lambda mt, tid: (_ for _ in ()).throw(KeyError("title"))
-+    w.finish()
-+    with pytest.raises(RuntimeError):                            # service/code trouble: visible, retried
-+        w.run(w.svc.send_pass())
-+    assert w.state() == "new"
++def test_v4_has_every_planned_table_column_index_and_pk(tmp_path):
++    d = DB(tmp_path / "e.db")
++    for table, cols in V4_COLUMNS.items():
++        have = [r[1] for r in d.conn.execute(f"PRAGMA table_info({table})")]
++        if isinstance(cols, set):
++            assert cols <= set(have)
++        else:
++            assert have == cols, table
++    for table, pk in V4_PKS.items():
++        got = [r[1] for r in sorted((r for r in d.conn.execute(f"PRAGMA table_info({table})") if r[5]),
++                                    key=lambda r: r[5])]
++        assert got == pk, table
++    for name, (table, cols) in V4_INDEXES.items():
++        assert [r[2] for r in d.conn.execute(f"PRAGMA index_info({name})")] == cols, name
++        assert d.conn.execute("SELECT tbl_name FROM sqlite_master WHERE name = ?", (name,)).fetchone()[0] == table
 +
 +
-+def test_no_name_decided_inside_the_claim_uses_no_slot(tmp_path):
-+    w = World(tmp_path)
-+    w.finish()
-+    ev = dmmod.Event(7, "movie", 100, 0, w.now - 3600)
-+    assert w.store.write_now(lambda c: w.svc._claim(c, ev, ALEX, w.now, has_name=False)) == "no_name"
-+    assert w.prompts() == [] and w.state() == "dropped"
++def test_v4_every_composite_pk_column_refuses_null(tmp_path):
++    d = DB(tmp_path / "e.db")
++    notnull_by_table = {}
++    for table, pk in V4_PKS.items():
++        info = {r[1]: r for r in d.conn.execute(f"PRAGMA table_info({table})")}
++        for col in pk:
++            assert info[col][3] == 1, f"{table}.{col} is nullable"
++        notnull_by_table[table] = {c for c, r in info.items() if r[3]}
++    # actually insert: all NOT NULL columns filled, one key column NULL at a time
++    for table, pk in V4_PKS.items():
++        required = notnull_by_table[table] | set(pk)
++        for nullcol in pk:
++            cols = sorted(required)
++            vals = [None if c == nullcol else (b"x" if c == "body" else 1 if c.endswith("id") else "v") for c in cols]
++            with pytest.raises(sqlite3.IntegrityError):
++                d.conn.execute(f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)
++    d.conn.rollback()
 +
 +
-+def test_stop_after_not_me_doesnt_promise_turning_back_on(tmp_path):
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:not_me"))
-+    it = Interaction(ALEX)
-+    w.run(w.svc.handle(it, f"{pid}:stop"))
-+    assert "DMs stay off" in _text(it.edits[-1]) and _labels(it.edits[-1]) == []
++def test_v4_duplicate_pk_refused(tmp_path):
++    d = DB(tmp_path / "e.db")
++    ins = "INSERT INTO candidate (run_id, lane, media_type, tmdb_id, outcome) VALUES (1, 'movie', 'movie', 1, 'picked')"
++    d.conn.execute(ins)
++    with pytest.raises(sqlite3.IntegrityError):
++        d.conn.execute(ins)
++    d.conn.rollback()
++
++
++def test_v2_to_v4_in_one_go(tmp_path):
++    p = tmp_path / "e.db"
++    _make_v2_with_data(p)
++    d = DB(p)
++    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
++    assert V3_TABLES <= _tables(d.conn) and V4_TABLES <= _tables(d.conn)
++    assert d.conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == 1
++    assert d.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
++    assert sqlite3.connect(tmp_path / "e.db.pre-v3").execute("PRAGMA user_version").fetchone()[0] == 2
++    assert not (tmp_path / "e.db.pre-v4").exists()      # one copy, taken before the first step
++
++
++def test_failed_v4_rolls_back_to_v3_and_keeps_copy(tmp_path, monkeypatch):
++    p = tmp_path / "e.db"
++    run = _make_v3_with_feedback(p)
++    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:3] + [SCHEMA[3].replace("CREATE TABLE run_followup (",
++                                                                           "CREATE TABLE run_followup (a, a) BAD (")])
++    with pytest.raises(Exception):
++        DB(p)
++    c = sqlite3.connect(p)
++    assert c.execute("PRAGMA user_version").fetchone()[0] == 3
++    assert not (V4_TABLES & {r[0] for r in c.execute("SELECT name FROM sqlite_master")})   # nothing half-applied
++    assert "run_trigger" not in {r[1] for r in c.execute("PRAGMA table_info(run)")}        # ALTERs rolled back too
++    assert c.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 1
++    assert c.execute("SELECT id FROM run").fetchone()[0] == run
++    assert sqlite3.connect(tmp_path / "e.db.pre-v4").execute("PRAGMA user_version").fetchone()[0] == 3
++    monkeypatch.undo()
++    assert DB(p).conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)     # and a retry succeeds
++
++
++def test_old_engine_open_while_console_migrates(tmp_path):
++    """Old engine connects first (v3), console migrates to v4, old engine keeps writing runs on its open connection."""
++    p = tmp_path / "e.db"
++    _make_v3_with_feedback(p)
++    old = _load_engine_v2_db()
++    e = old.DB(p)
++    r1 = e.start_run("run")
++    DB(p)                                                   # migrate under it
++    r2 = e.start_run("run")                                 # old column list, same connection
++    e.finish_run(r2, "ok", {"added": 0})
++    e.finish_run(r1, "ok", {"added": 0})
++    n = DB(p)
++    assert n.conn.execute("SELECT COUNT(*) FROM run WHERE status='ok'").fetchone()[0] == 3
++    assert n.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
++    assert n.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
++
++
++
++def test_v4_key_shapes_later_tasks_rely_on(tmp_path):
++    d = DB(tmp_path / "e.db")
++    c = d.conn
++    for lane in ("movie", "anime_movie"):                       # one title in two lanes of one run
++        c.execute("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, outcome) VALUES (1, ?, 'movie', 5, 'ranked')", (lane,))
++        c.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id) VALUES (1, ?, 'movie', 5)", (lane,))
++    for direction in ("forward", "reverse"):                    # both directions for one pair
++        c.execute("INSERT INTO candidate_seed (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id, direction, weight)"
++                  " VALUES (1, 'movie', 'movie', 5, 6, ?, 0.5)", (direction,))
++    c.execute("INSERT INTO run_response (run_id, key, hash) VALUES (1, 'tmdb:/movie/5?{}', 'h1')")
++    with pytest.raises(sqlite3.IntegrityError):
++        c.execute("INSERT INTO run_response (run_id, key, hash) VALUES (1, 'tmdb:/movie/5?{}', 'h2')")
++    c.execute("INSERT INTO run_followup (run_id, kind, status, at) VALUES (1, 'digest', 'posting', 1)")
++    c.execute("INSERT INTO run_followup (run_id, kind, status, at) VALUES (1, 'digest', 'posted', 2)"
++              " ON CONFLICT (run_id, kind) DO UPDATE SET status = excluded.status, at = excluded.at")
++    assert c.execute("SELECT COUNT(*), status FROM run_followup").fetchone()[:] == (1, "posted")
++    c.rollback()
+diff --git a/tests/test_feedback_store.py b/tests/test_feedback_store.py
+index e9c4b8a..a46f603 100644
+--- a/tests/test_feedback_store.py
++++ b/tests/test_feedback_store.py
+@@ -505,7 +505,7 @@ def test_console_registers_retry_loop_and_reports_queue(tmp_path):
+     assert "feedback_retry" in sup.states()
+     body = TestClient(app, base_url="http://localhost").get("/healthz").json()
+     assert body["feedback_queue"] == {"pending": 0, "refused": 0, "failed": 0}
+-    assert body["schema"] == 3
++    assert body["schema"] == len(dbmod.SCHEMA)
+ 
+ 
+ def test_healthz_503_when_feedback_lost(tmp_path):

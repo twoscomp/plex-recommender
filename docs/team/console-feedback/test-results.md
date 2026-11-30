@@ -1,43 +1,25 @@
-Task: T8    Date: 2026-11-30    Result: FAIL
-Suite: 392 passed, 1 failed, 4 xfailed / 397  (command: uv run pytest -q). Before my additions: 371 passed.
+Task: T10    Date: 2026-11-30    Result: FAIL
+Suite: 426/427  (command: uv run pytest -q)   [1 failed, 426 passed]
 
-Existing T8 tests cover all eight named tests, the claim (compare-and-set, cap re-count), revert plus upsert reuse, held link, kids in-memory check, drops, allowlist, disabled flag, Stop under held lock (whole or unsaved), TMDB down, wiring and health.
+New/changed tests (tests/test_db.py, "T10" sections):
+- test_v3_to_v4_on_fixture_db (implementer) — v3 fixture with feedback data migrates, v3 data kept, pre-v4 copy at v3.
+- test_v4_idempotent (implementer) — reopen x3: schema unchanged, copy not rewritten, no v5 copy.
+- test_v4_key_columns_refuse_nulls (implementer) — spot-checks 4 tables.
+- test_old_queries_still_work (implementer) — prod engine db.py (accc5a7) and T8 store paths on v4.
+- test_v4_has_every_planned_table_column_index_and_pk (added) — exact column lists/order, PK columns, index columns and tables vs plan §2.2.
+- test_v4_every_composite_pk_column_refuses_null (added) — every PK column of every v4 table is NOT NULL and an insert with it NULL raises. FAILS, see below.
+- test_v4_duplicate_pk_refused (added) — candidate PK uniqueness.
+- test_v2_to_v4_in_one_go (added) — v2 -> v4 in one migration, integrity ok, single pre-v3 copy.
+- test_failed_v4_rolls_back_to_v3_and_keeps_copy (added) — a broken statement late in v4 leaves v3 intact (no v4 tables, ALTERs rolled back, data kept), pre-v4 copy exists, retry succeeds.
+- test_old_engine_open_while_console_migrates (added) — old engine connection opened on v3 keeps start_run/finish_run working after the console migrates to v4.
 
-New tests in tests/test_dm.py (tester pass):
-- test_quiet_hours_send_nothing_and_drop_nothing — quiet hours at service level; event stays new, goes out in the morning (M5.4)
-- test_second_pass_after_success_sends_no_duplicate — no duplicate prompt
-- test_kids_flag_set_between_decide_and_claim — claim refuses a kids=1 event
-- test_expire_pass_without_client_still_marks_expired, test_expire_pass_edit_failure_still_marks_expired (M5.8)
-- test_mark_sent_write_failing_after_send_leaves_sending_counted — DM sent, prompt stays `sending` (counted), no duplicate after the DB frees up
-- test_answer_on_undeliverable_prompt_is_harmless, test_answer_window_boundary (open at exactly expires_at, closed at +1 s)
-- test_first_contact_survives_an_undeliverable_earlier_prompt — undeliverable doesn't count as contact
-- test_odd_custom_ids_never_crash[...] — 9 odd ids give a private refusal and write nothing
-- test_resume_without_stop_writes_nothing, test_not_me_and_stop_write_dm_event_together, test_poster_thumbnail_url_in_sent_dm
-
-Failures (source bugs, not fixed):
-- tests/test_dm.py::test_not_me_after_relink_only_flags_identity_still_linked_to_that_user — FAIL. After the owner relinks Plex account 7 to a different Discord user, the original user's late "Not me" press still adds `not_me` to identity 7's flag (the new person's link). `_optout` (dm.py ~line 366) flags by `prompt.plex_user_id` without checking that `identity.discord_user_id` still equals the prompt's `discord_user_id`. The opt-out row is by Discord user and is right; only the flag should be conditional.
-
-Known gaps pinned as strict xfail (they flip to a failure when fixed, so remove the marker then):
-- test_optout_written_between_decide_and_claim — `_claim` re-counts the cap but not `discord_optout`. A Stop written between decide and claim (the window includes the per-send TMDB fetch) still gets a DM. Stop is meant to be immediate (M5.7). Suggest a NOT EXISTS check on discord_optout in `_claim`, returning to `new`/dropped.
-- test_mark_sent_failure_does_not_abort_later_sends — if the final mark-sent `write_now` raises OperationalError (busy DB), the exception leaves `send_pass`. Other decided sends wait for the next pass (they were never claimed, so that's safe). The sent prompt stays `sending` with no message_id or expires_at: it's counted against the cap, never reaches `expire_pass` (which selects status='sent'), and `_closed` is false when expires_at is NULL, so its buttons never close. Suggest catching OperationalError there, retrying, or at least logging, and having `expire_pass` or `_closed` handle `sending` rows (for example, expires_at = due_at + days).
-- test_odd_custom_ids_never_crash[²:loved] — `str.isdigit()` is true for "²", then `int()` raises ValueError. [99999999999999999999:loved] raises OverflowError in `_prompt`. Both are unreachable from real buttons (the bot only emits its own ids), and the dispatcher catches handler errors, so low severity. Suggest `pid_s.isascii() and pid_s.isdigit()` and a length cap.
+Failures:
+- tests/test_db.py::test_v4_every_composite_pk_column_refuses_null — response_blob.hash is "TEXT PRIMARY KEY" with no NOT NULL. SQLite does not enforce NOT NULL on non-INTEGER primary keys, so NULL hashes insert, and repeatedly (verified: two rows with hash NULL). Source: src/recommender/db.py, v4 `CREATE TABLE response_blob`. Fix: `hash TEXT NOT NULL PRIMARY KEY`. Low risk (the hash is computed in code), but it is exactly the NOT NULL key-column rule this task applied elsewhere, and v4 freezes once deployed. The plan §2.2 text has the same omission, so update the plan too. (Same pattern exists in v3 `kv.key`, already frozen; out of scope.)
 
 Untested criteria (and why):
-- Real Discord rendering (layout limits, poster fetch by Discord) — needs a live client; T9 owner check covers it.
-- Reviewer's area, not probed: log content for secrets (checked by reading: only exception type names are logged).
+- T8 DmService / WatchPoller on v4: no dedicated test added. tests/test_dm.py and tests/test_watch.py build fresh DB() instances, which are now v4 (len(SCHEMA)), so they already run on v4 and pass. test_old_queries_still_work covers the store write paths.
+- Pipeline writing lineage rows (T11) and the replay/backfill: out of scope for T10.
 
-
-## Re-run after the tester's findings (main session, 2026-11-30)
-Result: PASS. Suite: 398/398 (command: uv run pytest -q).
-Fixed in source: "Not me" flags the identity only if it's still linked to that Discord user; `_claim` re-checks `discord_optout` (a Stop between decide and claim drops the event); recording a delivered DM as sent goes through `save_or_queue` (idempotent, interim `sending` already counts) so a busy DB neither loses it nor aborts later sends; answers close at `expires_at`, or claim time + window for prompts never recorded as sent, and `expire_pass` closes those too; custom ids parsed with `[0-9]{1,18}:[a-z_]{1,20}`.
-Tests: the three strict xfails are now ordinary passing tests; the two mark-sent tests rewritten to simulate a busy DB right after the DM goes out (`test_mark_sent_write_failing_after_send_is_queued_not_lost`, `test_mark_sent_failure_does_not_abort_later_sends`); added `test_unrecorded_send_still_closes_after_the_window`.
-
-
-## Re-run after the reviewer's findings (main session, 2026-11-30)
-Result: PASS. Suite: 411/411 (command: uv run pytest -q).
-Fixed: the claim re-checks the link (relinked, unlinked or HELD → event back to `new`); expiry keeps "Turn DMs back on" for stopped viewers and carries the saved answer; first contact counts only prompts recorded as delivered (`sent_at IS NOT NULL`); quiet hours re-checked before each send; no pass until the kids list has loaded; resume is truthful after Not me / when not stopped; dm_event only on real changes; a pass where every decided send failed to prepare/open raises (visible via `dm_send` health); TMDB-unknown titles dropped once (`no_title`); handlers defer before any DB work; no first-contact DM without an account name (`no_name`); dates on Chicago time.
-Tests added: `test_link_changed_between_decide_and_claim_sends_nothing` (×3), `test_stopped_viewer_keeps_turn_back_on_after_closing`, `test_closing_note_keeps_the_answer_and_drops_buttons`, `test_first_contact_after_an_unconfirmed_first_dm_expired`, `test_quiet_hours_starting_mid_pass`, `test_nothing_sent_until_the_kids_list_has_loaded`, `test_resume_after_not_me_is_truthful`, `test_repeated_stop_records_one_event`, `test_first_contact_without_an_account_name_is_not_sent`, `test_title_tmdb_doesnt_know_is_dropped_once`, `test_answer_deadline_shown_on_chicago_time`. Updated: handler refusals now arrive as ephemeral followups after the defer; two single-failure passes now expect the visible RuntimeError; the test world's kids list defaults to loaded-and-empty.
-
-
-## Re-run after the re-check minors (main session, 2026-11-30)
-Result: PASS. Suite: 417/417. Added `test_title_specific_tmdb_error_drops_without_failing_the_pass` (400/422/404), `test_parse_bugs_are_not_mistaken_for_missing_titles`, `test_no_name_decided_inside_the_claim_uses_no_slot`, `test_stop_after_not_me_doesnt_promise_turning_back_on`.
+## Re-run after fixes (main session, 2026-11-30)
+Result: PASS. Suite: 428/428 (command: uv run pytest -q).
+Fixed: `response_blob.hash TEXT NOT NULL PRIMARY KEY` (the tester's failing test now passes); from the review: `run.run_trigger` (renamed), `run_followup_one` UNIQUE (run_id, kind), `seed_user_viewer` index replaces `seed_user_run`. The tester's shape test updated to the new names; added `test_v4_key_shapes_later_tasks_rely_on`, more NULL cases, and a version check after the old engine opens v4.

@@ -290,7 +290,7 @@ def test_v2_to_v3_on_fixture_db(tmp_path):
     p = tmp_path / "e.db"
     _make_v2_with_data(p)
     d = DB(p)
-    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
     assert V3_TABLES <= _tables(d.conn)
     assert d.conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == 1   # v2 data kept
     assert sqlite3.connect(tmp_path / "e.db.pre-v3").execute("PRAGMA user_version").fetchone()[0] == 2
@@ -334,7 +334,7 @@ def test_old_engine_schema_v2_code_runs_on_v3(tmp_path):
     p = tmp_path / "e.db"
     DB(p).conn.execute("INSERT INTO kv VALUES ('console', 'was here')").connection.commit()
     e = old.DB(p)                                       # its _migrate slices SCHEMA[3:]: nothing to do
-    assert e.conn.execute("PRAGMA user_version").fetchone()[0] == 3     # and it doesn't downgrade
+    assert e.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)   # and it doesn't downgrade
     run = e.start_run("run")
     e.put_id("plex:1", 603, "movie", "tmdb")
     assert e.get_id("plex:1")["tmdb_id"] == 603
@@ -356,3 +356,253 @@ def test_old_engine_schema_v2_code_runs_on_v3(tmp_path):
     n = DB(p)
     assert n.conn.execute("SELECT value FROM kv WHERE key='console'").fetchone()[0] == "was here"
     assert n.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"
+
+
+# --- T10: migration v4 (lineage) ------------------------------------------------------------------
+V4_TABLES = {"run_input", "profile", "seed", "seed_user", "candidate", "candidate_seed", "recommendation_event",
+             "response_blob", "run_response", "run_followup"}
+
+
+def _make_v3_with_feedback(path):
+    real = dbmod.SCHEMA
+    dbmod.SCHEMA = SCHEMA[:3]
+    try:
+        d = DB(path)
+    finally:
+        dbmod.SCHEMA = real
+    run = d.start_run("run")
+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id) VALUES (7, 'alex', '1')")
+    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, state)"
+                   " VALUES (7, 'movie', 603, 0, 1.0, 'new')")
+    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, answer, created_at, updated_at)"
+                   " VALUES ('dm', 1, NULL, '1', 'loved', 1.0, 1.0)")
+    d.conn.commit()
+    d.finish_run(run, "ok", {"added": 0})
+    d.conn.close()
+    return run
+
+
+def test_v3_to_v4_on_fixture_db(tmp_path):
+    p = tmp_path / "e.db"
+    run = _make_v3_with_feedback(p)
+    d = DB(p)
+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
+    assert V4_TABLES <= _tables(d.conn)
+    cols = {r[1] for r in d.conn.execute("PRAGMA table_info(run)")}
+    assert {"run_trigger", "snapshot_run_id", "lineage", "lineage_gaps"} <= cols
+    row = d.conn.execute("SELECT kind, status, run_trigger, lineage FROM run WHERE id = ?", (run,)).fetchone()
+    assert tuple(row) == ("run", "ok", None, None)                      # existing runs: no lineage, no trigger
+    assert d.conn.execute("SELECT answer FROM feedback").fetchone()[0] == "loved"   # v3 data kept
+    assert d.conn.execute("SELECT COUNT(*) FROM watch_event").fetchone()[0] == 1
+    pre = sqlite3.connect(tmp_path / "e.db.pre-v4")
+    assert pre.execute("PRAGMA user_version").fetchone()[0] == 3
+    idx = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert {"candidate_outcome", "seed_title", "seed_user_viewer", "run_followup_one"} <= idx
+
+
+def test_v4_idempotent(tmp_path):
+    p = tmp_path / "e.db"
+    _make_v3_with_feedback(p)
+    DB(p)
+    schema_before = sorted(tuple(r) for r in sqlite3.connect(p).execute("SELECT type, name, sql FROM sqlite_master"))
+    copy_mtime = (tmp_path / "e.db.pre-v4").stat().st_mtime
+    for _ in range(3):
+        d = DB(p)
+        assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
+    assert sorted(tuple(r) for r in sqlite3.connect(p).execute("SELECT type, name, sql FROM sqlite_master")) == schema_before
+    assert (tmp_path / "e.db.pre-v4").stat().st_mtime == copy_mtime
+    assert not list(tmp_path.glob("e.db.pre-v5"))
+
+
+def test_v4_key_columns_refuse_nulls(tmp_path):
+    d = DB(tmp_path / "e.db")
+    for sql in ("INSERT INTO run_input (run_id, config, config_hash, inputs) VALUES (NULL, '{}', 'h', '{}')",
+                "INSERT INTO seed (run_id, lane, media_type, tmdb_id) VALUES (1, 'movie', 'movie', NULL)",
+                "INSERT INTO candidate (run_id, lane, media_type, tmdb_id, outcome) VALUES (1, 'movie', 'movie', 1, NULL)",
+                "INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, user_name) VALUES (1, 'tv', 'tv', 1, NULL)",
+                "INSERT INTO candidate_seed (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id, direction)"
+                " VALUES (1, 'movie', 'movie', 1, 2, NULL)",
+                "INSERT INTO candidate_seed (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id, direction)"
+                " VALUES (1, 'movie', 'movie', 1, NULL, 'forward')",
+                "INSERT INTO profile (run_id, lane, body) VALUES (1, 'movie', NULL)",
+                "INSERT INTO run_response (run_id, key, hash) VALUES (1, 'k', NULL)",
+                "INSERT INTO recommendation_event (rec_id, at, status) VALUES (NULL, 1, 'imported')",
+                "INSERT INTO run_followup (run_id, kind, status, at) VALUES (1, NULL, 'ok', 1)",
+                "INSERT INTO response_blob (hash, body) VALUES (NULL, x'00')"):
+        with pytest.raises(sqlite3.IntegrityError):
+            d.conn.execute(sql)
+    d.conn.rollback()
+
+
+def test_old_queries_still_work(tmp_path):
+    """The prod engine (db.py at accc5a7) and the T8 console code paths on a v4 DB."""
+    from recommender.feedback import store as st
+    from recommender.feedback.identity import SeerrUser, apply_sync
+    from recommender.feedback.store import FeedbackStore
+    p = tmp_path / "e.db"
+    _make_v3_with_feedback(p)
+    DB(p)                                                   # migrate to v4
+    old = _load_engine_v2_db()
+    e = old.DB(p)
+    assert e.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)   # opened, not downgraded
+    run = e.start_run("run")                                # INSERT with the old column list
+    e.conn.execute(
+        """INSERT OR IGNORE INTO recommendation
+           (run_id, lane, media_type, tmdb_id, tvdb_id, title, year, score, sources, reason, features,
+            added_at, arr_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'added')""",
+        (run, "movie", "movie", 27205, None, "Inception", 2010, 0.9, "[]", "r", "{}", time.time(), 2))
+    e.conn.commit()
+    e.finish_run(run, "ok", {"added": 1})
+    assert ("movie", 27205) in e.recommended_keys()
+    n = DB(p)
+    s = FeedbackStore(n)
+    assert s.write_now(lambda c: st.record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=1, season=1,
+                                                 finished_at=2.0, tautulli_row_id=5, rec_id=None, kids=False))
+    s.save_or_queue("dm answer", lambda c: st.save_answer(c, source="dm", ref_id=2, rec_id=None,
+                                                          discord_user_id="1", plex_user_id=7, answer="ok", now=3.0))
+    s.write_now(lambda c: apply_sync(c, [SeerrUser(7, "alex", ["111111111111111111"])], 4.0))
+    assert n.conn.execute("SELECT run_trigger FROM run WHERE id = ?", (run,)).fetchone()[0] is None
+    assert n.conn.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 2
+
+
+# --- T10 (tester additions) -----------------------------------------------------------------------
+V4_COLUMNS = {
+    "run": {"run_trigger", "snapshot_run_id", "lineage", "lineage_gaps"},
+    "run_input": ["run_id", "config", "config_hash", "inputs"],
+    "profile": ["run_id", "lane", "body"],
+    "seed": ["run_id", "lane", "media_type", "tmdb_id", "title", "year", "rank", "strength", "rank_score",
+             "finishers", "engagers", "genres", "excluded_by"],
+    "seed_user": ["run_id", "lane", "media_type", "tmdb_id", "plex_user_id", "user_name", "engagement", "finished"],
+    "candidate": ["run_id", "lane", "media_type", "tmdb_id", "title", "year", "sources", "outcome", "drop_reason",
+                  "score", "base_score", "rank", "features", "multipliers", "mmr_penalty", "new_release", "reason"],
+    "candidate_seed": ["run_id", "lane", "media_type", "cand_tmdb_id", "seed_tmdb_id", "direction", "weight"],
+    "recommendation_event": ["rec_id", "at", "status", "detail"],
+    "response_blob": ["hash", "body"],
+    "run_response": ["run_id", "key", "hash", "fetched_at"],
+    "run_followup": ["run_id", "kind", "status", "detail", "at"],
+}
+V4_PKS = {
+    "run_input": ["run_id"], "profile": ["run_id", "lane"],
+    "seed": ["run_id", "lane", "media_type", "tmdb_id"],
+    "seed_user": ["run_id", "lane", "media_type", "tmdb_id", "user_name"],
+    "candidate": ["run_id", "lane", "media_type", "tmdb_id"],
+    "candidate_seed": ["run_id", "lane", "media_type", "cand_tmdb_id", "seed_tmdb_id", "direction"],
+    "response_blob": ["hash"], "run_response": ["run_id", "key"],
+}
+V4_INDEXES = {"candidate_outcome": ("candidate", ["run_id", "lane", "outcome"]),
+              "seed_title": ("seed", ["media_type", "tmdb_id"]),
+              "seed_user_viewer": ("seed_user", ["plex_user_id"]),
+              "recommendation_event_rec": ("recommendation_event", ["rec_id", "at"]),
+              "run_followup_one": ("run_followup", ["run_id", "kind"])}
+
+
+def test_v4_has_every_planned_table_column_index_and_pk(tmp_path):
+    d = DB(tmp_path / "e.db")
+    for table, cols in V4_COLUMNS.items():
+        have = [r[1] for r in d.conn.execute(f"PRAGMA table_info({table})")]
+        if isinstance(cols, set):
+            assert cols <= set(have)
+        else:
+            assert have == cols, table
+    for table, pk in V4_PKS.items():
+        got = [r[1] for r in sorted((r for r in d.conn.execute(f"PRAGMA table_info({table})") if r[5]),
+                                    key=lambda r: r[5])]
+        assert got == pk, table
+    for name, (table, cols) in V4_INDEXES.items():
+        assert [r[2] for r in d.conn.execute(f"PRAGMA index_info({name})")] == cols, name
+        assert d.conn.execute("SELECT tbl_name FROM sqlite_master WHERE name = ?", (name,)).fetchone()[0] == table
+
+
+def test_v4_every_composite_pk_column_refuses_null(tmp_path):
+    d = DB(tmp_path / "e.db")
+    notnull_by_table = {}
+    for table, pk in V4_PKS.items():
+        info = {r[1]: r for r in d.conn.execute(f"PRAGMA table_info({table})")}
+        for col in pk:
+            assert info[col][3] == 1, f"{table}.{col} is nullable"
+        notnull_by_table[table] = {c for c, r in info.items() if r[3]}
+    # actually insert: all NOT NULL columns filled, one key column NULL at a time
+    for table, pk in V4_PKS.items():
+        required = notnull_by_table[table] | set(pk)
+        for nullcol in pk:
+            cols = sorted(required)
+            vals = [None if c == nullcol else (b"x" if c == "body" else 1 if c.endswith("id") else "v") for c in cols]
+            with pytest.raises(sqlite3.IntegrityError):
+                d.conn.execute(f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)
+    d.conn.rollback()
+
+
+def test_v4_duplicate_pk_refused(tmp_path):
+    d = DB(tmp_path / "e.db")
+    ins = "INSERT INTO candidate (run_id, lane, media_type, tmdb_id, outcome) VALUES (1, 'movie', 'movie', 1, 'picked')"
+    d.conn.execute(ins)
+    with pytest.raises(sqlite3.IntegrityError):
+        d.conn.execute(ins)
+    d.conn.rollback()
+
+
+def test_v2_to_v4_in_one_go(tmp_path):
+    p = tmp_path / "e.db"
+    _make_v2_with_data(p)
+    d = DB(p)
+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
+    assert V3_TABLES <= _tables(d.conn) and V4_TABLES <= _tables(d.conn)
+    assert d.conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == 1
+    assert d.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert sqlite3.connect(tmp_path / "e.db.pre-v3").execute("PRAGMA user_version").fetchone()[0] == 2
+    assert not (tmp_path / "e.db.pre-v4").exists()      # one copy, taken before the first step
+
+
+def test_failed_v4_rolls_back_to_v3_and_keeps_copy(tmp_path, monkeypatch):
+    p = tmp_path / "e.db"
+    run = _make_v3_with_feedback(p)
+    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:3] + [SCHEMA[3].replace("CREATE TABLE run_followup (",
+                                                                           "CREATE TABLE run_followup (a, a) BAD (")])
+    with pytest.raises(Exception):
+        DB(p)
+    c = sqlite3.connect(p)
+    assert c.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert not (V4_TABLES & {r[0] for r in c.execute("SELECT name FROM sqlite_master")})   # nothing half-applied
+    assert "run_trigger" not in {r[1] for r in c.execute("PRAGMA table_info(run)")}        # ALTERs rolled back too
+    assert c.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 1
+    assert c.execute("SELECT id FROM run").fetchone()[0] == run
+    assert sqlite3.connect(tmp_path / "e.db.pre-v4").execute("PRAGMA user_version").fetchone()[0] == 3
+    monkeypatch.undo()
+    assert DB(p).conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)     # and a retry succeeds
+
+
+def test_old_engine_open_while_console_migrates(tmp_path):
+    """Old engine connects first (v3), console migrates to v4, old engine keeps writing runs on its open connection."""
+    p = tmp_path / "e.db"
+    _make_v3_with_feedback(p)
+    old = _load_engine_v2_db()
+    e = old.DB(p)
+    r1 = e.start_run("run")
+    DB(p)                                                   # migrate under it
+    r2 = e.start_run("run")                                 # old column list, same connection
+    e.finish_run(r2, "ok", {"added": 0})
+    e.finish_run(r1, "ok", {"added": 0})
+    n = DB(p)
+    assert n.conn.execute("SELECT COUNT(*) FROM run WHERE status='ok'").fetchone()[0] == 3
+    assert n.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
+    assert n.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+
+def test_v4_key_shapes_later_tasks_rely_on(tmp_path):
+    d = DB(tmp_path / "e.db")
+    c = d.conn
+    for lane in ("movie", "anime_movie"):                       # one title in two lanes of one run
+        c.execute("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, outcome) VALUES (1, ?, 'movie', 5, 'ranked')", (lane,))
+        c.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id) VALUES (1, ?, 'movie', 5)", (lane,))
+    for direction in ("forward", "reverse"):                    # both directions for one pair
+        c.execute("INSERT INTO candidate_seed (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id, direction, weight)"
+                  " VALUES (1, 'movie', 'movie', 5, 6, ?, 0.5)", (direction,))
+    c.execute("INSERT INTO run_response (run_id, key, hash) VALUES (1, 'tmdb:/movie/5?{}', 'h1')")
+    with pytest.raises(sqlite3.IntegrityError):
+        c.execute("INSERT INTO run_response (run_id, key, hash) VALUES (1, 'tmdb:/movie/5?{}', 'h2')")
+    c.execute("INSERT INTO run_followup (run_id, kind, status, at) VALUES (1, 'digest', 'posting', 1)")
+    c.execute("INSERT INTO run_followup (run_id, kind, status, at) VALUES (1, 'digest', 'posted', 2)"
+              " ON CONFLICT (run_id, kind) DO UPDATE SET status = excluded.status, at = excluded.at")
+    assert c.execute("SELECT COUNT(*), status FROM run_followup").fetchone()[:] == (1, "posted")
+    c.rollback()

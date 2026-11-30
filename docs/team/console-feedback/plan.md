@@ -55,7 +55,7 @@ Engine side (existing package, changed):
 | `rules.py` (new) | Rule model, validation (M3.2, M3.4), application helpers, effect recording |
 | `multipliers.py` (new) | Feedback buckets and multipliers (§2.5) |
 | `preview.py` (new) | Before/after replay of the latest inputs (M3.3) |
-| `cli.py` | New commands: `replay`, `explain`, `backfill-lineage`, `archive-prune`, `console`, `summaries --dry-run/--write`. `run_once(trigger=…)` records `schedule`, `manual` or `topoff`. Missed-slot catch-up (D4) |
+| `cli.py` | New commands: `replay`, `explain`, `backfill-lineage`, `archive-prune`, `console`, `summaries --dry-run/--write`. `run_once(trigger=…)` records (column `run.run_trigger`) `schedule`, `manual` or `topoff`. Missed-slot catch-up (D4) |
 | `collect.py` | Snapshot gains `kids`: TMDB keys of Plex items labelled `maintainerr_keep_kids`, via `/library/sections/{id}/all?label=maintainerr_keep_kids` (verified; the label isn't in the default listing) |
 
 Console side (new subpackage `recommender/console/` plus `recommender/feedback/`):
@@ -117,7 +117,7 @@ Writes go through `feedback/store.py`, which has two calls. `write_now` is one `
 
 **v4: lineage (engine; deployed in T17, after the 7 Dec run).**
 ```sql
-ALTER TABLE run ADD COLUMN trigger TEXT;          -- schedule | manual | topoff (NULL for dry-run/preview/collect)
+ALTER TABLE run ADD COLUMN run_trigger TEXT;      -- schedule | manual | topoff (NULL for dry-run/preview/collect)
 ALTER TABLE run ADD COLUMN snapshot_run_id INTEGER;
 ALTER TABLE run ADD COLUMN lineage TEXT;          -- native | backfill | none
 ALTER TABLE run ADD COLUMN lineage_gaps TEXT;     -- JSON list, e.g. ["seed weights not recorded"]
@@ -136,11 +136,14 @@ CREATE TABLE candidate (run_id, lane, media_type, tmdb_id, title, year, sources,
 CREATE TABLE candidate_seed (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id, direction, weight,
   PRIMARY KEY (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id, direction));
 CREATE TABLE recommendation_event (rec_id INTEGER, at REAL, status TEXT, detail TEXT);
-CREATE TABLE response_blob (hash TEXT PRIMARY KEY, body BLOB NOT NULL);       -- zlib(JSON)
+CREATE TABLE response_blob (hash TEXT NOT NULL PRIMARY KEY, body BLOB NOT NULL);  -- zlib(JSON)
 CREATE TABLE run_response (run_id INTEGER, key TEXT, hash TEXT, fetched_at REAL, PRIMARY KEY (run_id, key));
 CREATE TABLE run_followup (run_id INTEGER, kind TEXT, status TEXT, detail TEXT, at REAL);  -- digest, summaries
-CREATE INDEX ... ON candidate(run_id, lane, outcome); ON seed(media_type, tmdb_id); ON seed_user(run_id, lane);
+CREATE UNIQUE INDEX run_followup_one ON run_followup (run_id, kind);  -- latest status, upserted (T10 review)
+CREATE INDEX ... ON candidate(run_id, lane, outcome); ON seed(media_type, tmdb_id); ON seed_user(plex_user_id);
 ```
+**As built in T10:** typed columns, NOT NULL keys, `run_input.run_id INT NOT NULL PRIMARY KEY`, `response_blob.hash TEXT NOT NULL PRIMARY KEY`; the column is `run.run_trigger` (`trigger` is an SQL keyword); `run.lineage` NULL means none (runs before v4); `run_followup` keeps one row per (run, kind) with its latest status, and the summaries drift check logs in `kv`.
+
 `seed_user` is keyed by name because the profile keys engagement by Tautulli `user` (requests use Seerr's `plexUsername`, an existing quirk). `plex_user_id` is filled where plays give it.
 
 **v5: owner rules (engine + console).**
@@ -327,7 +330,7 @@ Couplings found, and how they're broken:
 
 **The digest (T18–T22) does depend on lineage, so it stays after T17:**
 
-1. M6.1 must skip topoff runs. Today a topoff is stored as `kind='run'` (verified in `cli.py`); `run.trigger` arrives with v4 and the engine deploy (T12, T17).
+1. M6.1 must skip topoff runs. Today a topoff is stored as `kind='run'` (verified in `cli.py`); `run.run_trigger` arrives with v4 and the engine deploy (T12, T17).
 2. Names in reasons (M6.6, S-Q4) come from `seed_user` (v4). Without lineage, the reasons fall back to the stored "N people watched X".
 3. Failure records go to `run_followup` (v4).
 
