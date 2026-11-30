@@ -1,21 +1,21 @@
-# Review: T13 response archive and archive-mode clients
+# Review: T14 replay and explain
 
-**Final verdict: PASS** (re-checked by the same reviewer; suite 504/504)
-
-## Re-check: PASS
-All six fixes verified, nothing new. Notes applied: the 86/94 MB figures are now in plan §5's Memory row too. Dev DBs: `data/engine.db` is still v2 and checks use fresh copies, so the renamed `archived_at` column is created new; a DB already migrated to the old v4 would need its pre-v4 copy restored.
+**Final verdict: PASS** (same reviewer, two re-checks; suite 553/553)
 
 ## First review: CHANGES REQUESTED (all fixed)
+1. **[major] The explain dict changed shape by branch, and could be blank** (no-lineage and unknown shapes missing keys; empty reasons). **Fixed:** one fixed `KEYS` set built from message defaults; `_checked` enforces it; contract documented. Test: `test_every_shape_has_the_same_keys_and_nothing_blank` (picked, ranked, dropped, unknown, no lineage, lineage failed).
+2. **[minor] A missing weight showed as None and was sorted by raw value**, though scoring treats it as 0. **Fixed:** 0.0 when weights were recorded; None plus a gap only when they weren't. Test: `test_missing_weight_counts_as_zero_and_ranks_last`.
+3. **[minor] The LLM-lane check was near tautological.** **Fixed:** checked against the rebuilt config's enabled lanes. Test: `test_replay_lane_missing_from_inputs_but_enabled_in_config`.
+4. **[minor] Broken stored data escaped as tracebacks (exit 1 = "differs").** **Fixed:** a missing snapshot, invalid config, bad or null date all raise ReplayUnavailable (exit 2); explain's usage errors return 2.
 
-1. **[major] The recorder kept every parsed body alive for the whole run** (several times the 25.6 MB of JSON), risking an OOM kill of the Monday run against the engine's 256 MB, which no "best effort" catch survives. **Fixed:** `Recorder.add` compresses at once and keeps one blob per distinct content (also immune to later in-place mutation). **Measured** on the dev DB copy (snapshot 10): peak RSS 86 MB for the cycle alone, 94 MB with recording, lineage and the archive save. In R10 and §5. Test: `test_recorder_holds_compressed_bodies_and_isnt_affected_by_later_mutation`.
-2. **[minor] prune kept mappings whose run row is gone.** **Fixed:** `OR run_id NOT IN (SELECT id FROM run)`. Test: `test_prune_drops_orphan_mappings`.
-3. **[minor] The cache key formula was duplicated** (drift → every replay misses). **Fixed:** `Tmdb.cache_key`, used by the client (incl. both 404 branches) and `ArchiveTmdb`. Test: `test_cache_key_is_shared_by_client_and_archive`.
-4. **[minor] `fetched_at` was the save time.** **Fixed:** column renamed `archived_at` (v4 still editable).
-5. **[minor] `archive-prune --older-than 0` would drop everything; "400days" crashed.** **Fixed:** < 30 days needs `--force`; "d"/"days" accepted; malformed input is a clean error. Test: `test_archive_prune_refuses_small_or_malformed_values`.
-6. **[minor] The plan still promised `ArchiveLlm`.** **Fixed:** plan rows updated (replays and previews use `run_input`'s suggestions).
+Notes applied: ISO times with offset, the viewer "a Plex account (name unknown)", "not added (see the run report)", deterministic ordering, unused test imports removed. Missing tests added (dry_run/data_dir override, zero-pick lane, lineage-failed run, inputs reaching run_cycle).
 
-Missing tests added: run_once writes the archive (`test_run_once_writes_the_archive`); details 404 recorded live then replayed; the end-to-end replay now provably hits 404s (`NOT_FOUND` asserted). The tester covered non-404 errors and the recorder reset.
+## Re-check: PASS
+Notes applied: a blank that slips through becomes a message plus a named gap (no 500 on the why page); `sources` and `other_lanes` messages; full contract comment; `--json` keeps `KEYS` order.
 
-Notes carried to tasks.md: T14 says "no archive for this run" when there are no rows; T16's cache-only recording client, the 404-vs-never-fetched question, and the immutable source DB.
+## Second re-check: PASS
+Note applied: a scored title with an empty genre list is "none", not a bug (test `test_scored_title_with_no_genres_is_none_not_a_bug`).
 
-The tester's first pass: PASS (497); its one skip-guard was removed (the dry-run test now asserts the archive was written).
+Carried into tasks.md: T16 (backfilled-run comparison against `recommendation`), T23 (render KEYS as is), T30 (the `pinned` outcome), T35 (multipliers/rules as list or message).
+
+The tester's first pass: PASS (538), plus a mutation check on the pick comparison.

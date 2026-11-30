@@ -1,12 +1,11 @@
 """The response archive (T13): record what a run read, replay from it without the network."""
 
 import json
-import re
 import zlib
 
 import httpx
 import pytest
-from cycle_fixture import MOVIE_IDS, TODAY, TV_IDS, FakeTmdb, llm_suggestions, recommended, snapshot
+from cycle_fixture import TODAY, FakeTmdb, fixture_transport, llm_suggestions, recommended, snapshot
 
 from recommender import archive
 from recommender.archive import NOT_FOUND, ArchiveMiss, ArchiveTmdb, Recorder
@@ -18,33 +17,6 @@ from recommender.pipeline import run_cycle
 
 def cfg():
     return Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
-
-
-def fixture_transport(calls):
-    """Serves the synthetic world over HTTP, as TMDB would (404 for unknown titles)."""
-    fake = FakeTmdb()
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        calls.append(req.url.path)
-        q = {k: v for k, v in req.url.params.items() if k != "api_key"}
-        path = req.url.path.removeprefix("/3")
-        if m := re.fullmatch(r"/(movie|tv)/(\d+)", path):
-            d = fake.details(m.group(1), int(m.group(2)))
-            return httpx.Response(200, json=d) if d else httpx.Response(404, json={"status_code": 34})
-        if m := re.fullmatch(r"/(movie|tv)/(\d+)/recommendations", path):
-            mt, tid = m.group(1), int(m.group(2))
-            if tid not in (MOVIE_IDS if mt == "movie" else TV_IDS) or tid % 41 == 0:   # some real 404s
-                return httpx.Response(404, json={"status_code": 34})
-            return httpx.Response(200, json={"results": fake.recommendations(mt, tid, int(q.get("page", 1)))})
-        if m := re.fullmatch(r"/discover/(movie|tv)", path):
-            return httpx.Response(200, json={"results": fake.discover(m.group(1), **q)})
-        if m := re.fullmatch(r"/trending/(movie|tv)/week", path):
-            return httpx.Response(200, json={"results": fake.trending(m.group(1), int(q.get("page", 1)))})
-        if path.startswith("/collection/"):
-            return httpx.Response(200, json=fake.cached(path))
-        return httpx.Response(404, json={})
-
-    return httpx.MockTransport(handler)
 
 
 def capture(res):

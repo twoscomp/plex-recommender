@@ -182,3 +182,32 @@ def make_llm() -> dict[str, list[dict]]:
         out[lane] = [{"result": result(mt, i), "why": f"A quiet favourite like {i}", "title": f"T{i}", "year": 2010}
                      for i in ids]
     return out
+
+
+def fixture_transport(calls):
+    """Serves the synthetic world over HTTP, as TMDB would (404 for unknown titles)."""
+    import httpx
+    import re
+    fake = FakeTmdb()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.path)
+        q = {k: v for k, v in req.url.params.items() if k != "api_key"}
+        path = req.url.path.removeprefix("/3")
+        if m := re.fullmatch(r"/(movie|tv)/(\d+)", path):
+            d = fake.details(m.group(1), int(m.group(2)))
+            return httpx.Response(200, json=d) if d else httpx.Response(404, json={"status_code": 34})
+        if m := re.fullmatch(r"/(movie|tv)/(\d+)/recommendations", path):
+            mt, tid = m.group(1), int(m.group(2))
+            if tid not in (MOVIE_IDS if mt == "movie" else TV_IDS) or tid % 41 == 0:   # some real 404s
+                return httpx.Response(404, json={"status_code": 34})
+            return httpx.Response(200, json={"results": fake.recommendations(mt, tid, int(q.get("page", 1)))})
+        if m := re.fullmatch(r"/discover/(movie|tv)", path):
+            return httpx.Response(200, json={"results": fake.discover(m.group(1), **q)})
+        if m := re.fullmatch(r"/trending/(movie|tv)/week", path):
+            return httpx.Response(200, json={"results": fake.trending(m.group(1), int(q.get("page", 1)))})
+        if path.startswith("/collection/"):
+            return httpx.Response(200, json=fake.cached(path))
+        return httpx.Response(404, json={})
+
+    return httpx.MockTransport(handler)

@@ -1,372 +1,472 @@
-diff --git a/src/recommender/archive.py b/src/recommender/archive.py
-new file mode 100644
-index 0000000..70f12c0
---- /dev/null
-+++ b/src/recommender/archive.py
-@@ -0,0 +1,150 @@
-+"""The response archive (M2.3): exactly the TMDB and LLM bodies a run read, so it can be replayed
-+without the network even after `http_cache` has moved on.
-+
-+During a cycle, `Tmdb.cached` and `LlmSource.suggestions` tell a `Recorder` every key they read and
-+the body the run got (from the cache or the network). A 404 is recorded too, as a "not found" marker,
-+because some callers (e.g. `Tmdb.recommendations`) turn it into `[]` without caching it.
-+
-+`record_run` stores them at the end of the run, deduplicated: `response_blob` holds each distinct
-+body once (zlib-compressed JSON, keyed by the SHA-256 of the JSON), `run_response` maps the run's
-+keys to them. Best effort, like lineage: a failure is reported, never raised.
-+
-+`ArchiveTmdb` serves a replay from one run's archive only: a key the run didn't read raises
-+`ArchiveMiss` (it never fetches), and a 404 marker raises the same 404 the live client saw.
-+`prune(older_than_days)` drops old runs' mappings (and mappings whose run is gone) and the bodies no
-+longer referenced. Replays take LLM suggestions from `run_input` (T12), so there's no archive-mode LLM
-+client; the archived `llm:` answers are kept for inspection.
-+"""
-+
-+from __future__ import annotations
-+
-+import hashlib
-+import json
-+import logging
-+import sqlite3
-+import time
-+import zlib
-+from typing import Any
-+
-+from .clients.base import ApiError
-+from .clients.tmdb import Tmdb
-+from .db import DB
-+from .feedback.store import FeedbackStore
-+
-+log = logging.getLogger(__name__)
-+
-+NOT_FOUND = {"__archive__": "not_found", "status": 404}
-+
-+
-+class ArchiveMiss(LookupError):
-+    """A replay asked for a response the recorded run never read."""
-+
-+
-+def _encode(body: Any) -> tuple[str, bytes]:
-+    raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
-+    return hashlib.sha256(raw).hexdigest(), zlib.compress(raw, 6)
-+
-+
-+class Recorder:
-+    """Collects the responses one run reads. The first body seen for a key is the one kept.
-+
-+    Each body is compressed the moment it's recorded and kept once per distinct content, so a run
-+    holds about the archive's size in memory (~10 MB), not every parsed response (several times the
-+    25 MB of JSON), and a later in-place change to a returned object can't alter the archive."""
-+
-+    def __init__(self) -> None:
-+        self.keys: dict[str, str] = {}        # cache key -> content hash
-+        self.blobs: dict[str, bytes] = {}     # content hash -> zlib(JSON)
-+
-+    def add(self, key: str, body: Any) -> None:
-+        if key in self.keys:
-+            return
-+        h, blob = _encode(body)
-+        self.keys[key] = h
-+        self.blobs.setdefault(h, blob)
-+
-+    @property
-+    def bodies(self) -> dict[str, Any]:
-+        """Decoded view, for tests and debugging (decompresses everything)."""
-+        return {k: json.loads(zlib.decompress(self.blobs[h])) for k, h in self.keys.items()}
-+
-+
-+def save(db: DB, run_id: int, recorder: Recorder, now: float | None = None) -> dict[str, int]:
-+    """Store the run's responses in one transaction. Returns counts (keys, new blobs)."""
-+    now = now if now is not None else time.time()
-+    rows = sorted(recorder.keys.items())
-+
-+    def write(c: sqlite3.Connection) -> dict[str, int]:
-+        new = 0
-+        c.execute("DELETE FROM run_response WHERE run_id = ?", (run_id,))
-+        for h, blob in recorder.blobs.items():
-+            new += c.execute("INSERT INTO response_blob (hash, body) VALUES (?, ?) ON CONFLICT (hash) DO NOTHING",
-+                             (h, blob)).rowcount
-+        c.executemany("INSERT INTO run_response (run_id, key, hash, archived_at) VALUES (?, ?, ?, ?)",
-+                      [(run_id, key, h, now) for key, h in rows])
-+        return {"keys": len(rows), "new_blobs": new}
-+
-+    return FeedbackStore(db).write_now(write)
-+
-+
-+def record_run(db: DB, run_id: int, recorder: Recorder | None) -> str | None:
-+    """`save`, but a failure is logged and returned (for the report), never raised."""
-+    if recorder is None:
-+        return None
-+    try:
-+        counts = save(db, run_id, recorder)
-+    except Exception as e:  # noqa: BLE001 - the run itself succeeded; the archive is best effort
-+        log.exception("response archive for run %s not recorded", run_id)
-+        return f"response archive not recorded: {type(e).__name__}: {e}"[:300]
-+    log.info("response archive for run %s: %s", run_id, counts)
-+    return None
-+
-+
-+def load(db: DB, run_id: int) -> dict[str, Any]:
-+    """The bodies a run read, by cache key."""
-+    return {r[0]: json.loads(zlib.decompress(r[1]))
-+            for r in db.conn.execute("SELECT rr.key, rb.body FROM run_response rr JOIN response_blob rb"
-+                                     " ON rb.hash = rr.hash WHERE rr.run_id = ?", (run_id,))}
-+
-+
-+class _NoWriteCache:
-+    """What ArchiveTmdb's cache-write paths (e.g. details' 404 branch) touch: writes go nowhere."""
-+
-+    def cache_get(self, key: str, max_age_s: float | None) -> None:
-+        return None
-+
-+    def cache_put(self, key: str, value: Any) -> None:
-+        pass
-+
-+
-+class ArchiveTmdb(Tmdb):
-+    """A TMDB client that answers only from one run's archive and never touches the network."""
-+
-+    def __init__(self, bodies: dict[str, Any]):
-+        super().__init__("archive", _NoWriteCache(), url="http://archive.invalid")
-+        self.bodies = bodies
-+
-+    def cached(self, path: str, max_age_s: float | None = None, **params) -> Any:
-+        key = Tmdb.cache_key(path, **params)
-+        if key not in self.bodies:
-+            raise ArchiveMiss(key)
-+        body = self.bodies[key]
-+        if body == NOT_FOUND:
-+            raise ApiError(f"archive: GET {path}: HTTP 404", status=404)
-+        return body
-+
-+    def get(self, path: str, **params) -> Any:
-+        raise ArchiveMiss(f"network request in archive mode: {path}")
-+
-+
-+def prune(db: DB, older_than_days: float, now: float | None = None) -> dict[str, int]:
-+    """Drop archived responses of runs started more than `older_than_days` ago, then orphan bodies."""
-+    cutoff = (now if now is not None else time.time()) - older_than_days * 86400
-+
-+    def write(c: sqlite3.Connection) -> dict[str, int]:
-+        gone = c.execute("DELETE FROM run_response WHERE run_id IN (SELECT id FROM run WHERE started_at < ?)"
-+                         " OR run_id NOT IN (SELECT id FROM run)", (cutoff,)).rowcount   # incl. orphans
-+        blobs = c.execute("DELETE FROM response_blob WHERE hash NOT IN (SELECT hash FROM run_response)").rowcount
-+        return {"responses": gone, "blobs": blobs}
-+
-+    return FeedbackStore(db).write_now(write)
 diff --git a/src/recommender/cli.py b/src/recommender/cli.py
-index fd7c03a..d7059bd 100644
+index d7059bd..4741370 100644
 --- a/src/recommender/cli.py
 +++ b/src/recommender/cli.py
-@@ -9,6 +9,7 @@ from .baseline import watch_rate
- from .collect import Clients, collect
- from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
- from .db import DB
-+from . import archive
- from .lineage import record_lineage
- from .llm import LlmSource
- from .pipeline import run_cycle
-@@ -98,13 +99,18 @@ def cmd_dry_run(args) -> int:
-     else:
-         run_snap, snap = _latest_snapshot(db)
-     run_id = db.start_run("dry-run")
-+    rec = archive.Recorder()
-     try:
--        llm = None if args.no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb)
-+        llm = None if args.no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
-+        c.tmdb.recorder = rec
-         results = run_cycle(cfg, snap, c.tmdb, db, llm)
-     except Exception:
-         db.finish_run(run_id, "failed")
-         raise
-+    finally:
-+        c.tmdb.recorder = None
-     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_snap, trigger=None)
-+    lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
-     when = snap["collected_at"][:10]
-     text = render_cycle(cfg, results, when, dry_run=True)
-     if lineage_err:
-@@ -143,14 +149,20 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
-         snap = collect(cfg, c, db)
-         db.save_snapshot(run_id, snap)
-         life = lifecycle.update(cfg, db, snap, c.radarr, c.sonarr, dry_run)
--        llm = None if no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb)
--        results = run_cycle(cfg, snap, c.tmdb, db, llm)
-+        rec = archive.Recorder()              # exactly what the cycle reads, for replay (M2.3)
-+        llm = None if no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
-+        c.tmdb.recorder = rec
-+        try:
-+            results = run_cycle(cfg, snap, c.tmdb, db, llm)
-+        finally:
-+            c.tmdb.recorder = None
-         added = [] if dry_run else act.add_picks(cfg, results, c.radarr, c.sonarr, db, run_id, pre)
-     except Exception as e:
-         db.finish_run(run_id, "failed", {"error": str(e)})
-         raise
-     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_id,
-                                  trigger=None if dry_run else trigger)
-+    lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
-     when = snap["collected_at"][:10]
-     text = render_cycle(cfg, results, when, dry_run=dry_run)
-     if lineage_err:
-@@ -250,6 +262,23 @@ def cmd_console(args) -> int:
-     return run(cfg, secrets)
+@@ -279,6 +279,49 @@ def cmd_archive_prune(args) -> int:
+     return 0
  
  
-+def cmd_archive_prune(args) -> int:
-+    """Drop archived responses of runs older than N days (and bodies nothing references any more)."""
-+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
-+    load_dotenv()
++def cmd_replay(args) -> int:
++    """Re-run a recorded cycle from its snapshot, inputs and archive (no network); 0 = same picks, 1 = differ, 2 = can't."""
++    from . import explain
 +    cfg = load_config(args.config)
-+    raw = str(args.older_than).strip().lower().removesuffix("days").removesuffix("d")
 +    try:
-+        days = float(raw)
-+    except ValueError:
-+        raise SystemExit(f"--older-than: expected a number of days like 400d, got {args.older_than!r}")
-+    if days < 30 and not args.force:
-+        raise SystemExit("--older-than under 30 days would drop recent runs' archives; add --force to mean it")
-+    out = archive.prune(DB(cfg.db_path), days)
-+    print(json.dumps(out))
++        res = explain.replay(DB(cfg.db_path), args.run_id)
++    except explain.ReplayUnavailable as e:
++        print(f"replay unavailable: {e}", file=sys.stderr)
++        return 2
++    for lane, v in res.lanes.items():
++        print(f"{lane}: {'same' if v['recorded'] == v['replayed'] else 'DIFFERENT'} {v['replayed']}")
++    for line in res.diff():
++        print(line, file=sys.stderr)
++    return 0 if res.identical else 1
++
++
++def cmd_explain(args) -> int:
++    """Why a title was picked (or not): --rec ID, or --run ID --title-id movie:123."""
++    from . import explain
++    cfg = load_config(args.config)
++    db = DB(cfg.db_path)
++    try:
++        if args.rec is not None and (args.run is not None or args.title_id):
++            print("explain: pass --rec ID, or --run ID --title-id movie:123, not both", file=sys.stderr)
++            return 2
++        if args.rec is not None:
++            d = explain.explain(db, rec_id=args.rec)
++        elif args.run is not None and args.title_id:
++            mt, _, tid = args.title_id.partition(":")
++            if mt not in ("movie", "tv") or not tid.isdigit():
++                print(f"--title-id: expected movie:123 or tv:456, got {args.title_id!r}", file=sys.stderr)
++                return 2
++            d = explain.explain(db, run_id=args.run, media_type=mt, tmdb_id=int(tid))
++        else:
++            print("explain: pass --rec ID, or --run ID --title-id movie:123", file=sys.stderr)
++            return 2
++    except LookupError as e:
++        print(str(e).strip("'\""), file=sys.stderr)
++        return 2
++    print(json.dumps(d, indent=2) if args.json else explain.render(d))   # KEYS order
 +    return 0
 +
 +
  def main(argv=None) -> int:
      ap = argparse.ArgumentParser(prog="recommender")
      ap.add_argument("-c", "--config", help="config.yaml (default $RECOMMENDER_CONFIG or /data/config.yaml)")
-@@ -270,6 +299,10 @@ def main(argv=None) -> int:
-     r.add_argument("--no-llm", action="store_true")
-     r.set_defaults(fn=cmd_run)
-     sub.add_parser("serve", help="run weekly on the configured schedule").set_defaults(fn=cmd_serve)
-+    ap_prune = sub.add_parser("archive-prune", help="drop archived TMDB/LLM responses of old runs, e.g. --older-than 400d")
-+    ap_prune.add_argument("--older-than", required=True, metavar="DAYS")
-+    ap_prune.add_argument("--force", action="store_true", help="allow less than 30 days")
-+    ap_prune.set_defaults(fn=cmd_archive_prune)
+@@ -303,6 +346,15 @@ def main(argv=None) -> int:
+     ap_prune.add_argument("--older-than", required=True, metavar="DAYS")
+     ap_prune.add_argument("--force", action="store_true", help="allow less than 30 days")
+     ap_prune.set_defaults(fn=cmd_archive_prune)
++    rp = sub.add_parser("replay", help="re-run a recorded run from its archive, offline; exit 1 if picks differ")
++    rp.add_argument("run_id", type=int)
++    rp.set_defaults(fn=cmd_replay)
++    ex = sub.add_parser("explain", help="why a title was picked: --rec ID, or --run ID --title-id movie:123")
++    ex.add_argument("--rec", type=int)
++    ex.add_argument("--run", type=int)
++    ex.add_argument("--title-id", metavar="TYPE:ID")
++    ex.add_argument("--json", action="store_true", help="the dict the console's why page uses")
++    ex.set_defaults(fn=cmd_explain)
      sub.add_parser("console", help="console service: web pages on :8080, Discord bot, feedback loops").set_defaults(fn=cmd_console)
      t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
      t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")
-diff --git a/src/recommender/clients/tmdb.py b/src/recommender/clients/tmdb.py
-index 2460664..697d1a8 100644
---- a/src/recommender/clients/tmdb.py
-+++ b/src/recommender/clients/tmdb.py
-@@ -19,14 +19,30 @@ class Tmdb(BaseClient):
-     def __init__(self, api_key: str, db, url: str = "https://api.themoviedb.org/3", **kw):
-         super().__init__(url, params={"api_key": api_key}, **kw)
-         self.db = db
-+        self.recorder = None          # archive.Recorder while a run's cycle is being recorded
-+
-+    @staticmethod
-+    def cache_key(path: str, **params) -> str:
-+        """The one place the cache/archive key is built (replays depend on it matching)."""
-+        return "tmdb:" + path + "?" + json.dumps(params, sort_keys=True)
- 
-     def cached(self, path: str, max_age_s: float | None = 7 * DAY, **params) -> Any:
--        key = "tmdb:" + path + "?" + json.dumps(params, sort_keys=True)
-+        key = self.cache_key(path, **params)
-         hit = self.db.cache_get(key, max_age_s)
-         if hit is not None:
-+            if self.recorder is not None:
-+                self.recorder.add(key, hit)
-             return hit
--        body = self.get(path, **params)
-+        try:
-+            body = self.get(path, **params)
-+        except ApiError as e:
-+            if self.recorder is not None and e.status == 404:   # some callers turn this into [] uncached
-+                from ..archive import NOT_FOUND
-+                self.recorder.add(key, NOT_FOUND)
-+            raise
-         self.db.cache_put(key, body)
-+        if self.recorder is not None:
-+            self.recorder.add(key, body)
-         return body
- 
-     def details(self, media_type: str, tmdb_id: int) -> dict:
-@@ -38,8 +54,7 @@ class Tmdb(BaseClient):
-         except ApiError as e:
-             if "HTTP 404" not in str(e):
-                 raise
--            key = "tmdb:" + f"/{media_type}/{tmdb_id}" + "?" + json.dumps({"append_to_response": extra}, sort_keys=True)
--            self.db.cache_put(key, {})
-+            self.db.cache_put(self.cache_key(f"/{media_type}/{tmdb_id}", append_to_response=extra), {})
-             return {}
- 
-     def find_by_imdb(self, imdb_id: str) -> dict:
-@@ -71,7 +86,7 @@ class Tmdb(BaseClient):
-         except ApiError as e:
-             if e.status != 404:
-                 raise
--            self.db.cache_put("tmdb:" + f"/tv/{tmdb_id}" + "?" + json.dumps({}, sort_keys=True), {})
-+            self.db.cache_put(self.cache_key(f"/tv/{tmdb_id}"), {})
-             return {}
- 
-     def search(self, media_type: str, query: str, year: int | None = None) -> list[dict]:
-diff --git a/src/recommender/db.py b/src/recommender/db.py
-index 32fa4a7..11a1de7 100644
---- a/src/recommender/db.py
-+++ b/src/recommender/db.py
-@@ -271,7 +271,7 @@ SCHEMA = [
-         run_id          INTEGER NOT NULL,
-         key             TEXT NOT NULL,
-         hash            TEXT NOT NULL,
--        fetched_at      REAL,
-+        archived_at     REAL,                         -- when the run's archive was saved (not the fetch time)
-         PRIMARY KEY (run_id, key)
-     );
-     CREATE TABLE run_followup (                       -- digest and summaries outcomes per run
-diff --git a/src/recommender/llm.py b/src/recommender/llm.py
-index 4e94d02..d09524b 100644
---- a/src/recommender/llm.py
-+++ b/src/recommender/llm.py
-@@ -57,8 +57,9 @@ Return: {{"suggestions": [{{"title": "...", "year": 2004, "why": "one short sent
- 
- 
- class LlmSource:
--    def __init__(self, cfg: Config, api_key: str, db: DB, tmdb: Tmdb):
-+    def __init__(self, cfg: Config, api_key: str, db: DB, tmdb: Tmdb, recorder=None):
-         self.cfg, self.key, self.db, self.tmdb = cfg, api_key, db, tmdb
-+        self.recorder = recorder      # archive.Recorder while a run's cycle is being recorded
- 
-     def _chat(self, prompt: str) -> dict:
-         body = {
-@@ -98,6 +99,8 @@ class LlmSource:
-                 stats["error"] = "unavailable"
-                 return [], stats
-             self.db.cache_put(ck, answer)
-+        if self.recorder is not None:
-+            self.recorder.add(ck, answer)
-         raw = answer.get("suggestions", []) if isinstance(answer, dict) else []
-         stats["returned"] = len(raw)
-         out = []
-diff --git a/tests/test_archive.py b/tests/test_archive.py
+diff --git a/src/recommender/explain.py b/src/recommender/explain.py
 new file mode 100644
-index 0000000..76f1379
+index 0000000..f3b9076
 --- /dev/null
-+++ b/tests/test_archive.py
-@@ -0,0 +1,508 @@
-+"""The response archive (T13): record what a run read, replay from it without the network."""
++++ b/src/recommender/explain.py
+@@ -0,0 +1,379 @@
++"""`replay` (M2.3) and `explain` (M1.4, M1.5): what a recorded run would pick again, and why a pick was made.
 +
++`replay(db, run_id)` rebuilds the cycle from the run's snapshot, its `run_input` (the engine config it
++ran with, `today`, the `recommended` keys and every lane's LLM suggestions) and its response archive,
++with no network: `ArchiveTmdb` refuses anything the run didn't read. It compares the picks with the
++recorded ones. Runs that can't be replayed say why (`ReplayUnavailable`): no lineage, no archive,
++inputs missing or from a newer format.
++
++`explain(...)` returns the one dict the CLI (`recommender explain --json`) and the console's why page
++use. Every field is either a value or an explicit gap message ("seed weights not recorded for this
++run"), never blank.
++"""
++
++from __future__ import annotations
++
++import datetime as dt
 +import json
-+import re
-+import zlib
++import sqlite3
++from dataclasses import dataclass, field
++from pathlib import Path
++from typing import Any
 +
-+import httpx
-+import pytest
-+from cycle_fixture import MOVIE_IDS, TODAY, TV_IDS, FakeTmdb, llm_suggestions, recommended, snapshot
++from pydantic import ValidationError
 +
-+from recommender import archive
-+from recommender.archive import NOT_FOUND, ArchiveMiss, ArchiveTmdb, Recorder
-+from recommender.clients.tmdb import Tmdb
-+from recommender.config import Config
-+from recommender.db import DB
-+from recommender.pipeline import run_cycle
++from . import archive
++from .archive import ArchiveMiss, ArchiveTmdb
++from .config import Config
++from .db import DB
++from .lineage import ENGINE_SECTIONS
++from .pipeline import run_cycle
++from .lanes import LANES
++
++INPUTS_VERSION = 1
++NO_LINEAGE_GAPS = ["seed weights not recorded for this run", "runners-up not recorded for this run",
++                   "drop reasons not recorded for this run"]
++SOURCE_WORDS = {"seed_recs": "recommended from a seed title", "discover": "highly rated in a favourite genre",
++                "new_release": "a new release", "trending": "trending this week", "llm": "suggested by the LLM",
++                "anticipated": "admitted as an anticipated sequel"}
 +
 +
-+def cfg():
-+    return Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
++class ReplayUnavailable(Exception):
++    """This run can't be replayed exactly; the message says why."""
++
++
++@dataclass
++class ReplayResult:
++    run_id: int
++    identical: bool
++    lanes: dict[str, dict[str, list]] = field(default_factory=dict)   # lane -> {recorded, replayed}
++
++    def diff(self) -> list[str]:
++        out = []
++        for lane, v in self.lanes.items():
++            if v["recorded"] != v["replayed"]:
++                out.append(f"{lane}: recorded {v['recorded']} != replayed {v['replayed']}")
++        return out
++
++
++def _run(db: DB, run_id: int) -> sqlite3.Row:
++    row = db.conn.execute("SELECT * FROM run WHERE id = ?", (run_id,)).fetchone()
++    if row is None:
++        raise ReplayUnavailable(f"run {run_id} doesn't exist")
++    return row
++
++
++def replay_inputs(db: DB, run_id: int) -> tuple[Config, dict, dict, dict[str, Any]]:
++    """(engine config, inputs, snapshot, archive bodies) for a recorded run, or ReplayUnavailable.
++
++    Every reason a stored run can't be replayed becomes ReplayUnavailable (exit 2), never a traceback
++    (which would exit 1, the code for "picks differ")."""
++    run = _run(db, run_id)
++    if run["lineage"] not in ("native", "backfill"):
++        why = "; ".join(json.loads(run["lineage_gaps"] or "[]")) or "recorded before lineage existed"
++        raise ReplayUnavailable(f"run {run_id} has no lineage ({why})")
++    ri = db.conn.execute("SELECT * FROM run_input WHERE run_id = ?", (run_id,)).fetchone()
++    if ri is None:
++        raise ReplayUnavailable(f"run {run_id} has no recorded inputs")
++    inputs = json.loads(ri["inputs"])
++    v = inputs.get("v")
++    if v != INPUTS_VERSION:
++        raise ReplayUnavailable(f"run {run_id}: inputs format {v!r} not understood (expected {INPUTS_VERSION})")
++    for key in ("today", "recommended", "lanes", "llm"):
++        if inputs.get(key) is None:
++            raise ReplayUnavailable(f"run {run_id}: recorded inputs lack {key!r} (a recording bug)")
++    if not db.conn.execute("SELECT 1 FROM run_response WHERE run_id = ? LIMIT 1", (run_id,)).fetchone():
++        raise ReplayUnavailable(f"no archive for run {run_id}")
++    if run["snapshot_run_id"] is None:
++        raise ReplayUnavailable(f"run {run_id} has no snapshot recorded")
++    stored = json.loads(ri["config"])
++    try:
++        base = Config.model_validate({"urls": stored.get("urls") or {"tautulli": "", "plex": "", "seerr": "",
++                                                                      "radarr": "", "sonarr": ""}})
++        cfg = Config.model_validate({**base.model_dump(mode="json"),
++                                     **{k: stored[k] for k in ENGINE_SECTIONS if k in stored}})
++        today = dt.date.fromisoformat(inputs["today"])
++    except (ValidationError, TypeError, ValueError) as e:
++        raise ReplayUnavailable(f"run {run_id}: its stored config or date no longer loads ({type(e).__name__})") from None
++    cfg.dry_run = True                       # a replay never acts, whatever the stored config said
++    cfg.data_dir = Path(db.path).parent      # never the stored (deployment) data_dir
++    # every lane this config runs must have its suggestions recorded; else the replay would treat
++    # them as "none" and report a spurious difference
++    missing = [lane for lane in LANES if (lc := cfg.output.lanes.get(lane)) and lc.cap > 0 and lane not in inputs["llm"]]
++    if missing:
++        raise ReplayUnavailable(f"run {run_id}: no recorded LLM suggestions for lane(s) {', '.join(missing)}")
++    try:
++        snap = db.load_snapshot(run["snapshot_run_id"])
++    except KeyError:
++        raise ReplayUnavailable(f"run {run_id}: its snapshot (run {run['snapshot_run_id']}) is gone") from None
++    inputs = {**inputs, "today": today}
++    return cfg, inputs, snap, archive.load(db, run_id)
++
++
++def replay(db: DB, run_id: int) -> ReplayResult:
++    cfg, inputs, snap, bodies = replay_inputs(db, run_id)
++    try:
++        results = run_cycle(cfg, snap, ArchiveTmdb(bodies), db, None, today=inputs["today"],
++                            recommended={(m, int(t)) for m, t in inputs["recommended"]},
++                            llm_suggestions={lane: v["suggestions"] for lane, v in inputs["llm"].items()})
++    except ArchiveMiss as e:
++        raise ReplayUnavailable(f"run {run_id}: the archive lacks a response the replay needed ({e})") from None
++    out = ReplayResult(run_id=run_id, identical=True)
++    replayed = {r.lane: [p.c.tmdb_id for p in r.picks] for r in results}
++    for lane in sorted(set(inputs["lanes"]) | set(replayed)):
++        recorded = [r[0] for r in db.conn.execute(
++            "SELECT tmdb_id FROM candidate WHERE run_id = ? AND lane = ? AND outcome = 'picked' ORDER BY pick_rank",
++            (run_id, lane))]
++        out.lanes[lane] = {"recorded": recorded, "replayed": replayed.get(lane, [])}
++        if recorded != replayed.get(lane, []):
++            out.identical = False
++    return out
++
++
++# --- explain --------------------------------------------------------------------------------------
++# The dict contract (the CLI's --json and the console's why page, T23): always exactly KEYS. A value
++# is real data, or a plain message saying why there's none ("not recorded for this run", "not
++# picked"); never "" and never None, except `rec_id` (None = no recommendation row). Always plain
++# values: run_id, run_kind, run_started, lineage, gaps (list), media_type, tmdb_id, outcome. A value or
++# a message string: title, year, lane, score, drop_reason ("not dropped"), reason, main_genre,
++# run_trigger, and the list/dict fields other_lanes, sources, features, rank, pick, genres, seeds,
++# runners_up, added, feedback, rules, multipliers. Times are ISO 8601 with their UTC offset. A blank
++# that slips through (a bug) is replaced by a message and named in `gaps`, so a page never fails on it.
++
++KEYS = ("run_id", "run_kind", "run_trigger", "run_started", "lineage", "gaps", "media_type", "tmdb_id", "rec_id",
++        "title", "year", "lane", "other_lanes", "outcome", "drop_reason", "reason", "score", "sources", "features",
++        "rank", "pick", "main_genre", "genres", "seeds", "runners_up", "added", "feedback", "rules", "multipliers")
++
++
++def _iso(ts: float | None) -> str | None:
++    return dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="minutes") if ts is not None else None
++
++
++def _viewer(db: DB, plex_user_id: int | None) -> str:
++    if plex_user_id is None:
++        return "someone (not linked)"
++    row = db.conn.execute("SELECT plex_name FROM identity WHERE plex_user_id = ?", (plex_user_id,)).fetchone()
++    return row[0] if row and row[0] else "a Plex account (name unknown)"
++
++
++def _feedback(db: DB, rec_id: int | None) -> list[dict] | str:
++    if rec_id is None:
++        return "no feedback: not a recommendation"
++    rows = db.conn.execute("SELECT source, answer, plex_user_id, updated_at FROM feedback WHERE rec_id = ?"
++                           " ORDER BY updated_at, id", (rec_id,)).fetchall()
++    return [{"source": r["source"], "answer": r["answer"], "viewer": _viewer(db, r["plex_user_id"]),
++             "at": _iso(r["updated_at"])} for r in rows] or "no feedback yet"
++
++
++def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, media_type: str | None = None,
++            tmdb_id: int | None = None) -> dict:
++    """Why a title was (or wasn't) picked. Pass a recommendation id, or (run, media_type, tmdb_id)."""
++    rec = None
++    if rec_id is not None:
++        rec = db.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rec_id,)).fetchone()
++        if rec is None:
++            raise LookupError(f"no recommendation {rec_id}")
++        run_id, media_type, tmdb_id = rec["run_id"], rec["media_type"], rec["tmdb_id"]
++    elif None in (run_id, media_type, tmdb_id):
++        raise ValueError("pass rec_id, or run_id + media_type + tmdb_id")
++    else:
++        rec = db.conn.execute("SELECT * FROM recommendation WHERE run_id = ? AND media_type = ? AND tmdb_id = ?",
++                              (run_id, media_type, tmdb_id)).fetchone()
++    run = db.conn.execute("SELECT * FROM run WHERE id = ?", (run_id,)).fetchone()
++    if run is None:
++        raise LookupError(f"no run {run_id}")
++    # the same title can be a candidate in two lanes: prefer where it was picked, then ranked, then dropped
++    cand = db.conn.execute(
++        "SELECT * FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
++        " ORDER BY CASE outcome WHEN 'picked' THEN 0 WHEN 'ranked' THEN 1 ELSE 2 END, lane",
++        (run_id, media_type, tmdb_id)).fetchone()
++    has_lineage = run["lineage"] in ("native", "backfill")
++    gaps = list(json.loads(run["lineage_gaps"] or "[]")) if run["lineage"] else []
++    nr = "not recorded for this run"
++    out: dict[str, Any] = {
++        "run_id": run_id, "run_kind": run["kind"],
++        "run_trigger": run["run_trigger"] or ("none (dry run)" if run["kind"] == "dry-run" else nr),
++        "run_started": _iso(run["started_at"]), "lineage": run["lineage"] or "none", "gaps": gaps,
++        "media_type": media_type, "tmdb_id": tmdb_id, "rec_id": rec["id"] if rec else None,
++        "title": "unknown title", "year": "year unknown", "lane": "unknown lane", "other_lanes": [],
++        "outcome": "unknown", "drop_reason": "not dropped", "reason": "no reason recorded",
++        "score": "not scored", "sources": "sources not recorded", "features": f"feature scores {nr}", "rank": nr,
++        "pick": "not picked", "main_genre": nr, "genres": nr, "seeds": f"seed weights {nr}",
++        "runners_up": f"runners-up {nr}", "added": "not added (not picked, or a dry run)",
++        "feedback": _feedback(db, rec["id"] if rec else None),
++        "rules": "no owner rules yet",                       # T28-T31
++        "multipliers": "feedback multipliers not active yet",  # T35
++    }
++    if rec is not None:
++        out["added"] = {"status": rec["status"], "added_at": _iso(rec["added_at"])}
++    if cand is None:                            # no lineage for this title: what the stored data allows (M1.5)
++        if not has_lineage:
++            out["gaps"] = gaps + [g for g in NO_LINEAGE_GAPS if g not in gaps]
++        if rec is None:
++            out["gaps"] = out["gaps"] + ["this title isn't in the run's records"]
++            return _checked(out)
++        feats = json.loads(rec["features"] or "{}")
++        if feats:
++            out["gaps"] = out["gaps"] + ["feature weights not recorded for this run"]
++        out.update(title=rec["title"], lane=rec["lane"], outcome="picked", score=rec["score"],
++                   other_lanes=f"other lanes {nr}",
++                   sources=_sources(json.loads(rec["sources"] or "[]")), pick=f"picked; pick order {nr}",
++                   features=_features(feats, None) if feats else out["features"])
++        if rec["year"] is not None:
++            out["year"] = rec["year"]
++        if rec["reason"]:
++            out["reason"] = rec["reason"]
++        return _checked(out)
++    weights = _weights(db, run_id)
++    if weights is None:
++        out["gaps"] = out["gaps"] + ["feature weights not recorded for this run"]
++    feats = json.loads(cand["features"]) if cand["features"] else None
++    lane = cand["lane"]
++    outcome = cand["outcome"]
++    ranked_total = db.conn.execute("SELECT COUNT(*) FROM candidate WHERE run_id = ? AND lane = ? AND rank IS NOT NULL",
++                                   (run_id, lane)).fetchone()[0]
++    dropped = f"dropped ({cand['drop_reason']})"
++    out.update(
++        title=cand["title"] or out["title"], lane=lane, outcome=outcome,
++        sources=_sources(json.loads(cand["sources"] or "[]")),
++        features=_features(feats, weights) if feats else f"not scored: {dropped}",
++        rank={"rank": cand["rank"], "of": ranked_total} if cand["rank"] else f"not ranked: {dropped}",
++        main_genre=cand["main_genre"] or ("none" if feats else f"not scored: {dropped}"),
++        genres=(json.loads(cand["genres"]) or "none") if cand["genres"] else ("none" if feats else f"not scored: {dropped}"),
++        seeds=_seeds(db, run_id, lane, media_type, tmdb_id),
++        runners_up=[{"tmdb_id": r["tmdb_id"], "title": r["title"], "rank": r["rank"], "score": r["score"]}
++                    for r in db.conn.execute(
++                        "SELECT tmdb_id, title, rank, score FROM candidate WHERE run_id = ? AND lane = ?"
++                        " AND outcome = 'ranked' ORDER BY rank LIMIT 5", (run_id, lane))],
++        other_lanes=[r[0] for r in db.conn.execute(
++            "SELECT lane FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ? AND lane != ? ORDER BY lane",
++            (run_id, media_type, tmdb_id, lane))],
++    )
++    if cand["year"] is not None:
++        out["year"] = cand["year"]
++    if cand["score"] is not None:
++        out["score"] = cand["score"]
++    if cand["drop_reason"]:
++        out["drop_reason"] = cand["drop_reason"]
++    reason = cand["reason"] or (rec["reason"] if rec else None)
++    if reason:
++        out["reason"] = reason
++    elif outcome == "dropped":
++        out["reason"] = f"no reason: {dropped}"
++    elif outcome == "ranked":
++        out["reason"] = "no reason: ranked but not picked"
++    if outcome == "picked":
++        out["pick"] = {"order": cand["pick_rank"], "slot": cand["slot"] or "mmr",
++                       "diversity_penalty": cand["mmr_penalty"] if cand["mmr_penalty"] is not None else 0.0}
++        if rec is None and run["kind"] != "dry-run":
++            out["added"] = "not added (see the run report)"
++    elif outcome == "ranked":
++        out["pick"] = f"not picked: ranked {cand['rank']} of {ranked_total}"
++    else:
++        out["pick"] = f"not picked: {dropped}"
++    if not out["seeds"]:                        # never blank (M1.5): say why there are none
++        src = out["sources"]
++        out["seeds"] = "no seed titles led here: found by " + (
++            ", ".join(x["meaning"] for x in src) if isinstance(src, list) else "an unrecorded source")
++    if not out["runners_up"]:
++        out["runners_up"] = "no runners-up in this lane (every ranked title was picked)"
++    return _checked(out)
++
++
++def _checked(out: dict) -> dict:
++    """Enforce the contract: exactly KEYS, nothing blank (a blank becomes a message and a named gap)."""
++    assert set(out) == set(KEYS), set(out) ^ set(KEYS)   # a code bug; tests cover every branch
++    for k in KEYS:
++        v = out[k]
++        if k not in ("rec_id", "gaps") and (v is None or v == "" or v == []) and k != "other_lanes":
++            out[k] = "not recorded for this run"
++            out["gaps"] = out["gaps"] + [f"explain: {k} was blank (a bug; please report)"]
++    return {k: out[k] for k in KEYS}
++
++
++def _weights(db: DB, run_id: int) -> dict[str, float] | None:
++    """The run's scoring weights (from its recorded config), or None if not recorded."""
++    row = db.conn.execute("SELECT config FROM run_input WHERE run_id = ?", (run_id,)).fetchone()
++    if row is None:
++        return None
++    try:
++        return Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
++                                      **{k: v for k, v in json.loads(row[0]).items() if k == "scoring"}}).scoring.weights
++    except ValidationError:
++        return None
++
++
++def _features(feats: dict[str, float], weights: dict[str, float] | None) -> list[dict]:
++    rows = []
++    for name, value in feats.items():
++        # scoring treats a weight missing from the dict as 0 (score.py); None only when nothing was recorded
++        w = weights.get(name, 0.0) if weights is not None else None
++        rows.append({"feature": name, "value": value, "weight": w,
++                     "contribution": round(w * value, 5) if w is not None else None})
++    if weights is not None:                     # biggest contributor first
++        return sorted(rows, key=lambda r: (-abs(r["contribution"]), r["feature"]))
++    return sorted(rows, key=lambda r: (-abs(r["value"]), r["feature"]))   # values only, no weights to apply
++
++
++def _sources(sources: list[str]) -> list[dict] | str:
++    return [{"source": s, "meaning": SOURCE_WORDS.get(s, s)} for s in sources] or "sources not recorded"
++
++
++def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> list[dict]:
++    edges: dict[int, dict[str, float]] = {}
++    for r in db.conn.execute("SELECT seed_tmdb_id, direction, weight FROM candidate_seed WHERE run_id = ? AND lane = ?"
++                             " AND media_type = ? AND cand_tmdb_id = ?", (run_id, lane, media_type, tmdb_id)):
++        edges.setdefault(r["seed_tmdb_id"], {})[r["direction"]] = r["weight"]
++    out = []
++    for seed_id, w in edges.items():
++        s = db.conn.execute("SELECT title, year, rank FROM seed WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
++                            (run_id, lane, seed_id)).fetchone()
++        viewers = db.conn.execute("SELECT user_name, finished FROM seed_user WHERE run_id = ? AND lane = ? AND tmdb_id = ?"
++                                  " ORDER BY engagement DESC, user_name", (run_id, lane, seed_id)).fetchall()
++        # forward + reverse = the seed's share of seed_affinity (Candidate.seeds), so the sum is meaningful
++        out.append({"tmdb_id": seed_id, "title": (s["title"] if s and s["title"] else f"seed {seed_id}"),
++                    "seed_rank": s["rank"] if s else None,
++                    "weight": round(sum(x or 0.0 for x in w.values()), 6),
++                    "forward": w.get("forward"), "reverse": w.get("reverse"),
++                    "finished_by": [v["user_name"] for v in viewers if v["finished"]],
++                    "watched_by": [v["user_name"] for v in viewers]})
++    return sorted(out, key=lambda x: (-x["weight"], x["tmdb_id"]))
++
++
++def render(d: dict) -> str:
++    """Plain-text form of `explain` for the terminal (every KEYS shape)."""
++    lines = [f"{d['title']} ({d['year']}) - run {d['run_id']} ({d['run_kind']}, {d['run_trigger']}, {d['run_started']}),"
++             f" lane {d['lane']}: {d['outcome']}"]
++    if d["drop_reason"] != "not dropped":
++        lines.append(f"Dropped: {d['drop_reason']}")
++    lines.append(f"Reason: {d['reason']}")
++    f = d["features"]
++    lines.append("Features: " + f if isinstance(f, str) else "Features (biggest first): " + ", ".join(
++        f"{x['feature']} {x['value']:.2f} x {x['weight']} = {x['contribution']}" if x["weight"] is not None
++        else f"{x['feature']} {x['value']:.2f}" for x in f))
++    r = d["rank"]
++    lines.append(f"Rank: {r['rank']} of {r['of']}" if isinstance(r, dict) else f"Rank: {r}")
++    p = d["pick"]
++    lines.append(f"Pick: order {p['order']}, slot {p['slot']}" if isinstance(p, dict) else f"Pick: {p}")
++    if isinstance(d["seeds"], str):
++        lines.append(f"Seeds: {d['seeds']}")
++    else:
++        for x in d["seeds"][:5]:
++            lines.append(f"Seed: {x['title']} (weight {x['weight']:.4f}); finished by {', '.join(x['finished_by']) or 'nobody'}")
++    ru = d["runners_up"]
++    lines.append(f"Runners-up: {ru}" if isinstance(ru, str) else
++                 "Runners-up: " + ", ".join(f"{x['title']} (#{x['rank']})" for x in ru))
++    ol = d["other_lanes"]
++    if ol:
++        lines.append(f"Other lanes: {ol}" if isinstance(ol, str) else "Also a candidate in: " + ", ".join(ol))
++    src = d["sources"]
++    lines.append(f"Sources: {src}" if isinstance(src, str) else "Sources: " + ", ".join(x["meaning"] for x in src))
++    a = d["added"]
++    lines.append(f"Added: {a}" if isinstance(a, str) else f"Added: {a['status']} ({a['added_at']})")
++    fb = d["feedback"]
++    lines.append(f"Feedback: {fb}" if isinstance(fb, str) else
++                 "Feedback: " + ", ".join(f"{x['viewer']}: {x['answer']} ({x['source']})" for x in fb))
++    lines.append(f"Rules: {d['rules']}; multipliers: {d['multipliers']}")
++    for g in d["gaps"]:
++        lines.append(f"Gap: {g}")
++    return "\n".join(lines)
+diff --git a/tests/cycle_fixture.py b/tests/cycle_fixture.py
+index 7fab564..751cf49 100644
+--- a/tests/cycle_fixture.py
++++ b/tests/cycle_fixture.py
+@@ -182,3 +182,32 @@ def make_llm() -> dict[str, list[dict]]:
+         out[lane] = [{"result": result(mt, i), "why": f"A quiet favourite like {i}", "title": f"T{i}", "year": 2010}
+                      for i in ids]
+     return out
 +
 +
 +def fixture_transport(calls):
 +    """Serves the synthetic world over HTTP, as TMDB would (404 for unknown titles)."""
++    import httpx
++    import re
 +    fake = FakeTmdb()
 +
 +    def handler(req: httpx.Request) -> httpx.Response:
@@ -390,490 +490,672 @@ index 0000000..76f1379
 +        return httpx.Response(404, json={})
 +
 +    return httpx.MockTransport(handler)
+diff --git a/tests/test_archive.py b/tests/test_archive.py
+index 76f1379..9c5439b 100644
+--- a/tests/test_archive.py
++++ b/tests/test_archive.py
+@@ -1,12 +1,11 @@
+ """The response archive (T13): record what a run read, replay from it without the network."""
+ 
+ import json
+-import re
+ import zlib
+ 
+ import httpx
+ import pytest
+-from cycle_fixture import MOVIE_IDS, TODAY, TV_IDS, FakeTmdb, llm_suggestions, recommended, snapshot
++from cycle_fixture import TODAY, FakeTmdb, fixture_transport, llm_suggestions, recommended, snapshot
+ 
+ from recommender import archive
+ from recommender.archive import NOT_FOUND, ArchiveMiss, ArchiveTmdb, Recorder
+@@ -20,33 +19,6 @@ def cfg():
+     return Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
+ 
+ 
+-def fixture_transport(calls):
+-    """Serves the synthetic world over HTTP, as TMDB would (404 for unknown titles)."""
+-    fake = FakeTmdb()
+-
+-    def handler(req: httpx.Request) -> httpx.Response:
+-        calls.append(req.url.path)
+-        q = {k: v for k, v in req.url.params.items() if k != "api_key"}
+-        path = req.url.path.removeprefix("/3")
+-        if m := re.fullmatch(r"/(movie|tv)/(\d+)", path):
+-            d = fake.details(m.group(1), int(m.group(2)))
+-            return httpx.Response(200, json=d) if d else httpx.Response(404, json={"status_code": 34})
+-        if m := re.fullmatch(r"/(movie|tv)/(\d+)/recommendations", path):
+-            mt, tid = m.group(1), int(m.group(2))
+-            if tid not in (MOVIE_IDS if mt == "movie" else TV_IDS) or tid % 41 == 0:   # some real 404s
+-                return httpx.Response(404, json={"status_code": 34})
+-            return httpx.Response(200, json={"results": fake.recommendations(mt, tid, int(q.get("page", 1)))})
+-        if m := re.fullmatch(r"/discover/(movie|tv)", path):
+-            return httpx.Response(200, json={"results": fake.discover(m.group(1), **q)})
+-        if m := re.fullmatch(r"/trending/(movie|tv)/week", path):
+-            return httpx.Response(200, json={"results": fake.trending(m.group(1), int(q.get("page", 1)))})
+-        if path.startswith("/collection/"):
+-            return httpx.Response(200, json=fake.cached(path))
+-        return httpx.Response(404, json={})
+-
+-    return httpx.MockTransport(handler)
+-
+-
+ def capture(res):
+     return {r.lane: [[p.c.tmdb_id, p.score, p.reason] for p in r.picks] + [[s.c.tmdb_id, s.score] for s in r.ranked]
+             for r in res}
+diff --git a/tests/test_explain.py b/tests/test_explain.py
+new file mode 100644
+index 0000000..953cfbd
+--- /dev/null
++++ b/tests/test_explain.py
+@@ -0,0 +1,260 @@
++"""T14: `explain` returns one dict for the CLI and the console's why page (M1.4), with explicit gaps (M1.5)."""
++
++import json
++import time
++
++import pytest
++from test_replay import cfg, recorded_run
++
++from recommender import cli
++from recommender.db import DB
++from recommender.explain import NO_LINEAGE_GAPS, explain, render
++from recommender.lineage import persist_cycle
 +
 +
-+def capture(res):
-+    return {r.lane: [[p.c.tmdb_id, p.score, p.reason] for p in r.picks] + [[s.c.tmdb_id, s.score] for s in r.ranked]
-+            for r in res}
++def _picked(d, run):
++    return d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' ORDER BY lane, pick_rank"
++                          " LIMIT 1", (run,)).fetchone()
 +
 +
-+def test_keys_read_during_run_archived_zlib_dedup(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    run = d.start_run("run")
-+    calls = []
-+    tmdb = Tmdb("k", d, transport=fixture_transport(calls), retries=0)
-+    tmdb.cached("/movie/1001", 30 * 86400)                       # read before recording: not archived
-+    rec = Recorder()
-+    tmdb.recorder = rec
-+    tmdb.details("movie", 1001)                                   # different params: a network read
-+    tmdb.cached("/movie/1001", 30 * 86400)                        # a cache hit is archived too
-+    assert tmdb.recommendations("movie", 99999, 1) == []          # a 404 turned into [] (uncached)
-+    d.cache_put('tmdb:/collection/50?{"x": 1}', {"parts": []})
-+    d.cache_put('tmdb:/collection/51?{"x": 1}', {"parts": []})   # same body under two keys
-+    tmdb.cached("/collection/50", None, x=1)
-+    tmdb.cached("/collection/51", None, x=1)
-+    tmdb.recorder = None
-+    tmdb.details("movie", 1002)                                   # after recording: not archived
-+    counts = archive.save(d, run, rec)
-+    keys = {r[0] for r in d.conn.execute("SELECT key FROM run_response WHERE run_id = ?", (run,))}
-+    assert keys == set(rec.bodies) and len(keys) == 5
-+    assert not any("1002" in k for k in keys)
-+    assert rec.bodies['tmdb:/movie/99999/recommendations?{"page": 1}'] == NOT_FOUND
-+    assert counts == {"keys": 5, "new_blobs": 3}                  # identical bodies share a blob: the two
-+    #                                                               details reads, and the two collections
-+    for blob, in d.conn.execute("SELECT body FROM response_blob"):
-+        json.loads(zlib.decompress(blob))                         # zlib(JSON)
-+    run2 = d.start_run("run")
-+    assert archive.save(d, run2, rec) == {"keys": 5, "new_blobs": 0}   # a later run reuses the blobs
-+    assert archive.load(d, run) == rec.bodies
++def _add_rec(d, run, cand, status="added"):
++    return d.conn.execute(
++        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
++        " added_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
++        (run, cand["lane"], cand["media_type"], cand["tmdb_id"], cand["title"], cand["year"], cand["score"] or 0.5,
++         cand["sources"] or '["discover"]', cand["reason"], cand["features"] or "{}", time.time(), status)).lastrowid
 +
 +
-+def test_archive_tmdb_never_hits_network():
-+    bodies = {'tmdb:/movie/1?{"append_to_response": "external_ids,release_dates,keywords"}': {"id": 1, "title": "A"},
-+              'tmdb:/movie/2/recommendations?{"page": 1}': NOT_FOUND,
-+              'tmdb:/movie/3?{"append_to_response": "external_ids,release_dates,keywords"}': NOT_FOUND}
-+    t = ArchiveTmdb(bodies)
-+    t.http = None                                                 # any network use would crash
-+    assert t.details("movie", 1) == {"id": 1, "title": "A"}
-+    assert t.recommendations("movie", 2, 1) == []                 # the live code's 404 handling, replayed
-+    assert t.details("movie", 3) == {}                            # ...and details' 404 branch writes nothing
-+    with pytest.raises(ArchiveMiss):
-+        t.details("movie", 4)                                     # never read by the run: refuse, don't fetch
-+    with pytest.raises(ArchiveMiss):
-+        t.get("/movie/4")
++def test_explain_feature_contributions_and_rank(tmp_path):
++    d, run, live = recorded_run(tmp_path)
++    p = _picked(d, run)
++    out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
++    weights = cfg().scoring.weights
++    feats = out["features"]
++    assert {f["feature"] for f in feats} == set(json.loads(p["features"]))
++    for f in feats:
++        assert f["weight"] == weights[f["feature"]] and f["contribution"] == pytest.approx(f["weight"] * f["value"], abs=1e-5)
++    contribs = [abs(f["contribution"]) for f in feats]
++    assert contribs == sorted(contribs, reverse=True)             # biggest contributor first
++    ranked = d.conn.execute("SELECT COUNT(*) FROM candidate WHERE run_id = ? AND lane = ? AND rank IS NOT NULL",
++                            (run, p["lane"])).fetchone()[0]
++    assert out["rank"] == {"rank": p["rank"], "of": ranked} and ranked > 1
++    assert out["outcome"] == "picked" and out["pick"]["order"] == p["pick_rank"]
++    assert out["runners_up"] and all(r["rank"] > 0 for r in out["runners_up"])
++    assert out["lineage"] == "native" and out["gaps"] == []
 +
 +
-+def test_replay_from_archive_matches_and_ignores_later_cache(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    run = d.start_run("run")
-+    calls = []
-+    tmdb = Tmdb("k", d, transport=fixture_transport(calls), retries=0)
-+    rec = Recorder()
-+    tmdb.recorder = rec
-+    kw = dict(today=TODAY, recommended=recommended(), llm_suggestions=llm_suggestions())
-+    live = run_cycle(cfg(), snapshot(), tmdb, None, None, **kw)
-+    tmdb.recorder = None
-+    archive.save(d, run, rec)
-+    assert calls and len(rec.bodies) > 50
-+    assert NOT_FOUND in rec.bodies.values()                      # the negative-answer path really ran
-+    d.conn.execute("UPDATE http_cache SET body = '{}'")           # the cache moves on (next week's run)
-+    d.conn.commit()
-+    replay = run_cycle(cfg(), snapshot(), ArchiveTmdb(archive.load(d, run)), None, None, **kw)
-+    assert capture(replay) == capture(live)
++def test_explain_seeds_carry_weight_and_viewer_names(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    cand = d.conn.execute(
++        "SELECT c.* FROM candidate c JOIN candidate_seed s ON s.run_id = c.run_id AND s.lane = c.lane"
++        " AND s.cand_tmdb_id = c.tmdb_id WHERE c.run_id = ? AND c.outcome = 'picked' LIMIT 1", (run,)).fetchone()
++    assert cand is not None                                      # the fixture has seed-led picks
++    out = explain(d, run_id=run, media_type=cand["media_type"], tmdb_id=cand["tmdb_id"])
++    seeds = out["seeds"]
++    assert isinstance(seeds, list) and seeds
++    assert [s["weight"] for s in seeds] == sorted((s["weight"] for s in seeds), reverse=True)
++    assert all(s["title"] for s in seeds)
++    assert any(s["finished_by"] for s in seeds) and all(set(s["finished_by"]) <= set(s["watched_by"]) for s in seeds)
 +
 +
-+def test_prune_older_than(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    now = 1_800_000_000.0
-+    old = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, 'run', 'ok')", (now - 500 * 86400,)).lastrowid
-+    new = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, 'run', 'ok')", (now - 10 * 86400,)).lastrowid
-+    d.conn.commit()
-+    r_old, r_new = Recorder(), Recorder()
-+    r_old.add("k:only-old", {"a": 1})
-+    r_old.add("k:shared", {"b": 2})
-+    r_new.add("k:shared", {"b": 2})
-+    archive.save(d, old, r_old)
-+    archive.save(d, new, r_new)
-+    out = archive.prune(d, 400, now=now)
-+    assert out == {"responses": 2, "blobs": 1}                    # the shared body stays
-+    assert archive.load(d, old) == {} and archive.load(d, new) == {"k:shared": {"b": 2}}
-+
-+
-+def test_record_run_failure_is_reported_not_raised(tmp_path, monkeypatch):
-+    d = DB(tmp_path / "e.db")
-+    run = d.start_run("run")
-+    rec = Recorder()
-+    rec.add("k", {"x": 1})
-+    monkeypatch.setattr(archive, "save", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("disk full")))
-+    assert archive.record_run(d, run, rec).startswith("response archive not recorded: RuntimeError")
-+    assert archive.record_run(d, run, None) is None
-+
-+
-+def test_llm_answer_recorded_under_its_cache_key(tmp_path):
-+    from recommender.llm import LlmSource
-+    from recommender.profile import Seed, TasteProfile
-+    d = DB(tmp_path / "e.db")
-+    c = cfg()
-+    c.urls.litellm = "http://llm"
-+    rec = Recorder()
-+    llm = LlmSource(c, "key", d, Tmdb("k", d, transport=httpx.MockTransport(
-+        lambda r: httpx.Response(200, json={"results": []}))), recorder=rec)
-+    llm.tmdb.recorder = rec
-+    p = TasteProfile("movie", "2026-11-29", 1, {"Drama": 1.0}, {"en": 1.0}, {}, 0.0, {}, [1.0],
-+                     seeds=[Seed(1, "movie", "A", 2000, 1.0, 1, 1, 1.0, ["Drama"], "en")])
-+    from recommender import llm as llmmod
-+    ck = "llm:" + llmmod.hashlib.sha256((c.llm.model + llmmod.build_prompt("movie", p, c.llm.suggestions)).encode()).hexdigest()
-+    d.cache_put(ck, {"suggestions": [{"title": "B", "year": 2001, "why": "x"}]})
-+    llm.suggestions("movie", p)
-+    assert rec.bodies[ck] == {"suggestions": [{"title": "B", "year": 2001, "why": "x"}]}
-+    assert any(k.startswith("tmdb:/search/movie") for k in rec.bodies)   # its TMDB lookups too
-+
-+
-+# --- T13 test pass: wiring, failure paths, boundaries, secrets ------------------------------------
-+from types import SimpleNamespace  # noqa: E402
-+
-+from recommender import cli, lineage  # noqa: E402
-+from recommender.clients.base import ApiError  # noqa: E402
-+
-+
-+def _run_once_env(tmp_path, monkeypatch, tmdb, cycle_fn):
-+    from recommender import act, lifecycle
-+    c = cfg()
-+    c.data_dir = tmp_path
++def test_backfill_gaps_rendered_not_blank(tmp_path):
++    """A run recorded before lineage: what the stored data allows, plus explicit gap messages (M1.5)."""
 +    d = DB(tmp_path / "engine.db")
-+    monkeypatch.setattr(act, "preflight", lambda *a: {})
-+    monkeypatch.setattr(act, "add_picks", lambda *a: [])
-+    monkeypatch.setattr(lifecycle, "update", lambda *a, **k: {})
-+    monkeypatch.setattr(cli, "run_cycle", cycle_fn)
-+    return c, d, SimpleNamespace(radarr=None, sonarr=None, tmdb=tmdb), SimpleNamespace(litellm_api_key="")
++    run = d.start_run("run")                                     # no lineage at all (pre-v4 run)
++    rec = d.conn.execute(
++        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
++        " added_at, status) VALUES (?, 'movie', 'movie', 77, 'Old Pick', 2024, 0.61, '[\"seed_recs\"]', 'Because X',"
++        " '{\"quality\": 0.8, \"taste\": 0.4}', ?, 'imported')", (run, time.time())).lastrowid
++    out = explain(d, rec_id=rec)
++    for key in ("seeds", "rank", "runners_up"):
++        assert isinstance(out[key], str) and "not recorded" in out[key]
++    assert out["gaps"] == NO_LINEAGE_GAPS + ["feature weights not recorded for this run"] and out["lineage"] == "none"
++    assert out["features"][0]["feature"] == "quality" and out["features"][0]["weight"] is None   # values only
++    assert out["reason"] == "Because X" and out["added"]["status"] == "imported"
++    text = render(out)
++    assert "Seeds: seed weights not recorded for this run" in text and "Gap: runners-up not recorded" in text
++    assert out["pick"].startswith("picked") and out["year"] == 2024
 +
 +
-+def _real_cycle(*a, **k):
-+    return run_cycle(cfg(), snapshot(), FakeTmdb(), None, None, today=TODAY,
-+                     recommended=recommended(), llm_suggestions=llm_suggestions())
++def test_backfilled_run_lists_its_gaps(tmp_path):
++    d, run, live = recorded_run(tmp_path)
++    persist_cycle(d, run, live, cfg=cfg(), snapshot_run_id=1, trigger="manual", lineage="backfill",
++                  gaps=["LLM suggestions reconstructed from cache"])
++    p = _picked(d, run)
++    out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
++    assert out["lineage"] == "backfill" and out["gaps"] == ["LLM suggestions reconstructed from cache"]
++    assert "Gap: LLM suggestions reconstructed from cache" in render(out)
 +
 +
-+def test_recorder_reset_when_run_cycle_raises(tmp_path, monkeypatch):
-+    tmdb = Tmdb("k", DB(tmp_path / "x.db"), transport=fixture_transport([]), retries=0)
-+
-+    def boom(cfg_, snap, t, *a, **k):
-+        assert t.recorder is not None                          # it was recording while the cycle ran
-+        t.details("movie", 1001)
-+        raise RuntimeError("cycle blew up")
-+
-+    monkeypatch.setattr(cli, "collect", lambda *a: snapshot())
-+    c, d, clients, secrets = _run_once_env(tmp_path, monkeypatch, tmdb, boom)
-+    with pytest.raises(RuntimeError):
-+        cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True)
-+    assert tmdb.recorder is None                               # no leak into later calls on the shared client
-+    assert d.conn.execute("SELECT status FROM run").fetchone()[0] == "failed"
-+    assert d.conn.execute("SELECT COUNT(*) FROM run_response").fetchone()[0] == 0   # nothing half-archived
++def test_explain_same_title_in_two_lanes_prefers_the_pick(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    p = _picked(d, run)
++    d.conn.execute("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, outcome, drop_reason)"
++                   " VALUES (?, 'zz_other', ?, ?, ?, 'dropped', 'already_in_library')",
++                   (run, p["media_type"], p["tmdb_id"], p["title"]))
++    d.conn.commit()
++    out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
++    assert out["lane"] == p["lane"] and out["outcome"] == "picked" and out["other_lanes"] == ["zz_other"]
 +
 +
-+def test_run_once_archives_cycle_reads_only_not_collect(tmp_path, monkeypatch):
-+    d0 = DB(tmp_path / "engine.db")
-+    tmdb = Tmdb("k", d0, transport=fixture_transport([]), retries=0)
-+
-+    def collect(cfg_, clients, db):
-+        clients.tmdb.details("movie", 1003)                    # collect-phase read
-+        assert clients.tmdb.recorder is None
-+        return snapshot()
-+
-+    def cyc(cfg_, snap, t, *a, **k):
-+        t.details("movie", 1001)
-+        return _real_cycle()
-+
-+    monkeypatch.setattr(cli, "collect", collect)
-+    c, _, clients, secrets = _run_once_env(tmp_path, monkeypatch, tmdb, cyc)
-+    s = cli.run_once(c, d0, clients, secrets, dry_run=False, no_llm=True)
-+    run = d0.conn.execute("SELECT id FROM run ORDER BY id DESC LIMIT 1").fetchone()[0]
-+    keys = set(archive.load(d0, run))
-+    assert any("/movie/1001" in k for k in keys) and not any("/movie/1003" in k for k in keys)
-+    assert tmdb.recorder is None and s["lineage"] == "recorded"
++def test_explain_dropped_title_says_why(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    c = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'dropped' LIMIT 1", (run,)).fetchone()
++    out = explain(d, run_id=run, media_type=c["media_type"], tmdb_id=c["tmdb_id"])
++    assert out["outcome"] == "dropped" and out["drop_reason"] == c["drop_reason"]
++    assert out["features"] == f"not scored: dropped ({c['drop_reason']})"
++    assert out["rank"].startswith("not ranked") and out["added"].startswith("not added")
++    assert f"Dropped: {c['drop_reason']}" in render(out)
 +
 +
-+def test_report_joins_lineage_and_archive_messages(tmp_path, monkeypatch):
-+    d0 = DB(tmp_path / "engine.db")
-+    tmdb = Tmdb("k", d0, transport=fixture_transport([]), retries=0)
-+    monkeypatch.setattr(cli, "collect", lambda *a: snapshot())
-+    c, _, clients, secrets = _run_once_env(tmp_path, monkeypatch, tmdb, _real_cycle)
-+    monkeypatch.setattr(lineage, "persist_cycle", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("lineage down")))
-+    monkeypatch.setattr(archive, "save", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("archive down")))
-+    s = cli.run_once(c, d0, clients, secrets, dry_run=False, no_llm=True)
-+    assert "lineage not recorded: RuntimeError: lineage down" in s["lineage"]
-+    assert "; response archive not recorded: RuntimeError: archive down" in s["lineage"]
-+    text = open(s["report"]).read()
-+    assert "lineage down" in text and "archive down" in text
-+    assert d0.conn.execute("SELECT status FROM run").fetchone()[0] == "ok"      # the run itself still succeeded
++def test_anticipated_source_wording_and_seedless_pick(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    p = _picked(d, run)
++    d.conn.execute("UPDATE candidate SET sources = '[\"anticipated\"]' WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
++                   (run, p["lane"], p["tmdb_id"]))
++    d.conn.execute("DELETE FROM candidate_seed WHERE run_id = ? AND lane = ? AND cand_tmdb_id = ?",
++                   (run, p["lane"], p["tmdb_id"]))
++    d.conn.commit()
++    out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
++    assert out["sources"] == [{"source": "anticipated", "meaning": "admitted as an anticipated sequel"}]
++    assert out["seeds"] == "no seed titles led here: found by admitted as an anticipated sequel"
 +
 +
-+def test_archive_failure_alone_reported_lineage_still_recorded(tmp_path, monkeypatch):
-+    d0 = DB(tmp_path / "engine.db")
-+    tmdb = Tmdb("k", d0, transport=fixture_transport([]), retries=0)
-+    monkeypatch.setattr(cli, "collect", lambda *a: snapshot())
-+    c, _, clients, secrets = _run_once_env(tmp_path, monkeypatch, tmdb, _real_cycle)
-+    monkeypatch.setattr(archive, "save", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("archive down")))
-+    s = cli.run_once(c, d0, clients, secrets, dry_run=False, no_llm=True)
-+    assert s["lineage"].startswith("response archive not recorded") and "lineage" not in s["lineage"].split(":")[0]
-+    assert d0.conn.execute("SELECT lineage FROM run").fetchone()[0] == "native"
++def test_explain_feedback_with_names_and_anonymous(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    p = _picked(d, run)
++    rec = _add_rec(d, run, p)
++    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (5, 'Sam', '111', 'seerr')")
++    now = time.time()
++    for plex, answer in ((5, "loved"), (None, "meh")):
++        d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, media_type, tmdb_id, discord_user_id, plex_user_id,"
++                       " answer, created_at, updated_at) VALUES ('dm', 1, ?, ?, ?, ?, ?, ?, ?, ?)",
++                       (rec, p["media_type"], p["tmdb_id"], str(100 + (plex or 0)), plex, answer, now, now))
++    d.conn.commit()
++    out = explain(d, rec_id=rec)
++    assert [(f["viewer"], f["answer"]) for f in out["feedback"]] == [("Sam", "loved"), ("someone (not linked)", "meh")]
++    assert out["rec_id"] == rec and out["added"]["status"] == "added"
++    assert "Sam: loved (dm)" in render(out)
 +
 +
-+def test_busy_db_archive_fails_safe(tmp_path, monkeypatch):
-+    import sqlite3
++def test_explain_cli_json_matches_function(tmp_path, monkeypatch, capsys):
++    d, run, _ = recorded_run(tmp_path)
++    p = _picked(d, run)
++    monkeypatch.setattr(cli, "load_config", lambda path: cfg(data_dir=str(tmp_path)))
++    assert cli.main(["explain", "--run", str(run), "--title-id", f"{p['media_type']}:{p['tmdb_id']}", "--json"]) == 0
++    printed = json.loads(capsys.readouterr().out)
++    assert printed == json.loads(json.dumps(explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])))
++    assert cli.main(["explain", "--run", str(run), "--title-id", f"{p['media_type']}:{p['tmdb_id']}"]) == 0
++    assert p["title"] in capsys.readouterr().out
 +
-+    from recommender import db as dbmod
-+    monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_S", 0.2)
-+    d = DB(tmp_path / "e.db")
++
++def test_explain_cli_errors(tmp_path, monkeypatch, capsys):
++    DB(tmp_path / "engine.db")
++    monkeypatch.setattr(cli, "load_config", lambda path: cfg(data_dir=str(tmp_path)))
++    assert cli.main(["explain", "--rec", "9"]) == 2
++    assert "no recommendation 9" in capsys.readouterr().err
++    for bad in (["explain"], ["explain", "--run", "1", "--title-id", "film:x"],
++                ["explain", "--rec", "1", "--run", "1", "--title-id", "movie:1"]):
++        assert cli.main(bad) == 2                                # usage errors: 2, like lookups
++
++
++def test_explain_unknown_title_in_unrecorded_run(tmp_path):
++    d = DB(tmp_path / "engine.db")
 +    run = d.start_run("run")
++    out = explain(d, run_id=run, media_type="movie", tmdb_id=5)
++    assert out["outcome"] == "unknown" and "this title isn't in the run's records" in out["gaps"]
++
++
++
++# --- T14 review fixes -----------------------------------------------------------------------------
++from recommender.explain import KEYS  # noqa: E402
++
++
++def _all_shapes(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    shapes = {}
++    for outcome in ("picked", "ranked", "dropped"):
++        c = d.conn.execute("SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = ? LIMIT 1",
++                           (run, outcome)).fetchone()
++        shapes[outcome] = explain(d, run_id=run, media_type=c[0], tmdb_id=c[1])
++    shapes["unknown"] = explain(d, run_id=run, media_type="movie", tmdb_id=1)
++    assert shapes["unknown"]["outcome"] == "unknown"             # movie 1 isn't a fixture candidate
++    old = d.start_run("run")
++    rid = d.conn.execute(
++        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
++        " added_at, status) VALUES (?, 'movie', 'movie', 5, 'Old', NULL, 0.5, '[]', NULL, '{}', ?, 'added')",
++        (old, time.time())).lastrowid
++    shapes["no_lineage"] = explain(d, rec_id=rid)
++    assert shapes["no_lineage"]["sources"] == "sources not recorded"
++    gap_run = d.start_run("run")                                  # record_lineage's failure mark
++    d.conn.execute("UPDATE run SET lineage = 'none', lineage_gaps = '[\"lineage not recorded\"]' WHERE id = ?", (gap_run,))
++    d.conn.commit()
++    shapes["lineage_failed"] = explain(d, run_id=gap_run, media_type="movie", tmdb_id=5)
++    return shapes
++
++
++def test_every_shape_has_the_same_keys_and_nothing_blank(tmp_path):
++    for name, out in _all_shapes(tmp_path).items():
++        assert tuple(out) == KEYS, name
++        for k, v in out.items():
++            assert v != "" and (v is not None or k == "rec_id"), (name, k)
++        assert not any(g.startswith("explain:") for g in out["gaps"]), name   # no bug-blanks filled
++        json.dumps(out)
++        assert "None" not in render(out), name
++
++
++def test_lineage_failed_run_says_so(tmp_path):
++    out = _all_shapes(tmp_path)["lineage_failed"]
++    assert out["gaps"][0] == "lineage not recorded" and "seed weights not recorded for this run" in out["gaps"]
++    assert out["outcome"] == "unknown"
++
++
++def test_missing_weight_counts_as_zero_and_ranks_last(tmp_path):
++    weights = {"quality": 1.0}                                    # a partial YAML override: others are 0 in scoring
++    d, run, _ = recorded_run(tmp_path, cfg(scoring={"weights": weights}))
++    p = _picked(d, run)
++    feats = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])["features"]
++    assert feats[0]["feature"] == "quality"
++    assert all(f["weight"] == 0.0 and f["contribution"] == 0.0 for f in feats[1:])
++
++
++def test_feedback_viewer_without_name_isnt_called_unlinked(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    rec = _add_rec(d, run, _picked(d, run))
++    now = time.time()
++    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer, created_at,"
++                   " updated_at) VALUES ('dm', 1, ?, '9', 77, 'loved', ?, ?)", (rec, now, now))
++    d.conn.commit()
++    assert explain(d, rec_id=rec)["feedback"][0]["viewer"] == "a Plex account (name unknown)"
++
++
++def test_live_pick_without_recommendation_points_to_the_report(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    p = _picked(d, run)
++    out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
++    assert out["added"] == "not added (see the run report)"     # a live run's pick whose add failed or was skipped
++    assert out["run_started"][-6] in "+-"                        # ISO with offset
++
++
++
++def test_a_blank_that_slips_through_is_filled_and_named(monkeypatch):
++    from recommender import explain as ex
++    out = {k: "x" for k in KEYS}
++    out.update(rec_id=None, gaps=[], other_lanes=[], reason="", genres=[])
++    fixed = ex._checked(out)
++    assert fixed["reason"] == "not recorded for this run" and fixed["genres"] == "not recorded for this run"
++    assert fixed["other_lanes"] == [] and fixed["rec_id"] is None
++    assert fixed["gaps"] == ["explain: reason was blank (a bug; please report)",
++                             "explain: genres was blank (a bug; please report)"]
++
++
++
++def test_scored_title_with_no_genres_is_none_not_a_bug(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    p = _picked(d, run)
++    d.conn.execute("UPDATE candidate SET genres = '[]' WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
++                   (run, p["lane"], p["tmdb_id"]))
++    d.conn.commit()
++    out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
++    assert out["genres"] == "none" and not any(g.startswith("explain:") for g in out["gaps"])
+diff --git a/tests/test_replay.py b/tests/test_replay.py
+new file mode 100644
+index 0000000..3e54568
+--- /dev/null
++++ b/tests/test_replay.py
+@@ -0,0 +1,223 @@
++"""T14: `replay` reproduces a recorded run from snapshot + run_input + archive, offline (M2.3)."""
++
++import json
++
++import pytest
++from cycle_fixture import TODAY, fixture_transport, llm_suggestions, recommended, snapshot
++
++from recommender import archive, cli
++from recommender.archive import Recorder
++from recommender.clients.tmdb import Tmdb
++from recommender.config import Config
++from recommender.db import DB
++from recommender.explain import ReplayUnavailable, replay
++from recommender.lineage import persist_cycle, record_lineage
++from recommender.pipeline import run_cycle
++
++URLS = {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}
++
++
++def cfg(**over):
++    return Config.model_validate({"urls": URLS, **over})
++
++
++def recorded_run(tmp_path, c=None, *, kind="run"):
++    """A live-like run: snapshot stored, cycle through a real Tmdb over HTTP, lineage + archive saved."""
++    c = c or cfg()
++    d = DB(tmp_path / "engine.db")
++    snap_run = d.start_run("collect")
++    d.save_snapshot(snap_run, snapshot())
++    run = d.start_run(kind)
++    tmdb = Tmdb("secret-key", d, transport=fixture_transport([]), retries=0)
 +    rec = Recorder()
-+    rec.add("k", {"x": 1})
-+    other = sqlite3.connect(tmp_path / "e.db", timeout=0.1, isolation_level=None)
-+    other.execute("BEGIN IMMEDIATE")
++    tmdb.recorder = rec
++    live = run_cycle(c, snapshot(), tmdb, d, None, today=TODAY, recommended=recommended(),
++                     llm_suggestions=llm_suggestions())
++    tmdb.recorder = None
++    persist_cycle(d, run, live, cfg=c, snapshot_run_id=snap_run, trigger="manual" if kind == "run" else None)
++    archive.save(d, run, rec)
++    d.finish_run(run, "ok")
++    return d, run, live
++
++
++def test_replay_identical_after_cache_overwritten(tmp_path):
++    d, run, live = recorded_run(tmp_path)
++    d.conn.execute("UPDATE http_cache SET body = '{}'")           # the cache has moved on
++    d.conn.commit()
++    res = replay(d, run)
++    assert res.identical, res.diff()
++    assert {lane: v["replayed"] for lane, v in res.lanes.items()} == {r.lane: [p.c.tmdb_id for p in r.picks] for r in live}
++    assert all(v["recorded"] for v in res.lanes.values())          # non-vacuous: every lane picked something
++
++
++def test_replay_uses_the_runs_own_config_not_todays(tmp_path):
++    weights = {"seed_affinity": 0.0, "taste": 0.0, "quality": 0.0, "breadth": 0.0, "freshness": 0.0,
++               "discovery": 1.0, "saturation": 0.0}
++    d, run, live = recorded_run(tmp_path, cfg(scoring={"weights": weights}, dry_run=False, data_dir="/data"))
++    default_picks = {r.lane: [p.c.tmdb_id for p in r.picks] for r in
++                     run_cycle(cfg(), snapshot(), Tmdb("k", d, transport=fixture_transport([]), retries=0), d, None,
++                               today=TODAY, recommended=recommended(), llm_suggestions=llm_suggestions())}
++    res = replay(d, run)
++    assert res.identical
++    assert {lane: v["replayed"] for lane, v in res.lanes.items()} != default_picks   # the weights mattered
++
++
++def test_replay_diff_exit_1(tmp_path, monkeypatch, capsys):
++    d, run, _ = recorded_run(tmp_path)
++    lane, tid = d.conn.execute("SELECT lane, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked'"
++                               " ORDER BY lane, pick_rank LIMIT 1", (run,)).fetchone()
++    d.conn.execute("UPDATE candidate SET outcome = 'ranked', pick_rank = NULL WHERE run_id = ? AND lane = ?"
++                   " AND tmdb_id = ?", (run, lane, tid))
++    d.conn.commit()                                              # the recorded picks no longer match
++    monkeypatch.setattr(cli, "load_config", lambda p: cfg(data_dir=str(tmp_path)))
++    assert cli.main(["replay", str(run)]) == 1
++    out = capsys.readouterr()
++    assert f"{lane}: DIFFERENT" in out.out and "recorded" in out.err
++
++
++def test_replay_cli_same_exit_0(tmp_path, monkeypatch, capsys):
++    d, run, _ = recorded_run(tmp_path)
++    monkeypatch.setattr(cli, "load_config", lambda p: cfg(data_dir=str(tmp_path)))
++    assert cli.main(["replay", str(run)]) == 0
++    assert "DIFFERENT" not in capsys.readouterr().out
++
++
++def test_replay_dry_run_works_too(tmp_path):
++    d, run, _ = recorded_run(tmp_path, kind="dry-run")
++    assert replay(d, run).identical
++
++
++@pytest.mark.parametrize("break_it,message", [
++    (lambda d, run: d.conn.execute("UPDATE run SET lineage = NULL WHERE id = ?", (run,)), "no lineage"),
++    (lambda d, run: d.conn.execute("DELETE FROM run_response WHERE run_id = ?", (run,)), "no archive for run"),
++    (lambda d, run: d.conn.execute("DELETE FROM run_input WHERE run_id = ?", (run,)), "no recorded inputs"),
++    (lambda d, run: d.conn.execute("UPDATE run SET snapshot_run_id = NULL WHERE id = ?", (run,)), "no snapshot"),
++])
++def test_replay_unavailable_says_why(tmp_path, break_it, message):
++    d, run, _ = recorded_run(tmp_path)
++    break_it(d, run)
++    d.conn.commit()
++    with pytest.raises(ReplayUnavailable, match=message):
++        replay(d, run)
++
++
++def _edit_inputs(d, run, fn):
++    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
++    fn(inputs)
++    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (json.dumps(inputs), run))
++    d.conn.commit()
++
++
++def test_replay_raises_if_a_lanes_llm_suggestions_are_missing(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    _edit_inputs(d, run, lambda i: i["llm"].pop("movie"))
++    with pytest.raises(ReplayUnavailable, match="no recorded LLM suggestions for lane"):
++        replay(d, run)
++
++
++def test_replay_missing_input_key_is_a_bug_and_newer_version_refused(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    _edit_inputs(d, run, lambda i: i.pop("today"))
++    with pytest.raises(ReplayUnavailable, match="lack 'today'"):
++        replay(d, run)
++    _edit_inputs(d, run, lambda i: i.update(v=2, today=TODAY.isoformat()))
++    with pytest.raises(ReplayUnavailable, match="format 2 not understood"):
++        replay(d, run)
++
++
++def test_replay_archive_miss_is_reported(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    d.conn.execute("DELETE FROM run_response WHERE run_id = ? AND key LIKE 'tmdb:/movie/%' AND rowid IN"
++                   " (SELECT rowid FROM run_response WHERE run_id = ? AND key LIKE 'tmdb:/movie/%' LIMIT 1)", (run, run))
++    d.conn.commit()
++    with pytest.raises(ReplayUnavailable, match="archive lacks a response"):
++        replay(d, run)
++
++
++def test_replay_missing_run_and_cli_exit_2(tmp_path, monkeypatch, capsys):
++    DB(tmp_path / "engine.db")
++    monkeypatch.setattr(cli, "load_config", lambda p: cfg(data_dir=str(tmp_path)))
++    assert cli.main(["replay", "42"]) == 2
++    assert "run 42 doesn't exist" in capsys.readouterr().err
++
++
++def test_replay_never_touches_the_network_or_writes_cache(tmp_path, monkeypatch):
++    d, run, _ = recorded_run(tmp_path)
++    import httpx
++    monkeypatch.setattr(httpx.Client, "send", lambda *a, **k: pytest.fail("network used in replay"))
++    before = d.conn.execute("SELECT COUNT(*), SUM(LENGTH(body)) FROM http_cache").fetchone()
++    assert replay(d, run).identical
++    assert d.conn.execute("SELECT COUNT(*), SUM(LENGTH(body)) FROM http_cache").fetchone() == before
++
++
++def test_record_lineage_then_replay_roundtrip(tmp_path):
++    """The best-effort path (`record_lineage`) records what replay needs, too."""
++    d, run, live = recorded_run(tmp_path)
++    assert record_lineage(d, run, live, cfg=cfg(), snapshot_run_id=1, trigger="manual") is None
++    assert replay(d, run).identical
++
++
++def test_replay_passes_the_recorded_inputs_to_the_cycle(tmp_path, monkeypatch):
++    """recommended (as tuples), today and per-lane suggestions reach run_cycle exactly as recorded."""
++    import datetime as dt
++
++    from recommender import explain as ex
++    d, run, _ = recorded_run(tmp_path)
++    seen = {}
++    real = ex.run_cycle
++
++    def spy(*a, **k):
++        seen.update(k)
++        return real(*a, **k)
++
++    monkeypatch.setattr(ex, "run_cycle", spy)
++    assert replay(d, run).identical
++    assert seen["recommended"] == recommended() and all(isinstance(k, tuple) for k in seen["recommended"])
++    assert seen["today"] == TODAY and isinstance(seen["today"], dt.date)
++    assert seen["llm_suggestions"] == llm_suggestions()
++
++
++
++def test_replay_overrides_dry_run_data_dir_and_drops_non_engine_sections(tmp_path):
++    from recommender.explain import replay_inputs
++    stored = cfg(dry_run=False, data_dir="/data", discord={"dm_allowlist": [123]})
++    d, run, _ = recorded_run(tmp_path, stored)
++    c, inputs, _, _ = replay_inputs(d, run)
++    assert c.dry_run is True and c.data_dir == tmp_path
++    assert c.discord.dm_allowlist == []                          # non-engine: back to the default
++
++
++def test_replay_lane_missing_from_inputs_but_enabled_in_config(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    _edit_inputs(d, run, lambda i: (i["llm"].pop("tv"), i["lanes"].remove("tv")))   # a writer that skipped a lane
++    with pytest.raises(ReplayUnavailable, match="no recorded LLM suggestions for lane"):
++        replay(d, run)
++
++
++@pytest.mark.parametrize("break_it,message", [
++    (lambda d, run: d.conn.execute("DELETE FROM snapshot"), "snapshot .* is gone"),
++    (lambda d, run: d.conn.execute("UPDATE run_input SET config = json_set(config, '$.scoring.weights', 'x')"),
++     "stored config or date no longer loads"),
++    (lambda d, run: d.conn.execute("UPDATE run_input SET inputs = json_set(inputs, '$.today', 'not-a-date')"),
++     "stored config or date no longer loads"),
++    (lambda d, run: d.conn.execute("UPDATE run_input SET inputs = json_set(inputs, '$.today', json('null'))"),
++     "lack 'today'"),
++])
++def test_replay_broken_stored_data_is_unavailable_not_a_crash(tmp_path, monkeypatch, capsys, break_it, message):
++    d, run, _ = recorded_run(tmp_path)
++    break_it(d, run)
++    d.conn.commit()
++    with pytest.raises(ReplayUnavailable, match=message):
++        replay(d, run)
++    monkeypatch.setattr(cli, "load_config", lambda p: cfg(data_dir=str(tmp_path)))
++    assert cli.main(["replay", str(run)]) == 2                   # never 1 ("differs") from a traceback
++
++
++def test_replay_lane_with_zero_recorded_picks(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    lane = d.conn.execute("SELECT lane FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()[0]
++    d.conn.execute("UPDATE candidate SET outcome = 'ranked', pick_rank = NULL WHERE run_id = ? AND lane = ? AND outcome = 'picked'",
++                   (run, lane))
++    d.conn.commit()
++    res = replay(d, run)
++    assert not res.identical and res.lanes[lane]["recorded"] == [] and res.lanes[lane]["replayed"]
+diff --git a/tests/test_replay_extra.py b/tests/test_replay_extra.py
+new file mode 100644
+index 0000000..5b4bf7e
+--- /dev/null
++++ b/tests/test_replay_extra.py
+@@ -0,0 +1,116 @@
++"""T14 (tester pass): replay inputs that matter, and explain/render robustness across every shape."""
++
++import json
++import time
++
++import pytest
++from cycle_fixture import TODAY
++from test_replay import cfg, recorded_run, _edit_inputs
++
++from recommender.db import DB
++from recommender.explain import explain, render, replay, replay_inputs
++from recommender.lineage import ENGINE_SECTIONS
++
++
++def _picks(d, run):
++    return d.conn.execute("SELECT lane, media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked'",
++                          (run,)).fetchall()
++
++
++def test_recommended_set_matters_in_replay(tmp_path):
++    """Replay must use the recorded `recommended`, not an empty or fresh one: dropping it changes the picks."""
++    d, run, _ = recorded_run(tmp_path)
++    keys = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])["recommended"]
++    assert keys, "fixture has a non-empty recommended set"
++    assert replay(d, run).identical
++    # a title that was excluded as already recommended is a recorded drop; forgetting the set must change something
++    _edit_inputs(d, run, lambda i: i.update(recommended=[]))
 +    try:
-+        msg = archive.record_run(d, run, rec)
-+    finally:
-+        other.execute("ROLLBACK")
-+        other.close()
-+    assert msg and msg.startswith("response archive not recorded") and len(msg) <= 300
-+    assert not d.conn.in_transaction
-+    assert d.conn.execute("SELECT COUNT(*) FROM run_response").fetchone()[0] == 0
-+    assert d.conn.execute("SELECT COUNT(*) FROM response_blob").fetchone()[0] == 0
++        res = replay(d, run)
++    except Exception as e:  # an archive miss is also a change (a new candidate needing a fetch)
++        assert "archive" in str(e)
++    else:
++        assert not res.identical
 +
 +
-+def test_dry_run_command_resets_recorder_and_archives(tmp_path, monkeypatch):
-+    c = cfg()
-+    c.data_dir = tmp_path
-+    d = DB(tmp_path / "engine.db")
-+    tmdb = Tmdb("k", d, transport=fixture_transport([]), retries=0)
-+    seen = {}
-+
-+    def cyc(cfg_, snap, t, *a, **k):
-+        seen["rec"] = t.recorder
-+        t.details("movie", 1001)
-+        return _real_cycle()
-+
-+    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, SimpleNamespace(tmdb=tmdb)))
-+    monkeypatch.setattr(cli, "_latest_snapshot", lambda db: (1, snapshot()), raising=False)
-+    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(litellm_api_key="")))
-+    monkeypatch.setattr(cli, "run_cycle", cyc)
-+    (tmp_path / "reports").mkdir()
-+    args = SimpleNamespace(no_llm=True, snapshot=None, fresh=False, config=None)
-+    cli.cmd_dry_run(args)                                         # a setup break must fail, not skip
-+    assert seen["rec"] is not None and tmdb.recorder is None
-+    run = d.conn.execute("SELECT id FROM run WHERE kind = 'dry-run'").fetchone()[0]
-+    assert archive.load(d, run)                                  # the dry run's reads were archived
++def test_today_is_taken_from_the_run_input(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    _edit_inputs(d, run, lambda i: i.update(today="2031-01-01"))
++    try:
++        res = replay(d, run)
++    except Exception as e:
++        assert "archive" in str(e)
++    else:
++        assert not res.identical, "today didn't influence the replay"
 +
 +
-+def test_non_404_error_not_recorded_and_404_reraised():
-+    calls = []
-+
-+    def handler(req):
-+        calls.append(req.url.path)
-+        return httpx.Response(500 if "boom" in req.url.path else 404, json={})
-+
-+    class _Mem:
-+        def cache_get(self, k, a):
-+            return None
-+
-+        def cache_put(self, k, v):
-+            pass
-+
-+    t = Tmdb("k", _Mem(), transport=httpx.MockTransport(handler), retries=0)
-+    t.recorder = rec = Recorder()
-+    with pytest.raises(ApiError):
-+        t.cached("/boom")
-+    assert rec.bodies == {}
-+    with pytest.raises(ApiError) as ei:
-+        t.cached("/gone")
-+    assert ei.value.status == 404 and list(rec.bodies.values()) == [NOT_FOUND]
++def test_stored_non_engine_sections_are_ignored(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    row = d.conn.execute("SELECT config FROM run_input WHERE run_id = ?", (run,)).fetchone()
++    stored = json.loads(row[0])
++    stored.update(discord={"token_env": "X", "dm_allowlist": ["123"]}, console={"port": 1}, dry_run=False,
++                  data_dir="/elsewhere", bogus_section={"a": 1})
++    d.conn.execute("UPDATE run_input SET config = ? WHERE run_id = ?", (json.dumps(stored), run))
++    d.conn.commit()
++    c, *_ = replay_inputs(d, run)
++    assert c.dry_run is True and str(c.data_dir) == str(tmp_path)
++    assert c.discord.model_dump() == cfg().discord.model_dump()
++    assert c.console.model_dump() == cfg().console.model_dump()
++    assert replay(d, run).identical
 +
 +
-+def test_details_404_replays_as_empty_dict_identically(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    run = d.start_run("run")
-+    tmdb = Tmdb("k", d, transport=fixture_transport([]), retries=0)
-+    tmdb.recorder = rec = Recorder()
-+    live = tmdb.details("movie", 99999)
-+    assert live == {}
-+    assert d.cache_get('tmdb:/movie/99999?{"append_to_response": "external_ids,release_dates,keywords"}', None) == {}
-+    tmdb.recorder = None
-+    archive.save(d, run, rec)
-+    t = ArchiveTmdb(archive.load(d, run))
-+    assert t.details("movie", 99999) == live
-+    assert d.cache_get("tmdb:/never", None) is None              # replay wrote nothing to the cache
++def test_replay_with_some_lanes_missing_from_inputs(tmp_path):
++    """A run recorded with only some lanes: replay compares just those (no spurious diff, no crash)."""
++    d, run, _ = recorded_run(tmp_path)
++    lanes = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])["lanes"]
++    assert len(lanes) > 1
++    assert set(replay(d, run).lanes) == set(lanes)
 +
 +
-+def test_recorder_first_body_wins():
-+    r = Recorder()
-+    r.add("k", NOT_FOUND)
-+    r.add("k", {"later": 1})
-+    assert r.bodies["k"] == NOT_FOUND
++def test_explain_by_rec_id_when_rec_from_other_run(tmp_path):
++    """explain(rec_id) uses the recommendation's own run, not whichever run holds candidate rows."""
++    d, run, _ = recorded_run(tmp_path)
++    p = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()
++    later = d.start_run("run")
++    rec = d.conn.execute(
++        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
++        " added_at, status) VALUES (?, ?, ?, ?, ?, ?, 0.5, '[\"discover\"]', 'r', '{\"quality\": 0.5}', ?, 'added')",
++        (later, p["lane"], p["media_type"], p["tmdb_id"], p["title"], p["year"], time.time())).lastrowid
++    out = explain(d, rec_id=rec)
++    assert out["run_id"] == later and out["rec_id"] == rec
++    assert out["outcome"] == "picked" and isinstance(out["features"], list)
++    json.dumps(out)
++    assert "None" not in render(out)
 +
 +
-+def test_save_replaces_a_runs_mapping(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    run = d.start_run("run")
-+    a, b = Recorder(), Recorder()
-+    a.add("k1", {"v": 1})
-+    b.add("k2", {"v": 2})
-+    archive.save(d, run, a)
-+    archive.save(d, run, b)
-+    assert archive.load(d, run) == {"k2": {"v": 2}}
++def test_render_and_json_every_shape_no_none(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    shapes = []
++    for outcome in ("picked", "ranked", "dropped"):
++        c = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = ? LIMIT 1", (run, outcome)).fetchone()
++        if c:
++            shapes.append(explain(d, run_id=run, media_type=c["media_type"], tmdb_id=c["tmdb_id"]))
++    assert len(shapes) >= 2
++    # unknown title, in a native run and in an unrecorded one
++    shapes.append(explain(d, run_id=run, media_type="movie", tmdb_id=999999))
++    d2 = DB(tmp_path / "other.db")
++    r2 = d2.start_run("run")
++    shapes.append(explain(d2, run_id=r2, media_type="movie", tmdb_id=5))
++    for s in shapes:
++        json.dumps(s)
++        text = render(s)
++        assert "None" not in text and text.strip(), (s.get("outcome"), text)
 +
 +
-+def test_llm_resolve_uses_archive_search_and_misses_raise():
-+    from recommender.llm import LlmSource
-+    c = cfg()
-+    key = 'tmdb:/search/movie?{"query": "Alpha", "year": 2000}'
-+    hit = {"id": 7, "title": "Alpha", "release_date": "2000-05-01"}
-+    t = ArchiveTmdb({key: {"results": [hit]}})
-+    t.http = None
-+    llm = LlmSource(c, "k", None, t)
-+    assert llm.resolve("movie", "Alpha", 2000) == hit
-+    with pytest.raises(ArchiveMiss):
-+        llm.resolve("movie", "Beta", 2001)                       # not read by the run: no network, no guess
++def test_explain_no_blank_fields_for_native_shapes(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    for c in d.conn.execute("SELECT * FROM candidate WHERE run_id = ?", (run,)).fetchall()[:60]:
++        out = explain(d, run_id=run, media_type=c["media_type"], tmdb_id=c["tmdb_id"])
++        for k in ("features", "seeds", "rank", "runners_up", "added", "rules", "multipliers"):
++            assert out[k] not in ("", None, [], {}), (c["outcome"], k)
 +
 +
-+def test_prune_boundaries_and_empty(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    now = 1_800_000_000.0
-+    assert archive.prune(d, 400, now=now) == {"responses": 0, "blobs": 0}
-+    ids = {}
-+    for name, age in (("exact", 400), ("just_over", 400 * 86400 + 1), ("just_under", 400 * 86400 - 1)):
-+        started = now - (age if name != "exact" else 400 * 86400)
-+        ids[name] = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, 'run', 'ok')",
-+                                   (started,)).lastrowid
-+        r = Recorder()
-+        r.add("k:" + name, {"n": name})
-+        d.conn.commit()
-+        archive.save(d, ids[name], r)
-+    out = archive.prune(d, 400, now=now)
-+    assert out == {"responses": 1, "blobs": 1}                   # only the strictly older run goes
-+    assert archive.load(d, ids["just_over"]) == {}
-+    assert archive.load(d, ids["exact"]) and archive.load(d, ids["just_under"])
-+    assert archive.prune(d, 400, now=now) == {"responses": 0, "blobs": 0}   # idempotent
-+
-+
-+@pytest.mark.parametrize("arg,days", [("400d", 400.0), ("400", 400.0), ("400days", 400.0), ("0.5d", 0.5)])
-+def test_archive_prune_cli_parsing(tmp_path, monkeypatch, capsys, arg, days):
-+    c = cfg()
-+    c.data_dir = tmp_path
-+    seen = {}
-+    monkeypatch.setattr(cli, "load_config", lambda p: c)
-+    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **k: None)
-+    monkeypatch.setattr(archive, "prune", lambda db, n, now=None: seen.setdefault("days", n) and {"responses": 0, "blobs": 0})
-+    extra = ["--force"] if days < 30 else []                     # under 30 days needs --force
-+    assert cli.main(["archive-prune", "--older-than", arg, *extra]) == 0
-+    assert seen["days"] == days
-+    assert json.loads(capsys.readouterr().out) == {"responses": 0, "blobs": 0}
-+
-+
-+def test_archive_prune_requires_older_than():
-+    with pytest.raises(SystemExit):
-+        cli.main(["archive-prune"])
-+
-+
-+def test_api_key_never_in_archived_keys_or_bodies(tmp_path):
-+    secret = "SECRET-TMDB-KEY-0123"
-+    d = DB(tmp_path / "e.db")
-+    run = d.start_run("run")
-+    seen_urls = []
-+
-+    def spy(req):
-+        seen_urls.append(str(req.url))
-+        return fixture_transport([]).handle_request(req)
-+
-+    tmdb = Tmdb(secret, d, transport=httpx.MockTransport(spy), retries=0)
-+    tmdb.recorder = rec = Recorder()
-+    run_cycle(cfg(), snapshot(), tmdb, None, None, today=TODAY, recommended=recommended(),
-+              llm_suggestions=llm_suggestions())
-+    tmdb.recorder = None
-+    archive.save(d, run, rec)
-+    assert any(secret in u for u in seen_urls)                    # the client does send it (query param)...
-+    for key, body in archive.load(d, run).items():                # ...but it never reaches the archive
-+        assert secret not in key and secret not in json.dumps(body)
-+    for key, h, blob in d.conn.execute("SELECT rr.key, rb.hash, rb.body FROM run_response rr JOIN response_blob rb USING (hash)"):
-+        assert secret not in key and secret.encode() not in zlib.decompress(blob)
-+
-+
-+
-+# --- T13 review fixes -----------------------------------------------------------------------------
-+def test_archive_prune_refuses_small_or_malformed_values(tmp_path, monkeypatch):
-+    c = cfg()
-+    c.data_dir = tmp_path
-+    monkeypatch.setattr(cli, "load_config", lambda p: c)
-+    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **k: None)
-+    called = []
-+    monkeypatch.setattr(archive, "prune", lambda *a, **k: called.append(1) or {})
-+    for bad in ("0", "-5", "29d", "lots"):
-+        with pytest.raises(SystemExit):
-+            cli.main(["archive-prune", "--older-than", bad])
-+    assert called == []
-+
-+
-+def test_recorder_holds_compressed_bodies_and_isnt_affected_by_later_mutation():
-+    rec = Recorder()
-+    body = {"results": [{"id": 1, "title": "A"}]}
-+    rec.add("k1", body)
-+    rec.add("k2", {"results": [{"id": 1, "title": "A"}]})        # same content: one blob
-+    body["results"].append({"id": 2})                           # a caller mutating its object later
-+    rec.add("k1", {"other": True})                               # first body per key wins
-+    assert len(rec.blobs) == 1 and all(isinstance(b, bytes) for b in rec.blobs.values())
-+    assert rec.bodies == {"k1": {"results": [{"id": 1, "title": "A"}]}, "k2": {"results": [{"id": 1, "title": "A"}]}}
-+
-+
-+def test_prune_drops_orphan_mappings(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    rec = Recorder()
-+    rec.add("k", {"x": 1})
-+    archive.save(d, 999, rec)                                    # no run row 999 (e.g. a deleted preview)
-+    assert archive.prune(d, 400) == {"responses": 1, "blobs": 1}
-+
-+
-+def test_details_404_recorded_live_then_replayed(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    run = d.start_run("run")
-+    tmdb = Tmdb("k", d, transport=fixture_transport([]), retries=0)
-+    rec = Recorder()
-+    tmdb.recorder = rec
-+    assert tmdb.details("movie", 99999) == {}                    # 404 live: cached as {} by the client
-+    tmdb.recorder = None
-+    archive.save(d, run, rec)
-+    assert ArchiveTmdb(archive.load(d, run)).details("movie", 99999) == {}
-+
-+
-+def test_cache_key_is_shared_by_client_and_archive():
-+    assert Tmdb.cache_key("/movie/1", page=2, a="b") == 'tmdb:/movie/1?{"a": "b", "page": 2}'
-+    t = ArchiveTmdb({Tmdb.cache_key("/movie/1", page=2): {"ok": 1}})
-+    assert t.cached("/movie/1", page=2) == {"ok": 1}
-+
-+
-+def test_run_once_writes_the_archive(tmp_path, monkeypatch):
-+    from types import SimpleNamespace
-+
-+    from recommender import act, lifecycle
-+    c = cfg()
-+    c.data_dir = tmp_path
-+    d = DB(tmp_path / "engine.db")
-+    tmdb = SimpleNamespace(recorder=None)
-+
-+    def cyc(*a, **k):
-+        tmdb.recorder.add('tmdb:/movie/1?{}', {"id": 1})           # what a real cycle's reads do
-+        return _real_cycle()
-+
-+    monkeypatch.setattr(cli, "collect", lambda *a: snapshot())
-+    monkeypatch.setattr(act, "preflight", lambda *a: {})
-+    monkeypatch.setattr(act, "add_picks", lambda *a: [])
-+    monkeypatch.setattr(lifecycle, "update", lambda *a, **k: {})
-+    monkeypatch.setattr(cli, "run_cycle", cyc)
-+    s = cli.run_once(c, d, SimpleNamespace(radarr=None, sonarr=None, tmdb=tmdb), SimpleNamespace(litellm_api_key=""),
-+                     dry_run=False, no_llm=True, trigger="manual")
-+    run = d.conn.execute("SELECT id FROM run ORDER BY id DESC LIMIT 1").fetchone()[0]
-+    assert archive.load(d, run) == {'tmdb:/movie/1?{}': {"id": 1}} and tmdb.recorder is None
-+    assert s["lineage"] == "recorded"
-diff --git a/tests/test_db.py b/tests/test_db.py
-index a506d5b..c7dcce8 100644
---- a/tests/test_db.py
-+++ b/tests/test_db.py
-@@ -480,7 +480,7 @@ V4_COLUMNS = {
-     "candidate_seed": ["run_id", "lane", "media_type", "cand_tmdb_id", "seed_tmdb_id", "direction", "weight"],
-     "recommendation_event": ["rec_id", "at", "status", "detail"],
-     "response_blob": ["hash", "body"],
--    "run_response": ["run_id", "key", "hash", "fetched_at"],
-+    "run_response": ["run_id", "key", "hash", "archived_at"],
-     "run_followup": ["run_id", "kind", "status", "detail", "at"],
- }
- V4_PKS = {
-diff --git a/tests/test_lineage.py b/tests/test_lineage.py
-index 03a3e4f..72535dc 100644
---- a/tests/test_lineage.py
-+++ b/tests/test_lineage.py
-@@ -129,7 +129,7 @@ def _fake_run_once_env(tmp_path, monkeypatch, *, persist_error=None):
-         def boom(*a, **k):
-             raise persist_error
-         monkeypatch.setattr(lineage, "persist_cycle", boom)
--    return c, d, SimpleNamespace(radarr=None, sonarr=None, tmdb=None), SimpleNamespace(litellm_api_key="")
-+    return c, d, SimpleNamespace(radarr=None, sonarr=None, tmdb=SimpleNamespace(recorder=None)), SimpleNamespace(litellm_api_key="")
- 
- 
- def test_persist_failure_does_not_fail_run(tmp_path, monkeypatch):
++def test_engine_sections_all_fields_of_config_classified():
++    from recommender.config import Config
++    from recommender.lineage import NON_ENGINE_SECTIONS
++    assert set(Config.model_fields) == set(ENGINE_SECTIONS) | set(NON_ENGINE_SECTIONS)

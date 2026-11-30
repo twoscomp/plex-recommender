@@ -279,6 +279,49 @@ def cmd_archive_prune(args) -> int:
     return 0
 
 
+def cmd_replay(args) -> int:
+    """Re-run a recorded cycle from its snapshot, inputs and archive (no network); 0 = same picks, 1 = differ, 2 = can't."""
+    from . import explain
+    cfg = load_config(args.config)
+    try:
+        res = explain.replay(DB(cfg.db_path), args.run_id)
+    except explain.ReplayUnavailable as e:
+        print(f"replay unavailable: {e}", file=sys.stderr)
+        return 2
+    for lane, v in res.lanes.items():
+        print(f"{lane}: {'same' if v['recorded'] == v['replayed'] else 'DIFFERENT'} {v['replayed']}")
+    for line in res.diff():
+        print(line, file=sys.stderr)
+    return 0 if res.identical else 1
+
+
+def cmd_explain(args) -> int:
+    """Why a title was picked (or not): --rec ID, or --run ID --title-id movie:123."""
+    from . import explain
+    cfg = load_config(args.config)
+    db = DB(cfg.db_path)
+    try:
+        if args.rec is not None and (args.run is not None or args.title_id):
+            print("explain: pass --rec ID, or --run ID --title-id movie:123, not both", file=sys.stderr)
+            return 2
+        if args.rec is not None:
+            d = explain.explain(db, rec_id=args.rec)
+        elif args.run is not None and args.title_id:
+            mt, _, tid = args.title_id.partition(":")
+            if mt not in ("movie", "tv") or not tid.isdigit():
+                print(f"--title-id: expected movie:123 or tv:456, got {args.title_id!r}", file=sys.stderr)
+                return 2
+            d = explain.explain(db, run_id=args.run, media_type=mt, tmdb_id=int(tid))
+        else:
+            print("explain: pass --rec ID, or --run ID --title-id movie:123", file=sys.stderr)
+            return 2
+    except LookupError as e:
+        print(str(e).strip("'\""), file=sys.stderr)
+        return 2
+    print(json.dumps(d, indent=2) if args.json else explain.render(d))   # KEYS order
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="recommender")
     ap.add_argument("-c", "--config", help="config.yaml (default $RECOMMENDER_CONFIG or /data/config.yaml)")
@@ -303,6 +346,15 @@ def main(argv=None) -> int:
     ap_prune.add_argument("--older-than", required=True, metavar="DAYS")
     ap_prune.add_argument("--force", action="store_true", help="allow less than 30 days")
     ap_prune.set_defaults(fn=cmd_archive_prune)
+    rp = sub.add_parser("replay", help="re-run a recorded run from its archive, offline; exit 1 if picks differ")
+    rp.add_argument("run_id", type=int)
+    rp.set_defaults(fn=cmd_replay)
+    ex = sub.add_parser("explain", help="why a title was picked: --rec ID, or --run ID --title-id movie:123")
+    ex.add_argument("--rec", type=int)
+    ex.add_argument("--run", type=int)
+    ex.add_argument("--title-id", metavar="TYPE:ID")
+    ex.add_argument("--json", action="store_true", help="the dict the console's why page uses")
+    ex.set_defaults(fn=cmd_explain)
     sub.add_parser("console", help="console service: web pages on :8080, Discord bot, feedback loops").set_defaults(fn=cmd_console)
     t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
     t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")
