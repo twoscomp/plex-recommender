@@ -1,37 +1,43 @@
-# Review: T2 console service skeleton
+# Review: T3 migration v3 (feedback schema) and feedback write helper
 
-**Final verdict: PASS** (re-review after fixes; tester PASS 96/96)
+**Final verdict: PASS** (third review; tester PASS 135/135)
 
-## Re-review: PASS
+## Second re-review: PASS
 
-All six first-review findings are fixed correctly, each with a test that fails on the old code. No blocker or major findings. Checked: the `serve()` rewrite (supervisor death → clean uvicorn stop, exit 1; SIGTERM → exit 0; port in use still exits 1), the disconnect handling (the route is never called; the header-token path keeps Starlette's own `ClientDisconnect`), and the fail-closed `allowed_hosts` default (a missing name gives a loud 400 at deploy; the old engine ignores the new keys).
+The four minors below are fixed and nothing new was found. Its note (a test wrote `dm_event` via `save_or_queue`) was applied: the test now uses `write_now`. T8 must add the Stop/Not me test now in tasks.md (opt-out and `dm_event` saved together, or the viewer is told it didn't save).
 
-Non-blocking notes, carried into T5:
-- `main.py`: set `timeout_graceful_shutdown=5` on `uvicorn.Config`, so a hung request can't block the exit-1 restart and SIGTERM stays inside Swarm's 10 s grace period.
-- `main.py`: return 1 whenever uvicorn stops without a stop signal (for example a lifespan startup failure). Today it returns 0, which Swarm's `any` restart condition still restarts.
-- `test_real_process_sigterm_exits_0` is timing-dependent (about 10 s to come up); keep it, but it's the likeliest to flake on a loaded machine.
+## First re-review: PASS, with four minors (all fixed)
+
+- `oldest_pending_age` raced with the retry thread (IndexError → 500 on `/healthz`, a false Kuma alert). Fixed: head snapshot in try/except. Test: `test_oldest_pending_age_survives_queue_emptied_concurrently`.
+- The retry loop held `_lock` through a full 30 s busy wait, delaying answers that only append. Fixed: `feedback_retry` calls `flush(busy_ms=1000)`. Test: `test_retry_loop_uses_short_busy_wait`.
+- The `busy_timeout` override restored the module default, not the connection's own value. Fixed. Test: `test_busy_override_restores_the_connections_own_timeout`.
+- The guidance split a Stop across `write_now` (opt-out) and `save_or_queue` (`dm_event`), so a busy DB could count a Stop that didn't take effect (M5.7). Fixed in the docstrings, plan §2.2 and T8: both in one `write_now`, confirmed only if saved.
+
+Checked by the reviewer: the savepoint split-transaction check is correct with Python's implicit transactions; `shutdown()` is bounded; ordering holds; the v3 schema covers T4–T8 and T19–T21. Notes: T9 sets `stop_grace_period: 20s`; `dm_event` added to `V3_TABLES`; the main session diffed `tests/fixtures/engine_v2_db.py` against `git show accc5a7:src/recommender/db.py` (identical).
 
 ## First review: CHANGES REQUESTED
 
-Findings, most severe first, and what was done:
+Findings, most severe first, and what was done (`tests/test_feedback_store.py` unless noted):
 
-1. **[major] supervisor.py `backoff()` overflow.** `2 ** (failures - 1)` overflows float at 1,025 failures (about 7 days at the 600 s cap). It raised inside `run_pass`'s `except`, killed `gather`, and cancelled every loop while the web server stayed up, with no trace. **Fixed:** exponent capped at 30. `serve()` now watches the supervisor task: if it ever ends, it logs, stops the web server and exits 1, so Swarm restarts the service. Tests: `test_backoff_never_overflows`, `test_long_failure_streak_leaves_siblings_running`, `test_serve_exits_1_when_loops_die`.
-2. **[minor] web.py: `http.disconnect` mid-body was treated as end of body**, so a route could act on a truncated form. **Fixed:** on disconnect the middleware returns without calling the app. Test: `test_disconnect_mid_body_never_reaches_route`.
-3. **[minor] web.py: `hmac.compare_digest` on non-ASCII str raised TypeError (500).** **Fixed:** bytes comparison. Test: `test_non_ascii_csrf_token_is_403_not_500`.
-4. **[minor] supervisor.py: a sync callable returning a coroutine counted as success without being awaited.** **Fixed:** awaitable results are awaited. Test: `test_sync_callable_returning_coroutine_is_awaited`.
-5. **[minor] `/healthz` exposed raw exception text** (could carry API-key URLs or Discord IDs) to every LAN device. **Fixed:** `last_error` holds the exception type only; the full text stays in the log. Test: `test_last_error_is_type_only`.
-6. **[minor] config.example.yaml lacked `console.allowed_hosts` and the `feedback:` block.** **Fixed.**
+1. **[major] `in_transaction` guard could wipe the retry queue.** A caller thread with a stray open transaction made every queued item fail and get discarded. **Fixed:** the guard (`OpenTransaction`) runs before the queue is touched, and a guard failure during a flush leaves the queue intact. Test: `test_open_transaction_on_caller_thread_never_touches_the_queue`.
+2. **[major] `INSERT OR IGNORE` skips NOT NULL violations silently.** An unresolvable title (`tmdb_id=None`) would read as "already prompted" and vanish. **Fixed:** `record_watch` and `create_digest` use `ON CONFLICT (...) DO NOTHING`, so only the key conflict is ignored. Tests: `test_record_watch_missing_values_raise_not_skip`, `test_one_digest_per_run`.
+3. **[major] `identity.plex_user_id INTEGER PRIMARY KEY` is a rowid alias.** A NULL got an invented account id; verified that `INTEGER NOT NULL PRIMARY KEY` still does this. **Fixed:** `INT NOT NULL PRIMARY KEY`. Test: `test_identity_null_plex_id_refused_not_invented`.
+4. **[major] "Queued counts as saved" was applied to every write**, which breaks digest rows (M6.3), DM claims and the cap (M5.3), and cursor reads. **Fixed:** the API is split. `write_now` (raises on busy, never queues) is for state; `save_or_queue` is for answers and DM events only. Reads use `db.conn` directly. Tests: `test_write_now_raises_on_busy_and_never_queues`, `test_reads_never_wait_for_the_write_lock`, `test_kv_set_now_read_directly`.
+5. **[major] `discord_optout` keeps only current state**, so the weekly stop history (M1.9) would be lost. **Fixed:** new append-only `dm_event` table (stop / not_me / resume) plus `record_dm_event`. Test: `test_dm_events_are_history_not_state`.
+6. **[major] `shutdown()` could block past Swarm's 10 s stop grace period before logging.** **Fixed:** it logs pending labels first, then makes one bounded attempt (lock acquired with a timeout, short busy timeout), then logs the outcome. Tests: `test_shutdown_logs_pending_first_and_is_bounded`, `test_shutdown_saves_when_db_is_free`, `test_shutdown_gives_up_if_a_retry_holds_the_lock`.
+7. **[minor] Double 30 s waits while the queue is non-empty.** **Fixed:** while anything is queued, new writes go straight behind it without touching the DB. Test: `test_while_queued_new_writes_go_behind_without_waiting`.
+8. **[minor] `identity.first_dm_at` keyed by Plex account only**, so a relink after "Not me" would skip first-contact text. **Fixed:** column dropped; first contact comes from `prompt` per (Plex, Discord) pair (noted in T8).
+9. **[minor] A stuck queue or a lost write never turned `/healthz` 503.** **Fixed:** `FeedbackStore.problems()`: 503 when the oldest pending write is older than 10 min, or for 1 h after a refusal or failure. Tests: `test_stuck_queue_reported`, `test_full_queue_refuses_loudly_and_health_reports_loss`, `test_healthz_503_when_feedback_lost`.
+10. **[minor] `pending` vs plan's `posting`.** **Fixed:** `posting`.
+11. **[minor] User IDs in log labels.** **Fixed:** the docstring rule (labels carry kinds and prompt/digest ids only); test labels changed.
+12. **[minor] A write function calling `commit()` split the transaction silently.** **Fixed:** a savepoint check raises `SplitTransaction` (an `in_transaction` check alone misses commit-then-write). Test: `test_write_fn_that_commits_itself_is_refused`.
 
-Main-session questions, reviewer's answers:
+Missing tests listed by the reviewer: all added, plus `test_identity_upsert_race_for_one_discord_id_conflicts`. The misnamed tester test is replaced by `test_watch_event_once_per_season`.
 
-- **Host allowlist:** sound and necessary against DNS rebinding. The reviewer suggested a restrictive code default with deployment names in `config.yaml`, so a missing name fails loudly at deploy. **Adopted:** default `localhost`, `127.0.0.1`; `config.example.yaml` lists `recommender.swarm.localdomain` and `media_plex-recommender-console`. Recorded in plan §5 Exposure; the NPM Host check was added to T27, and the config step to T9.
-- **CSRF tokens:** acceptable as designed (unbound, per-process key, 7 days).
-- **Signal override:** correct for uvicorn 0.55. **Added** `test_real_process_sigterm_exits_0` so a uvicorn change that breaks it shows up.
-- **Event loop, prod config compatibility:** OK.
+Notes taken:
+- No CHECK constraints (widening one later needs a table rebuild); the full status sets are in schema comments, including `sending`/`expired`.
+- "First finish wins" in `watch_event` is intended (recorded in plan §2.2).
+- Season 0 is also TMDB "Specials": T6 branches on `media_type` (added to T6).
+- The startup migration under a held engine lock restarts until the lock frees: noted in the T9 runbook.
 
-Missing tests listed by the reviewer: all added (above, plus `test_custom_methods_need_csrf`, `test_allowed_hosts_from_config`, `test_listen_parsing`, `test_cli_console_uses_console_secrets`, `test_register_after_start_refused`).
-
-Non-blocking notes taken: the CSRF check now applies to every method except GET/HEAD/OPTIONS; `[::]:8080` parses; registering a loop after start raises. Carried forward:
-- When htmx is vendored (T24), set `htmx-config` `includeIndicatorStyles: false` (CSP blocks its injected style), and avoid `style=` attributes in swapped HTML.
-- Keep sync pass timeouts under Swarm's 10 s stop grace period, or raise it in T9.
-- Loops must be registered before `serve()` starts the supervisor (now enforced).
+Also fixed while re-running: `tests/test_supervisor.py::test_long_failure_streak_leaves_siblings_running` (from T2) was flaky because of a threaded pass under a fixed event-loop budget. The pass is now async and `_run_until` is time-bounded; it passed 30 of 30 runs.

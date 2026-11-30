@@ -16,6 +16,7 @@ import uvicorn
 
 from ..config import Config, ConsoleSecrets
 from ..db import DB
+from ..feedback.store import FeedbackStore
 from .health import Health
 from .supervisor import Supervisor
 from .web import create_app
@@ -36,8 +37,12 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
     """Wire the parts without starting anything (used by `run` and by tests)."""
     db = db or DB(cfg.db_path)
     supervisor = Supervisor()
-    health = Health(db=db, supervisor=supervisor, discord_enabled=bool(secrets.discord_bot_token))
+    store = FeedbackStore(db)
+    # short busy wait: nobody waits on a retry pass, but answers arriving meanwhile wait for its lock
+    supervisor.every("feedback_retry", 15, lambda: store.flush(busy_ms=1000))
+    health = Health(db=db, supervisor=supervisor, store=store, discord_enabled=bool(secrets.discord_bot_token))
     app = create_app(cfg, db, health)
+    app.state.store = store
     return app, supervisor, health
 
 
@@ -70,6 +75,7 @@ async def serve(cfg: Config, secrets: ConsoleSecrets) -> int:
         for t in (loops, web):
             t.cancel()
         await asyncio.gather(loops, web, return_exceptions=True)
+        await asyncio.to_thread(health.store.shutdown)
         log.info("console stopped")
     return code
 

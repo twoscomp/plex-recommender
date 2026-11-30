@@ -104,6 +104,16 @@ CREATE TABLE digest_pick (digest_id INTEGER, rec_id INTEGER, position INTEGER, s
   rating_key TEXT, PRIMARY KEY (digest_id, rec_id));
 CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);   -- poll cursors, launch timestamps, health stickies
 ```
+**As built in T3** (the code in `db.py` is authoritative; all of it verified in SQLite). Fixes to the SQL above:
+- `feedback`'s `UNIQUE (source, ref_id, rec_id, discord_user_id)` lets duplicates through when `rec_id` is NULL (a DM about a non-pick), because SQLite treats NULLs as distinct. It's replaced by `CREATE UNIQUE INDEX feedback_one_answer ON feedback (source, ref_id, IFNULL(rec_id, 0), discord_user_id)`, which upserts target.
+- SQLite accepts NULLs in a composite PRIMARY KEY, so key columns are `NOT NULL`. `identity.plex_user_id` is `INT NOT NULL PRIMARY KEY`: as `INTEGER PRIMARY KEY` (even with NOT NULL) it's a rowid alias, and a NULL from a Seerr user without a Plex account would get an invented account id linked to a Discord ID.
+- `identity.first_dm_at` is dropped. First contact is per (Plex account, Discord user) pair and comes from `prompt`, so a relink after "Not me" gets the first-contact DM again (M5.6).
+- New `dm_event` (append-only stop / not_me / resume, for weekly stops in M1.9); `discord_optout` stays as current state.
+- `prompt` gets column types, `UNIQUE (plex_user_id, media_type, tmdb_id, season)` and statuses `queued | sending | sent | expired | undeliverable | dropped`; `digest.state` is `posting | posted | closed | failed | deleted` (as in §2.6). Indexes: `watch_event(state, finished_at)`, `prompt(status, due_at)`, `prompt(discord_user_id, sent_at)` (the cap), `feedback(rec_id)`, `dm_event(at)`.
+- No CHECK constraints on status columns: widening one later means rebuilding the table, and v3 is frozen at T9. Values are validated in code.
+- `watch_event`: the first finish wins for good, even an ineligible one (unlinked, opted out, dropped by the cap), so a rewatch after linking doesn't prompt. That's stricter than M5.1 requires, and intended.
+
+Writes go through `feedback/store.py`, which has two calls. `write_now` is one `BEGIN IMMEDIATE` transaction that waits 30 s and then raises; it never queues. It's for anything read back or acted on: digest rows, claiming or marking a DM sent, opt-out state, cursors, identity. `save_or_queue` is only for viewer input nothing reads back immediately: answers (idempotent upserts). A Stop or Not me writes its `dm_event` row with the opt-out state in one `write_now`. If the DB stays busy, it queues them in memory in order, flushed by the console's `feedback_retry` loop every 15 s. `/healthz` returns 503 when the queue is stuck for more than 10 min, or for an hour after a write was refused or failed. Reads use `db.conn` directly (WAL readers don't block). Write functions must not commit (a savepoint check refuses it), and labels carry no user IDs.
 
 **v4: lineage (engine; deployed in T17, after the 7 Dec run).**
 ```sql

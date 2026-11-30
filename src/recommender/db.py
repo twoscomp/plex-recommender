@@ -69,6 +69,108 @@ SCHEMA = [
         UNIQUE (media_type, tmdb_id)
     );
     """,
+    # v3: viewer feedback (console). Additive only: the engine's v2 code ignores these tables.
+    # Key columns are NOT NULL because SQLite lets NULLs into a composite PRIMARY KEY or UNIQUE.
+    # Status columns are free TEXT with the values listed; no CHECK, because widening a CHECK later
+    # means rebuilding the table, and v3 is frozen once the console is deployed (T9).
+    """
+    CREATE TABLE identity (
+        plex_user_id    INT NOT NULL PRIMARY KEY,   -- INT, not INTEGER: not a rowid alias, so NULL fails
+        --                                             instead of inventing an account id
+        plex_name       TEXT,
+        discord_user_id TEXT UNIQUE,            -- NULL = not linked
+        source          TEXT,                   -- seerr | manual
+        manual_lock     INTEGER NOT NULL DEFAULT 0,
+        flagged         TEXT,                   -- e.g. not_me, conflict
+        updated_at      REAL                    -- first contact comes from prompt (per Plex+Discord pair)
+    );
+    CREATE TABLE discord_optout (               -- current state: who gets no DMs now
+        discord_user_id TEXT PRIMARY KEY,
+        reason          TEXT NOT NULL,          -- stop | not_me
+        at              REAL NOT NULL
+    );
+    CREATE TABLE dm_event (                     -- append-only history, for weekly stops (M1.9)
+        id              INTEGER PRIMARY KEY,
+        discord_user_id TEXT NOT NULL,
+        plex_user_id    INTEGER,
+        prompt_id       INTEGER,
+        kind            TEXT NOT NULL,          -- stop | not_me | resume
+        at              REAL NOT NULL
+    );
+    CREATE INDEX dm_event_at ON dm_event (at);
+    CREATE TABLE watch_event (                  -- one row per person per movie or season, ever
+        plex_user_id    INTEGER NOT NULL,
+        media_type      TEXT NOT NULL,
+        tmdb_id         INTEGER NOT NULL,
+        season          INTEGER NOT NULL,       -- 0 = movie
+        finished_at     REAL NOT NULL,
+        tautulli_row_id INTEGER,
+        rec_id          INTEGER,                -- recommendation.id when the title was a pick
+        kids            INTEGER NOT NULL DEFAULT 0,
+        state           TEXT NOT NULL,          -- new | prompted | dropped | ineligible (first finish wins)
+        PRIMARY KEY (plex_user_id, media_type, tmdb_id, season)
+    );
+    CREATE INDEX watch_event_state ON watch_event (state, finished_at);
+    CREATE TABLE prompt (
+        id              INTEGER PRIMARY KEY,
+        plex_user_id    INTEGER NOT NULL,
+        discord_user_id TEXT NOT NULL,
+        media_type      TEXT NOT NULL,
+        tmdb_id         INTEGER NOT NULL,
+        season          INTEGER NOT NULL,
+        rec_id          INTEGER,
+        first_contact   INTEGER NOT NULL DEFAULT 0,
+        due_at          REAL,
+        sent_at         REAL,
+        status          TEXT NOT NULL,          -- queued | sending | sent | expired | undeliverable | dropped
+        channel_id      TEXT,
+        message_id      TEXT,
+        expires_at      REAL,
+        UNIQUE (plex_user_id, media_type, tmdb_id, season)
+    );
+    CREATE INDEX prompt_status_due ON prompt (status, due_at);
+    CREATE INDEX prompt_user_sent ON prompt (discord_user_id, sent_at);
+    CREATE TABLE feedback (
+        id              INTEGER PRIMARY KEY,
+        source          TEXT NOT NULL,          -- dm | digest
+        ref_id          INTEGER NOT NULL,       -- prompt.id | digest.id
+        rec_id          INTEGER,                -- NULL for a DM about a title that wasn't a pick
+        media_type      TEXT,
+        tmdb_id         INTEGER,
+        season          INTEGER,
+        discord_user_id TEXT NOT NULL,
+        plex_user_id    INTEGER,                -- NULL = anonymous: not linked (M6.13)
+        answer          TEXT NOT NULL,
+        created_at      REAL NOT NULL,
+        updated_at      REAL NOT NULL
+    );
+    -- One answer per person per pick (per prompt for DMs). IFNULL because rec_id is NULL for
+    -- DMs about non-picks, and a plain UNIQUE would let duplicates through.
+    CREATE UNIQUE INDEX feedback_one_answer ON feedback (source, ref_id, IFNULL(rec_id, 0), discord_user_id);
+    CREATE INDEX feedback_rec ON feedback (rec_id);
+    CREATE TABLE digest (
+        id              INTEGER PRIMARY KEY,
+        run_id          INTEGER UNIQUE NOT NULL,
+        channel_id      TEXT,
+        message_id      TEXT,
+        nonce           TEXT,
+        state           TEXT NOT NULL,          -- posting | posted | closed | failed | deleted
+        posted_at       REAL,
+        closes_at       REAL,
+        dirty           INTEGER NOT NULL DEFAULT 0,
+        last_edit_at    REAL,
+        error           TEXT
+    );
+    CREATE TABLE digest_pick (
+        digest_id       INTEGER NOT NULL,
+        rec_id          INTEGER NOT NULL,
+        position        INTEGER NOT NULL,
+        status          TEXT NOT NULL,          -- coming | playable | not_coming
+        rating_key      TEXT,
+        PRIMARY KEY (digest_id, rec_id)
+    );
+    CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);  -- poll cursors, launch timestamps, health stickies
+    """,
 ]
 
 

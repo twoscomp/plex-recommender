@@ -1,1433 +1,1438 @@
-diff --git a/config.example.yaml b/config.example.yaml
-index a06db96..bb09dd3 100644
---- a/config.example.yaml
-+++ b/config.example.yaml
-@@ -21,3 +21,23 @@ schedule:
- output:
-   collection_size: 10
-   uhd_shows: []         # TMDB IDs of shows to get WEB-DL (2160p) instead of 1080p
-+# Console service (media_plex-recommender-console). The engine ignores these keys.
-+console:
-+  listen: "0.0.0.0:8080"
-+  allowed_hosts:            # Host headers the console answers to; anything else gets 400 (DNS rebinding)
-+    - recommender.swarm.localdomain    # NPM proxy host (NPM forwards the original Host)
-+    - media_plex-recommender-console   # heartbeat-pusher's /healthz probe on the overlay
-+    - localhost
-+    - 127.0.0.1
-+discord:
-+  guild_id: ""              # twosclub server; real IDs only in nuc8-2's config.yaml
-+  digest_channel_id: ""     # Activity Feed channel (a private test channel while staging)
-+  dm_enabled: false
-+  dm_allowlist: []          # Plex user IDs for staged rollout; empty = all linked viewers
-+  digest_enabled: false
-+summaries:
-+  enabled: false
-+feedback:                   # how viewer answers move scores (used from T35)
-+  min_responses: 8
-+  clamp: [0.7, 1.3]
-+  answer_weight: 0.5
-diff --git a/pyproject.toml b/pyproject.toml
-index 20d9f31..7c9f8d7 100644
---- a/pyproject.toml
-+++ b/pyproject.toml
-@@ -4,9 +4,14 @@ version = "0.1.0"
- description = "Weekly 'AI Recommended' picks for a shared Plex server"
- requires-python = ">=3.12"
- dependencies = [
-+  "discord-py>=2.7,<2.8",
-+  "fastapi>=0.115",
-   "httpx>=0.27",
-+  "jinja2>=3.1",
-   "pydantic>=2.7",
-+  "python-multipart>=0.0.9",
-   "pyyaml>=6.0",
-+  "uvicorn>=0.30",
+diff --git a/src/recommender/console/health.py b/src/recommender/console/health.py
+index ac13265..50696f2 100644
+--- a/src/recommender/console/health.py
++++ b/src/recommender/console/health.py
+@@ -10,6 +10,7 @@ from dataclasses import dataclass
+ from typing import Any
+ 
+ from ..db import DB
++from ..feedback.store import FeedbackStore
+ from .supervisor import Supervisor
+ 
+ 
+@@ -17,6 +18,7 @@ from .supervisor import Supervisor
+ class Health:
+     db: DB
+     supervisor: Supervisor
++    store: FeedbackStore | None = None
+     discord_enabled: bool = False
+ 
+     def check(self) -> tuple[bool, dict[str, Any]]:
+@@ -26,11 +28,15 @@ class Health:
+         except Exception as e:  # noqa: BLE001 - reported, not raised
+             schema = None
+             problems.append(f"db: {type(e).__name__}")
++        if self.store is not None:
++            problems += self.store.problems()
+         body = {
+             "status": "ok" if not problems else "unhealthy",
+             "problems": problems,
+             "schema": schema,
+             "discord": "on" if self.discord_enabled else "off",
+             "loops": {n: s.as_dict() for n, s in self.supervisor.states().items()},
++            "feedback_queue": ({"pending": self.store.pending(), "refused": self.store.refused,
++                                "failed": self.store.failed} if self.store else None),
+         }
+         return not problems, body
+diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
+index 623525f..287f62e 100644
+--- a/src/recommender/console/main.py
++++ b/src/recommender/console/main.py
+@@ -16,6 +16,7 @@ import uvicorn
+ 
+ from ..config import Config, ConsoleSecrets
+ from ..db import DB
++from ..feedback.store import FeedbackStore
+ from .health import Health
+ from .supervisor import Supervisor
+ from .web import create_app
+@@ -36,8 +37,12 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
+     """Wire the parts without starting anything (used by `run` and by tests)."""
+     db = db or DB(cfg.db_path)
+     supervisor = Supervisor()
+-    health = Health(db=db, supervisor=supervisor, discord_enabled=bool(secrets.discord_bot_token))
++    store = FeedbackStore(db)
++    # short busy wait: nobody waits on a retry pass, but answers arriving meanwhile wait for its lock
++    supervisor.every("feedback_retry", 15, lambda: store.flush(busy_ms=1000))
++    health = Health(db=db, supervisor=supervisor, store=store, discord_enabled=bool(secrets.discord_bot_token))
+     app = create_app(cfg, db, health)
++    app.state.store = store
+     return app, supervisor, health
+ 
+ 
+@@ -70,6 +75,7 @@ async def serve(cfg: Config, secrets: ConsoleSecrets) -> int:
+         for t in (loops, web):
+             t.cancel()
+         await asyncio.gather(loops, web, return_exceptions=True)
++        await asyncio.to_thread(health.store.shutdown)
+         log.info("console stopped")
+     return code
+ 
+diff --git a/src/recommender/db.py b/src/recommender/db.py
+index 25ac654..f405ef5 100644
+--- a/src/recommender/db.py
++++ b/src/recommender/db.py
+@@ -69,6 +69,108 @@ SCHEMA = [
+         UNIQUE (media_type, tmdb_id)
+     );
+     """,
++    # v3: viewer feedback (console). Additive only: the engine's v2 code ignores these tables.
++    # Key columns are NOT NULL because SQLite lets NULLs into a composite PRIMARY KEY or UNIQUE.
++    # Status columns are free TEXT with the values listed; no CHECK, because widening a CHECK later
++    # means rebuilding the table, and v3 is frozen once the console is deployed (T9).
++    """
++    CREATE TABLE identity (
++        plex_user_id    INT NOT NULL PRIMARY KEY,   -- INT, not INTEGER: not a rowid alias, so NULL fails
++        --                                             instead of inventing an account id
++        plex_name       TEXT,
++        discord_user_id TEXT UNIQUE,            -- NULL = not linked
++        source          TEXT,                   -- seerr | manual
++        manual_lock     INTEGER NOT NULL DEFAULT 0,
++        flagged         TEXT,                   -- e.g. not_me, conflict
++        updated_at      REAL                    -- first contact comes from prompt (per Plex+Discord pair)
++    );
++    CREATE TABLE discord_optout (               -- current state: who gets no DMs now
++        discord_user_id TEXT PRIMARY KEY,
++        reason          TEXT NOT NULL,          -- stop | not_me
++        at              REAL NOT NULL
++    );
++    CREATE TABLE dm_event (                     -- append-only history, for weekly stops (M1.9)
++        id              INTEGER PRIMARY KEY,
++        discord_user_id TEXT NOT NULL,
++        plex_user_id    INTEGER,
++        prompt_id       INTEGER,
++        kind            TEXT NOT NULL,          -- stop | not_me | resume
++        at              REAL NOT NULL
++    );
++    CREATE INDEX dm_event_at ON dm_event (at);
++    CREATE TABLE watch_event (                  -- one row per person per movie or season, ever
++        plex_user_id    INTEGER NOT NULL,
++        media_type      TEXT NOT NULL,
++        tmdb_id         INTEGER NOT NULL,
++        season          INTEGER NOT NULL,       -- 0 = movie
++        finished_at     REAL NOT NULL,
++        tautulli_row_id INTEGER,
++        rec_id          INTEGER,                -- recommendation.id when the title was a pick
++        kids            INTEGER NOT NULL DEFAULT 0,
++        state           TEXT NOT NULL,          -- new | prompted | dropped | ineligible (first finish wins)
++        PRIMARY KEY (plex_user_id, media_type, tmdb_id, season)
++    );
++    CREATE INDEX watch_event_state ON watch_event (state, finished_at);
++    CREATE TABLE prompt (
++        id              INTEGER PRIMARY KEY,
++        plex_user_id    INTEGER NOT NULL,
++        discord_user_id TEXT NOT NULL,
++        media_type      TEXT NOT NULL,
++        tmdb_id         INTEGER NOT NULL,
++        season          INTEGER NOT NULL,
++        rec_id          INTEGER,
++        first_contact   INTEGER NOT NULL DEFAULT 0,
++        due_at          REAL,
++        sent_at         REAL,
++        status          TEXT NOT NULL,          -- queued | sending | sent | expired | undeliverable | dropped
++        channel_id      TEXT,
++        message_id      TEXT,
++        expires_at      REAL,
++        UNIQUE (plex_user_id, media_type, tmdb_id, season)
++    );
++    CREATE INDEX prompt_status_due ON prompt (status, due_at);
++    CREATE INDEX prompt_user_sent ON prompt (discord_user_id, sent_at);
++    CREATE TABLE feedback (
++        id              INTEGER PRIMARY KEY,
++        source          TEXT NOT NULL,          -- dm | digest
++        ref_id          INTEGER NOT NULL,       -- prompt.id | digest.id
++        rec_id          INTEGER,                -- NULL for a DM about a title that wasn't a pick
++        media_type      TEXT,
++        tmdb_id         INTEGER,
++        season          INTEGER,
++        discord_user_id TEXT NOT NULL,
++        plex_user_id    INTEGER,                -- NULL = anonymous: not linked (M6.13)
++        answer          TEXT NOT NULL,
++        created_at      REAL NOT NULL,
++        updated_at      REAL NOT NULL
++    );
++    -- One answer per person per pick (per prompt for DMs). IFNULL because rec_id is NULL for
++    -- DMs about non-picks, and a plain UNIQUE would let duplicates through.
++    CREATE UNIQUE INDEX feedback_one_answer ON feedback (source, ref_id, IFNULL(rec_id, 0), discord_user_id);
++    CREATE INDEX feedback_rec ON feedback (rec_id);
++    CREATE TABLE digest (
++        id              INTEGER PRIMARY KEY,
++        run_id          INTEGER UNIQUE NOT NULL,
++        channel_id      TEXT,
++        message_id      TEXT,
++        nonce           TEXT,
++        state           TEXT NOT NULL,          -- posting | posted | closed | failed | deleted
++        posted_at       REAL,
++        closes_at       REAL,
++        dirty           INTEGER NOT NULL DEFAULT 0,
++        last_edit_at    REAL,
++        error           TEXT
++    );
++    CREATE TABLE digest_pick (
++        digest_id       INTEGER NOT NULL,
++        rec_id          INTEGER NOT NULL,
++        position        INTEGER NOT NULL,
++        status          TEXT NOT NULL,          -- coming | playable | not_coming
++        rating_key      TEXT,
++        PRIMARY KEY (digest_id, rec_id)
++    );
++    CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);  -- poll cursors, launch timestamps, health stickies
++    """,
  ]
  
- [project.scripts]
-diff --git a/src/recommender/cli.py b/src/recommender/cli.py
-index 309285e..fc50b2f 100644
---- a/src/recommender/cli.py
-+++ b/src/recommender/cli.py
-@@ -7,7 +7,7 @@ import sys
  
- from .baseline import watch_rate
- from .collect import Clients, collect
--from .config import Secrets, load_config, load_dotenv
-+from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
- from .db import DB
- from .llm import LlmSource
- from .pipeline import run_cycle
-@@ -228,6 +228,18 @@ def cmd_serve(args) -> int:
-             _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
- 
- 
-+def cmd_console(args) -> int:
-+    """The console service: web pages, Discord bot and feedback loops. Needs no Radarr/Sonarr/LiteLLM keys."""
-+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
-+    logging.getLogger("httpx").setLevel(logging.WARNING)
-+    load_dotenv()
-+    cfg = load_config(args.config)
-+    secrets = ConsoleSecrets.from_env()
-+    from .console.main import run  # web and Discord deps load only for this command
-+    return run(cfg, secrets)
-+
-+
- def main(argv=None) -> int:
-     ap = argparse.ArgumentParser(prog="recommender")
-     ap.add_argument("-c", "--config", help="config.yaml (default $RECOMMENDER_CONFIG or /data/config.yaml)")
-@@ -248,6 +260,7 @@ def main(argv=None) -> int:
-     r.add_argument("--no-llm", action="store_true")
-     r.set_defaults(fn=cmd_run)
-     sub.add_parser("serve", help="run weekly on the configured schedule").set_defaults(fn=cmd_serve)
-+    sub.add_parser("console", help="console service: web pages on :8080, Discord bot, feedback loops").set_defaults(fn=cmd_console)
-     t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
-     t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")
-     t.add_argument("--dry-run", action="store_true")
-diff --git a/src/recommender/config.py b/src/recommender/config.py
-index f3d3be3..f246afd 100644
---- a/src/recommender/config.py
-+++ b/src/recommender/config.py
-@@ -115,12 +115,29 @@ class Secrets(BaseModel):
- 
-     @classmethod
-     def from_env(cls) -> "Secrets":
--        names = cls.model_fields.keys()
--        values = {n: os.environ.get(n.upper(), "") for n in names}
--        missing = [n.upper() for n, f in cls.model_fields.items() if f.is_required() and not values[n]]
--        if missing:
--            raise SystemExit(f"missing environment variables: {', '.join(missing)}")
--        return cls(**values)
-+        return cls(**_from_env(cls))
-+
-+
-+class ConsoleSecrets(BaseModel):
-+    """The console's secrets. No Radarr, Sonarr or LiteLLM keys, so the console can't add titles."""
-+    tmdb_api_key: str
-+    tautulli_api_key: str
-+    plex_token: str
-+    seerr_api_key: str
-+    discord_bot_token: str = ""   # absent: the bot stays off, the console still runs
-+
-+    @classmethod
-+    def from_env(cls) -> "ConsoleSecrets":
-+        return cls(**_from_env(cls))
-+
-+
-+def _from_env(model: type[BaseModel]) -> dict[str, str]:
-+    """Read each field from the upper-cased env var; exit naming (never printing) the missing ones."""
-+    values = {n: os.environ.get(n.upper(), "") for n in model.model_fields}
-+    missing = [n.upper() for n, f in model.model_fields.items() if f.is_required() and not values[n]]
-+    if missing:
-+        raise SystemExit(f"missing environment variables: {', '.join(missing)}")
-+    return values
- 
- 
- class Lifecycle(BaseModel):
-@@ -133,6 +150,43 @@ class Schedule(BaseModel):
-     time: str = "10:00"
- 
- 
-+class Console(BaseModel):
-+    listen: str = "0.0.0.0:8080"
-+    # Host names the console answers to. Requests with any other Host header are refused, which
-+    # stops DNS rebinding from turning a web page into a same-origin client (there's no login).
-+    # The deployment names (NPM host, Swarm service name for the health probe) are set in
-+    # config.yaml, so a missing one fails loudly (400) at deploy rather than silently.
-+    allowed_hosts: list[str] = Field(default_factory=lambda: ["localhost", "127.0.0.1"])
-+
-+    @property
-+    def host_port(self) -> tuple[str, int]:
-+        """"8080", "127.0.0.1:9000", "[::]:8080" -> (host, port); no host means all interfaces."""
-+        host, _, port = self.listen.rpartition(":")
-+        return host.strip("[]") or "0.0.0.0", int(port)
-+
-+
-+class Discord(BaseModel):
-+    guild_id: str = ""
-+    digest_channel_id: str = ""      # Activity Feed channel (a private test channel while staging)
-+    dm_enabled: bool = False
-+    dm_allowlist: list[str] = Field(default_factory=list)  # Plex user IDs; empty = all linked viewers
-+    digest_enabled: bool = False
-+    quiet_hours: list[str] = Field(default_factory=lambda: ["22:00", "09:00"])
-+    dm_cap_per_7d: int = 2
-+    dm_answer_days: int = 7
-+    digest_close_days: int = 14
-+
-+
-+class Summaries(BaseModel):
-+    enabled: bool = False
-+
-+
-+class Feedback(BaseModel):
-+    min_responses: int = 8
-+    clamp: list[float] = Field(default_factory=lambda: [0.7, 1.3])
-+    answer_weight: float = 0.5
-+
-+
- class Config(BaseModel):
-     dry_run: bool = True
-     data_dir: Path = Path("/data")
-@@ -147,6 +201,11 @@ class Config(BaseModel):
-     output: Output = Output()
-     lifecycle: Lifecycle = Lifecycle()
-     schedule: Schedule = Schedule()
-+    # Console service only; the engine ignores these (and older engine images ignore unknown keys).
-+    console: Console = Console()
-+    discord: Discord = Discord()
-+    summaries: Summaries = Summaries()
-+    feedback: Feedback = Feedback()
- 
-     @property
-     def db_path(self) -> Path:
-diff --git a/src/recommender/console/__init__.py b/src/recommender/console/__init__.py
+diff --git a/src/recommender/feedback/__init__.py b/src/recommender/feedback/__init__.py
 new file mode 100644
 index 0000000..e69de29
-diff --git a/src/recommender/console/health.py b/src/recommender/console/health.py
+diff --git a/src/recommender/feedback/store.py b/src/recommender/feedback/store.py
 new file mode 100644
-index 0000000..ac13265
+index 0000000..1d2307b
 --- /dev/null
-+++ b/src/recommender/console/health.py
-@@ -0,0 +1,36 @@
-+"""`/healthz` state: 200 when the console can serve, 503 with the reasons when it can't.
++++ b/src/recommender/feedback/store.py
+@@ -0,0 +1,283 @@
++"""Console writes to the shared engine.db, and what happens when the database is busy.
 +
-+T2 checks that the DB answers. The Discord gateway, Tautulli poller and digest checks (plan §2.1,
-+G3) plug in here in T5. Without a bot token Discord is reported as "off", which is healthy.
++Until the engine is redeployed (T17), Monday's run uses today's engine image, which can hold the
++write lock for its whole lifecycle loop (tens of seconds). Two kinds of write, two behaviours:
++
++- `write_now(fn)`: one short `BEGIN IMMEDIATE` transaction that waits up to the busy timeout
++  (30 s, `db.BUSY_TIMEOUT_S`) and then raises. It never queues. Use it for anything someone
++  reads back or acts on: digest rows (M6.3 "row first"), claiming or marking a DM sent (the cap
++  in M5.3 counts those rows), opt-out state, cursors, identity links.
++- `save_or_queue(label, fn)`: for viewer input that must not be lost and that nothing reads back
++  straight away: answers (idempotent upserts). A Stop or Not me is not one of these: its
++  `dm_event` row is written together with the opt-out state in one `write_now`, so it can never
++  be counted without taking effect (M5.7); if that raises, the viewer is told it didn't save. If the DB stays busy,
++  the write joins an in-memory queue, retried in order by the console's `feedback_retry` loop.
++  While anything is queued, new ones go straight behind it without touching the DB, so a later
++  answer can't overtake an earlier one and nobody waits twice.
++
++Nothing is dropped silently: a full queue refuses (the caller tells the viewer), a queued write
++that later fails for a non-lock reason is logged and counted, `/healthz` turns 503 when the queue
++is stuck or a write was lost, and pending writes are logged by label before shutdown tries once more.
++
++Reads don't need this module: WAL readers never block, so use `db.conn` directly.
++
++Both calls can block for the busy timeout: call them from a worker thread (`asyncio.to_thread`),
++after the Discord interaction has been deferred. Labels name the kind of write and prompt or digest
++ids, never Discord or Plex user IDs: they go to the logs.
 +"""
 +
 +from __future__ import annotations
 +
-+from dataclasses import dataclass
-+from typing import Any
-+
-+from ..db import DB
-+from .supervisor import Supervisor
-+
-+
-+@dataclass
-+class Health:
-+    db: DB
-+    supervisor: Supervisor
-+    discord_enabled: bool = False
-+
-+    def check(self) -> tuple[bool, dict[str, Any]]:
-+        problems: list[str] = []
-+        try:
-+            schema = self.db.conn.execute("PRAGMA user_version").fetchone()[0]
-+        except Exception as e:  # noqa: BLE001 - reported, not raised
-+            schema = None
-+            problems.append(f"db: {type(e).__name__}")
-+        body = {
-+            "status": "ok" if not problems else "unhealthy",
-+            "problems": problems,
-+            "schema": schema,
-+            "discord": "on" if self.discord_enabled else "off",
-+            "loops": {n: s.as_dict() for n, s in self.supervisor.states().items()},
-+        }
-+        return not problems, body
-diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
-new file mode 100644
-index 0000000..623525f
---- /dev/null
-+++ b/src/recommender/console/main.py
-@@ -0,0 +1,85 @@
-+"""`recommender console`: one asyncio loop running the web server and the supervised background loops.
-+
-+The Discord client joins this loop in T5 (bot off without a token). Background loops register on
-+the supervisor in later tasks (identity sync, Tautulli poller, DM sender, digest follow-up).
-+Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
-+"""
-+
-+from __future__ import annotations
-+
-+import asyncio
-+import contextlib
 +import logging
-+import signal
-+
-+import uvicorn
-+
-+from ..config import Config, ConsoleSecrets
-+from ..db import DB
-+from .health import Health
-+from .supervisor import Supervisor
-+from .web import create_app
-+
-+log = logging.getLogger(__name__)
-+
-+
-+class _Server(uvicorn.Server):
-+    """uvicorn re-raises SIGTERM after shutting down, which kills the process before the loops
-+    (and, from T5, the Discord client) are closed. `serve` installs its own handlers instead."""
-+
-+    @contextlib.contextmanager
-+    def capture_signals(self):
-+        yield
-+
-+
-+def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
-+    """Wire the parts without starting anything (used by `run` and by tests)."""
-+    db = db or DB(cfg.db_path)
-+    supervisor = Supervisor()
-+    health = Health(db=db, supervisor=supervisor, discord_enabled=bool(secrets.discord_bot_token))
-+    app = create_app(cfg, db, health)
-+    return app, supervisor, health
-+
-+
-+async def serve(cfg: Config, secrets: ConsoleSecrets) -> int:
-+    """Serve until a stop signal (exit code 0). If the background loops ever stop, which the
-+    supervisor should never allow, stop too and return 1, so Swarm restarts the service
-+    instead of leaving a web server up with no feedback work behind it."""
-+    app, supervisor, health = build(cfg, secrets)
-+    if not health.discord_enabled:
-+        log.info("DISCORD_BOT_TOKEN not set: Discord bot off")
-+    host, port = cfg.console.host_port
-+    server = _Server(uvicorn.Config(app, host=host, port=port, log_config=None,
-+                            access_log=False, proxy_headers=False))
-+    loop = asyncio.get_running_loop()
-+    for sig in (signal.SIGTERM, signal.SIGINT):
-+        loop.add_signal_handler(sig, _stop, server, sig)
-+    loops = asyncio.create_task(supervisor.run(), name="supervisor")
-+    web = asyncio.create_task(server.serve(), name="web")
-+    code = 0
-+    try:
-+        await asyncio.wait({loops, web}, return_when=asyncio.FIRST_COMPLETED)
-+        if loops.done():
-+            exc = None if loops.cancelled() else loops.exception()
-+            log.error("background loops stopped unexpectedly (%s): stopping the console",
-+                      type(exc).__name__ if exc else "returned", exc_info=exc)
-+            code = 1
-+            server.should_exit = True
-+        await web
-+    finally:
-+        for t in (loops, web):
-+            t.cancel()
-+        await asyncio.gather(loops, web, return_exceptions=True)
-+        log.info("console stopped")
-+    return code
-+
-+
-+def _stop(server: uvicorn.Server, sig: signal.Signals) -> None:
-+    log.info("%s received: stopping", sig.name)
-+    if server.should_exit:          # second signal: don't wait for open connections
-+        server.force_exit = True
-+    server.should_exit = True
-+
-+
-+def run(cfg: Config, secrets: ConsoleSecrets) -> int:
-+    return asyncio.run(serve(cfg, secrets))
-diff --git a/src/recommender/console/static/console.css b/src/recommender/console/static/console.css
-new file mode 100644
-index 0000000..080f151
---- /dev/null
-+++ b/src/recommender/console/static/console.css
-@@ -0,0 +1,10 @@
-+:root { --fg: #1d1d1f; --muted: #6e6e73; --bg: #fff; --line: #e5e5ea; --accent: #b4561e; }
-+@media (prefers-color-scheme: dark) { :root { --fg: #f2f2f7; --muted: #a1a1a6; --bg: #1c1c1e; --line: #3a3a3c; --accent: #f0a050; } }
-+* { box-sizing: border-box; }
-+body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
-+header { padding: 12px 16px; border-bottom: 1px solid var(--line); }
-+.brand { color: var(--accent); font-weight: 600; text-decoration: none; }
-+main { max-width: 960px; margin: 0 auto; padding: 16px; }
-+.muted { color: var(--muted); }
-+table { width: 100%; border-collapse: collapse; }
-+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
-diff --git a/src/recommender/console/supervisor.py b/src/recommender/console/supervisor.py
-new file mode 100644
-index 0000000..21f1fc7
---- /dev/null
-+++ b/src/recommender/console/supervisor.py
-@@ -0,0 +1,116 @@
-+"""Background loops for the console, each isolated: a crash is logged and retried with backoff.
-+
-+A loop is one pass of work (`fn`) repeated every `every` seconds. A pass that raises never stops
-+the other loops, the web server or the bot: the supervisor logs it, waits (doubling from
-+`backoff_min` up to `backoff_max`) and tries again. Sync passes run in a worker thread, so a slow
-+SQLite write or HTTP call never blocks the event loop (DB connections are per thread).
-+"""
-+
-+from __future__ import annotations
-+
-+import asyncio
-+import inspect
-+import logging
++import sqlite3
++import threading
 +import time
-+from dataclasses import dataclass, field
-+from typing import Any, Awaitable, Callable
++from collections import deque
++from dataclasses import dataclass
++from typing import Any, Callable
++
++from ..db import DB
 +
 +log = logging.getLogger(__name__)
 +
-+Pass = Callable[[], Awaitable[Any] | Any]
++WriteFn = Callable[[sqlite3.Connection], Any]
++BUSY_CODES = {5, 6}          # SQLITE_BUSY, SQLITE_LOCKED
++STUCK_AFTER_S = 600          # /healthz: oldest queued write older than this is a problem
++LOSS_ALERT_S = 3600          # /healthz: a refused or failed write keeps it 503 for this long
++
++
++class OpenTransaction(RuntimeError):
++    """The calling thread's connection already has an uncommitted transaction (a bug elsewhere)."""
++
++
++class SplitTransaction(RuntimeError):
++    """A write function committed or rolled back by itself, so its writes weren't atomic."""
++
++
++def is_busy(e: BaseException) -> bool:
++    if not isinstance(e, sqlite3.OperationalError):
++        return False
++    code = getattr(e, "sqlite_errorcode", None)
++    if code is not None:
++        return (code & 0xFF) in BUSY_CODES
++    msg = str(e).lower()
++    return "locked" in msg or "busy" in msg
 +
 +
 +@dataclass
-+class LoopState:
-+    name: str
-+    every: float
-+    runs: int = 0
-+    failures: int = 0              # consecutive; reset by a good pass
-+    last_ok_at: float | None = None
-+    last_error: str | None = None
-+    last_error_at: float | None = None
++class WriteResult:
++    written: bool          # committed now
++    queued: bool = False   # will be retried; counts as saved for the viewer
 +
-+    def as_dict(self) -> dict[str, Any]:
-+        return {"every_s": self.every, "runs": self.runs, "failures": self.failures,
-+                "last_ok_at": self.last_ok_at, "last_error": self.last_error, "last_error_at": self.last_error_at}
++    @property
++    def saved(self) -> bool:
++        return self.written or self.queued
 +
 +
 +@dataclass
-+class _Loop:
-+    state: LoopState
-+    fn: Pass
-+    initial_delay: float
++class _Pending:
++    label: str
++    fn: WriteFn
++    first_at: float
++    attempts: int = 1
 +
 +
-+@dataclass
-+class Supervisor:
-+    backoff_min: float = 5.0
-+    backoff_max: float = 600.0
-+    clock: Callable[[], float] = time.time
-+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
-+    _loops: dict[str, _Loop] = field(default_factory=dict)
-+    _started: bool = False
++class FeedbackStore:
++    def __init__(self, db: DB, max_queue: int = 10_000, clock: Callable[[], float] = time.time):
++        self.db = db
++        self.max_queue = max_queue
++        self.clock = clock
++        self._queue: deque[_Pending] = deque()
++        self._lock = threading.Lock()
++        self.refused = 0     # queue full
++        self.failed = 0      # queued write that later failed for a non-lock reason
++        self.last_loss_at: float | None = None
 +
-+    def every(self, name: str, seconds: float, fn: Pass, initial_delay: float = 0.0) -> None:
-+        if self._started:
-+            raise RuntimeError(f"loop {name!r} registered after the supervisor started; it would never run")
-+        if name in self._loops:
-+            raise ValueError(f"loop {name!r} already registered")
-+        self._loops[name] = _Loop(LoopState(name, seconds), fn, initial_delay)
++    # --- state ---------------------------------------------------------------------------------
++    def pending(self) -> int:
++        return len(self._queue)
 +
-+    def states(self) -> dict[str, LoopState]:
-+        return {n: lp.state for n, lp in self._loops.items()}
-+
-+    def backoff(self, failures: int) -> float:
-+        return min(self.backoff_max, self.backoff_min * 2 ** min(max(0, failures - 1), 30))
-+
-+    async def run_pass(self, name: str) -> bool:
-+        """Run one pass of a loop and record the outcome. Never raises (except cancellation)."""
-+        lp = self._loops[name]
-+        st = lp.state
++    def oldest_pending_age(self) -> float | None:
 +        try:
-+            if inspect.iscoroutinefunction(lp.fn):
-+                await lp.fn()
-+            else:
-+                res = await asyncio.to_thread(lp.fn)
-+                if inspect.isawaitable(res):   # e.g. a lambda wrapping an async call
-+                    await res
-+        except asyncio.CancelledError:
-+            raise
-+        except (Exception, SystemExit) as e:  # noqa: BLE001 - isolation is the point; logged with traceback
-+            st.runs += 1
-+            st.failures += 1
-+            # Only the type: /healthz is readable by any LAN device, and exception text can carry
-+            # URLs with API keys or Discord IDs. The full message and traceback go to the log.
-+            st.last_error = type(e).__name__
-+            st.last_error_at = self.clock()
-+            log.exception("loop %s failed (%d in a row); retrying in %.0f s", name, st.failures, self.backoff(st.failures))
-+            return False
-+        st.runs += 1
-+        if st.failures:
-+            log.info("loop %s recovered after %d failures", name, st.failures)
-+        st.failures = 0
-+        st.last_ok_at = self.clock()
-+        return True
++            head = self._queue[0]      # the retry thread may empty the queue at any moment
++        except IndexError:
++            return None
++        return self.clock() - head.first_at
 +
-+    async def _run_loop(self, name: str) -> None:
-+        lp = self._loops[name]
-+        if lp.initial_delay:
-+            await self.sleep(lp.initial_delay)
-+        while True:
-+            ok = await self.run_pass(name)
-+            await self.sleep(lp.state.every if ok else self.backoff(lp.state.failures))
++    def problems(self) -> list[str]:
++        out = []
++        age = self.oldest_pending_age()
++        if age is not None and age > STUCK_AFTER_S:
++            out.append(f"feedback queue stuck: {len(self._queue)} pending, oldest {age / 60:.0f} min")
++        if self.last_loss_at is not None and self.clock() - self.last_loss_at < LOSS_ALERT_S:
++            out.append(f"feedback writes lost: {self.refused} refused, {self.failed} failed")
++        return out
 +
-+    async def run(self) -> None:
-+        """Run every registered loop until cancelled."""
-+        self._started = True
-+        if not self._loops:
-+            log.info("no background loops registered")
-+            await asyncio.Event().wait()
-+        tasks = [asyncio.create_task(self._run_loop(n), name=f"loop:{n}") for n in self._loops]
++    # --- writes --------------------------------------------------------------------------------
++    def _conn(self) -> sqlite3.Connection:
++        conn = self.db.conn
++        if conn.in_transaction:
++            raise OpenTransaction("console write started while this thread has an uncommitted transaction")
++        return conn
++
++    def _run(self, fn: WriteFn, busy_ms: int | None = None) -> Any:
++        conn = self._conn()
++        previous_ms = None
++        if busy_ms is not None:
++            previous_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
++            conn.execute(f"PRAGMA busy_timeout = {int(busy_ms)}")
 +        try:
-+            await asyncio.gather(*tasks)
++            conn.execute("BEGIN IMMEDIATE")
++            try:
++                conn.execute("SAVEPOINT console_write")   # a commit inside fn destroys it
++                value = fn(conn)
++                try:
++                    conn.execute("RELEASE console_write")
++                except sqlite3.OperationalError:
++                    raise SplitTransaction("write function committed or rolled back by itself") from None
++                if not conn.in_transaction:
++                    raise SplitTransaction("write function committed or rolled back by itself")
++                conn.commit()
++                return value
++            except BaseException:
++                if conn.in_transaction:
++                    conn.rollback()
++                raise
 +        finally:
-+            for t in tasks:
-+                t.cancel()
-+            await asyncio.gather(*tasks, return_exceptions=True)
-diff --git a/src/recommender/console/templates/_forms.html b/src/recommender/console/templates/_forms.html
-new file mode 100644
-index 0000000..13c73ea
---- /dev/null
-+++ b/src/recommender/console/templates/_forms.html
-@@ -0,0 +1 @@
-+{% macro csrf_field() %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endmacro %}
-diff --git a/src/recommender/console/templates/base.html b/src/recommender/console/templates/base.html
-new file mode 100644
-index 0000000..3aa6d60
---- /dev/null
-+++ b/src/recommender/console/templates/base.html
-@@ -0,0 +1,19 @@
-+<!doctype html>
-+<html lang="en">
-+<head>
-+  <meta charset="utf-8">
-+  <meta name="viewport" content="width=device-width, initial-scale=1">
-+  <meta name="csrf-token" content="{{ csrf_token() }}">
-+  <title>{% block title %}Recommender console{% endblock %}</title>
-+  <link rel="stylesheet" href="{{ url_for('static', path='console.css') }}">
-+</head>
-+{# htmx sends this header on every request it makes; plain forms use {% from "_forms.html" import csrf_field %}{{ csrf_field() }}. #}
-+<body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>
-+  <header>
-+    <a class="brand" href="/">Recommender console</a>
-+  </header>
-+  <main>
-+    {% block content %}{% endblock %}
-+  </main>
-+</body>
-+</html>
-diff --git a/src/recommender/console/templates/home.html b/src/recommender/console/templates/home.html
-new file mode 100644
-index 0000000..bb2b7de
---- /dev/null
-+++ b/src/recommender/console/templates/home.html
-@@ -0,0 +1,18 @@
-+{% extends "base.html" %}
-+{% block content %}
-+<h1>The twosclub Collection</h1>
-+<p class="muted">Discord bot: {{ "on" if discord else "off" }}. Picks, runs and feedback pages come in later releases.</p>
-+<h2>Latest runs</h2>
-+{% if runs %}
-+<table>
-+  <thead><tr><th>Run</th><th>Kind</th><th>Status</th><th>Started</th></tr></thead>
-+  <tbody>
-+  {% for r in runs %}
-+    <tr><td>{{ r.id }}</td><td>{{ r.kind }}</td><td>{{ r.status }}</td><td>{{ r.started }}</td></tr>
-+  {% endfor %}
-+  </tbody>
-+</table>
-+{% else %}
-+<p>No runs yet.</p>
-+{% endif %}
-+{% endblock %}
-diff --git a/src/recommender/console/web.py b/src/recommender/console/web.py
-new file mode 100644
-index 0000000..95517b1
---- /dev/null
-+++ b/src/recommender/console/web.py
-@@ -0,0 +1,213 @@
-+"""The console web app: FastAPI + Jinja2, LAN only, no login (D3 (b), accepted risk R17).
++            if previous_ms is not None:
++                conn.execute(f"PRAGMA busy_timeout = {int(previous_ms)}")
 +
-+Because anyone on the LAN can open it, the protections are about *other web pages*, not users:
++    def write_now(self, fn: WriteFn) -> Any:
++        """Run `fn(conn)` in one transaction and return its value. Raises on busy; never queues."""
++        return self._run(fn)
 +
-+- Host allowlist (`console.allowed_hosts`): stops DNS rebinding, where a hostile page re-points its
-+  own name at the console and becomes "same origin".
-+- CSRF on every request other than GET/HEAD/OPTIONS, enforced by middleware so a new POST route can't forget it:
-+  Origin (or, failing that, Referer) must match Host, and a token issued by this process must be
-+  present (`X-CSRF-Token` header for htmx, `csrf_token` field for urlencoded forms).
-+- Security headers: no framing (clickjacking), same-origin referrers, scripts and styles from self.
-+"""
++    def save_or_queue(self, label: str, fn: WriteFn) -> WriteResult:
++        """Write viewer input now, or queue it if the DB stays busy. `fn` must be safe to run later
++        (an idempotent upsert or an append) and its return value is discarded."""
++        with self._lock:
++            self._conn()                      # a caller bug must not touch the queue
++            if not self._queue:
++                try:
++                    self._run(fn)
++                    return WriteResult(written=True)
++                except sqlite3.OperationalError as e:
++                    if not is_busy(e):
++                        raise
++                    log.warning("feedback write %s: database busy, queued for retry", label)
++            if len(self._queue) >= self.max_queue:
++                self.refused += 1
++                self.last_loss_at = self.clock()
++                log.error("feedback write %s refused: retry queue full (%d pending)", label, len(self._queue))
++                return WriteResult(written=False)
++            self._queue.append(_Pending(label, fn, self.clock()))
++            return WriteResult(written=False, queued=True)
++
++    def flush(self, busy_ms: int | None = None) -> int:
++        """Retry queued writes in order; stop at the first that still finds the DB busy. Returns writes done."""
++        with self._lock:
++            return self._flush_locked(busy_ms)
++
++    def _flush_locked(self, busy_ms: int | None = None) -> int:
++        if self._queue:
++            self._conn()
++        done = 0
++        while self._queue:
++            p = self._queue[0]
++            try:
++                self._run(p.fn, busy_ms)
++            except OpenTransaction:
++                raise                         # leave the queue as it is
++            except sqlite3.OperationalError as e:
++                if is_busy(e):
++                    p.attempts += 1
++                    return done
++                self._fail(p, e)
++            except Exception as e:  # noqa: BLE001 - logged loudly and counted, never silent
++                self._fail(p, e)
++            else:
++                done += 1
++                log.info("feedback write %s done after %d attempts (%.0f s late)",
++                         p.label, p.attempts, self.clock() - p.first_at)
++            self._queue.popleft()
++        return done
++
++    def _fail(self, p: _Pending, e: BaseException) -> None:
++        self.failed += 1
++        self.last_loss_at = self.clock()
++        log.error("feedback write %s failed on retry and was discarded: %s: %s", p.label, type(e).__name__, e)
++
++    def shutdown(self, timeout_s: float = 3.0) -> None:
++        """On stop: log what's pending first (Swarm kills after 10 s), then one bounded last try."""
++        if not self._queue:
++            return
++        log.warning("stopping with %d feedback writes pending (%s): trying once more",
++                    len(self._queue), ", ".join(p.label for p in self._queue))
++        if not self._lock.acquire(timeout=timeout_s):
++            log.error("feedback writes not saved (retry in progress): %d", len(self._queue))
++            return
++        try:
++            self._flush_locked(busy_ms=int(timeout_s * 1000))
++        except Exception:  # noqa: BLE001 - shutting down; report below
++            log.exception("last feedback flush failed")
++        finally:
++            self._lock.release()
++        if self._queue:
++            log.error("stopping with %d feedback writes not saved: %s", len(self._queue),
++                      ", ".join(p.label for p in self._queue))
++        else:
++            log.info("all pending feedback writes saved before stopping")
++
++
++# --- write functions (pass to write_now or save_or_queue) -------------------------------------
++
++def record_watch(conn: sqlite3.Connection, *, plex_user_id: int, media_type: str, tmdb_id: int, season: int,
++                 finished_at: float, tautulli_row_id: int | None, rec_id: int | None, kids: bool,
++                 state: str = "new") -> bool:
++    """A finished movie or season (`write_now`). True if new; False if this person already had one
++    (M5.1: once ever). Missing values raise rather than being skipped."""
++    cur = conn.execute(
++        "INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at,"
++        " tautulli_row_id, rec_id, kids, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
++        " ON CONFLICT (plex_user_id, media_type, tmdb_id, season) DO NOTHING",
++        (plex_user_id, media_type, tmdb_id, season, finished_at, tautulli_row_id, rec_id, int(kids), state))
++    return cur.rowcount == 1
++
++
++def create_digest(conn: sqlite3.Connection, *, run_id: int, channel_id: str, nonce: str) -> tuple[int, bool]:
++    """The digest row for a run, created before posting (M6.3; `write_now`). Returns (id, created)."""
++    cur = conn.execute(
++        "INSERT INTO digest (run_id, channel_id, nonce, state) VALUES (?, ?, ?, 'posting')"
++        " ON CONFLICT (run_id) DO NOTHING", (run_id, channel_id, nonce))
++    row = conn.execute("SELECT id FROM digest WHERE run_id = ?", (run_id,)).fetchone()
++    return row[0], cur.rowcount == 1
++
++
++def save_answer(conn: sqlite3.Connection, *, source: str, ref_id: int, rec_id: int | None,
++                discord_user_id: str, plex_user_id: int | None, answer: str, now: float,
++                media_type: str | None = None, tmdb_id: int | None = None, season: int | None = None) -> None:
++    """One answer per person per pick (M6.9): the latest replaces the earlier one (`save_or_queue`)."""
++    conn.execute(
++        "INSERT INTO feedback (source, ref_id, rec_id, media_type, tmdb_id, season, discord_user_id,"
++        " plex_user_id, answer, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
++        " ON CONFLICT (source, ref_id, IFNULL(rec_id, 0), discord_user_id)"
++        " DO UPDATE SET answer = excluded.answer, plex_user_id = excluded.plex_user_id,"
++        " updated_at = excluded.updated_at",
++        (source, ref_id, rec_id, media_type, tmdb_id, season, discord_user_id, plex_user_id, answer, now, now))
++
++
++def record_dm_event(conn: sqlite3.Connection, *, discord_user_id: str, plex_user_id: int | None,
++                    prompt_id: int | None, kind: str, at: float) -> None:
++    """Append-only history of stop / not_me / resume (M1.9 weekly stops). Call it inside the same
++    `write_now` as the opt-out change it records."""
++    conn.execute("INSERT INTO dm_event (discord_user_id, plex_user_id, prompt_id, kind, at) VALUES (?, ?, ?, ?, ?)",
++                 (discord_user_id, plex_user_id, prompt_id, kind, at))
++
++
++def kv_get(conn: sqlite3.Connection, key: str) -> str | None:
++    row = conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
++    return row[0] if row else None
++
++
++def kv_set(conn: sqlite3.Connection, key: str, value: str) -> None:
++    conn.execute("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
++                 (key, value))
+diff --git a/tests/fixtures/engine_v2_db.py b/tests/fixtures/engine_v2_db.py
+new file mode 100644
+index 0000000..b3a3edf
+--- /dev/null
++++ b/tests/fixtures/engine_v2_db.py
+@@ -0,0 +1,133 @@
++# Verbatim copy of src/recommender/db.py at accc5a7: the DB layer of the engine image running in prod
++# until T17. Used by test_old_engine_schema_v2_code_runs_on_v3. Do not edit.
++"""SQLite state: ID mappings, API cache, runs and snapshots (recommendations come in phase 4)."""
 +
 +from __future__ import annotations
 +
-+import hashlib
-+import hmac
-+import logging
-+import secrets
++import json
++import sqlite3
 +import time
 +from pathlib import Path
-+from typing import Any, Callable
-+from urllib.parse import parse_qs, urlsplit
++from typing import Any
 +
-+from fastapi import FastAPI, Request
-+from fastapi.responses import JSONResponse
-+from fastapi.staticfiles import StaticFiles
-+from fastapi.templating import Jinja2Templates
-+from starlette.datastructures import Headers, MutableHeaders
-+from starlette.middleware.trustedhost import TrustedHostMiddleware
-+from starlette.responses import PlainTextResponse
-+from starlette.types import ASGIApp, Message, Receive, Scope, Send
-+
-+from ..config import Config
-+from ..db import DB
-+from .health import Health
-+
-+log = logging.getLogger(__name__)
-+
-+HERE = Path(__file__).parent
-+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}   # everything else needs the CSRF checks
-+SECURITY_HEADERS = {
-+    "content-security-policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-+    "x-frame-options": "DENY",
-+    "x-content-type-options": "nosniff",
-+    "referrer-policy": "same-origin",
-+}
-+
-+
-+class CsrfTokens:
-+    """Signed, expiring tokens. The key lives only in this process, so a restart means reloading the page.
-+
-+    Tokens aren't tied to a user (there are no users); what they prove is that the form came from a
-+    page this console served, which a page on another origin can't read.
++SCHEMA = [
++    # v1
 +    """
++    CREATE TABLE id_map (
++        key         TEXT PRIMARY KEY,   -- e.g. 'plexguid:plex://movie/abc', 'plexshow:plex://show/x'
++        tmdb_id     INTEGER,            -- NULL = looked up, not resolvable
++        media_type  TEXT,               -- 'movie' | 'tv'
++        source      TEXT NOT NULL,      -- how it was resolved
++        resolved_at REAL NOT NULL
++    );
++    CREATE TABLE http_cache (
++        key        TEXT PRIMARY KEY,
++        body       TEXT NOT NULL,
++        fetched_at REAL NOT NULL
++    );
++    CREATE TABLE run (
++        id          INTEGER PRIMARY KEY AUTOINCREMENT,
++        started_at  REAL NOT NULL,
++        finished_at REAL,
++        kind        TEXT NOT NULL,      -- collect | run | dry-run | baseline
++        status      TEXT NOT NULL,      -- running | ok | failed
++        summary     TEXT                -- JSON
++    );
++    CREATE TABLE snapshot (
++        run_id INTEGER PRIMARY KEY REFERENCES run(id),
++        body   TEXT NOT NULL            -- JSON of the collected inputs, for replay
++    );
++    """,
++    # v2: picks the engine actually added (live runs only; dry runs never write here)
++    """
++    CREATE TABLE recommendation (
++        id           INTEGER PRIMARY KEY AUTOINCREMENT,
++        run_id       INTEGER NOT NULL REFERENCES run(id),
++        lane         TEXT NOT NULL,
++        media_type   TEXT NOT NULL,
++        tmdb_id      INTEGER NOT NULL,
++        tvdb_id      INTEGER,
++        title        TEXT NOT NULL,
++        year         INTEGER,
++        score        REAL NOT NULL,
++        sources      TEXT NOT NULL,     -- JSON list
++        reason       TEXT,
++        features     TEXT NOT NULL,     -- JSON
++        added_at     REAL NOT NULL,
++        arr_id       INTEGER,
++        imported_at  REAL,
++        status       TEXT NOT NULL,     -- added | imported | converted | not_converted | failed_download
++        UNIQUE (media_type, tmdb_id)
++    );
++    """,
++]
 +
-+    def __init__(self, key: bytes | None = None, max_age_s: float = 7 * 86400,
-+                 clock: Callable[[], float] = time.time):
-+        self._key = key or secrets.token_bytes(32)
-+        self.max_age_s = max_age_s
-+        self._clock = clock
 +
-+    def _sig(self, issued: str) -> str:
-+        return hmac.new(self._key, issued.encode(), hashlib.sha256).hexdigest()
++class DB:
++    def __init__(self, path: str | Path):
++        self.conn = sqlite3.connect(path)
++        self.conn.row_factory = sqlite3.Row
++        self.conn.execute("PRAGMA journal_mode=WAL")
++        self._migrate()
 +
-+    def issue(self) -> str:
-+        issued = str(int(self._clock()))
-+        return f"{issued}.{self._sig(issued)}"
++    def _migrate(self) -> None:
++        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
++        for i, script in enumerate(SCHEMA[version:], start=version + 1):
++            self.conn.executescript(script)
++            self.conn.execute(f"PRAGMA user_version = {i}")
++        self.conn.commit()
 +
-+    def valid(self, token: str | None) -> bool:
-+        if not token or "." not in token:
-+            return False
-+        issued, sig = token.split(".", 1)
-+        if not issued.isdigit() or not hmac.compare_digest(sig.encode("utf-8", "replace"), self._sig(issued).encode()):
-+            return False
-+        age = self._clock() - int(issued)
-+        return -60 <= age <= self.max_age_s
++    # --- id_map -------------------------------------------------------------
++    def get_id(self, key: str) -> sqlite3.Row | None:
++        return self.conn.execute("SELECT * FROM id_map WHERE key = ?", (key,)).fetchone()
 +
++    def put_id(self, key: str, tmdb_id: int | None, media_type: str | None, source: str) -> None:
++        self.conn.execute(
++            "INSERT OR REPLACE INTO id_map VALUES (?, ?, ?, ?, ?)",
++            (key, tmdb_id, media_type, source, time.time()),
++        )
++        self.conn.commit()
 +
-+def _netloc(url: str) -> str:
++    # --- http cache -----------------------------------------------------------
++    def cache_get(self, key: str, max_age_s: float | None) -> Any | None:
++        row = self.conn.execute("SELECT body, fetched_at FROM http_cache WHERE key = ?", (key,)).fetchone()
++        if row is None:
++            return None
++        if max_age_s is not None and time.time() - row["fetched_at"] > max_age_s:
++            return None
++        return json.loads(row["body"])
++
++    def cache_put(self, key: str, value: Any) -> None:
++        self.conn.execute(
++            "INSERT OR REPLACE INTO http_cache VALUES (?, ?, ?)", (key, json.dumps(value), time.time())
++        )
++        self.conn.commit()
++
++    # --- recommendations ------------------------------------------------------------
++    def recommended_keys(self) -> set[tuple[str, int]]:
++        return {(r["media_type"], r["tmdb_id"]) for r in self.conn.execute("SELECT media_type, tmdb_id FROM recommendation")}
++
++    # --- runs -----------------------------------------------------------------
++    def start_run(self, kind: str) -> int:
++        cur = self.conn.execute(
++            "INSERT INTO run (started_at, kind, status) VALUES (?, ?, 'running')", (time.time(), kind)
++        )
++        self.conn.commit()
++        return cur.lastrowid
++
++    def finish_run(self, run_id: int, status: str, summary: dict | None = None) -> None:
++        self.conn.execute(
++            "UPDATE run SET finished_at = ?, status = ?, summary = ? WHERE id = ?",
++            (time.time(), status, json.dumps(summary or {}), run_id),
++        )
++        self.conn.commit()
++
++    def save_snapshot(self, run_id: int, body: dict) -> None:
++        self.conn.execute("INSERT OR REPLACE INTO snapshot VALUES (?, ?)", (run_id, json.dumps(body)))
++        self.conn.commit()
++
++    def load_snapshot(self, run_id: int) -> dict:
++        row = self.conn.execute("SELECT body FROM snapshot WHERE run_id = ?", (run_id,)).fetchone()
++        if row is None:
++            raise KeyError(f"no snapshot for run {run_id}")
++        return json.loads(row["body"])
+diff --git a/tests/test_db.py b/tests/test_db.py
+index b9c9c1d..b5f9db0 100644
+--- a/tests/test_db.py
++++ b/tests/test_db.py
+@@ -1,11 +1,14 @@
+ import sqlite3
+ import threading
++import time
+ 
+ import pytest
+ 
+ from recommender import db as dbmod
+ from recommender.db import DB, SCHEMA
+ 
++BASE = SCHEMA[:2]   # the T1 migration tests run a synthetic v3 on top of v1-v2
++
+ V3_TEST = """
+     CREATE TABLE t3 (a INTEGER, note TEXT);   -- a comment; with a semicolon
+     INSERT INTO t3 VALUES (1, 'x;y');
+@@ -13,7 +16,12 @@ V3_TEST = """
+ 
+ 
+ def _make_v2_with_data(path):
+-    d = DB(path)
++    real = dbmod.SCHEMA
++    dbmod.SCHEMA = BASE
 +    try:
-+        return urlsplit(url).netloc.lower()
-+    except ValueError:
-+        return ""
-+
-+
-+class CsrfMiddleware:
-+    def __init__(self, app: ASGIApp, tokens: CsrfTokens, max_body: int = 1 << 20):
-+        self.app = app
-+        self.tokens = tokens
-+        self.max_body = max_body
-+
-+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-+        if scope["type"] != "http" or scope["method"] in SAFE_METHODS:
-+            await self.app(scope, receive, send)
-+            return
-+        headers = Headers(scope=scope)
-+        if problem := self._origin_problem(headers):
-+            await self._refuse(scope, receive, send, problem)
-+            return
-+        token = headers.get("x-csrf-token")
-+        if token is None:
-+            ctype = headers.get("content-type", "").split(";")[0].strip().lower()
-+            if ctype != "application/x-www-form-urlencoded":
-+                await self._refuse(scope, receive, send, "missing CSRF token")
-+                return
-+            try:
-+                body = await self._read_body(receive)
-+            except _Disconnected:
-+                return   # never hand a route a truncated form
-+            if body is None:
-+                await PlainTextResponse("request body too large", status_code=413)(scope, receive, send)
-+                return
-+            token = parse_qs(body.decode("utf-8", "replace")).get("csrf_token", [None])[0]
-+            receive = _replay(body, receive)
-+        if not self.tokens.valid(token):
-+            await self._refuse(scope, receive, send, "invalid or expired CSRF token: reload the page")
-+            return
-+        await self.app(scope, receive, send)
-+
-+    @staticmethod
-+    def _origin_problem(headers: Headers) -> str | None:
-+        host = headers.get("host", "").lower()
-+        origin = headers.get("origin")
-+        if origin is not None:
-+            return None if origin != "null" and _netloc(origin) == host else "cross-origin request"
-+        referer = headers.get("referer")
-+        if referer is not None:
-+            return None if _netloc(referer) == host else "cross-origin referer"
-+        return "missing Origin and Referer"
-+
-+    async def _read_body(self, receive: Receive) -> bytes | None:
-+        chunks, size = [], 0
-+        while True:
-+            msg = await receive()
-+            if msg["type"] != "http.request":
-+                raise _Disconnected
-+            chunk = msg.get("body", b"")
-+            size += len(chunk)
-+            if size > self.max_body:
-+                return None
-+            chunks.append(chunk)
-+            if not msg.get("more_body"):
-+                break
-+        return b"".join(chunks)
-+
-+    @staticmethod
-+    async def _refuse(scope: Scope, receive: Receive, send: Send, reason: str) -> None:
-+        log.warning("refused %s %s: %s", scope["method"], scope["path"], reason)
-+        await PlainTextResponse(f"forbidden: {reason}", status_code=403)(scope, receive, send)
-+
-+
-+class _Disconnected(Exception):
-+    pass
-+
-+
-+def _replay(body: bytes, receive: Receive) -> Receive:
-+    sent = False
-+
-+    async def replay() -> Message:
-+        nonlocal sent
-+        if not sent:
-+            sent = True
-+            return {"type": "http.request", "body": body, "more_body": False}
-+        return await receive()
-+
-+    return replay
-+
-+
-+class SecurityHeadersMiddleware:
-+    def __init__(self, app: ASGIApp):
-+        self.app = app
-+
-+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-+        if scope["type"] != "http":
-+            await self.app(scope, receive, send)
-+            return
-+
-+        async def with_headers(msg: Message) -> None:
-+            if msg["type"] == "http.response.start":
-+                h = MutableHeaders(scope=msg)
-+                for k, v in SECURITY_HEADERS.items():
-+                    h.setdefault(k, v)
-+            await send(msg)
-+
-+        await self.app(scope, receive, with_headers)
-+
-+
-+def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None = None) -> FastAPI:
-+    tokens = tokens or CsrfTokens()
-+    app = FastAPI(title="Plex recommender console", docs_url=None, redoc_url=None, openapi_url=None)
-+    templates = Jinja2Templates(directory=HERE / "templates")
-+    templates.env.globals["csrf_token"] = tokens.issue
-+    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
-+
-+    @app.api_route("/healthz", methods=["GET", "HEAD"])  # HEAD for probes like `wget --spider`
-+    def healthz() -> JSONResponse:
-+        ok, body = health.check()
-+        return JSONResponse(body, status_code=200 if ok else 503)
-+
-+    @app.get("/")
-+    def home(request: Request) -> Any:
-+        rows = db.conn.execute(
-+            "SELECT id, kind, status, started_at, finished_at FROM run ORDER BY id DESC LIMIT 5").fetchall()
-+        runs = [{**dict(r), "started": time.strftime("%a %d %b %Y %H:%M", time.localtime(r["started_at"]))}
-+                for r in rows]
-+        return templates.TemplateResponse(request, "home.html", {"runs": runs, "discord": health.discord_enabled})
-+
-+    # Starlette: the last middleware added runs first. Host check, then headers, then CSRF.
-+    app.add_middleware(CsrfMiddleware, tokens=tokens)
-+    app.add_middleware(SecurityHeadersMiddleware)
-+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=cfg.console.allowed_hosts)
-+    app.state.csrf = tokens
-+    return app
-diff --git a/tests/test_supervisor.py b/tests/test_supervisor.py
-new file mode 100644
-index 0000000..dbc7a07
---- /dev/null
-+++ b/tests/test_supervisor.py
-@@ -0,0 +1,197 @@
-+import asyncio
-+import threading
-+
-+from recommender.console.supervisor import Supervisor
-+
-+
-+class FakeTime:
-+    """Clock and sleep that advance instantly, so loop timing is tested without waiting."""
-+
-+    def __init__(self):
-+        self.now = 1000.0
-+        self.sleeps: list[float] = []
-+
-+    def clock(self):
-+        return self.now
-+
-+    async def sleep(self, s):
-+        self.sleeps.append(s)
-+        self.now += s
-+        await asyncio.sleep(0)
-+
-+
-+def _run_until(sup, cond, limit=200):
-+    async def go():
-+        task = asyncio.create_task(sup.run())
-+        for _ in range(limit):
-+            await asyncio.sleep(0)
-+            if cond():
-+                break
-+        task.cancel()
-+        await asyncio.gather(task, return_exceptions=True)
-+    asyncio.run(go())
-+
-+
-+def test_loop_crash_isolated(caplog):
-+    """A loop that keeps raising is logged and backed off; the other loop keeps its normal pace."""
-+    t = FakeTime()
-+    sup = Supervisor(backoff_min=5, backoff_max=40, clock=t.clock, sleep=t.sleep)
-+    good = []
-+
-+    async def crashing():
-+        raise RuntimeError("boom")
-+
-+    async def healthy():
-+        good.append(t.now)
-+
-+    sup.every("crashing", 60, crashing)
-+    sup.every("healthy", 60, healthy)
-+    _run_until(sup, lambda: sup.states()["crashing"].failures >= 5 and len(good) >= 5)
-+
-+    bad, ok = sup.states()["crashing"], sup.states()["healthy"]
-+    assert bad.failures >= 5 and bad.last_ok_at is None
-+    assert bad.last_error == "RuntimeError"   # type only: /healthz is LAN-readable
-+    assert ok.failures == 0 and ok.runs >= 5 and ok.last_error is None
-+    assert "loop crashing failed" in caplog.text and "boom" in caplog.text  # with traceback
-+    assert [sup.backoff(n) for n in range(1, 6)] == [5, 10, 20, 40, 40]   # doubling, capped
-+
-+
-+def test_backoff_resets_after_success():
-+    t = FakeTime()
-+    sup = Supervisor(backoff_min=5, backoff_max=600, clock=t.clock, sleep=t.sleep)
-+    calls = []
-+
-+    async def flaky():
-+        calls.append(1)
-+        if len(calls) <= 2:
-+            raise ValueError("not yet")
-+
-+    sup.every("flaky", 60, flaky)
-+    _run_until(sup, lambda: len(calls) >= 4)
-+    st = sup.states()["flaky"]
-+    assert st.failures == 0 and st.last_ok_at is not None
-+    assert st.last_error == "ValueError"   # kept until replaced
-+    assert t.sleeps[:4] == [5, 10, 60, 60]
-+
-+
-+def test_sync_pass_runs_in_worker_thread():
-+    """Sync passes (SQLite, HTTP) must not block the event loop."""
-+    t = FakeTime()
-+    sup = Supervisor(clock=t.clock, sleep=t.sleep)
-+    seen = []
-+    sup.every("sync", 60, lambda: seen.append(threading.current_thread() is threading.main_thread()))
-+
-+    async def go():
-+        return await sup.run_pass("sync")
-+
-+    assert asyncio.run(go()) is True
-+    assert seen == [False]
-+
-+
-+def test_system_exit_in_pass_is_isolated():
-+    t = FakeTime()
-+    sup = Supervisor(clock=t.clock, sleep=t.sleep)
-+
-+    def exits():
-+        raise SystemExit("missing environment variables: X")
-+
-+    sup.every("exits", 60, exits)
-+    assert asyncio.run(sup.run_pass("exits")) is False
-+    assert sup.states()["exits"].failures == 1
-+
-+
-+def test_initial_delay_and_duplicate_name():
-+    import pytest
-+    t = FakeTime()
-+    sup = Supervisor(clock=t.clock, sleep=t.sleep)
-+    sup.every("later", 60, lambda: None, initial_delay=30)
-+    with pytest.raises(ValueError):
-+        sup.every("later", 60, lambda: None)
-+    _run_until(sup, lambda: sup.states()["later"].runs >= 1)
-+    assert t.sleeps[0] == 30
-+
-+
-+def test_no_loops_runs_until_cancelled():
-+    sup = Supervisor()
-+
-+    async def go():
-+        task = asyncio.create_task(sup.run())
-+        await asyncio.sleep(0.01)
-+        assert not task.done()
-+        task.cancel()
-+        await asyncio.gather(task, return_exceptions=True)
-+
-+    asyncio.run(go())
-+
-+
-+# --- T2 review fixes -------------------------------------------------------------------------------
-+def test_backoff_never_overflows():
-+    sup = Supervisor(backoff_min=5, backoff_max=600)
-+    assert sup.backoff(1025) == sup.backoff(10_000) == 600
-+
-+
-+def test_long_failure_streak_leaves_siblings_running():
-+    """Past ~1025 straight failures the old backoff overflowed and took every loop down."""
-+    t = FakeTime()
-+    sup = Supervisor(backoff_min=5, backoff_max=600, clock=t.clock, sleep=t.sleep)
-+    good = []
-+
-+    def crashing():
-+        raise RuntimeError("down for a week")
-+
-+    async def healthy():
-+        good.append(1)
-+
-+    sup.every("crashing", 60, crashing)
-+    sup.every("healthy", 60, healthy)
-+    sup._loops["crashing"].state.failures = 1100   # as if it had been failing for days
-+    _run_until(sup, lambda: sup.states()["crashing"].failures >= 1110, limit=2000)
-+    assert sup.states()["crashing"].failures >= 1110
-+    assert len(good) >= 5
-+
-+
-+def test_sync_callable_returning_coroutine_is_awaited():
-+    t = FakeTime()
-+    sup = Supervisor(clock=t.clock, sleep=t.sleep)
-+    done = []
-+
-+    async def poll():
-+        done.append(1)
-+
-+    async def failing():
-+        raise ValueError("bad")
-+
-+    sup.every("wrapped", 60, lambda: poll())
-+    sup.every("wrapped_fail", 60, lambda: failing())
-+    assert asyncio.run(sup.run_pass("wrapped")) is True and done == [1]
-+    assert asyncio.run(sup.run_pass("wrapped_fail")) is False
-+    assert sup.states()["wrapped_fail"].last_error == "ValueError"
-+
-+
-+def test_last_error_is_type_only(caplog):
-+    t = FakeTime()
-+    sup = Supervisor(clock=t.clock, sleep=t.sleep)
-+
-+    def leaky():
-+        raise RuntimeError("GET http://tautulli/api/v2?apikey=SECRET123 failed")
-+
-+    sup.every("leaky", 60, leaky)
-+    asyncio.run(sup.run_pass("leaky"))
-+    assert sup.states()["leaky"].last_error == "RuntimeError"
-+    assert "SECRET123" not in str(sup.states()["leaky"].as_dict())
-+    assert "SECRET123" in caplog.text    # the owner can still read it in the service log
-+
-+
-+def test_register_after_start_refused():
-+    import pytest
-+    sup = Supervisor()
-+
-+    async def go():
-+        task = asyncio.create_task(sup.run())
-+        await asyncio.sleep(0)
-+        with pytest.raises(RuntimeError):
-+            sup.every("late", 60, lambda: None)
-+        task.cancel()
-+        await asyncio.gather(task, return_exceptions=True)
-+
-+    asyncio.run(go())
-diff --git a/tests/test_web.py b/tests/test_web.py
-new file mode 100644
-index 0000000..79195d4
---- /dev/null
-+++ b/tests/test_web.py
-@@ -0,0 +1,492 @@
-+import pytest
-+from fastapi.testclient import TestClient
-+
-+from recommender.config import Config, ConsoleSecrets, Secrets
-+from recommender.console.main import build
-+from recommender.console.web import CsrfTokens
-+from recommender.db import DB
-+
-+HOST = "recommender.swarm.localdomain"
-+BASE = f"http://{HOST}"
-+
-+
-+def _cfg(tmp_path, **console):
-+    console.setdefault("allowed_hosts", [HOST, "media_plex-recommender-console", "localhost"])
-+    return Config.model_validate({
-+        "data_dir": str(tmp_path),
-+        "urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
-+        "console": console,
-+    })
-+
-+
-+def _secrets(token=""):
-+    return ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="t", plex_token="t", seerr_api_key="t",
-+                          discord_bot_token=token)
-+
-+
-+@pytest.fixture
-+def app(tmp_path):
-+    app, _sup, _health = build(_cfg(tmp_path), _secrets())
-+
-+    @app.post("/test/echo")  # stands in for the rules/identity POST routes of later tasks
-+    async def echo():
-+        return {"ok": True}
-+
-+    return app
-+
-+
-+@pytest.fixture
-+def client(app):
-+    return TestClient(app, base_url=BASE)
-+
-+
-+def test_healthz_ok_without_discord(client):
-+    r = client.get("/healthz")
-+    assert r.status_code == 200
-+    body = r.json()
-+    assert body["status"] == "ok" and body["discord"] == "off" and body["problems"] == []
-+    assert body["schema"] >= 2
-+
-+
-+def test_healthz_503_when_db_fails(tmp_path):
-+    app, _sup, health = build(_cfg(tmp_path), _secrets())
-+
-+    class Broken:
-+        @property
-+        def conn(self):
-+            raise OSError("disk gone")
-+
-+    health.db = Broken()
-+    r = TestClient(app, base_url=BASE).get("/healthz")
-+    assert r.status_code == 503
-+    assert r.json()["problems"] == ["db: OSError"]
-+
-+
-+def test_healthz_reports_discord_on_with_token(tmp_path):
-+    app, _sup, _health = build(_cfg(tmp_path), _secrets(token="x"))
-+    assert TestClient(app, base_url=BASE).get("/healthz").json()["discord"] == "on"
-+
-+
-+def test_base_page_renders_runs_and_token(tmp_path):
-+    db = DB(tmp_path / "engine.db")
-+    db.start_run("run")
-+    app, _sup, _health = build(_cfg(tmp_path), _secrets(), db=db)
-+    r = TestClient(app, base_url=BASE).get("/")
-+    assert r.status_code == 200
-+    assert "Latest runs" in r.text and "<td>run</td>" in r.text
-+    assert 'name="csrf-token"' in r.text and "X-CSRF-Token" in r.text
-+    assert r.headers["x-frame-options"] == "DENY"
-+    assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
-+    assert TestClient(app, base_url=BASE).get("/static/console.css").status_code == 200
-+
-+
-+def test_post_requires_csrf(app, client):
-+    tok = app.state.csrf.issue()
-+    same = {"Origin": BASE}
-+    # no Origin and no Referer
-+    assert client.post("/test/echo", headers={"X-CSRF-Token": tok}).status_code == 403
-+    # another site's page posting with a stolen-looking token
-+    assert client.post("/test/echo", headers={"Origin": "http://evil.example", "X-CSRF-Token": tok}).status_code == 403
-+    assert client.post("/test/echo", headers={"Origin": "null", "X-CSRF-Token": tok}).status_code == 403
-+    assert client.post("/test/echo", headers={"Referer": "http://evil.example/x", "X-CSRF-Token": tok}).status_code == 403
-+    # same origin, but no token / a bad token
-+    assert client.post("/test/echo", headers=same).status_code == 403
-+    assert client.post("/test/echo", headers={**same, "X-CSRF-Token": "123.abc"}).status_code == 403
-+    assert client.post("/test/echo", headers=same, data={"csrf_token": "nope"}).status_code == 403
-+    # JSON or multipart bodies must carry the header; a body field isn't read
-+    assert client.post("/test/echo", headers=same, json={"csrf_token": tok}).status_code == 403
-+    # accepted: htmx header, urlencoded form field, Referer fallback
-+    assert client.post("/test/echo", headers={**same, "X-CSRF-Token": tok}).json() == {"ok": True}
-+    assert client.post("/test/echo", headers=same, data={"csrf_token": tok, "x": "1"}).json() == {"ok": True}
-+    assert client.post("/test/echo", headers={"Referer": f"{BASE}/rules", "X-CSRF-Token": tok}).status_code == 200
-+    # other unsafe methods are covered too, even on routes that don't exist
-+    assert client.delete("/test/echo", headers=same).status_code == 403
-+    assert client.put("/anything", headers=same).status_code == 403
-+
-+
-+def test_form_body_still_reaches_route_after_csrf_check(tmp_path):
-+    from fastapi import Request
-+    app, _sup, _health = build(_cfg(tmp_path), _secrets())
-+
-+    @app.post("/test/form")
-+    async def form(request: Request):
-+        return dict(await request.form())
-+
-+    tok = app.state.csrf.issue()
-+    r = TestClient(app, base_url=BASE).post("/test/form", headers={"Origin": BASE},
-+                                            data={"csrf_token": tok, "title": "Knives Out"})
-+    assert r.json() == {"csrf_token": tok, "title": "Knives Out"}
-+
-+
-+def test_oversized_form_refused(app, client):
-+    tok = app.state.csrf.issue()
-+    r = client.post("/test/echo", headers={"Origin": BASE}, data={"csrf_token": tok, "x": "a" * (2 << 20)})
-+    assert r.status_code == 413
-+
-+
-+def test_csrf_token_expiry_and_forgery():
-+    now = [1_000_000.0]
-+    a = CsrfTokens(key=b"k" * 32, max_age_s=100, clock=lambda: now[0])
-+    tok = a.issue()
-+    assert a.valid(tok)
-+    assert not CsrfTokens(key=b"j" * 32, clock=lambda: now[0]).valid(tok)  # other process / restart
-+    issued, sig = tok.split(".")
-+    assert not a.valid(f"{int(issued) + 50}.{sig}")                      # tampered timestamp
-+    now[0] += 101
-+    assert not a.valid(tok)
-+    assert not a.valid(None) and not a.valid("") and not a.valid("x.y")
-+
-+
-+def test_unknown_host_refused(app):
-+    """DNS rebinding: a hostile name pointed at the console must not be served."""
-+    r = TestClient(app, base_url="http://evil.example").get("/")
-+    assert r.status_code == 400
-+    tok = app.state.csrf.issue()
-+    r = TestClient(app, base_url="http://evil.example").post(
-+        "/test/echo", headers={"Origin": "http://evil.example", "X-CSRF-Token": tok})
-+    assert r.status_code == 400
-+
-+
-+def test_healthcheck_hostname_and_port_allowed(app):
-+    assert TestClient(app, base_url="http://media_plex-recommender-console:8080").get("/healthz").status_code == 200
-+
-+
-+def test_no_api_docs_exposed(client):
-+    for path in ("/docs", "/redoc", "/openapi.json"):
-+        assert client.get(path).status_code == 404
-+
-+
-+def test_console_secrets_need_no_arr_keys(monkeypatch):
-+    for name in ("RADARR_API_KEY", "SONARR_API_KEY", "LITELLM_API_KEY", "KUMA_PUSH_URL", "DISCORD_BOT_TOKEN"):
-+        monkeypatch.delenv(name, raising=False)
-+    for name in ("TMDB_API_KEY", "TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
-+        monkeypatch.setenv(name, "x")
-+    s = ConsoleSecrets.from_env()
-+    assert s.discord_bot_token == ""
-+    assert not {"radarr_api_key", "sonarr_api_key", "litellm_api_key", "kuma_push_url"} & set(ConsoleSecrets.model_fields)
-+    with pytest.raises(SystemExit):   # the engine's Secrets still needs them
-+        Secrets.from_env()
-+
-+
-+def test_console_secrets_missing_names_only(monkeypatch, capsys):
-+    monkeypatch.setenv("TMDB_API_KEY", "secret-value-123")
-+    for name in ("TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
-+        monkeypatch.delenv(name, raising=False)
-+    with pytest.raises(SystemExit) as e:
-+        ConsoleSecrets.from_env()
-+    assert "TAUTULLI_API_KEY" in str(e.value) and "secret-value-123" not in str(e.value)
-+
-+
-+def test_console_config_defaults_and_listen():
-+    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
-+    assert cfg.console.host_port == ("0.0.0.0", 8080)
-+    assert cfg.discord.dm_enabled is False and cfg.discord.digest_enabled is False
-+    assert cfg.summaries.enabled is False
-+    assert cfg.discord.dm_cap_per_7d == 2 and cfg.discord.quiet_hours == ["22:00", "09:00"]
-+
-+
-+def test_example_config_loads():
-+    import pathlib
-+
-+    import yaml
-+    raw = yaml.safe_load((pathlib.Path(__file__).parent.parent / "config.example.yaml").read_text())
-+    cfg = Config.model_validate(raw)
-+    assert cfg.console.listen == "0.0.0.0:8080"
-+
-+
-+def test_engine_import_does_not_load_web_deps():
-+    """Engine commands shouldn't pay for FastAPI/discord.py imports (256 MB service)."""
-+    import subprocess
-+    import sys
-+    code = "import sys, recommender.cli; print(any(m in sys.modules for m in ('fastapi', 'discord', 'uvicorn')))"
-+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.strip()
-+    assert out == "False"
-+
-+
-+# ---- extra CSRF / host / method probes (T2 tester) ----
-+
-+def test_token_after_large_field_still_accepted(app, client):
-+    tok = app.state.csrf.issue()
-+    r = client.post("/test/echo", headers={"Origin": BASE}, data={"big": "a" * 500_000, "csrf_token": tok})
-+    assert r.status_code == 200
-+
-+
-+def test_origin_port_or_host_mismatch_refused(app, client):
-+    tok = app.state.csrf.issue()
-+    for origin in (f"{BASE}:8080", f"http://{HOST}.evil.example", f"http://evil.example/{HOST}",
-+                   f"http://{HOST}@evil.example"):
-+        r = client.post("/test/echo", headers={"Origin": origin, "X-CSRF-Token": tok})
-+        assert r.status_code == 403, origin
-+
-+
-+def test_origin_and_host_case_insensitive(app):
-+    tok = app.state.csrf.issue()
-+    c = TestClient(app, base_url="http://Recommender.Swarm.LocalDomain")
-+    r = c.post("/test/echo", headers={"Origin": f"http://{HOST.upper()}", "X-CSRF-Token": tok})
-+    assert r.status_code == 200
-+
-+
-+def test_origin_scheme_behind_tls_proxy_accepted(app, client):
-+    """The proxy may terminate TLS, so Origin is https while the console sees http. Same host is OK."""
-+    tok = app.state.csrf.issue()
-+    r = client.post("/test/echo", headers={"Origin": f"https://{HOST}", "X-CSRF-Token": tok})
-+    assert r.status_code == 200
-+
-+
-+def test_head_healthz_allowed(client):
-+    """HEAD-based probes (busybox `wget --spider`, some Kuma setups) must not get 405."""
-+    assert client.head("/healthz").status_code == 200
-+
-+
-+def test_safe_methods_not_blocked(app, client):
-+    assert client.get("/healthz").status_code == 200
-+    # OPTIONS passes the CSRF layer (it's the route layer's 405, not 403)
-+    assert client.options("/test/echo").status_code != 403
-+
-+
-+def test_csrf_failure_blocks_route_side_effects(tmp_path):
-+    hits = []
-+    app, _sup, _health = build(_cfg(tmp_path), _secrets())
-+
-+    @app.post("/test/side")
-+    async def side():
-+        hits.append(1)
-+        return {}
-+
-+    c = TestClient(app, base_url=BASE)
-+    c.post("/test/side", headers={"Origin": BASE})
-+    c.post("/test/side", headers={"Origin": "http://evil.example", "X-CSRF-Token": app.state.csrf.issue()})
-+    assert hits == []
-+
-+
-+def _asgi_post(app, messages, headers):
-+    """Drive the ASGI app directly with a multi-message (chunked) request body."""
-+    import asyncio
-+    sent = []
-+    queue = list(messages)
-+
-+    async def receive():
-+        return queue.pop(0) if queue else {"type": "http.disconnect"}
-+
-+    async def send(msg):
-+        sent.append(msg)
-+
-+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
-+             "scheme": "http", "path": "/test/form", "raw_path": b"/test/form", "query_string": b"",
-+             "root_path": "", "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
-+             "client": ("127.0.0.1", 1), "server": (HOST, 80)}
-+    asyncio.run(app(scope, receive, send))
-+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
-+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
-+    return status, body
-+
-+
-+def test_multi_message_body_token_in_last_chunk_and_replayed(tmp_path):
-+    import json
-+
-+    from fastapi import Request
-+    app, _sup, _health = build(_cfg(tmp_path), _secrets())
-+
-+    @app.post("/test/form")
-+    async def form(request: Request):
-+        return dict(await request.form())
-+
-+    tok = app.state.csrf.issue()
-+    parts = [f"title=Knives+Out&csrf_".encode(), f"token={tok}&z=".encode(), b"1"]
-+    msgs = [{"type": "http.request", "body": p, "more_body": i < len(parts) - 1} for i, p in enumerate(parts)]
-+    hdrs = {"host": HOST, "origin": BASE, "content-type": "application/x-www-form-urlencoded"}
-+    status, body = _asgi_post(app, msgs, hdrs)
-+    assert status == 200
-+    assert json.loads(body) == {"title": "Knives Out", "csrf_token": tok, "z": "1"}
-+
-+
-+def test_multi_message_body_without_token_refused_and_oversize_413(tmp_path):
-+    app, _sup, _health = build(_cfg(tmp_path), _secrets())
-+
-+    @app.post("/test/form")
-+    async def form():
-+        return {}
-+
-+    hdrs = {"host": HOST, "origin": BASE, "content-type": "application/x-www-form-urlencoded"}
-+    msgs = [{"type": "http.request", "body": b"a=1&", "more_body": True},
-+            {"type": "http.request", "body": b"b=2", "more_body": False}]
-+    assert _asgi_post(app, msgs, hdrs)[0] == 403
-+    big = [{"type": "http.request", "body": b"x" * 600_000, "more_body": True} for _ in range(2)]
-+    big.append({"type": "http.request", "body": b"", "more_body": False})
-+    assert _asgi_post(app, big, hdrs)[0] == 413
-+
-+
-+def test_crashing_loop_does_not_stop_web_app(tmp_path):
-+    """The web app keeps serving (/healthz 200, loop failure visible) while a supervised loop crashes."""
-+    import asyncio
-+
-+    import httpx
-+    app, sup, _health = build(_cfg(tmp_path), _secrets())
-+
-+    async def crashing():
-+        raise RuntimeError("boom")
-+
-+    sup.every("crashing", 0.01, crashing)
-+    sup.backoff_min = sup.backoff_max = 0.01
-+
-+    async def go():
-+        task = asyncio.create_task(sup.run())
-+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as c:
-+            for _ in range(100):
-+                await asyncio.sleep(0.01)
-+                if sup.states()["crashing"].failures >= 3:
-+                    break
-+            r = await c.get("/healthz")
-+            home = await c.get("/")
-+        alive = not task.done()
-+        task.cancel()
-+        await asyncio.gather(task, return_exceptions=True)
-+        return r, home, alive
-+
-+    r, home, alive = asyncio.run(go())
-+    assert alive and home.status_code == 200
-+    assert r.status_code == 200   # T5 decides whether loop failures turn /healthz 503
-+    assert r.json()["loops"]["crashing"]["failures"] >= 3
-+
-+
-+# --- T2 review fixes -------------------------------------------------------------------------------
-+def test_non_ascii_csrf_token_is_403_not_500(app, client):
-+    same = {"Origin": BASE}
-+    assert client.post("/test/echo", headers={**same, "X-CSRF-Token": "1.é".encode()}).status_code == 403
-+    assert client.post("/test/echo", headers=same, data={"csrf_token": "1.é"}).status_code == 403
-+    assert not CsrfTokens().valid("1.é")
-+
-+
-+def test_disconnect_mid_body_never_reaches_route(tmp_path):
-+    import asyncio
-+
-+    from recommender.console.web import CsrfMiddleware
-+    tokens = CsrfTokens()
-+    called = []
-+
-+    async def inner(scope, receive, send):
-+        called.append(1)
-+
-+    mw = CsrfMiddleware(inner, tokens)
-+    msgs = [{"type": "http.request", "body": f"csrf_token={tokens.issue()}&tmdb_id=12".encode(), "more_body": True},
-+            {"type": "http.disconnect"}]
-+    sent = []
-+
-+    async def receive():
-+        return msgs.pop(0)
-+
-+    async def send(msg):
-+        sent.append(msg)
-+
-+    scope = {"type": "http", "method": "POST", "path": "/rules",
-+             "headers": [(b"host", HOST.encode()), (b"origin", BASE.encode()),
-+                         (b"content-type", b"application/x-www-form-urlencoded")]}
-+    asyncio.run(mw(scope, receive, send))
-+    assert called == [] and sent == []
-+
-+
-+def test_custom_methods_need_csrf(client):
-+    r = client.request("PROPFIND", "/test/echo", headers={"Origin": BASE})
-+    assert r.status_code == 403
-+
-+
-+def test_allowed_hosts_from_config(tmp_path):
-+    app, _sup, _h = build(_cfg(tmp_path, allowed_hosts=["console.lan"]), _secrets())
-+    assert TestClient(app, base_url="http://console.lan").get("/healthz").status_code == 200
-+    assert TestClient(app, base_url=BASE).get("/healthz").status_code == 400
-+
-+
-+def test_default_allowed_hosts_are_local_only():
-+    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
-+    assert cfg.console.allowed_hosts == ["localhost", "127.0.0.1"]
-+
-+
-+def test_example_config_allows_deployment_hosts():
-+    import pathlib
-+
-+    import yaml
-+    raw = yaml.safe_load((pathlib.Path(__file__).parent.parent / "config.example.yaml").read_text())
-+    hosts = Config.model_validate(raw).console.allowed_hosts
-+    assert {"recommender.swarm.localdomain", "media_plex-recommender-console"} <= set(hosts)
-+
-+
-+@pytest.mark.parametrize("listen,expected", [
-+    ("0.0.0.0:8080", ("0.0.0.0", 8080)), ("8080", ("0.0.0.0", 8080)), (":8080", ("0.0.0.0", 8080)),
-+    ("127.0.0.1:9000", ("127.0.0.1", 9000)), ("[::]:8080", ("::", 8080)),
-+])
-+def test_listen_parsing(listen, expected):
-+    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
-+                                 "console": {"listen": listen}})
-+    assert cfg.console.host_port == expected
-+
-+
-+def test_cli_console_uses_console_secrets(tmp_path, monkeypatch):
-+    from recommender import cli
-+    from recommender.console import main as cmain
-+    (tmp_path / "config.yaml").write_text(
-+        f"data_dir: {tmp_path}\nurls: {{tautulli: '', plex: '', seerr: '', radarr: '', sonarr: ''}}\n")
-+    monkeypatch.chdir(tmp_path)   # no .env here
-+    for name in ("RADARR_API_KEY", "SONARR_API_KEY", "LITELLM_API_KEY"):
-+        monkeypatch.delenv(name, raising=False)
-+    for name in ("TMDB_API_KEY", "TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
-+        monkeypatch.setenv(name, "x")
-+    seen = []
-+    monkeypatch.setattr(cmain, "run", lambda cfg, secrets: seen.append(secrets) or 7)
-+    assert cli.main(["-c", str(tmp_path / "config.yaml"), "console"]) == 7
-+    assert isinstance(seen[0], ConsoleSecrets)
-+
-+
-+def _free_port():
-+    import socket
-+    with socket.socket() as s:
-+        s.bind(("127.0.0.1", 0))
-+        return s.getsockname()[1]
-+
-+
-+def test_serve_exits_1_when_loops_die(tmp_path, monkeypatch):
-+    import asyncio
-+
-+    from recommender.console import main as cmain
-+
-+    class DeadSupervisor(cmain.Supervisor):
-+        async def run(self):
-+            raise RuntimeError("supervisor bug")
-+
-+    monkeypatch.setattr(cmain, "Supervisor", DeadSupervisor)
-+    cfg = _cfg(tmp_path, listen=f"127.0.0.1:{_free_port()}")
-+    assert asyncio.run(asyncio.wait_for(cmain.serve(cfg, _secrets()), 10)) == 1
-+
-+
-+def test_real_process_sigterm_exits_0(tmp_path):
-+    """The real command: serves /healthz, and SIGTERM (Swarm stop) gives a clean exit 0."""
-+    import os
-+    import signal
-+    import subprocess
-+    import sys
-+    import time
-+
-+    import httpx
-+    port = _free_port()
-+    (tmp_path / "config.yaml").write_text(
-+        f"data_dir: {tmp_path}\nurls: {{tautulli: '', plex: '', seerr: '', radarr: '', sonarr: ''}}\n"
-+        f"console: {{listen: '127.0.0.1:{port}'}}\n")
-+    env = {"PATH": os.environ.get("PATH", ""), "TMDB_API_KEY": "x", "TAUTULLI_API_KEY": "x",
-+           "PLEX_TOKEN": "x", "SEERR_API_KEY": "x"}
-+    p = subprocess.Popen([sys.executable, "-m", "recommender.cli", "-c", str(tmp_path / "config.yaml"), "console"],
-+                         cwd=tmp_path, env=env, stderr=subprocess.PIPE, text=True)
-+    try:
-+        for _ in range(100):
-+            try:
-+                if httpx.get(f"http://127.0.0.1:{port}/healthz", timeout=0.5).status_code == 200:
-+                    break
-+            except httpx.HTTPError:
-+                time.sleep(0.1)
-+        else:
-+            raise AssertionError("console didn't come up")
-+        p.send_signal(signal.SIGTERM)
-+        _, err = p.communicate(timeout=15)
++        d = DB(path)
 +    finally:
-+        if p.poll() is None:
-+            p.kill()
-+    assert p.returncode == 0, err[-500:]
-+    assert "console stopped" in err
++        dbmod.SCHEMA = real
+     d.conn.execute("INSERT INTO http_cache VALUES ('k', '1', 0)")
+     d.conn.commit()
+     d.conn.close()
+@@ -55,7 +63,7 @@ def test_fresh_db_gets_all_versions_and_no_copy(tmp_path):
+ def test_premigration_copy(tmp_path, monkeypatch):
+     p = tmp_path / "e.db"
+     _make_v2_with_data(p)
+-    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
++    monkeypatch.setattr(dbmod, "SCHEMA", BASE + [V3_TEST])
+     d = DB(p)
+     assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+     assert d.conn.execute("SELECT note FROM t3").fetchone()[0] == "x;y"
+@@ -72,7 +80,7 @@ def test_premigration_copy_never_overwritten(tmp_path, monkeypatch):
+     p = tmp_path / "e.db"
+     _make_v2_with_data(p)
+     (tmp_path / "e.db.pre-v3").write_bytes(b"older copy")
+-    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
++    monkeypatch.setattr(dbmod, "SCHEMA", BASE + [V3_TEST])
+     DB(p)
+     assert (tmp_path / "e.db.pre-v3").read_bytes() == b"older copy"
+ 
+@@ -80,7 +88,7 @@ def test_premigration_copy_never_overwritten(tmp_path, monkeypatch):
+ def test_failed_migration_rolls_back(tmp_path, monkeypatch):
+     p = tmp_path / "e.db"
+     _make_v2_with_data(p)
+-    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + ["CREATE TABLE ok3 (a); CREATE TABLE broken ("])
++    monkeypatch.setattr(dbmod, "SCHEMA", BASE + ["CREATE TABLE ok3 (a); CREATE TABLE broken ("])
+     with pytest.raises(Exception):
+         DB(p)
+     c = sqlite3.connect(p)
+@@ -91,7 +99,7 @@ def test_failed_migration_rolls_back(tmp_path, monkeypatch):
+ def test_concurrent_migrate_once(tmp_path, monkeypatch):
+     p = tmp_path / "e.db"
+     _make_v2_with_data(p)
+-    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
++    monkeypatch.setattr(dbmod, "SCHEMA", BASE + [V3_TEST])
+     n = 6
+     barrier = threading.Barrier(n)
+     errors, dbs = [], []
+@@ -173,7 +181,7 @@ def test_old_engine_5s_connection_coexists_with_newer_schema(tmp_path, monkeypat
+     """Today's engine (plain connect, 5 s timeout, schema v2) must read and write a migrated DB."""
+     p = tmp_path / "e.db"
+     _make_v2_with_data(p)
+-    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
++    monkeypatch.setattr(dbmod, "SCHEMA", BASE + [V3_TEST])
+     DB(p)
+     old = sqlite3.connect(p)  # default timeout 5 s, like the pre-T1 DB class
+     old.row_factory = sqlite3.Row
+@@ -209,7 +217,7 @@ def test_concurrent_migrate_once_across_processes(tmp_path):
+         import os, sys, time
+         sys.path.insert(0, {src!r})
+         from recommender import db as m
+-        m.SCHEMA = m.SCHEMA + [{V3_TEST!r}]
++        m.SCHEMA = m.SCHEMA[:2] + [{V3_TEST!r}]
+         while not os.path.exists({str(go)!r}):
+             time.sleep(0.005)
+         m.DB({str(p)!r})
+@@ -241,7 +249,7 @@ def test_splitter_allows_trailing_comment():
+ def test_vacuum_failure_aborts_migration_cleanly(tmp_path, monkeypatch):
+     p = tmp_path / "e.db"
+     _make_v2_with_data(p)
+-    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
++    monkeypatch.setattr(dbmod, "SCHEMA", BASE + [V3_TEST])
+ 
+     class BadUUID:  # tmp path inside a directory that doesn't exist, so VACUUM INTO fails
+         hex = "missing-dir/x"
+@@ -257,7 +265,7 @@ def test_vacuum_failure_aborts_migration_cleanly(tmp_path, monkeypatch):
+ def test_link_failure_removes_tmp_and_aborts(tmp_path, monkeypatch):
+     p = tmp_path / "e.db"
+     _make_v2_with_data(p)
+-    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
++    monkeypatch.setattr(dbmod, "SCHEMA", BASE + [V3_TEST])
+ 
+     def no_link(src, dst):
+         raise PermissionError("hard links not supported")
+@@ -268,3 +276,83 @@ def test_link_failure_removes_tmp_and_aborts(tmp_path, monkeypatch):
+     assert not list(tmp_path.glob("*.tmp"))
+     assert not (tmp_path / "e.db.pre-v3").exists()
+     assert sqlite3.connect(p).execute("PRAGMA user_version").fetchone()[0] == 2
++
++
++# --- T3: migration v3 (feedback) ------------------------------------------------------------------
++V3_TABLES = {"identity", "discord_optout", "dm_event", "watch_event", "prompt", "feedback", "digest", "digest_pick", "kv"}
++
++
++def _tables(conn):
++    return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
++
++
++def test_v2_to_v3_on_fixture_db(tmp_path):
++    p = tmp_path / "e.db"
++    _make_v2_with_data(p)
++    d = DB(p)
++    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 3
++    assert V3_TABLES <= _tables(d.conn)
++    assert d.conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == 1   # v2 data kept
++    assert sqlite3.connect(tmp_path / "e.db.pre-v3").execute("PRAGMA user_version").fetchone()[0] == 2
++
++
++def test_v3_constraints_unique_discord_id(tmp_path):
++    d = DB(tmp_path / "e.db")
++    c = d.conn
++    c.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id) VALUES (1, 'alex', 'd1')")
++    c.execute("INSERT INTO identity (plex_user_id, plex_name) VALUES (2, 'sam')")      # unlinked: NULL is fine
++    c.execute("INSERT INTO identity (plex_user_id, plex_name) VALUES (3, 'kai')")      # ...more than once
++    with pytest.raises(sqlite3.IntegrityError):    # one Plex account per Discord user (M4.4)
++        c.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id) VALUES (4, 'jo', 'd1')")
++    with pytest.raises(sqlite3.IntegrityError):    # one Discord user per Plex account
++        c.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id) VALUES (1, 'alex', 'd2')")
++    with pytest.raises(sqlite3.IntegrityError):
++        c.execute("INSERT INTO digest (run_id, state) VALUES (NULL, 'pending')")
++    c.execute("INSERT INTO digest (run_id, state) VALUES (9, 'pending')")
++    with pytest.raises(sqlite3.IntegrityError):    # one digest per run (M6.3)
++        c.execute("INSERT INTO digest (run_id, state) VALUES (9, 'pending')")
++    with pytest.raises(sqlite3.IntegrityError):    # one prompt per person per movie/season (M5.1)
++        for _ in range(2):
++            c.execute("INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, status)"
++                      " VALUES (1, 'd1', 'movie', 5, 0, 'queued')")
++    c.rollback()
++
++
++def _load_engine_v2_db():
++    import importlib.util
++    from pathlib import Path
++    spec = importlib.util.spec_from_file_location("engine_v2_db", Path(__file__).parent / "fixtures" / "engine_v2_db.py")
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++def test_old_engine_schema_v2_code_runs_on_v3(tmp_path):
++    """The engine image in prod (db.py at accc5a7) must run unchanged on a v3 DB until T17."""
++    old = _load_engine_v2_db()
++    assert len(old.SCHEMA) == 2
++    p = tmp_path / "e.db"
++    DB(p).conn.execute("INSERT INTO kv VALUES ('console', 'was here')").connection.commit()
++    e = old.DB(p)                                       # its _migrate slices SCHEMA[3:]: nothing to do
++    assert e.conn.execute("PRAGMA user_version").fetchone()[0] == 3     # and it doesn't downgrade
++    run = e.start_run("run")
++    e.put_id("plex:1", 603, "movie", "tmdb")
++    assert e.get_id("plex:1")["tmdb_id"] == 603
++    e.cache_put("tmdb:/movie/603", {"title": "The Matrix"})
++    assert e.cache_get("tmdb:/movie/603", None) == {"title": "The Matrix"}
++    e.save_snapshot(run, {"plays": []})
++    assert e.load_snapshot(run) == {"plays": []}
++    # act.py's insert and lifecycle's update, verbatim shapes
++    e.conn.execute(
++        """INSERT OR IGNORE INTO recommendation
++           (run_id, lane, media_type, tmdb_id, tvdb_id, title, year, score, sources, reason, features,
++            added_at, arr_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'added')""",
++        (run, "movie", "movie", 603, None, "The Matrix", 1999, 0.9, "[]", "r", "{}", time.time(), 1))
++    e.conn.execute("UPDATE recommendation SET status='converted' WHERE id=1")
++    e.conn.commit()
++    assert e.recommended_keys() == {("movie", 603)}
++    e.finish_run(run, "ok", {"added": 1})
++    # and the console still sees its own data and the engine's
++    n = DB(p)
++    assert n.conn.execute("SELECT value FROM kv WHERE key='console'").fetchone()[0] == "was here"
++    assert n.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"
+diff --git a/tests/test_feedback_store.py b/tests/test_feedback_store.py
+new file mode 100644
+index 0000000..e9c4b8a
+--- /dev/null
++++ b/tests/test_feedback_store.py
+@@ -0,0 +1,592 @@
++import importlib.util
++import logging
++import sqlite3
++import subprocess
++import sys
++import textwrap
++import threading
++import time
++from pathlib import Path
++
++import pytest
++
++from recommender import db as dbmod
++from recommender.db import DB
++from recommender.feedback import store as st
++from recommender.feedback.store import FeedbackStore, OpenTransaction, SplitTransaction, WriteResult
++
++
++@pytest.fixture
++def short_timeout(monkeypatch):
++    monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_S", 0.2)
++
++
++def _answer(rec_id, who, answer, now, ref_id=1, source="digest", plex=None):
++    return lambda c: st.save_answer(c, source=source, ref_id=ref_id, rec_id=rec_id, discord_user_id=who,
++                                    plex_user_id=plex, answer=answer, now=now)
++
++
++def _answers(d):
++    return [tuple(r) for r in d.conn.execute(
++        "SELECT source, ref_id, rec_id, discord_user_id, answer, created_at, updated_at FROM feedback ORDER BY id")]
++
++
++def _lock(path):
++    """Another connection holding the write lock, like the old engine mid-lifecycle."""
++    other = sqlite3.connect(path, isolation_level=None)
++    other.execute("BEGIN IMMEDIATE")
++    return other
++
++
++WATCH = dict(plex_user_id=7, media_type="tv", tmdb_id=100, tautulli_row_id=1, rec_id=None, kids=False)
++
++
++# --- constraints and write functions ----------------------------------------------------------------
++def test_watch_event_once_per_season(tmp_path):
++    d = DB(tmp_path / "e.db")
++    s = FeedbackStore(d)
++
++    def watch(season, finished_at):
++        return s.write_now(lambda c: st.record_watch(c, **{**WATCH, "season": season, "finished_at": finished_at}))
++
++    assert watch(1, 1000.0) is True
++    assert watch(1, 2000.0) is False        # rewatch of the same season: no second event, ever
++    assert watch(2, 3000.0) is True         # the next season is a new one
++    rows = d.conn.execute("SELECT season, finished_at FROM watch_event ORDER BY season").fetchall()
++    assert [tuple(r) for r in rows] == [(1, 1000.0), (2, 3000.0)]
++
++
++def test_record_watch_missing_values_raise_not_skip(tmp_path):
++    """An unresolvable title (tmdb_id None) must fail loudly, not look like 'already prompted'."""
++    s = FeedbackStore(DB(tmp_path / "e.db"))
++    for bad in ({"tmdb_id": None}, {"finished_at": None}, {"plex_user_id": None}, {"season": None}):
++        kw = {**WATCH, "season": 1, "finished_at": 1.0, **bad}
++        with pytest.raises(sqlite3.IntegrityError):
++            s.write_now(lambda c, kw=kw: st.record_watch(c, **kw))
++    assert s.db.conn.execute("SELECT COUNT(*) FROM watch_event").fetchone()[0] == 0
++
++
++def test_one_digest_per_run(tmp_path):
++    d = DB(tmp_path / "e.db")
++    s = FeedbackStore(d)
++    first = s.write_now(lambda c: st.create_digest(c, run_id=5, channel_id="c", nonce="n1"))
++    again = s.write_now(lambda c: st.create_digest(c, run_id=5, channel_id="c", nonce="n2"))
++    assert first[1] is True and again == (first[0], False)
++    assert tuple(d.conn.execute("SELECT COUNT(*), nonce, state FROM digest").fetchone()) == (1, "n1", "posting")
++    with pytest.raises(sqlite3.IntegrityError):
++        s.write_now(lambda c: st.create_digest(c, run_id=None, channel_id="c", nonce="n3"))
++
++
++def test_one_answer_per_person_per_pick(tmp_path):
++    d = DB(tmp_path / "e.db")
++    s = FeedbackStore(d)
++    s.save_or_queue("digest answer", _answer(10, "u1", "want", 100.0))
++    s.save_or_queue("digest answer", _answer(10, "u1", "seen", 200.0))         # changes their mind: replaces
++    s.save_or_queue("digest answer", _answer(11, "u1", "not_for_me", 150.0))   # another pick
++    s.save_or_queue("digest answer", _answer(10, "u2", "want", 160.0))         # another person
++    assert _answers(d) == [
++        ("digest", 1, 10, "u1", "seen", 100.0, 200.0),
++        ("digest", 1, 11, "u1", "not_for_me", 150.0, 150.0),
++        ("digest", 1, 10, "u2", "want", 160.0, 160.0),
++    ]
++
++
++def test_dm_answer_about_non_pick_is_still_one_per_person():
++    """rec_id is NULL for a DM about a title that wasn't a pick; a plain UNIQUE would allow duplicates."""
++    d = DB(":memory:")
++    s = FeedbackStore(d)
++    s.save_or_queue("dm answer", _answer(None, "u1", "liked", 100.0, source="dm", ref_id=3))
++    s.save_or_queue("dm answer", _answer(None, "u1", "loved", 200.0, source="dm", ref_id=3))
++    s.save_or_queue("dm answer", _answer(None, "u1", "meh", 300.0, source="dm", ref_id=4))    # another prompt
++    assert [(r[1], r[4]) for r in _answers(d)] == [(3, "loved"), (4, "meh")]
++
++
++def test_save_answer_updates_plex_user_id_when_linked_later_and_keeps_created_at(tmp_path):
++    d = DB(tmp_path / "e.db")
++    s = FeedbackStore(d)
++    s.save_or_queue("a", _answer(10, "u1", "want", 100.0, plex=None))
++    s.save_or_queue("a", _answer(10, "u1", "seen", 500.0, plex=42))
++    rows = d.conn.execute("SELECT plex_user_id, answer, created_at, updated_at FROM feedback").fetchall()
++    assert [tuple(r) for r in rows] == [(42, "seen", 100.0, 500.0)]
++    s.save_or_queue("a", _answer(11, "u1", "want", 600.0, plex=42))
++    assert d.conn.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 2
++    s.save_or_queue("a", _answer(12, "u9", "want", 1.0))                       # unlinked: anonymous
++    assert d.conn.execute("SELECT plex_user_id FROM feedback WHERE discord_user_id='u9'").fetchone()[0] is None
++
++
++def test_identity_null_plex_id_refused_not_invented(tmp_path):
++    """A Seerr user with plexId null must not get a made-up account id linked to their Discord ID."""
++    d = DB(tmp_path / "e.db")
++    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name) VALUES (5, 'alex')")
++    with pytest.raises(sqlite3.IntegrityError):
++        d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id) VALUES (NULL, 'x', 'd9')")
++    d.conn.rollback()
++    assert d.conn.execute("SELECT COUNT(*) FROM identity").fetchone()[0] == 0  # rolled back with it
++
++
++def test_identity_upsert_race_for_one_discord_id_conflicts(tmp_path):
++    """T4's conflict path: two Plex accounts claiming one Discord user hit the UNIQUE (M4.4)."""
++    s = FeedbackStore(DB(tmp_path / "e.db"))
++    upsert = ("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (?, ?, ?, 'seerr')"
++              " ON CONFLICT (plex_user_id) DO UPDATE SET discord_user_id = excluded.discord_user_id")
++    s.write_now(lambda c: c.execute(upsert, (1, "alex", "d1")))
++    s.write_now(lambda c: c.execute(upsert, (2, "sam", None)))
++    with pytest.raises(sqlite3.IntegrityError):
++        s.write_now(lambda c: c.execute(upsert, (2, "sam", "d1")))
++    assert s.db.conn.execute("SELECT discord_user_id FROM identity WHERE plex_user_id = 2").fetchone()[0] is None
++
++
++def test_dm_events_are_history_not_state(tmp_path):
++    d = DB(tmp_path / "e.db")
++    s = FeedbackStore(d)
++    for kind, at in (("stop", 1.0), ("resume", 2.0), ("stop", 3.0)):
++        s.write_now(lambda c, kind=kind, at=at: st.record_dm_event(    # with its opt-out change, in T8
++            c, discord_user_id="d1", plex_user_id=7, prompt_id=None, kind=kind, at=at))
++    assert [tuple(r) for r in d.conn.execute("SELECT kind, at FROM dm_event ORDER BY id")] == \
++        [("stop", 1.0), ("resume", 2.0), ("stop", 3.0)]
++
++
++def test_kv_set_now_read_directly(tmp_path):
++    d = DB(tmp_path / "e.db")
++    s = FeedbackStore(d)
++    s.write_now(lambda c: st.kv_set(c, "tautulli_cursor", "10"))
++    s.write_now(lambda c: st.kv_set(c, "tautulli_cursor", "12"))
++    assert st.kv_get(d.conn, "tautulli_cursor") == "12"
++    assert st.kv_get(d.conn, "missing") is None
++
++
++def test_reads_never_wait_for_the_write_lock(tmp_path):
++    p = tmp_path / "e.db"
++    d = DB(p)
++    FeedbackStore(d).write_now(lambda c: st.kv_set(c, "k", "v"))
++    other = _lock(p)
++    try:
++        t0 = time.time()
++        assert st.kv_get(d.conn, "k") == "v"
++        assert time.time() - t0 < 0.5
++    finally:
++        other.execute("COMMIT")
++
++
++# --- write_now never queues -------------------------------------------------------------------------
++def test_write_now_raises_on_busy_and_never_queues(tmp_path, short_timeout):
++    p = tmp_path / "e.db"
++    s = FeedbackStore(DB(p))
++    other = _lock(p)
++    try:
++        with pytest.raises(sqlite3.OperationalError) as e:
++            s.write_now(lambda c: st.create_digest(c, run_id=1, channel_id="c", nonce="n"))
++        assert st.is_busy(e.value)
++        assert s.pending() == 0
++    finally:
++        other.execute("COMMIT")
++    assert s.db.conn.execute("SELECT COUNT(*) FROM digest").fetchone()[0] == 0
++
++
++def test_write_now_returns_value_and_rolls_back_on_error(tmp_path):
++    d = DB(tmp_path / "e.db")
++    s = FeedbackStore(d)
++
++    def bad(c):
++        st.kv_set(c, "half", "written")
++        c.execute("INSERT INTO identity (plex_user_id, discord_user_id) VALUES (1, 'd1')")
++        c.execute("INSERT INTO identity (plex_user_id, discord_user_id) VALUES (2, 'd1')")  # M4.4
++
++    with pytest.raises(sqlite3.IntegrityError):
++        s.write_now(bad)
++    assert d.conn.execute("SELECT COUNT(*) FROM kv").fetchone()[0] == 0
++    assert not d.conn.in_transaction
++    assert s.write_now(lambda c: c.execute("SELECT 41 + 1").fetchone()[0]) == 42
++
++
++def test_crash_mid_write_leaves_no_partial_rows(tmp_path):
++    d = DB(tmp_path / "e.db")
++    s = FeedbackStore(d)
++
++    def half(c):
++        c.execute("INSERT INTO kv VALUES ('a', '1')")
++        st.save_answer(c, source="digest", ref_id=1, rec_id=10, discord_user_id="u1", plex_user_id=None,
++                       answer="want", now=1.0)
++        raise KeyboardInterrupt            # not an Exception: still rolled back
++
++    with pytest.raises(KeyboardInterrupt):
++        s.write_now(half)
++    assert not d.conn.in_transaction
++    assert d.conn.execute("SELECT COUNT(*) FROM kv").fetchone()[0] == 0
++    assert sqlite3.connect(tmp_path / "e.db").execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 0
++    s.write_now(lambda c: st.kv_set(c, "ok", "1"))                          # connection still usable
++
++
++def test_write_fn_that_commits_itself_is_refused(tmp_path):
++    d = DB(tmp_path / "e.db")
++    s = FeedbackStore(d)
++    with pytest.raises(SplitTransaction):
++        s.write_now(lambda c: (st.kv_set(c, "a", "1"), c.commit(), st.kv_set(c, "b", "2")))
++    assert not d.conn.in_transaction
++
++
++# --- save_or_queue under a busy database ------------------------------------------------------------
++def _hold_lock_in_process(path, seconds, ready):
++    """Another OS process (like the old engine mid-lifecycle) holding the write lock."""
++    code = textwrap.dedent(f"""
++        import sqlite3, time, pathlib
++        c = sqlite3.connect({str(path)!r}, isolation_level=None)
++        c.execute("BEGIN IMMEDIATE")
++        c.execute("INSERT INTO kv VALUES ('engine', 'busy')")
++        pathlib.Path({str(ready)!r}).write_text("x")
++        time.sleep({seconds})
++        c.execute("COMMIT")
++    """)
++    return subprocess.Popen([sys.executable, "-I", "-c", code])
++
++
++def _wait_for(path, timeout=10.0):
++    end = time.time() + timeout
++    while not path.exists():
++        if time.time() > end:
++            raise AssertionError("lock holder didn't start")
++        time.sleep(0.01)
++
++
++def test_write_retried_while_other_process_holds_lock(tmp_path, short_timeout, caplog):
++    p = tmp_path / "e.db"
++    d = DB(p)
++    s = FeedbackStore(d)
++    ready = tmp_path / "ready"
++    holder = _hold_lock_in_process(p, 1.5, ready)
++    try:
++        _wait_for(ready)
++        t0 = time.time()
++        r = s.save_or_queue("digest answer d1", _answer(10, "u1", "want", 100.0))
++        waited = time.time() - t0
++        assert r == WriteResult(written=False, queued=True) and r.saved
++        assert waited >= 0.15                    # it waited for the busy timeout before queueing
++        assert s.pending() == 1 and s.flush() == 0 and s.pending() == 1   # still locked: kept
++        assert "database busy, queued" in caplog.text
++    finally:
++        holder.wait(timeout=30)
++    assert s.flush() == 1 and s.pending() == 0
++    assert _answers(d) == [("digest", 1, 10, "u1", "want", 100.0, 100.0)]  # original time kept
++    assert d.conn.execute("SELECT value FROM kv WHERE key='engine'").fetchone()[0] == "busy"
++
++
++def test_waits_out_a_short_lock_without_queueing(tmp_path):
++    """The normal case on Monday: the lock is released within the 30 s busy timeout."""
++    p = tmp_path / "e.db"
++    s = FeedbackStore(DB(p))
++    ready = tmp_path / "ready"
++    holder = _hold_lock_in_process(p, 0.5, ready)
++    try:
++        _wait_for(ready)
++        r = s.save_or_queue("digest answer", _answer(10, "u1", "want", 100.0))
++    finally:
++        holder.wait(timeout=30)
++    assert r.written and s.pending() == 0
++
++
++def test_while_queued_new_writes_go_behind_without_waiting(tmp_path, short_timeout):
++    p = tmp_path / "e.db"
++    d = DB(p)
++    s = FeedbackStore(d)
++    other = _lock(p)
++    assert s.save_or_queue("1", _answer(10, "u1", "want", 100.0)).queued
++    other.execute("COMMIT")                 # DB free again, but the queue isn't empty...
++    t0 = time.time()
++    assert s.save_or_queue("2", _answer(10, "u1", "seen", 200.0)).queued   # ...so it goes behind, at once
++    assert time.time() - t0 < 0.1
++    assert _answers(d) == []
++    assert s.flush() == 2
++    assert _answers(d) == [("digest", 1, 10, "u1", "seen", 100.0, 200.0)]  # the latest answer wins
++
++
++def test_queue_order_across_threads_is_fifo_by_arrival(tmp_path, short_timeout):
++    p = tmp_path / "e.db"
++    d = DB(p)
++    s = FeedbackStore(d)
++    other = _lock(p)
++    order = []
++
++    def worker(i):
++        s.save_or_queue(f"w{i}", lambda c, i=i: (order.append(i), st.kv_set(c, f"k{i}", str(i))))
++
++    for i in range(5):                 # sequenced starts: arrival order is well defined
++        t = threading.Thread(target=worker, args=(i,))
++        t.start()
++        t.join()
++    assert s.pending() == 5
++    other.execute("COMMIT")
++    assert s.flush() == 5
++    assert order[-5:] == [0, 1, 2, 3, 4]
++    assert d.conn.execute("SELECT COUNT(*) FROM kv").fetchone()[0] == 5
++
++
++def test_lock_taken_inside_fn_rolls_back_and_retries_whole_write(tmp_path):
++    d = DB(tmp_path / "e.db")
++    s = FeedbackStore(d)
++    calls = {"n": 0}
++
++    def fn(c):
++        calls["n"] += 1
++        c.execute("INSERT INTO kv VALUES ('first', '1')")
++        if calls["n"] == 1:
++            raise sqlite3.OperationalError("database is locked")
++        c.execute("INSERT INTO kv VALUES ('second', '1')")
++
++    assert s.save_or_queue("mid", fn).queued
++    assert d.conn.execute("SELECT COUNT(*) FROM kv").fetchone()[0] == 0     # first attempt rolled back
++    assert s.flush() == 1
++    assert {r[0] for r in d.conn.execute("SELECT key FROM kv")} == {"first", "second"}
++
++
++def test_full_queue_refuses_loudly_and_health_reports_loss(tmp_path, short_timeout, caplog):
++    p = tmp_path / "e.db"
++    now = [1000.0]
++    s = FeedbackStore(DB(p), max_queue=1, clock=lambda: now[0])
++    other = _lock(p)
++    try:
++        assert s.save_or_queue("1", _answer(10, "u1", "want", 1.0)).queued
++        r = s.save_or_queue("2", _answer(10, "u2", "want", 1.0))
++        assert not r.saved and s.refused == 1
++        assert "refused: retry queue full" in caplog.text
++        assert any("lost" in p for p in s.problems())
++        now[0] += st.LOSS_ALERT_S + 1
++        assert not any("lost" in p for p in s.problems())   # one alert, then it clears
++    finally:
++        other.execute("COMMIT")
++
++
++def test_stuck_queue_reported(tmp_path, short_timeout):
++    p = tmp_path / "e.db"
++    now = [1000.0]
++    s = FeedbackStore(DB(p), clock=lambda: now[0])
++    other = _lock(p)
++    try:
++        s.save_or_queue("1", _answer(10, "u1", "want", 1.0))
++        assert s.problems() == []
++        now[0] += st.STUCK_AFTER_S + 1
++        assert s.problems() and "stuck" in s.problems()[0]
++    finally:
++        other.execute("COMMIT")
++    s.flush()
++    assert s.problems() == []
++
++
++def test_non_lock_errors_raise_and_are_not_queued(tmp_path):
++    s = FeedbackStore(DB(tmp_path / "e.db"))
++    with pytest.raises(sqlite3.OperationalError):
++        s.save_or_queue("bad", lambda c: c.execute("INSERT INTO nope VALUES (1)"))
++    assert s.pending() == 0
++
++
++def test_queued_write_failing_later_is_logged_and_counted(tmp_path, short_timeout, caplog):
++    p = tmp_path / "e.db"
++    d = DB(p)
++    s = FeedbackStore(d)
++    other = _lock(p)
++
++    def bad(c):
++        c.execute("INSERT INTO kv VALUES ('partial', '1')")
++        raise ValueError("boom")
++
++    assert s.save_or_queue("doomed", bad).queued
++    assert s.save_or_queue("fine", lambda c: st.kv_set(c, "good", "1")).queued
++    other.execute("COMMIT")
++    caplog.set_level(logging.ERROR)
++    assert s.flush() == 1 and s.failed == 1 and s.pending() == 0
++    assert "feedback write doomed failed on retry" in caplog.text
++    assert {r[0] for r in d.conn.execute("SELECT key FROM kv")} == {"good"}
++
++
++def test_open_transaction_on_caller_thread_never_touches_the_queue(tmp_path, short_timeout):
++    """A stray uncommitted write on the caller's thread is a bug; it must not discard queued answers."""
++    p = tmp_path / "e.db"
++    d = DB(p)
++    s = FeedbackStore(d)
++    other = _lock(p)
++    for i in range(3):
++        assert s.save_or_queue(f"answer {i}", _answer(10 + i, "u1", "want", 1.0)).queued
++    other.execute("COMMIT")
++    d.conn.execute("INSERT INTO kv VALUES ('stray', '1')")      # implicit transaction left open
++    with pytest.raises(OpenTransaction):
++        s.save_or_queue("poller", lambda c: st.kv_set(c, "x", "1"))
++    with pytest.raises(OpenTransaction):
++        s.flush()
++    with pytest.raises(OpenTransaction):
++        s.write_now(lambda c: st.kv_set(c, "x", "1"))
++    assert s.pending() == 3 and s.failed == 0
++    d.conn.rollback()
++    assert s.flush() == 3
++
++
++def test_shutdown_logs_pending_first_and_is_bounded(tmp_path, monkeypatch, caplog):
++    p = tmp_path / "e.db"
++    monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_S", 30)       # the real timeout: shutdown must not wait for it
++    s = FeedbackStore(DB(p))
++    other = _lock(p)
++    try:
++        monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_S", 0.2)
++        s.db.conn.execute("PRAGMA busy_timeout = 200")
++        s.save_or_queue("digest answer d1", _answer(10, "u1", "want", 1.0))
++        s.db.conn.execute("PRAGMA busy_timeout = 30000")
++        t0 = time.time()
++        s.shutdown(timeout_s=0.5)
++        assert time.time() - t0 < 3
++    finally:
++        other.execute("COMMIT")
++    pending = caplog.text.index("stopping with 1 feedback writes pending (digest answer d1)")
++    lost = caplog.text.index("stopping with 1 feedback writes not saved: digest answer d1")
++    assert pending < lost
++
++
++def test_shutdown_saves_when_db_is_free(tmp_path, short_timeout, caplog):
++    p = tmp_path / "e.db"
++    d = DB(p)
++    s = FeedbackStore(d)
++    other = _lock(p)
++    s.save_or_queue("digest answer d1", _answer(10, "u1", "want", 1.0))
++    other.execute("COMMIT")
++    caplog.set_level(logging.INFO)
++    s.shutdown()
++    assert s.pending() == 0 and len(_answers(d)) == 1
++    assert "all pending feedback writes saved" in caplog.text
++
++
++def test_shutdown_gives_up_if_a_retry_holds_the_lock(tmp_path, caplog):
++    s = FeedbackStore(DB(tmp_path / "e.db"))
++    s._queue.append(st._Pending("digest answer d1", lambda c: None, 0.0))
++    s._lock.acquire()                       # an in-flight feedback_retry pass
++    try:
++        t0 = time.time()
++        s.shutdown(timeout_s=0.2)
++        assert time.time() - t0 < 1
++    finally:
++        s._lock.release()
++    assert "not saved (retry in progress): 1" in caplog.text
++
++
++def test_concurrent_writers_from_threads(tmp_path):
++    d = DB(tmp_path / "e.db")
++    s = FeedbackStore(d)
++    errors = []
++
++    def answer(i):
++        try:
++            assert s.save_or_queue(f"a{i}", _answer(i, f"u{i}", "want", float(i))).written
++        except Exception as e:  # noqa: BLE001
++            errors.append(e)
++
++    threads = [threading.Thread(target=answer, args=(i,)) for i in range(20)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join()
++    assert errors == [] and len(_answers(d)) == 20
++
++
++def test_is_busy_classification():
++    assert st.is_busy(sqlite3.OperationalError("database is locked"))
++    assert not st.is_busy(sqlite3.OperationalError("no such table: nope"))
++    assert not st.is_busy(sqlite3.IntegrityError("UNIQUE constraint failed"))
++
++
++# --- console wiring ---------------------------------------------------------------------------------
++def _console(tmp_path):
++    from recommender.config import Config, ConsoleSecrets
++    from recommender.console.main import build
++    cfg = Config.model_validate({"data_dir": str(tmp_path),
++                                 "urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
++    secrets = ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="t", plex_token="t", seerr_api_key="t")
++    return build(cfg, secrets)
++
++
++def test_console_registers_retry_loop_and_reports_queue(tmp_path):
++    from fastapi.testclient import TestClient
++    app, sup, _health = _console(tmp_path)
++    assert "feedback_retry" in sup.states()
++    body = TestClient(app, base_url="http://localhost").get("/healthz").json()
++    assert body["feedback_queue"] == {"pending": 0, "refused": 0, "failed": 0}
++    assert body["schema"] == 3
++
++
++def test_healthz_503_when_feedback_lost(tmp_path):
++    from fastapi.testclient import TestClient
++    app, _sup, health = _console(tmp_path)
++    health.store.refused, health.store.last_loss_at = 1, time.time()
++    r = TestClient(app, base_url="http://localhost").get("/healthz")
++    assert r.status_code == 503 and "feedback writes lost" in r.json()["problems"][0]
++
++
++# --- the old engine alongside -----------------------------------------------------------------------
++def _load_engine_v2_db():
++    spec = importlib.util.spec_from_file_location("engine_v2_db_t3", Path(__file__).parent / "fixtures" / "engine_v2_db.py")
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++def test_old_engine_opens_and_writes_while_console_holds_a_write(tmp_path):
++    """Plan 2.10: the old engine (5 s timeout) opens a v3 DB while a console write is in flight."""
++    p = tmp_path / "e.db"
++    d = DB(p)
++    gate, started = threading.Event(), threading.Event()
++
++    def slow(c):
++        c.execute("INSERT INTO kv VALUES ('console', 'x')")
++        started.set()
++        gate.wait(10)
++
++    s = FeedbackStore(d)
++    t = threading.Thread(target=lambda: s.write_now(slow))
++    t.start()
++    assert started.wait(10)
++    old = _load_engine_v2_db()
++    results = {}
++
++    def engine():
++        e = old.DB(p)                          # open (migrate is a no-op) while the lock is held
++        run = e.start_run("run")               # a write: must wait, not fail
++        e.finish_run(run, "ok", {})
++        results["run"] = run
++
++    et = threading.Thread(target=engine)
++    et.start()
++    time.sleep(0.3)
++    assert et.is_alive() and "run" not in results   # waiting on the console's lock
++    gate.set()
++    t.join(10)
++    et.join(10)
++    assert results["run"] == 1
++    assert DB(p).conn.execute("SELECT value FROM kv WHERE key='console'").fetchone()[0] == "x"
++
++
++# --- T3 re-review fixes -----------------------------------------------------------------------------
++def test_oldest_pending_age_survives_queue_emptied_concurrently(tmp_path):
++    s = FeedbackStore(DB(tmp_path / "e.db"))
++
++    class Vanishing:                     # truthy when checked, empty when indexed: the race
++        def __bool__(self):
++            return True
++
++        def __getitem__(self, i):
++            raise IndexError
++
++    s._queue = Vanishing()
++    assert s.oldest_pending_age() is None
++
++
++def test_busy_override_restores_the_connections_own_timeout(tmp_path):
++    d = DB(tmp_path / "e.db")
++    s = FeedbackStore(d)
++    d.conn.execute("PRAGMA busy_timeout = 1234")
++    s._queue.append(st._Pending("x", lambda c: st.kv_set(c, "k", "v"), 0.0))
++    assert s.flush(busy_ms=50) == 1
++    assert d.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 1234
++
++
++def test_retry_loop_uses_short_busy_wait(tmp_path, monkeypatch):
++    app, sup, health = _console(tmp_path)
++    seen = []
++    monkeypatch.setattr(health.store, "flush", lambda busy_ms=None: seen.append(busy_ms))
++    import asyncio
++    assert asyncio.run(sup.run_pass("feedback_retry")) is True
++    assert seen == [1000]
+diff --git a/tests/test_supervisor.py b/tests/test_supervisor.py
+index dbc7a07..bd3e82e 100644
+--- a/tests/test_supervisor.py
++++ b/tests/test_supervisor.py
+@@ -20,13 +20,18 @@ class FakeTime:
+         await asyncio.sleep(0)
+ 
+ 
+-def _run_until(sup, cond, limit=200):
++def _run_until(sup, cond, limit=200, timeout=10.0):
++    """Let the loops run until cond() holds: at least `limit` event-loop turns, then (for passes in
++    worker threads) keep going until `timeout` real seconds."""
++    import time as _t
++
+     async def go():
+         task = asyncio.create_task(sup.run())
+-        for _ in range(limit):
+-            await asyncio.sleep(0)
+-            if cond():
+-                break
++        deadline = _t.monotonic() + timeout
++        n = 0
++        while not cond() and (n < limit or _t.monotonic() < deadline):
++            await asyncio.sleep(0 if n < limit else 0.001)
++            n += 1
+         task.cancel()
+         await asyncio.gather(task, return_exceptions=True)
+     asyncio.run(go())
+@@ -136,7 +141,7 @@ def test_long_failure_streak_leaves_siblings_running():
+     sup = Supervisor(backoff_min=5, backoff_max=600, clock=t.clock, sleep=t.sleep)
+     good = []
+ 
+-    def crashing():
++    async def crashing():          # async: deterministic under the fake clock (no worker thread)
+         raise RuntimeError("down for a week")
+ 
+     async def healthy():

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..db import DB
+from ..feedback.store import FeedbackStore
 from .supervisor import Supervisor
 
 
@@ -17,6 +18,7 @@ from .supervisor import Supervisor
 class Health:
     db: DB
     supervisor: Supervisor
+    store: FeedbackStore | None = None
     discord_enabled: bool = False
 
     def check(self) -> tuple[bool, dict[str, Any]]:
@@ -26,11 +28,15 @@ class Health:
         except Exception as e:  # noqa: BLE001 - reported, not raised
             schema = None
             problems.append(f"db: {type(e).__name__}")
+        if self.store is not None:
+            problems += self.store.problems()
         body = {
             "status": "ok" if not problems else "unhealthy",
             "problems": problems,
             "schema": schema,
             "discord": "on" if self.discord_enabled else "off",
             "loops": {n: s.as_dict() for n, s in self.supervisor.states().items()},
+            "feedback_queue": ({"pending": self.store.pending(), "refused": self.store.refused,
+                                "failed": self.store.failed} if self.store else None),
         }
         return not problems, body

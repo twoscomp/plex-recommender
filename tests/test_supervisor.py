@@ -20,13 +20,18 @@ class FakeTime:
         await asyncio.sleep(0)
 
 
-def _run_until(sup, cond, limit=200):
+def _run_until(sup, cond, limit=200, timeout=10.0):
+    """Let the loops run until cond() holds: at least `limit` event-loop turns, then (for passes in
+    worker threads) keep going until `timeout` real seconds."""
+    import time as _t
+
     async def go():
         task = asyncio.create_task(sup.run())
-        for _ in range(limit):
-            await asyncio.sleep(0)
-            if cond():
-                break
+        deadline = _t.monotonic() + timeout
+        n = 0
+        while not cond() and (n < limit or _t.monotonic() < deadline):
+            await asyncio.sleep(0 if n < limit else 0.001)
+            n += 1
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     asyncio.run(go())
@@ -136,7 +141,7 @@ def test_long_failure_streak_leaves_siblings_running():
     sup = Supervisor(backoff_min=5, backoff_max=600, clock=t.clock, sleep=t.sleep)
     good = []
 
-    def crashing():
+    async def crashing():          # async: deterministic under the fake clock (no worker thread)
         raise RuntimeError("down for a week")
 
     async def healthy():
