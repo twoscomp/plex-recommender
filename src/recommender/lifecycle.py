@@ -22,8 +22,11 @@ def _ts(iso: str | None) -> float | None:
     return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() if iso else None
 
 
-def _write(db: DB, sql: str, params: tuple) -> None:
-    """One statement, committed at once: never hold the write lock across the Arr calls in this loop."""
+def _write(db: DB, sql: str, params: tuple, dry_run: bool = False) -> None:
+    """One statement, committed at once: never hold the write lock across the Arr calls in this loop.
+    A dry run computes and reports everything but writes no status change."""
+    if dry_run:
+        return
     db.conn.execute(sql, params)
     db.conn.commit()
 
@@ -35,6 +38,7 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
     radarr_by_id = {m["id"]: m for m in snap["radarr"]}
     sonarr_by_id = {s["id"]: s for s in snap["sonarr"]}
     stats = defaultdict(int)
+    found_imports: dict[int, float] = {}         # imports found this pass (a dry run doesn't write them)
 
     # finishes per title: movie >= 50%; show: episode plays >= 50% grouped by season 1 episode
     movie_finish = defaultdict(list)
@@ -48,8 +52,8 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
     for r in rows:
         rid, status = r["id"], r["status"]
         # 1. import tracking
+        imported = None
         if r["imported_at"] is None:
-            imported = None
             if r["media_type"] == "movie":
                 m = radarr_by_id.get(r["arr_id"])
                 if m and (m["has_file"] or m["file_added"]):
@@ -64,14 +68,15 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
                     dates = [_ts(f["dateAdded"]) for f in files if f.get("dateAdded")]
                     imported = min(dates) if dates else None
             if imported:
-                _write(db, "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid))
+                _write(db, "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid), dry_run)
                 status = "imported"
                 stats["newly_imported"] += 1
+                found_imports[rid] = imported
             elif status == "added" and now - r["added_at"] > lc.download_grace_days * DAY:
-                _write(db, "UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,))
+                _write(db, "UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,), dry_run)
                 status = "failed_download"
                 stats["failed_download"] += 1
-        imp = db.conn.execute("SELECT imported_at FROM recommendation WHERE id=?", (rid,)).fetchone()[0]
+        imp = imported or r["imported_at"]   # carried locally: a dry run doesn't write it
 
         # 2. conversion within the window
         if imp and status == "imported":
@@ -89,13 +94,13 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
                 if r["media_type"] == "tv" and not dry_run:
                     _promote(sonarr, r["arr_id"], r["title"])
                     stats["promoted"] += 1
-                _write(db, "UPDATE recommendation SET status='converted' WHERE id=?", (rid,))
+                _write(db, "UPDATE recommendation SET status='converted' WHERE id=?", (rid,), dry_run)
                 stats["converted"] += 1
             elif now > window_end:
-                _write(db, "UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,))
+                _write(db, "UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,), dry_run)
                 stats["not_converted"] += 1
 
-    stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run))
+    stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run, found_imports))
     return dict(stats)
 
 
@@ -122,13 +127,19 @@ def _promote(sonarr: Sonarr, series_id: int, title: str) -> None:
         log.error("could not promote %s: %s", title, e)
 
 
-def rotate(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool) -> dict:
-    """Keep the `recommended` tag on the newest N imported picks per library; older -> recommended-past."""
+def rotate(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool,
+           found_imports: dict[int, float] | None = None) -> dict:
+    """Keep the `recommended` tag on the newest N imported picks per library; older -> recommended-past.
+    `found_imports` (id -> imported_at) adds imports found this pass, so a dry run reports what a live
+    run would rotate (live runs have already written them)."""
     tag = cfg.output.tags[0]
     have_tag = {("movie", m["id"]) for m in snap["radarr"] if tag in m["tags"]} | \
                {("tv", s["id"]) for s in snap["sonarr"] if tag in s["tags"]}
-    rows = db.conn.execute(
-        "SELECT lane, media_type, arr_id, title, imported_at FROM recommendation WHERE imported_at IS NOT NULL").fetchall()
+    found_imports = found_imports or {}
+    rows = [{"lane": r["lane"], "media_type": r["media_type"], "arr_id": r["arr_id"], "title": r["title"],
+             "imported_at": r["imported_at"] or found_imports.get(r["id"])}
+            for r in db.conn.execute("SELECT id, lane, media_type, arr_id, title, imported_at FROM recommendation")]
+    rows = [r for r in rows if r["imported_at"] is not None]
     by_lane = defaultdict(list)
     for r in rows:
         by_lane[r["lane"]].append(r)

@@ -147,9 +147,10 @@ class FeedbackStore:
             if previous_ms is not None:
                 conn.execute(f"PRAGMA busy_timeout = {int(previous_ms)}")
 
-    def write_now(self, fn: WriteFn) -> Any:
-        """Run `fn(conn)` in one transaction and return its value. Raises on busy; never queues."""
-        return self._run(fn)
+    def write_now(self, fn: WriteFn, busy_ms: int | None = None) -> Any:
+        """Run `fn(conn)` in one transaction and return its value. Raises on busy (after `busy_ms`, or
+        the connection's 30 s); never queues."""
+        return self._run(fn, busy_ms)
 
     def save_or_queue(self, label: str, fn: WriteFn) -> WriteResult:
         """Write viewer input now, or queue it if the DB stays busy. `fn` must be safe to run later

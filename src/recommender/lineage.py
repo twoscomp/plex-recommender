@@ -1,0 +1,140 @@
+"""Persist a cycle's lineage (M2.1, M2.2): what each run saw, chose and why, in one short transaction.
+
+Written for live runs and dry runs, after the cycle:
+- `run`: trigger (schedule | manual | topoff; NULL for dry runs), the snapshot it used, lineage = native;
+- `run_input`: the effective config (and its hash) and every non-snapshot input the cycle used:
+  the `recommended` keys and `today` it actually used (`LaneResult.inputs`, never re-read after
+  this run added its own picks), and for every enabled lane the full resolved LLM suggestions
+  (TMDB result + why) and the LLM stats, so a replay or preview doesn't depend on the LLM cache;
+- `profile`, `seed`, `seed_user` (viewers, never the owner-rating pseudo-user);
+- `candidate` for every candidate the lane saw (picked, ranked or dropped with its reason), and
+  `candidate_seed` edges in both directions.
+
+Recording a run again replaces its rows (one transaction). Recording lineage must never fail a run: `record_lineage` logs a failure and returns a message
+for the report ("lineage not recorded: …") instead of raising.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import sqlite3
+from typing import Any
+
+from .config import Config
+from .db import DB
+from .feedback.store import FeedbackStore
+
+log = logging.getLogger(__name__)
+
+
+LINEAGE_TABLES = ("profile", "seed", "seed_user", "candidate", "candidate_seed")
+
+
+def config_json(cfg: Config) -> str:
+    """The effective config as canonical JSON (no secrets live in Config)."""
+    return json.dumps(cfg.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+
+
+# The config sections that decide picks. The hash covers only these, so console-only or deployment
+# settings (discord, console, summaries, feedback, data_dir, dry_run, urls) don't look like a change.
+ENGINE_SECTIONS = ("plex_sections", "history", "llm", "discover", "filters", "scoring", "output", "lifecycle")
+# Everything else in Config, deliberately left out of the hash (a new top-level field must be put in one list).
+NON_ENGINE_SECTIONS = ("dry_run", "data_dir", "urls", "schedule", "console", "discord", "summaries", "feedback")
+
+
+def config_hash(cfg: Config) -> str:
+    full = cfg.model_dump(mode="json")
+    engine = {k: full[k] for k in ENGINE_SECTIONS}
+    return hashlib.sha256(json.dumps(engine, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def run_inputs(results: list[Any]) -> dict:
+    """The non-snapshot inputs of a cycle, as stored in `run_input.inputs`."""
+    shared = dict(results[0].inputs) if results else {}
+    return {
+        "v": 1,                               # later versions add rules, kids, multipliers, removals
+        "today": shared.get("today"),
+        "recommended": [list(k) for k in shared.get("recommended", [])],
+        "lanes": [r.lane for r in results],
+        "llm": {r.lane: {"suggestions": list(r.suggestions), "stats": dict(r.llm)} for r in results},
+    }
+
+
+def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
+                  trigger: str | None, lineage: str = "native", gaps: list[str] | tuple = ()) -> dict[str, int]:
+    """Write the cycle's lineage in one `write_now` transaction. Returns row counts."""
+    inputs = json.dumps(run_inputs(results), sort_keys=True)
+    cfg_json, cfg_hash = config_json(cfg), config_hash(cfg)
+
+    def write(c: sqlite3.Connection) -> dict[str, int]:
+        n = {"seed": 0, "seed_user": 0, "candidate": 0, "candidate_seed": 0}
+        for table in LINEAGE_TABLES:          # re-recording a run replaces it (backfill, retries)
+            c.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
+        c.execute("UPDATE run SET run_trigger = ?, snapshot_run_id = ?, lineage = ?, lineage_gaps = ?"
+                  " WHERE id = ?", (trigger, snapshot_run_id, lineage, json.dumps(list(gaps)), run_id))
+        c.execute("INSERT INTO run_input (run_id, config, config_hash, inputs) VALUES (?, ?, ?, ?)"
+                  " ON CONFLICT (run_id) DO UPDATE SET config = excluded.config,"
+                  " config_hash = excluded.config_hash, inputs = excluded.inputs",
+                  (run_id, cfg_json, cfg_hash, inputs))
+        for r in results:
+            p = r.profile
+            c.execute("INSERT OR REPLACE INTO profile (run_id, lane, body) VALUES (?, ?, ?)",
+                      (run_id, r.lane, json.dumps(p.to_dict(), sort_keys=True)))
+            for rank, s in enumerate(p.seeds, 1):
+                c.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, year, rank, strength,"
+                          " rank_score, finishers, engagers, genres, excluded_by)"
+                          " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                          (run_id, r.lane, s.media_type, s.tmdb_id, s.title, s.year, rank, s.strength,
+                           s.rank_score, s.finishers, s.engagers, json.dumps(s.genres)))
+                n["seed"] += 1
+                for v in s.viewers:
+                    c.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name,"
+                              " engagement, finished, share) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                              (run_id, r.lane, s.media_type, s.tmdb_id, v.plex_user_id, v.user_name,
+                               v.engagement, int(v.finished), v.share))
+                    n["seed_user"] += 1
+            for cand, outcome, sc in r.outcomes():
+                c.execute(
+                    "INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, year, sources, outcome,"
+                    " drop_reason, score, base_score, rank, features, multipliers, mmr_penalty, new_release, reason,"
+                    " pick_rank, slot, main_genre, genres)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)",
+                    (run_id, r.lane, cand.media_type, cand.tmdb_id, cand.title, cand.year,
+                     json.dumps(sorted(cand.sources)), outcome, cand.drop_reason,
+                     sc.score if sc else None, sc.score if sc else None, sc.rank if sc else None,
+                     json.dumps(sc.features, sort_keys=True) if sc else None,
+                     sc.mmr_penalty if sc else None, int(sc.new_release) if sc else None,
+                     sc.reason if sc else None, sc.pick_rank if sc else None, sc.slot if sc else None,
+                     sc.main_genre if sc else None, json.dumps(sc.genres) if sc else None))
+                n["candidate"] += 1
+                for direction, weights in (("forward", cand.seeds_fwd), ("reverse", cand.seeds_rev)):
+                    for seed_id, w in weights.items():
+                        c.execute("INSERT INTO candidate_seed (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id,"
+                                  " direction, weight) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                  (run_id, r.lane, cand.media_type, cand.tmdb_id, seed_id, direction, w))
+                        n["candidate_seed"] += 1
+        return n
+
+    return FeedbackStore(db).write_now(write)
+
+
+def record_lineage(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
+                   trigger: str | None) -> str | None:
+    """`persist_cycle`, but a failure is logged and returned (for the report), never raised."""
+    try:
+        counts = persist_cycle(db, run_id, results, cfg=cfg, snapshot_run_id=snapshot_run_id, trigger=trigger)
+    except Exception as e:  # noqa: BLE001 - the run itself succeeded; lineage is best effort
+        log.exception("lineage for run %s not recorded", run_id)
+        try:                                  # at least mark the gap, so explain says so
+            # never downgrade a run whose earlier recording (native or backfill) is complete
+            FeedbackStore(db).write_now(lambda c: c.execute(
+                "UPDATE run SET run_trigger = ?, snapshot_run_id = ?, lineage = 'none', lineage_gaps = ?"
+                " WHERE id = ? AND (lineage IS NULL OR lineage = 'none')",
+                (trigger, snapshot_run_id, json.dumps(["lineage not recorded"]), run_id)), busy_ms=2000)
+        except Exception:  # noqa: BLE001 - nothing more to do; the log has the first error
+            log.warning("couldn't mark run %s as missing lineage", run_id)
+        return f"lineage not recorded: {type(e).__name__}: {e}"[:300]
+    log.info("lineage for run %s: %s", run_id, counts)
+    return None

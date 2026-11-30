@@ -1,1224 +1,814 @@
-diff --git a/src/recommender/db.py b/src/recommender/db.py
-index d578304..32fa4a7 100644
---- a/src/recommender/db.py
-+++ b/src/recommender/db.py
-@@ -215,8 +215,9 @@ SCHEMA = [
-         tmdb_id         INTEGER NOT NULL,
-         plex_user_id    INTEGER,                      -- where plays give it
-         user_name       TEXT NOT NULL,
--        engagement      REAL,
-+        engagement      REAL,                         -- raw decayed engagement with the title
-         finished        INTEGER,
-+        share           REAL,                         -- contribution to the seed's strength
-         PRIMARY KEY (run_id, lane, media_type, tmdb_id, user_name)
-     );
-     CREATE INDEX seed_user_viewer ON seed_user (plex_user_id);   -- a viewer across runs (console views)
-@@ -235,9 +236,13 @@ SCHEMA = [
-         rank            INTEGER,
-         features        TEXT,                         -- JSON
-         multipliers     TEXT,                         -- JSON
--        mmr_penalty     REAL,
-+        mmr_penalty     REAL,                         -- NULL unless picked
-         new_release     INTEGER,
-         reason          TEXT,
-+        pick_rank       INTEGER,                      -- pick order, NULL unless picked
-+        slot            TEXT,                         -- new_release | mmr | pinned (T30), NULL unless picked
-+        main_genre      TEXT,                         -- the genre bucket feedback multipliers use (T35)
-+        genres          TEXT,                         -- JSON list (explaining an MMR skip needs it)
-         PRIMARY KEY (run_id, lane, media_type, tmdb_id)
-     );
-     CREATE INDEX candidate_outcome ON candidate (run_id, lane, outcome);
-diff --git a/src/recommender/discover.py b/src/recommender/discover.py
-index 81ad8c1..d980d8b 100644
---- a/src/recommender/discover.py
-+++ b/src/recommender/discover.py
-@@ -35,8 +35,12 @@ class Candidate:
-     adult: bool
-     sources: set[str] = field(default_factory=set)
-     seed_affinity: float = 0.0
--    seeds: dict[int, float] = field(default_factory=dict)  # seed tmdb_id -> contribution
-+    seeds: dict[int, float] = field(default_factory=dict)  # seed tmdb_id -> contribution (both directions)
-     llm_why: str | None = None
-+    # lineage (observation only: nothing below changes a decision)
-+    seeds_fwd: dict[int, float] = field(default_factory=dict)   # found in the seed's own recommendations
-+    seeds_rev: dict[int, float] = field(default_factory=dict)   # the seed is in this title's recommendations
-+    drop_reason: str | None = None                               # why it left the lane, if it did
- 
-     @property
-     def key(self) -> tuple[str, int]:
-@@ -76,7 +80,10 @@ def _bayes(c: Candidate, m: float = 500, prior: float = 6.8) -> float:
- 
- 
- def discover_lane(lane: str, profile: TasteProfile, tmdb: Tmdb, cfg: Config,
--                  llm_suggestions: list[dict] | None = None, today=None) -> list[Candidate]:
-+                  llm_suggestions: list[dict] | None = None, today=None,
-+                  overflow: list[Candidate] | None = None) -> list[Candidate]:
-+    """The lane's candidate pool. Candidates cut by `max_candidates_per_lane` are appended to
-+    `overflow` (if given) with drop reason `pool_cap`, so lineage can account for them."""
-     mt = media_type_of(lane)
-     pool = Pool(lane)
-     d = cfg.discover
-@@ -96,6 +103,7 @@ def discover_lane(lane: str, profile: TasteProfile, tmdb: Tmdb, cfg: Config,
-             share = seed.rank_score * w / total
-             c.seed_affinity += share
-             c.seeds[seed.tmdb_id] = c.seeds.get(seed.tmdb_id, 0) + share
-+            c.seeds_fwd[seed.tmdb_id] = c.seeds_fwd.get(seed.tmdb_id, 0) + share
- 
-     # discover: top-rated within the lane's favourite genres and languages
-     floor = 300 if mt == "movie" else 100
-@@ -147,7 +155,12 @@ def discover_lane(lane: str, profile: TasteProfile, tmdb: Tmdb, cfg: Config,
-         top_aff = max((c.seed_affinity for c in items), default=1) or 1
-         pre = lambda c: (0.6 * c.seed_affinity / top_aff + 0.4 * (_bayes(c) - 5) / 4
-                          + (1 if {"llm", "new_release"} & c.sources else 0))
--        items = sorted(items, key=lambda c: (-pre(c), c.tmdb_id))[: d.max_candidates_per_lane]
-+        ordered = sorted(items, key=lambda c: (-pre(c), c.tmdb_id))
-+        items = ordered[: d.max_candidates_per_lane]
-+        if overflow is not None:
-+            for c in ordered[d.max_candidates_per_lane:]:
-+                c.drop_reason = "pool_cap"
-+                overflow.append(c)
-     log.info("lane %s: %d candidates (%s)", lane, len(items),
-              ", ".join(f"{s} {sum(s in c.sources for c in items)}" for s in ("seed_recs", "discover", "new_release", "trending", "llm")))
-     return sorted(items, key=lambda c: c.tmdb_id)
-diff --git a/src/recommender/pipeline.py b/src/recommender/pipeline.py
-index 631b71a..cf69302 100644
---- a/src/recommender/pipeline.py
-+++ b/src/recommender/pipeline.py
-@@ -4,12 +4,12 @@ from __future__ import annotations
- 
- import datetime as dt
- import logging
--from dataclasses import dataclass
-+from dataclasses import dataclass, field
- 
- from .clients.tmdb import Tmdb
- from .config import Config
+diff --git a/src/recommender/cli.py b/src/recommender/cli.py
+index fc50b2f..fd7c03a 100644
+--- a/src/recommender/cli.py
++++ b/src/recommender/cli.py
+@@ -9,6 +9,7 @@ from .baseline import watch_rate
+ from .collect import Clients, collect
+ from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
  from .db import DB
--from .discover import discover_lane
-+from .discover import Candidate, discover_lane
- from .lanes import LANES
++from .lineage import record_lineage
  from .llm import LlmSource
- from .profile import TasteProfile, build_profiles
-@@ -27,29 +27,59 @@ class LaneResult:
-     drops: dict
-     candidates: int
-     llm: dict
-+    # lineage: every candidate the lane saw (incl. those cut by the pool cap), and the LLM
-+    # suggestions used, so a run can be persisted and replayed (T12)
-+    all_candidates: list[Candidate] = field(default_factory=list)
-+    suggestions: list[dict] = field(default_factory=list)
-+    # the cycle-wide inputs actually used (shared by the cycle's lanes): persist these, don't re-read
-+    # them after the run (by then this run's own picks are in `recommendation`)
-+    inputs: dict = field(default_factory=dict)
-+
-+    def outcomes(self) -> list[tuple[Candidate, str, Scored | None]]:
-+        """(candidate, picked | ranked | dropped, its Scored if it survived the filters)."""
-+        scored = {s.c.key: s for s in self.ranked}
-+        picked = {s.c.key for s in self.picks}
-+        out = []
-+        for c in self.all_candidates:
-+            s = scored.get(c.key)
-+            out.append((c, "picked" if c.key in picked else "ranked" if s else "dropped", s))
-+        return out
+ from .pipeline import run_cycle
+ from .profile import build_profiles, render
+@@ -103,8 +104,11 @@ def cmd_dry_run(args) -> int:
+     except Exception:
+         db.finish_run(run_id, "failed")
+         raise
++    lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_snap, trigger=None)
+     when = snap["collected_at"][:10]
+     text = render_cycle(cfg, results, when, dry_run=True)
++    if lineage_err:
++        text += f"\n**{lineage_err}**\n"
+     out = cfg.data_dir / "reports" / f"dry-run-{when}-run{run_id}.md"
+     out.parent.mkdir(exist_ok=True)
+     out.write_text(text)
+@@ -129,7 +133,8 @@ def _kuma(url: str, status: str, msg: str) -> None:
+         log.warning("could not reach Kuma: %s", e)
  
  
- def run_cycle(cfg: Config, snap: dict, tmdb: Tmdb, db: DB, llm: LlmSource | None,
--              today: dt.date | None = None) -> list[LaneResult]:
-+              today: dt.date | None = None, *, recommended: set[tuple[str, int]] | None = None,
-+              llm_suggestions: dict[str, list[dict]] | None = None) -> list[LaneResult]:
-+    """One cycle over a snapshot. Inputs that would otherwise come from live state can be passed
-+    explicitly, so a replay of an old run uses that run's inputs: `recommended` (keys picked before;
-+    default: the DB's) and `llm_suggestions` (resolved suggestions per lane; default: ask `llm`)."""
-     today = today or dt.date.fromisoformat(snap["collected_at"][:10])
-     h = cfg.history
-     profiles = build_profiles(snap, tmdb, half_life_days=h.half_life_days, user_cap=h.user_cap,
-                               seeds_per_lane=h.seeds_per_lane)
--    ex = build_exclusions(snap, db.recommended_keys(), cfg.filters.watched_pct)
-+    recommended = db.recommended_keys() if recommended is None else {tuple(k) for k in recommended}
-+    ex = build_exclusions(snap, recommended, cfg.filters.watched_pct)
-+    inputs = {"today": today.isoformat(), "recommended": sorted(recommended)}
-     results = []
-     for lane in LANES:
-         lane_cfg = cfg.output.lanes.get(lane)
-         if lane_cfg is None or lane_cfg.cap <= 0:
+-def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False) -> dict:
++def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: str = "manual") -> dict:
++    """One cycle. `trigger` (schedule | manual | topoff) is recorded for live runs; dry runs have none."""
+     from . import act, lifecycle
+     kind = "dry-run" if dry_run else "run"
+     run_id = db.start_run(kind)
+@@ -144,15 +149,19 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False) -> dict:
+     except Exception as e:
+         db.finish_run(run_id, "failed", {"error": str(e)})
+         raise
++    lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_id,
++                                 trigger=None if dry_run else trigger)
+     when = snap["collected_at"][:10]
+     text = render_cycle(cfg, results, when, dry_run=dry_run)
++    if lineage_err:
++        text += f"\n**{lineage_err}**\n"
+     text += "\n## This run\n\n" + f"Lifecycle: {json.dumps(life)}\n\n" + (
+         "Added: " + "; ".join(f"{a['title']} ({a['year']}) -> {a['app']} [{a['profile']}]" for a in added)
+         if added else "Added: nothing") + "\n"
+     out = cfg.data_dir / "reports" / f"{kind}-{when}-run{run_id}.md"
+     out.parent.mkdir(exist_ok=True)
+     out.write_text(text)
+-    summary = {"added": added, "lifecycle": life, "report": str(out),
++    summary = {"added": added, "lifecycle": life, "report": str(out), "lineage": lineage_err or "recorded",
+                "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,
+                                               "sources": sorted(p.c.sources), "features": p.features,
+                                               "reason": p.reason} for p in r.picks],
+@@ -167,7 +176,7 @@ def cmd_run(args) -> int:
+     secrets = Secrets.from_env()
+     dry = cfg.dry_run or args.dry_run
+     try:
+-        s = run_once(cfg, db, c, secrets, dry, args.no_llm)
++        s = run_once(cfg, db, c, secrets, dry, args.no_llm, trigger="manual")
+     except Exception as e:
+         _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
+         raise
+@@ -186,8 +195,9 @@ def cmd_topoff(args) -> int:
+         want = int(targets.get(lane, have))
+         l.cap = max(0, want - have)
+         log.info("topoff %s: have %d, target %d -> %d more", lane, have, want, l.cap)
+-    s = run_once(cfg, db, c, secrets, args.dry_run)
+-    _kuma(secrets.kuma_push_url, "up", f"topoff{' (dry run)' if args.dry_run else ''}: {len(s['added'])} added")
++    dry = cfg.dry_run or args.dry_run            # like `run`: config dry_run wins
++    s = run_once(cfg, db, c, secrets, dry, trigger="topoff")
++    _kuma(secrets.kuma_push_url, "up", f"topoff{' (dry run)' if dry else ''}: {len(s['added'])} added")
+     return 0
+ 
+ 
+@@ -220,7 +230,7 @@ def cmd_serve(args) -> int:
+             _time.sleep(60)
              continue
-         profile = profiles[lane]
--        sugg, llm_stats = llm.suggestions(lane, profile) if llm else ([], {"error": "disabled"})
--        cands = discover_lane(lane, profile, tmdb, cfg, sugg, today)
-+        if llm_suggestions is not None:
-+            sugg = list(llm_suggestions.get(lane, []))
-+            llm_stats = {"lane": lane, "source": "given", "asked": len(sugg), "returned": len(sugg),
-+                         "resolved": len(sugg), "error": None}
-+        else:
-+            sugg, llm_stats = llm.suggestions(lane, profile) if llm else ([], {"error": "disabled"})
-+        overflow: list[Candidate] = []
-+        cands = discover_lane(lane, profile, tmdb, cfg, sugg, today, overflow=overflow)
-         ranked, drops = score_lane(lane, cands, profile, tmdb, ex, cfg, today)
-         picks = select(ranked, lane_cfg.cap, cfg.scoring.diversity_lambda, lane_cfg.new_release_slots)
-         llm_stats["survived_filters"] = sum("llm" in s.c.sources for s in ranked)
-         llm_stats["picked"] = sum("llm" in s.c.sources for s in picks)
-         log.info("lane %s: %d candidates -> %d after filters -> %d picks", lane, len(cands), len(ranked), len(picks))
--        results.append(LaneResult(lane, profile, picks, ranked, dict(drops), len(cands), llm_stats))
-+        results.append(LaneResult(lane, profile, picks, ranked, dict(drops), len(cands), llm_stats,
-+                                  all_candidates=cands + overflow, suggestions=sugg, inputs=inputs))
-     return results
+         try:
+-            s = run_once(cfg, db, c, secrets, cfg.dry_run)
++            s = run_once(cfg, db, c, secrets, cfg.dry_run, trigger="schedule")
+             picks = sum(len(v["picks"]) for v in s["lanes"].values())
+             _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked")
+         except Exception as e:  # noqa: BLE001 - keep the service alive; Kuma alerts
+diff --git a/src/recommender/feedback/store.py b/src/recommender/feedback/store.py
+index 1d2307b..cd03028 100644
+--- a/src/recommender/feedback/store.py
++++ b/src/recommender/feedback/store.py
+@@ -147,9 +147,10 @@ class FeedbackStore:
+             if previous_ms is not None:
+                 conn.execute(f"PRAGMA busy_timeout = {int(previous_ms)}")
+ 
+-    def write_now(self, fn: WriteFn) -> Any:
+-        """Run `fn(conn)` in one transaction and return its value. Raises on busy; never queues."""
+-        return self._run(fn)
++    def write_now(self, fn: WriteFn, busy_ms: int | None = None) -> Any:
++        """Run `fn(conn)` in one transaction and return its value. Raises on busy (after `busy_ms`, or
++        the connection's 30 s); never queues."""
++        return self._run(fn, busy_ms)
+ 
+     def save_or_queue(self, label: str, fn: WriteFn) -> WriteResult:
+         """Write viewer input now, or queue it if the DB stays busy. `fn` must be safe to run later
+diff --git a/src/recommender/lifecycle.py b/src/recommender/lifecycle.py
+index 39befee..05767b3 100644
+--- a/src/recommender/lifecycle.py
++++ b/src/recommender/lifecycle.py
+@@ -22,8 +22,11 @@ def _ts(iso: str | None) -> float | None:
+     return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() if iso else None
  
  
-diff --git a/src/recommender/profile.py b/src/recommender/profile.py
-index 5fe7778..8f2bdea 100644
---- a/src/recommender/profile.py
-+++ b/src/recommender/profile.py
-@@ -75,6 +75,16 @@ def episodes_aired(details: dict) -> int:
-     return max(n, 1)
+-def _write(db: DB, sql: str, params: tuple) -> None:
+-    """One statement, committed at once: never hold the write lock across the Arr calls in this loop."""
++def _write(db: DB, sql: str, params: tuple, dry_run: bool = False) -> None:
++    """One statement, committed at once: never hold the write lock across the Arr calls in this loop.
++    A dry run computes and reports everything but writes no status change."""
++    if dry_run:
++        return
+     db.conn.execute(sql, params)
+     db.conn.commit()
+ 
+@@ -35,6 +38,7 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
+     radarr_by_id = {m["id"]: m for m in snap["radarr"]}
+     sonarr_by_id = {s["id"]: s for s in snap["sonarr"]}
+     stats = defaultdict(int)
++    found_imports: dict[int, float] = {}         # imports found this pass (a dry run doesn't write them)
+ 
+     # finishes per title: movie >= 50%; show: episode plays >= 50% grouped by season 1 episode
+     movie_finish = defaultdict(list)
+@@ -48,8 +52,8 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
+     for r in rows:
+         rid, status = r["id"], r["status"]
+         # 1. import tracking
++        imported = None
+         if r["imported_at"] is None:
+-            imported = None
+             if r["media_type"] == "movie":
+                 m = radarr_by_id.get(r["arr_id"])
+                 if m and (m["has_file"] or m["file_added"]):
+@@ -64,14 +68,15 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
+                     dates = [_ts(f["dateAdded"]) for f in files if f.get("dateAdded")]
+                     imported = min(dates) if dates else None
+             if imported:
+-                _write(db, "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid))
++                _write(db, "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid), dry_run)
+                 status = "imported"
+                 stats["newly_imported"] += 1
++                found_imports[rid] = imported
+             elif status == "added" and now - r["added_at"] > lc.download_grace_days * DAY:
+-                _write(db, "UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,))
++                _write(db, "UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,), dry_run)
+                 status = "failed_download"
+                 stats["failed_download"] += 1
+-        imp = db.conn.execute("SELECT imported_at FROM recommendation WHERE id=?", (rid,)).fetchone()[0]
++        imp = imported or r["imported_at"]   # carried locally: a dry run doesn't write it
+ 
+         # 2. conversion within the window
+         if imp and status == "imported":
+@@ -89,13 +94,13 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
+                 if r["media_type"] == "tv" and not dry_run:
+                     _promote(sonarr, r["arr_id"], r["title"])
+                     stats["promoted"] += 1
+-                _write(db, "UPDATE recommendation SET status='converted' WHERE id=?", (rid,))
++                _write(db, "UPDATE recommendation SET status='converted' WHERE id=?", (rid,), dry_run)
+                 stats["converted"] += 1
+             elif now > window_end:
+-                _write(db, "UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,))
++                _write(db, "UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,), dry_run)
+                 stats["not_converted"] += 1
+ 
+-    stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run))
++    stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run, found_imports))
+     return dict(stats)
  
  
-+@dataclass
-+class SeedViewer:
-+    """Someone whose viewing made this a seed (lineage; the owner's star ratings aren't a viewer)."""
-+    user_name: str
-+    plex_user_id: int | None     # from plays; None for request-only engagement (Seerr names)
-+    engagement: float            # decayed engagement with this title (before per-user normalization)
-+    finished: bool
-+    share: float = 0.0           # this viewer's contribution to the seed's strength (shares sum to it, with the owner's)
-+
-+
- @dataclass
- class Seed:
-     tmdb_id: int
-@@ -87,6 +97,7 @@ class Seed:
-     rank_score: float        # strength * sqrt(1 + engagers): what seeds are ordered by
-     genres: list[str]
-     language: str
-+    viewers: list[SeedViewer] = field(default_factory=list)
+@@ -122,13 +127,19 @@ def _promote(sonarr: Sonarr, series_id: int, title: str) -> None:
+         log.error("could not promote %s: %s", title, e)
  
  
- @dataclass
-@@ -184,11 +195,14 @@ def build_profiles(snap: dict, tmdb: Tmdb, *, half_life_days: float = 240, user_
-             continue
-         by_lane[lane_of_details(mt, det(mt, tid))][user][(mt, tid)] = w
- 
--    return {lane: _lane_profile(lane, eng, det, finished, user_cap, seeds_per_lane.get(lane, 15), snap["collected_at"])
-+    user_ids = {p["user"]: p.get("user_id") for p in snap["plays"]}
-+    return {lane: _lane_profile(lane, eng, det, finished, user_cap, seeds_per_lane.get(lane, 15), snap["collected_at"],
-+                                user_ids)
-             for lane, eng in by_lane.items()}
- 
- 
--def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at) -> TasteProfile:
-+def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, user_ids=None) -> TasteProfile:
-+    user_ids = user_ids or {}
-     shares = _cap_shares({u: math.sqrt(sum(t.values())) for u, t in eng.items()}, user_cap)
-     genres, langs, decades, media = defaultdict(float), defaultdict(float), defaultdict(float), defaultdict(float)
-     title_strength: dict[tuple[str, int], float] = defaultdict(float)
-@@ -225,6 +239,11 @@ def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at) ->
-             strength=round(title_strength[k], 5), finishers=len(finished.get(k, ())), engagers=engagers[k],
-             rank_score=round(rank[k], 5),
-             genres=[GENRE_NAMES.get(g, str(g)) for g in genres_of(d)], language=lang_bucket(d),
-+            viewers=sorted((SeedViewer(user_name=u, plex_user_id=user_ids.get(u), engagement=round(t[k], 5),
-+                                       finished=u in finished.get(k, ()),
-+                                       share=round(shares[u] * t[k] / sum(t.values()), 6))
-+                            for u, t in eng.items() if k in t and u != "__owner_rating__"),
-+                           key=lambda v: (-v.engagement, v.user_name)),
-         ))
- 
-     r = lambda d: {k: round(v, 4) for k, v in sorted(_normalize(d).items(), key=lambda kv: (-kv[1], kv[0]))}
-diff --git a/src/recommender/score.py b/src/recommender/score.py
-index 1c38e9c..fa48927 100644
---- a/src/recommender/score.py
-+++ b/src/recommender/score.py
-@@ -29,6 +29,12 @@ class Scored:
-     reason: str
-     genres: list[str] = field(default_factory=list)
-     new_release: bool = False
-+    # lineage (observation only)
-+    main_genre: str | None = None        # the genre bucket feedback multipliers use (T35)
-+    rank: int | None = None              # 1-based position by score among the lane's survivors
-+    pick_rank: int | None = None         # 1-based pick order, if picked
-+    mmr_penalty: float | None = None     # diversity penalty when picked (0 for reserved slots); None if not picked
-+    slot: str | None = None              # how it was picked: new_release | mmr
- 
- 
- # --- exclusion sets from the snapshot ------------------------------------------------
-@@ -165,50 +171,55 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
-     f, sc = cfg.filters, cfg.scoring
-     drops: Counter = Counter()
-     survivors: list[tuple[Candidate, dict]] = []
-+
-+    def drop(c: Candidate, why: str) -> None:
-+        drops[why] += 1
-+        c.drop_reason = why
-+
-     for c in cands:
-         # cheap checks first (no TMDB call)
-         if c.adult:
--            drops["adult"] += 1; continue
-+            drop(c, "adult"); continue
-         if c.key in ex.have:
--            drops["already_have"] += 1; continue
-+            drop(c, "already_have"); continue
-         if c.key in ex.recommended:
--            drops["recommended_before"] += 1; continue
-+            drop(c, "recommended_before"); continue
-         if c.key in ex.watched:
--            drops["watched"] += 1; continue
-+            drop(c, "watched"); continue
-         if set(c.genre_ids) & set(f.exclude_genres):
--            drops["excluded_genre"] += 1; continue
-+            drop(c, "excluded_genre"); continue
-         min_votes = f.min_votes_movie if c.media_type == "movie" else f.min_votes_tv
-         if c.vote_count < min_votes:
--            drops["too_few_votes"] += 1; continue
-+            drop(c, "too_few_votes"); continue
-         floor = f.min_rating_anime if lane.startswith("anime") else f.min_rating
-         if c.vote_average < floor or bayes(c.vote_average, c.vote_count, 50, sc.bayes_c) < f.min_bayes:
--            drops["low_rating"] += 1; continue
-+            drop(c, "low_rating"); continue
-         d = tmdb.details(c.media_type, c.tmdb_id)
-         if not d:
--            drops["tmdb_missing"] += 1; continue
-+            drop(c, "tmdb_missing"); continue
-         if d.get("adult"):
--            drops["adult"] += 1; continue
-+            drop(c, "adult"); continue
-         if lane_of_details(c.media_type, d) != lane:
--            drops["lane_mismatch"] += 1; continue
-+            drop(c, "lane_mismatch"); continue
-         if keyword_ids(d) & set(f.exclude_keywords):
--            drops["excluded_keyword"] += 1; continue
-+            drop(c, "excluded_keyword"); continue
-         if c.media_type == "movie":
-             if f.franchise_rule and not franchise_ok(d, tmdb, ex):
--                drops["mid_franchise"] += 1; continue
-+                drop(c, "mid_franchise"); continue
-             if (d.get("runtime") or 999) < f.min_runtime_movie:
--                drops["short"] += 1; continue
-+                drop(c, "short"); continue
-             if not movie_released(d, today, f.theatrical_grace_days):
-                 if not (f.anticipated_sequels and anticipated_sequel(d, tmdb, ex, today, f)):
--                    drops["not_released"] += 1; continue
-+                    drop(c, "not_released"); continue
-                 c.sources.add("anticipated")
-         else:
-             tvdb = (d.get("external_ids") or {}).get("tvdb_id")
-             if not tvdb:
--                drops["no_tvdb_id"] += 1; continue
-+                drop(c, "no_tvdb_id"); continue
-             if tvdb in ex.have_tvdb:
--                drops["already_have"] += 1; continue
-+                drop(c, "already_have"); continue
-             if not season1_aired(d):
--                drops["not_released"] += 1; continue
-+                drop(c, "not_released"); continue
-         survivors.append((c, d))
- 
-     # Reverse affinity: does the candidate's own TMDB recommendation list contain the server's
-@@ -224,6 +235,7 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
-             share = seed_rank[(c.media_type, sid)] * (1 / (1 + pos / 20)) / norm
-             c.seed_affinity += share
-             c.seeds[sid] = c.seeds.get(sid, 0) + share
-+            c.seeds_rev[sid] = c.seeds_rev.get(sid, 0) + share
- 
-     seed_titles = {s.tmdb_id: (s.title, s.engagers) for s in profile.seeds}
-     seed_engagers = {s.tmdb_id: s.engagers for s in profile.seeds}
-@@ -274,8 +286,11 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
-         main_genre = next((GENRE_NAMES[x] for x in g if GENRE_NAMES.get(x) in profile.genres), top_genre)
-         out.append(Scored(c=c, details=d, features={k: round(v, 4) for k, v in feats.items()},
-                           score=round(score, 5), reason=reason_for(feats, c, seed_titles, main_genre),
--                          genres=[GENRE_NAMES.get(x, str(x)) for x in g], new_release=is_new))
-+                          genres=[GENRE_NAMES.get(x, str(x)) for x in g], new_release=is_new,
-+                          main_genre=main_genre))
-     out.sort(key=lambda s: (-s.score, s.c.tmdb_id))
-+    for i, s in enumerate(out, 1):
-+        s.rank = i
-     return out, drops
- 
- 
-@@ -288,15 +303,23 @@ def _similarity(a: Scored, b: Scored) -> float:
- def select(scored: list[Scored], cap: int, diversity_lambda: float, new_release_slots: int = 0) -> list[Scored]:
-     """Reserved slots first: the best new releases (if any qualify). Then greedy MMR:
-     next pick = argmax(score - lambda * max similarity to the picks so far)."""
-+    for s in scored:                     # a second select on the same list mustn't inherit the first one's marks
-+        s.slot = s.pick_rank = s.mmr_penalty = None
-     picks: list[Scored] = [s for s in scored if s.new_release][: min(new_release_slots, cap)]
-+    for s in picks:
-+        s.slot, s.mmr_penalty = "new_release", 0.0
-     pool = [s for s in scored if s not in picks]
-     while pool and len(picks) < cap:
-         def mmr(s: Scored) -> tuple[float, int]:
-             sim = max((_similarity(s, p) for p in picks), default=0.0)
-             return (-(s.score - diversity_lambda * sim), s.c.tmdb_id)
-         best = min(pool, key=mmr)
-+        best.slot = "mmr"
-+        best.mmr_penalty = round(diversity_lambda * max((_similarity(best, p) for p in picks), default=0.0), 5)
-         picks.append(best)
-         pool.remove(best)
-+    for i, s in enumerate(picks, 1):
-+        s.pick_rank = i
-     return picks
- 
- 
-diff --git a/tests/fixtures/cycle_small/golden_cap40.json b/tests/fixtures/cycle_small/golden_cap40.json
+-def rotate(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool) -> dict:
+-    """Keep the `recommended` tag on the newest N imported picks per library; older -> recommended-past."""
++def rotate(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool,
++           found_imports: dict[int, float] | None = None) -> dict:
++    """Keep the `recommended` tag on the newest N imported picks per library; older -> recommended-past.
++    `found_imports` (id -> imported_at) adds imports found this pass, so a dry run reports what a live
++    run would rotate (live runs have already written them)."""
+     tag = cfg.output.tags[0]
+     have_tag = {("movie", m["id"]) for m in snap["radarr"] if tag in m["tags"]} | \
+                {("tv", s["id"]) for s in snap["sonarr"] if tag in s["tags"]}
+-    rows = db.conn.execute(
+-        "SELECT lane, media_type, arr_id, title, imported_at FROM recommendation WHERE imported_at IS NOT NULL").fetchall()
++    found_imports = found_imports or {}
++    rows = [{"lane": r["lane"], "media_type": r["media_type"], "arr_id": r["arr_id"], "title": r["title"],
++             "imported_at": r["imported_at"] or found_imports.get(r["id"])}
++            for r in db.conn.execute("SELECT id, lane, media_type, arr_id, title, imported_at FROM recommendation")]
++    rows = [r for r in rows if r["imported_at"] is not None]
+     by_lane = defaultdict(list)
+     for r in rows:
+         by_lane[r["lane"]].append(r)
+diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
 new file mode 100644
-index 0000000..03984f9
+index 0000000..129ccd8
 --- /dev/null
-+++ b/tests/fixtures/cycle_small/golden_cap40.json
-@@ -0,0 +1,537 @@
-+{
-+ "anime_movie": {
-+  "candidates": 35,
-+  "drops": {
-+   "adult": 1,
-+   "already_have": 9,
-+   "low_rating": 9,
-+   "recommended_before": 1,
-+   "short": 1,
-+   "too_few_votes": 1,
-+   "watched": 6
-+  },
-+  "picks": [
-+   [
-+    1034,
-+    0.6423,
-+    "Because someone watched Film 1148 (and 1 other favourite)",
-+    false,
-+    {
-+     "breadth": 0.6309,
-+     "discovery": 0.2231,
-+     "freshness": 0.001,
-+     "quality": 0.525,
-+     "saturation": 0.0,
-+     "seed_affinity": 1.0,
-+     "taste": 0.8186
++++ b/src/recommender/lineage.py
+@@ -0,0 +1,140 @@
++"""Persist a cycle's lineage (M2.1, M2.2): what each run saw, chose and why, in one short transaction.
++
++Written for live runs and dry runs, after the cycle:
++- `run`: trigger (schedule | manual | topoff; NULL for dry runs), the snapshot it used, lineage = native;
++- `run_input`: the effective config (and its hash) and every non-snapshot input the cycle used:
++  the `recommended` keys and `today` it actually used (`LaneResult.inputs`, never re-read after
++  this run added its own picks), and for every enabled lane the full resolved LLM suggestions
++  (TMDB result + why) and the LLM stats, so a replay or preview doesn't depend on the LLM cache;
++- `profile`, `seed`, `seed_user` (viewers, never the owner-rating pseudo-user);
++- `candidate` for every candidate the lane saw (picked, ranked or dropped with its reason), and
++  `candidate_seed` edges in both directions.
++
++Recording a run again replaces its rows (one transaction). Recording lineage must never fail a run: `record_lineage` logs a failure and returns a message
++for the report ("lineage not recorded: …") instead of raising.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import logging
++import sqlite3
++from typing import Any
++
++from .config import Config
++from .db import DB
++from .feedback.store import FeedbackStore
++
++log = logging.getLogger(__name__)
++
++
++LINEAGE_TABLES = ("profile", "seed", "seed_user", "candidate", "candidate_seed")
++
++
++def config_json(cfg: Config) -> str:
++    """The effective config as canonical JSON (no secrets live in Config)."""
++    return json.dumps(cfg.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
++
++
++# The config sections that decide picks. The hash covers only these, so console-only or deployment
++# settings (discord, console, summaries, feedback, data_dir, dry_run, urls) don't look like a change.
++ENGINE_SECTIONS = ("plex_sections", "history", "llm", "discover", "filters", "scoring", "output", "lifecycle")
++# Everything else in Config, deliberately left out of the hash (a new top-level field must be put in one list).
++NON_ENGINE_SECTIONS = ("dry_run", "data_dir", "urls", "schedule", "console", "discord", "summaries", "feedback")
++
++
++def config_hash(cfg: Config) -> str:
++    full = cfg.model_dump(mode="json")
++    engine = {k: full[k] for k in ENGINE_SECTIONS}
++    return hashlib.sha256(json.dumps(engine, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
++
++
++def run_inputs(results: list[Any]) -> dict:
++    """The non-snapshot inputs of a cycle, as stored in `run_input.inputs`."""
++    shared = dict(results[0].inputs) if results else {}
++    return {
++        "v": 1,                               # later versions add rules, kids, multipliers, removals
++        "today": shared.get("today"),
++        "recommended": [list(k) for k in shared.get("recommended", [])],
++        "lanes": [r.lane for r in results],
++        "llm": {r.lane: {"suggestions": list(r.suggestions), "stats": dict(r.llm)} for r in results},
 +    }
-+   ]
-+  ],
-+  "ranked": [
-+   [
-+    1034,
-+    0.6423
-+   ],
-+   [
-+    1118,
-+    0.61686
-+   ],
-+   [
-+    1162,
-+    0.58327
-+   ],
-+   [
-+    1025,
-+    0.56018
-+   ],
-+   [
-+    1212,
-+    0.55416
-+   ],
-+   [
-+    1218,
-+    0.5156
-+   ],
-+   [
-+    1213,
-+    0.25438
-+   ]
-+  ],
-+  "seeds": [
-+   [
-+    1188,
-+    0.25327
-+   ],
-+   [
-+    1148,
-+    0.24153
-+   ],
-+   [
-+    1090,
-+    0.20032
-+   ],
-+   [
-+    1152,
-+    0.1582
-+   ],
-+   [
-+    1047,
-+    0.13902
-+   ],
-+   [
-+    1164,
-+    0.13902
-+   ],
-+   [
-+    1081,
-+    0.10764
-+   ],
-+   [
-+    1206,
-+    0.07518
-+   ]
-+  ]
-+ },
-+ "anime_tv": {
-+  "candidates": 30,
-+  "drops": {
-+   "already_have": 2,
-+   "low_rating": 9,
-+   "not_released": 1,
-+   "too_few_votes": 5,
-+   "watched": 4
-+  },
-+  "picks": [
-+   [
-+    2071,
-+    0.65706,
-+    "Because someone watched Show 2150",
-+    true,
-+    {
-+     "breadth": 0.6309,
-+     "discovery": 0.2781,
-+     "freshness": 0.8409,
-+     "quality": 0.4883,
-+     "saturation": 0.0,
-+     "seed_affinity": 0.848,
-+     "taste": 0.8606
-+    }
-+   ]
-+  ],
-+  "ranked": [
-+   [
-+    2071,
-+    0.65706
-+   ],
-+   [
-+    2109,
-+    0.61862
-+   ],
-+   [
-+    2014,
-+    0.59712
-+   ],
-+   [
-+    2079,
-+    0.58653
-+   ],
-+   [
-+    2013,
-+    0.5642
-+   ],
-+   [
-+    2151,
-+    0.52627
-+   ],
-+   [
-+    2036,
-+    0.51751
-+   ],
-+   [
-+    2032,
-+    0.47955
-+   ],
-+   [
-+    2132,
-+    0.38883
-+   ]
-+  ],
-+  "seeds": [
-+   [
-+    2108,
-+    0.42937
-+   ],
-+   [
-+    2107,
-+    0.41781
-+   ],
-+   [
-+    2150,
-+    0.32001
-+   ],
-+   [
-+    2020,
-+    0.15908
-+   ],
-+   [
-+    2124,
-+    0.08795
-+   ]
-+  ]
-+ },
-+ "movie": {
-+  "candidates": 40,
-+  "drops": {
-+   "already_have": 7,
-+   "low_rating": 7,
-+   "short": 2,
-+   "too_few_votes": 4,
-+   "watched": 10
-+  },
-+  "picks": [
-+   [
-+    1203,
-+    0.57122,
-+    "Because 2 people watched Film 1083 (and 12 other favourites)",
-+    false,
-+    {
-+     "breadth": 1.0,
-+     "discovery": 0.0744,
-+     "freshness": 0.0442,
-+     "quality": 0.6892,
-+     "saturation": 0.7393,
-+     "seed_affinity": 1.0,
-+     "taste": 0.5771
-+    }
-+   ],
-+   [
-+    1108,
-+    0.52829,
-+    "Because 2 people watched Film 1083 (and 5 other favourites)",
-+    false,
-+    {
-+     "breadth": 0.734,
-+     "discovery": 0.2703,
-+     "freshness": 1.0,
-+     "quality": 0.4723,
-+     "saturation": 0.0,
-+     "seed_affinity": 0.7735,
-+     "taste": 0.3782
-+    }
-+   ],
-+   [
-+    1048,
-+    0.55778,
-+    "Because 2 people watched Film 1044 (and 6 other favourites)",
-+    false,
-+    {
-+     "breadth": 0.7755,
-+     "discovery": 0.2293,
-+     "freshness": 0.1487,
-+     "quality": 0.5732,
-+     "saturation": 0.0,
-+     "seed_affinity": 0.7956,
-+     "taste": 0.5157
-+    }
-+   ]
-+  ],
-+  "ranked": [
-+   [
-+    1203,
-+    0.57122
-+   ],
-+   [
-+    1048,
-+    0.55778
-+   ],
-+   [
-+    1108,
-+    0.52829
-+   ],
-+   [
-+    1063,
-+    0.51676
-+   ],
-+   [
-+    1027,
-+    0.50278
-+   ],
-+   [
-+    1020,
-+    0.46348
-+   ],
-+   [
-+    1211,
-+    0.45329
-+   ],
-+   [
-+    1100,
-+    0.44498
-+   ],
-+   [
-+    1010,
-+    0.44425
-+   ],
-+   [
-+    1182,
-+    0.419
-+   ]
-+  ],
-+  "seeds": [
-+   [
-+    1044,
-+    0.13685
-+   ],
-+   [
-+    1239,
-+    0.12695
-+   ],
-+   [
-+    1083,
-+    0.10853
-+   ],
-+   [
-+    1038,
-+    0.07003
-+   ],
-+   [
-+    1035,
-+    0.06443
-+   ],
-+   [
-+    1111,
-+    0.06204
-+   ],
-+   [
-+    1013,
-+    0.06001
-+   ],
-+   [
-+    1029,
-+    0.05702
-+   ],
-+   [
-+    1086,
-+    0.05554
-+   ],
-+   [
-+    1131,
-+    0.05003
-+   ],
-+   [
-+    1071,
-+    0.05
-+   ],
-+   [
-+    1197,
-+    0.05
-+   ],
-+   [
-+    1072,
-+    0.04755
-+   ],
-+   [
-+    1039,
-+    0.04488
-+   ],
-+   [
-+    1019,
-+    0.04216
-+   ],
-+   [
-+    1194,
-+    0.03895
-+   ],
-+   [
-+    1224,
-+    0.03208
-+   ],
-+   [
-+    1159,
-+    0.02929
-+   ],
-+   [
-+    1165,
-+    0.02927
-+   ],
-+   [
-+    1195,
-+    0.02911
-+   ],
-+   [
-+    1192,
-+    0.02888
-+   ],
-+   [
-+    1198,
-+    0.02712
-+   ],
-+   [
-+    1031,
-+    0.02617
-+   ],
-+   [
-+    1153,
-+    0.02603
-+   ],
-+   [
-+    1137,
-+    0.02425
-+   ]
-+  ]
-+ },
-+ "tv": {
-+  "candidates": 40,
-+  "drops": {
-+   "already_have": 9,
-+   "low_rating": 8,
-+   "not_released": 4,
-+   "too_few_votes": 2,
-+   "watched": 5
-+  },
-+  "picks": [
-+   [
-+    2119,
-+    0.53734,
-+    "Because someone watched Show 2074 (and 2 other favourites)",
-+    true,
-+    {
-+     "breadth": 0.5781,
-+     "discovery": 0.2473,
-+     "freshness": 1.0,
-+     "quality": 0.5655,
-+     "saturation": 0.0,
-+     "seed_affinity": 0.5243,
-+     "taste": 0.5237
-+    }
-+   ],
-+   [
-+    2116,
-+    0.56942,
-+    "Because someone watched Show 2076 (and 9 other favourites)",
-+    false,
-+    {
-+     "breadth": 1.0,
-+     "discovery": 0.2639,
-+     "freshness": 0.1768,
-+     "quality": 0.5239,
-+     "saturation": 0.0,
-+     "seed_affinity": 1.0,
-+     "taste": 0.4033
-+    }
-+   ]
-+  ],
-+  "ranked": [
-+   [
-+    2116,
-+    0.56942
-+   ],
-+   [
-+    2137,
-+    0.569
-+   ],
-+   [
-+    2149,
-+    0.56148
-+   ],
-+   [
-+    2008,
-+    0.55267
-+   ],
-+   [
-+    2119,
-+    0.53734
-+   ],
-+   [
-+    2158,
-+    0.52783
-+   ],
-+   [
-+    2090,
-+    0.51767
-+   ],
-+   [
-+    2077,
-+    0.51329
-+   ],
-+   [
-+    2078,
-+    0.51138
-+   ],
-+   [
-+    2045,
-+    0.49456
-+   ],
-+   [
-+    2083,
-+    0.44806
-+   ],
-+   [
-+    2004,
-+    0.3687
-+   ]
-+  ],
-+  "seeds": [
-+   [
-+    2093,
-+    0.14053
-+   ],
-+   [
-+    2141,
-+    0.13645
-+   ],
-+   [
-+    2074,
-+    0.12875
-+   ],
-+   [
-+    2007,
-+    0.11951
-+   ],
-+   [
-+    2144,
-+    0.10242
-+   ],
-+   [
-+    2110,
-+    0.09984
-+   ],
-+   [
-+    2154,
-+    0.09861
-+   ],
-+   [
-+    2047,
-+    0.09591
-+   ],
-+   [
-+    2076,
-+    0.09084
-+   ],
-+   [
-+    2095,
-+    0.08289
-+   ],
-+   [
-+    2023,
-+    0.0796
-+   ],
-+   [
-+    2035,
-+    0.07262
-+   ],
-+   [
-+    2012,
-+    0.04425
-+   ],
-+   [
-+    2104,
-+    0.03534
-+   ],
-+   [
-+    2081,
-+    0.03027
-+   ]
-+  ]
-+ }
-+}
-\ No newline at end of file
-diff --git a/tests/test_db.py b/tests/test_db.py
-index 8b0d54e..a506d5b 100644
---- a/tests/test_db.py
-+++ b/tests/test_db.py
-@@ -472,9 +472,11 @@ V4_COLUMNS = {
-     "profile": ["run_id", "lane", "body"],
-     "seed": ["run_id", "lane", "media_type", "tmdb_id", "title", "year", "rank", "strength", "rank_score",
-              "finishers", "engagers", "genres", "excluded_by"],
--    "seed_user": ["run_id", "lane", "media_type", "tmdb_id", "plex_user_id", "user_name", "engagement", "finished"],
-+    "seed_user": ["run_id", "lane", "media_type", "tmdb_id", "plex_user_id", "user_name", "engagement", "finished",
-+                  "share"],
-     "candidate": ["run_id", "lane", "media_type", "tmdb_id", "title", "year", "sources", "outcome", "drop_reason",
--                  "score", "base_score", "rank", "features", "multipliers", "mmr_penalty", "new_release", "reason"],
-+                  "score", "base_score", "rank", "features", "multipliers", "mmr_penalty", "new_release", "reason",
-+                  "pick_rank", "slot", "main_genre", "genres"],
-     "candidate_seed": ["run_id", "lane", "media_type", "cand_tmdb_id", "seed_tmdb_id", "direction", "weight"],
-     "recommendation_event": ["rec_id", "at", "status", "detail"],
-     "response_blob": ["hash", "body"],
-diff --git a/tests/test_pipeline_golden.py b/tests/test_pipeline_golden.py
-index 26618bd..0e37c5b 100644
---- a/tests/test_pipeline_golden.py
-+++ b/tests/test_pipeline_golden.py
-@@ -59,3 +59,298 @@ def test_picks_unchanged():
++
++
++def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
++                  trigger: str | None, lineage: str = "native", gaps: list[str] | tuple = ()) -> dict[str, int]:
++    """Write the cycle's lineage in one `write_now` transaction. Returns row counts."""
++    inputs = json.dumps(run_inputs(results), sort_keys=True)
++    cfg_json, cfg_hash = config_json(cfg), config_hash(cfg)
++
++    def write(c: sqlite3.Connection) -> dict[str, int]:
++        n = {"seed": 0, "seed_user": 0, "candidate": 0, "candidate_seed": 0}
++        for table in LINEAGE_TABLES:          # re-recording a run replaces it (backfill, retries)
++            c.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
++        c.execute("UPDATE run SET run_trigger = ?, snapshot_run_id = ?, lineage = ?, lineage_gaps = ?"
++                  " WHERE id = ?", (trigger, snapshot_run_id, lineage, json.dumps(list(gaps)), run_id))
++        c.execute("INSERT INTO run_input (run_id, config, config_hash, inputs) VALUES (?, ?, ?, ?)"
++                  " ON CONFLICT (run_id) DO UPDATE SET config = excluded.config,"
++                  " config_hash = excluded.config_hash, inputs = excluded.inputs",
++                  (run_id, cfg_json, cfg_hash, inputs))
++        for r in results:
++            p = r.profile
++            c.execute("INSERT OR REPLACE INTO profile (run_id, lane, body) VALUES (?, ?, ?)",
++                      (run_id, r.lane, json.dumps(p.to_dict(), sort_keys=True)))
++            for rank, s in enumerate(p.seeds, 1):
++                c.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, year, rank, strength,"
++                          " rank_score, finishers, engagers, genres, excluded_by)"
++                          " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
++                          (run_id, r.lane, s.media_type, s.tmdb_id, s.title, s.year, rank, s.strength,
++                           s.rank_score, s.finishers, s.engagers, json.dumps(s.genres)))
++                n["seed"] += 1
++                for v in s.viewers:
++                    c.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name,"
++                              " engagement, finished, share) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
++                              (run_id, r.lane, s.media_type, s.tmdb_id, v.plex_user_id, v.user_name,
++                               v.engagement, int(v.finished), v.share))
++                    n["seed_user"] += 1
++            for cand, outcome, sc in r.outcomes():
++                c.execute(
++                    "INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, year, sources, outcome,"
++                    " drop_reason, score, base_score, rank, features, multipliers, mmr_penalty, new_release, reason,"
++                    " pick_rank, slot, main_genre, genres)"
++                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)",
++                    (run_id, r.lane, cand.media_type, cand.tmdb_id, cand.title, cand.year,
++                     json.dumps(sorted(cand.sources)), outcome, cand.drop_reason,
++                     sc.score if sc else None, sc.score if sc else None, sc.rank if sc else None,
++                     json.dumps(sc.features, sort_keys=True) if sc else None,
++                     sc.mmr_penalty if sc else None, int(sc.new_release) if sc else None,
++                     sc.reason if sc else None, sc.pick_rank if sc else None, sc.slot if sc else None,
++                     sc.main_genre if sc else None, json.dumps(sc.genres) if sc else None))
++                n["candidate"] += 1
++                for direction, weights in (("forward", cand.seeds_fwd), ("reverse", cand.seeds_rev)):
++                    for seed_id, w in weights.items():
++                        c.execute("INSERT INTO candidate_seed (run_id, lane, media_type, cand_tmdb_id, seed_tmdb_id,"
++                                  " direction, weight) VALUES (?, ?, ?, ?, ?, ?, ?)",
++                                  (run_id, r.lane, cand.media_type, cand.tmdb_id, seed_id, direction, w))
++                        n["candidate_seed"] += 1
++        return n
++
++    return FeedbackStore(db).write_now(write)
++
++
++def record_lineage(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
++                   trigger: str | None) -> str | None:
++    """`persist_cycle`, but a failure is logged and returned (for the report), never raised."""
++    try:
++        counts = persist_cycle(db, run_id, results, cfg=cfg, snapshot_run_id=snapshot_run_id, trigger=trigger)
++    except Exception as e:  # noqa: BLE001 - the run itself succeeded; lineage is best effort
++        log.exception("lineage for run %s not recorded", run_id)
++        try:                                  # at least mark the gap, so explain says so
++            # never downgrade a run whose earlier recording (native or backfill) is complete
++            FeedbackStore(db).write_now(lambda c: c.execute(
++                "UPDATE run SET run_trigger = ?, snapshot_run_id = ?, lineage = 'none', lineage_gaps = ?"
++                " WHERE id = ? AND (lineage IS NULL OR lineage = 'none')",
++                (trigger, snapshot_run_id, json.dumps(["lineage not recorded"]), run_id)), busy_ms=2000)
++        except Exception:  # noqa: BLE001 - nothing more to do; the log has the first error
++            log.warning("couldn't mark run %s as missing lineage", run_id)
++        return f"lineage not recorded: {type(e).__name__}: {e}"[:300]
++    log.info("lineage for run %s: %s", run_id, counts)
++    return None
+diff --git a/tests/test_lifecycle.py b/tests/test_lifecycle.py
+index 0385fe6..4c7595a 100644
+--- a/tests/test_lifecycle.py
++++ b/tests/test_lifecycle.py
+@@ -82,7 +82,7 @@ def test_writer_not_blocked_during_lifecycle(tmp_path):
+     radarr = FakeRadarr(other_process_writes)
+     snap = {"radarr": [{"id": 20 + i, "has_file": True, "file_added": None, "tags": []} for i in range(2)],
+             "sonarr": [], "plays": []}
+-    stats = update(cfg, db, snap, radarr, FakeArr(), dry_run=True, now=now)
++    stats = update(cfg, db, snap, radarr, FakeArr(), dry_run=False, now=now)
+     assert other_writes == [1, 2]
+     assert stats["newly_imported"] == 2
+     statuses = [r[0] for r in db.conn.execute("SELECT status FROM recommendation ORDER BY id")]
+@@ -113,10 +113,10 @@ def test_failure_midway_keeps_progress_and_rerun_finishes(tmp_path):
+             raise RuntimeError("Radarr went away")
  
- if __name__ == "__main__":                      # regenerate (only ever from pre-refactor code)
-     GOLDEN.write_text(json.dumps(capture(run_old_style()), indent=1, sort_keys=True))
+     with pytest.raises(RuntimeError):
+-        update(_cfg(), db, snap, FakeRadarr(boom_on_second), FakeArr(), dry_run=True, now=now)
++        update(_cfg(), db, snap, FakeRadarr(boom_on_second), FakeArr(), dry_run=False, now=now)
+     fresh = DB(tmp_path / "e.db")  # what the next run sees
+     assert [r[0] for r in fresh.conn.execute("SELECT status FROM recommendation ORDER BY id")] == ["imported", "added"]
+-    stats = update(_cfg(), fresh, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=True, now=now)
++    stats = update(_cfg(), fresh, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=False, now=now)
+     assert stats["newly_imported"] == 1
+ 
+ 
+@@ -176,3 +176,52 @@ def test_failed_promote_leaves_status_for_retry(tmp_path):
+     with pytest.raises(RuntimeError):
+         update(_cfg(), db, snap, FakeArr(), BrokenSonarr(), dry_run=False, now=now)
+     assert DB(tmp_path / "e.db").conn.execute("SELECT status FROM recommendation").fetchone()[0] == "imported"
 +
 +
-+# --- T11: lineage capture -------------------------------------------------------------------------
-+def _run(**kw):
-+    return run_cycle(cfg(), snapshot(), FakeTmdb(), RecDB(recommended()), FakeLlm(llm_suggestions()), today=TODAY, **kw)
++def test_dry_run_writes_no_lifecycle_status(tmp_path):
++    """A dry run reports what would change (imports, failures, conversions) but writes none of it."""
++    from recommender.lifecycle import update
++    db = DB(tmp_path / "e.db")
++    now = 1_800_000_000.0
++    db.conn.execute("INSERT INTO run (id, started_at, kind, status) VALUES (1, 0, 'run', 'ok')")
++    rows = [(1, "movie", 300, "imp", now - DAY, 30),                    # its file arrived: would be imported
++            (2, "movie", 301, "stale", now - 40 * DAY, 31)]              # no file for 40 days: failed download
++    for rid, mt, tmdb, title, added, arr in rows:
++        db.conn.execute(
++            "INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++            " added_at, arr_id, status) VALUES (?, 1, 'movie', ?, ?, ?, 0.5, '[]', '{}', ?, ?, 'added')",
++            (rid, mt, tmdb, title, added, arr))
++    db.conn.commit()
++    snap = {"radarr": [{"id": 30, "has_file": True, "file_added": None, "tags": []},
++                       {"id": 31, "has_file": False, "file_added": None, "tags": []}],
++            "sonarr": [], "plays": [{"media_type": "movie", "tmdb_id": 300, "percent_complete": 90,
++                                     "date": now - 3600}]}
++    before = [tuple(r) for r in db.conn.execute("SELECT id, status, imported_at FROM recommendation ORDER BY id")]
++    stats = update(_cfg(), db, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=True, now=now)
++    assert stats["newly_imported"] == 1 and stats["failed_download"] == 1
++    assert stats["converted"] == 1                     # carried locally: a just-imported title still converts
++    after = [tuple(r) for r in db.conn.execute("SELECT id, status, imported_at FROM recommendation ORDER BY id")]
++    assert after == before
 +
 +
-+def test_explicit_inputs_give_the_same_picks():
-+    """A replay passes the run's own inputs instead of reading live state (DB, LLM)."""
-+    class NoDb:
-+        def recommended_keys(self):
-+            raise AssertionError("must not read live state")
++def test_dry_run_rotation_counts_imports_found_this_pass(tmp_path):
++    from recommender.lifecycle import update
++    db = DB(tmp_path / "e.db")
++    now = 1_800_000_000.0
++    db.conn.execute("INSERT INTO run (id, started_at, kind, status) VALUES (1, 0, 'run', 'ok')")
++    cfg = _cfg()
++    cfg.output.collection_size = 1
++    # one already imported and tagged; a second one's file arrives now (a dry run won't write it)
++    db.conn.execute("INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources,"
++                    " features, added_at, arr_id, status, imported_at) VALUES"
++                    " (1, 1, 'movie', 'movie', 300, 'old', 0.5, '[]', '{}', ?, 30, 'imported', ?)",
++                    (now - 90 * DAY, now - 80 * DAY))
++    db.conn.execute("INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources,"
++                    " features, added_at, arr_id, status) VALUES (2, 1, 'movie', 'movie', 301, 'new', 0.5, '[]',"
++                    " '{}', ?, 31, 'added')", (now - DAY,))
++    db.conn.commit()
++    snap = {"radarr": [{"id": 30, "has_file": True, "file_added": None, "tags": ["recommended"]},
++                       {"id": 31, "has_file": True, "file_added": None, "tags": []}],
++            "sonarr": [], "plays": []}
++    stats = update(cfg, db, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=True, now=now)
++    assert stats["newly_imported"] == 1 and stats["rotated_out"] == 1    # what a live run would rotate
+diff --git a/tests/test_lineage.py b/tests/test_lineage.py
+new file mode 100644
+index 0000000..03a3e4f
+--- /dev/null
++++ b/tests/test_lineage.py
+@@ -0,0 +1,384 @@
++"""Persisting a cycle's lineage (T12). The cycle runs on the synthetic world from cycle_fixture."""
 +
-+    res = run_cycle(cfg(), snapshot(), FakeTmdb(), NoDb(), None, today=TODAY,
-+                    recommended=recommended(), llm_suggestions=llm_suggestions())
-+    assert capture(res) == json.loads(GOLDEN.read_text())
-+    assert all(r.suggestions == llm_suggestions()[r.lane] for r in res)
++import json
++from types import SimpleNamespace
++
++import pytest
++from cycle_fixture import TODAY, FakeTmdb, llm_suggestions, recommended, snapshot
++
++from recommender import cli, lineage
++from recommender.config import Config
++from recommender.db import DB
++from recommender.pipeline import run_cycle
 +
 +
-+def test_forward_reverse_seed_weights():
-+    res = _run()
-+    fwd = rev = 0
++def cfg():
++    return Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
++
++
++def cycle(c=None):
++    return run_cycle(c or cfg(), snapshot(), FakeTmdb(), None, None, today=TODAY,
++                     recommended=recommended(), llm_suggestions=llm_suggestions())
++
++
++def _db(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    return d, run
++
++
++def test_seed_edges_and_seed_users_persisted(tmp_path):
++    d, run = _db(tmp_path)
++    res = cycle()
++    counts = lineage.persist_cycle(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
++    q = lambda sql, *a: d.conn.execute(sql, a).fetchall()
++    assert counts["candidate"] == sum(len(r.all_candidates) for r in res) == q("SELECT COUNT(*) FROM candidate")[0][0]
++    assert counts["seed"] == sum(len(r.profile.seeds) for r in res)
++    assert counts["seed_user"] == sum(len(s.viewers) for r in res for s in r.profile.seeds) > 0
++    assert not q("SELECT 1 FROM seed_user WHERE user_name = '__owner_rating__'")
++    directions = {row[0] for row in q("SELECT direction FROM candidate_seed")}
++    assert directions == {"forward", "reverse"}
 +    for r in res:
-+        seed_ids = {s.tmdb_id for s in r.profile.seeds}
-+        for c in r.all_candidates:
-+            assert set(c.seeds_fwd) | set(c.seeds_rev) == set(c.seeds)
-+            for k, v in c.seeds.items():                       # the combined weight is the sum of both
-+                assert abs(c.seeds_fwd.get(k, 0) + c.seeds_rev.get(k, 0) - v) < 1e-12
-+            assert set(c.seeds) <= seed_ids
-+            if c.seeds_fwd:
-+                assert "seed_recs" in c.sources                # forward edges come from seed recommendations
-+            fwd += bool(c.seeds_fwd)
-+            rev += bool(c.seeds_rev)
-+        # reverse edges are only computed for survivors of the filters
-+        assert all(not c.seeds_rev for c in r.all_candidates if c.drop_reason)
-+    assert fwd and rev                                          # both directions occur on the fixture
++        for cand, outcome, sc in r.outcomes():
++            row = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND lane = ? AND media_type = ? AND tmdb_id = ?",
++                                 (run, r.lane, cand.media_type, cand.tmdb_id)).fetchone()
++            assert row["outcome"] == outcome and row["drop_reason"] == cand.drop_reason
++            assert json.loads(row["sources"]) == sorted(cand.sources)
++            if outcome == "picked":
++                assert row["pick_rank"] == sc.pick_rank and row["slot"] == sc.slot and row["mmr_penalty"] is not None
++                assert row["reason"] == sc.reason and row["score"] == sc.score == row["base_score"]
++            else:
++                assert row["pick_rank"] is None and row["slot"] is None and row["mmr_penalty"] is None
++            if sc:
++                assert row["rank"] == sc.rank and row["main_genre"] == sc.main_genre
++                assert json.loads(row["genres"]) == sc.genres and json.loads(row["features"]) == sc.features
++            else:
++                assert row["score"] is None and row["features"] is None
++            edges = {(e["seed_tmdb_id"], e["direction"]): e["weight"] for e in d.conn.execute(
++                "SELECT * FROM candidate_seed WHERE run_id = ? AND lane = ? AND cand_tmdb_id = ?",
++                (run, r.lane, cand.tmdb_id))}
++            assert edges == {**{(k, "forward"): v for k, v in cand.seeds_fwd.items()},
++                             **{(k, "reverse"): v for k, v in cand.seeds_rev.items()}}
++    shares = q("SELECT share FROM seed_user")
++    assert all(s[0] is not None and s[0] >= 0 for s in shares)
++    meta = d.conn.execute("SELECT run_trigger, snapshot_run_id, lineage, lineage_gaps FROM run WHERE id = ?", (run,)).fetchone()
++    assert tuple(meta) == ("manual", run, "native", "[]")
++    body = json.loads(q("SELECT body FROM profile WHERE lane = 'movie'")[0][0])
++    assert body["lane"] == "movie" and body["seeds"]
 +
 +
-+def test_all_candidates_have_outcome_and_drop_reason():
-+    for r in _run():
-+        outcomes = r.outcomes()
-+        assert len(outcomes) == len(r.all_candidates) == r.candidates   # no pool cap hit on this fixture
-+        by = {"picked": [], "ranked": [], "dropped": []}
-+        for c, outcome, s in outcomes:
-+            by[outcome].append((c, s))
-+            assert (outcome == "dropped") == (c.drop_reason is not None)
-+            assert (s is None) == (outcome == "dropped")
-+        assert len(by["picked"]) == len(r.picks) and len(by["ranked"]) == len(r.ranked) - len(r.picks)
-+        reasons = {}
-+        for c, _ in by["dropped"]:
-+            reasons[c.drop_reason] = reasons.get(c.drop_reason, 0) + 1
-+        assert reasons == r.drops                             # the counter is derived from the same drops
-+        assert [s.rank for s in r.ranked] == list(range(1, len(r.ranked) + 1))
-+        assert [p.pick_rank for p in r.picks] == list(range(1, len(r.picks) + 1))
-+        for p in r.picks:
-+            assert p.slot in ("new_release", "mmr") and p.mmr_penalty >= 0
-+            if p.slot == "new_release":
-+                assert p.new_release and p.mmr_penalty == 0
-+        assert all(s.main_genre is None or isinstance(s.main_genre, str) for s in r.ranked)
-+        assert any(s.main_genre for s in r.ranked)
-+
-+
-+def test_pool_cap_overflow_is_accounted_for():
++def test_run_input_config_hash(tmp_path):
++    d, run = _db(tmp_path)
 +    c = cfg()
-+    c.discover.max_candidates_per_lane = 40
-+    res = run_cycle(c, snapshot(), FakeTmdb(), RecDB(recommended()), FakeLlm(llm_suggestions()), today=TODAY)
-+    movie = next(r for r in res if r.lane == "movie")
-+    capped = [x for x in movie.all_candidates if x.drop_reason == "pool_cap"]
-+    assert movie.candidates == 40 and capped and len(movie.all_candidates) == 40 + len(capped)
-+    assert all(o == "dropped" for x, o, _ in movie.outcomes() if x.drop_reason == "pool_cap")
-+    assert len({x.key for x in movie.all_candidates}) == len(movie.all_candidates)    # no double counting
-+
-+
-+def test_seed_users_engagement_finished():
-+    snap = snapshot()
-+    ids = {p["user"]: p["user_id"] for p in snap["plays"]}
-+    res = _run()
-+    seen_owner_rated = False
-+    for r in res:
-+        for s in r.profile.seeds:
-+            assert s.viewers or s.engagers == 0
-+            names = [v.user_name for v in s.viewers]
-+            assert "__owner_rating__" not in names             # never a name in reasons
-+            assert len(names) == len(set(names)) == s.engagers  # one entry per real viewer
-+            assert sum(v.finished for v in s.viewers) == s.finishers
-+            for v in s.viewers:
-+                assert v.engagement > 0
-+                assert v.plex_user_id == ids.get(v.user_name)  # from plays (None for request-only names)
-+            assert [v.engagement for v in s.viewers] == sorted((v.engagement for v in s.viewers), reverse=True)
-+    for it in snap["library"]["movies"]:
-+        if it.get("user_rating"):
-+            seen_owner_rated = True
-+    assert seen_owner_rated                                     # the fixture does exercise owner ratings
-+
-+
-+# --- T11 tester additions -------------------------------------------------------------------------
-+def test_drop_reasons_on_sites_the_fixture_never_reaches():
-+    """The golden fixture hits 10 of the 17 drop sites; the rest are checked directly, each one both
-+    counted and stamped on the candidate."""
-+    import datetime as dt
-+    import json as _json
-+
-+    from recommender.discover import Candidate
-+    from recommender.score import Exclusions, score_lane
-+
-+    profile = _run()[0].profile
-+    anime_kw = {"keywords": {"keywords": [{"id": 210024}]}}
-+    coll = {"belongs_to_collection": {"id": 99}}
-+    movie = {"genres": [{"id": 18}], "original_language": "en", "runtime": 100, "release_date": "2020-01-01"}
-+    details = {
-+        1: {},                                                   # tmdb_missing
-+        2: movie | {"adult": True},                              # adult (from details)
-+        3: movie | {"original_language": "ko"} | {"keywords": anime_kw["keywords"]},   # lane_mismatch
-+        4: movie | {"keywords": {"keywords": [{"id": 9716}]}},   # excluded_keyword
-+        5: movie | coll | {"id": 5},                             # mid_franchise (part 2 of 2, nobody has part 1)
-+        6: movie | {"runtime": 30},                              # short
-+        7: movie | {"release_date": "2099-01-01"},               # not_released
-+    }
-+
-+    class T:
-+        def details(self, mt, tid):
-+            return details[tid]
-+
-+        def cached(self, path, *a, **k):
-+            return {"parts": [{"id": 50, "release_date": "2010-01-01"}, {"id": 5, "release_date": "2015-01-01"}]}
-+
-+        def recommendations(self, *a, **k):
-+            return []
-+
-+    def cand(tid, genres=(18,)):
-+        return Candidate(tid, "movie", "movie", f"t{tid}", 2020, list(genres), "en", 8.0, 5000, 1.0, False)
-+
-+    cands = [cand(1), cand(2), cand(3), cand(4), cand(5), cand(6), cand(7), cand(8, genres=(10763,))]
-+    ex = Exclusions(set(), set(), set(), set())
-+    ranked, drops = score_lane("movie", cands, profile, T(), ex, cfg(), dt.date(2026, 11, 29))
-+    want = {1: "tmdb_missing", 2: "adult", 3: "lane_mismatch", 4: "excluded_keyword", 5: "mid_franchise",
-+            6: "short", 7: "not_released", 8: "excluded_genre"}
-+    assert not ranked
-+    assert {c.tmdb_id: c.drop_reason for c in cands} == want
-+    assert dict(drops) == {v: 1 for v in want.values()}
-+
-+    # a TV candidate: no tvdb id, and a tvdb id the server already has
-+    tv = {"genres": [{"id": 18}], "original_language": "en",
-+          "seasons": [{"season_number": 1, "episode_count": 5}],
-+          "last_episode_to_air": {"season_number": 1, "episode_number": 5}}
-+    tvd = {10: tv, 11: tv | {"external_ids": {"tvdb_id": 777}}}
-+
-+    class TT(T):
-+        def details(self, mt, tid):
-+            return tvd[tid]
-+
-+    tvc = [Candidate(t, "tv", "tv", f"t{t}", 2020, [18], "en", 8.0, 5000, 1.0, False) for t in (10, 11)]
-+    _, d2 = score_lane("tv", tvc, profile, TT(), Exclusions(set(), {777}, set(), set()), cfg(), dt.date(2026, 11, 29))
-+    assert [c.drop_reason for c in tvc] == ["no_tvdb_id", "already_have"] and dict(d2) == {"no_tvdb_id": 1, "already_have": 1}
-+    _json.dumps(want)
-+
-+
-+def test_reserved_new_release_slot_beats_higher_ranked_titles():
-+    """Decision check around select(): on anime_movie the only new release sits at rank 4; with a
-+    reserved slot it must be pick 1 (slot new_release, no MMR penalty), without it the rank-1 title wins."""
-+    on, off = cfg(), cfg()
-+    on.output.lanes["anime_movie"].new_release_slots = 1
-+    off.output.lanes["anime_movie"].new_release_slots = 0
-+    run = lambda c: next(r for r in run_cycle(c, snapshot(), FakeTmdb(), RecDB(recommended()), FakeLlm(llm_suggestions()),
-+                                              today=TODAY) if r.lane == "anime_movie")
-+    a, b = run(on), run(off)
-+    nr = [s for s in a.ranked if s.new_release]
-+    assert nr and nr[0].rank > 1
-+    assert a.picks[0].c.key == nr[0].c.key and a.picks[0].slot == "new_release" and a.picks[0].mmr_penalty == 0
-+    assert b.picks[0].rank == 1 and b.picks[0].slot == "mmr"
-+    assert [s.c.key for s in a.ranked] == [s.c.key for s in b.ranked]      # the slot only changes select
-+
-+
-+def test_mmr_penalty_is_the_diversity_term():
-+    """score - penalty is what MMR maximised: a similar second pick is penalised, the first isn't."""
-+    from recommender.score import Scored, select
-+    from recommender.discover import Candidate
-+
-+    def sc(tid, score, genres, seeds):
-+        c = Candidate(tid, "movie", "movie", str(tid), 2020, [], "en", 7, 100, 1, False, seeds=seeds)
-+        return Scored(c=c, details={}, features={}, score=score, reason="", genres=genres)
-+
-+    ranked = [sc(1, 0.80, ["A"], {10: 1}), sc(2, 0.79, ["A"], {10: 1}), sc(3, 0.70, ["B"], {20: 1})]
-+    p = select(ranked, 3, 0.3)
-+    assert [x.c.tmdb_id for x in p] == [1, 3, 2]
-+    assert [x.pick_rank for x in p] == [1, 2, 3]
-+    assert p[0].mmr_penalty == 0 and p[1].mmr_penalty == 0
-+    assert abs(p[2].mmr_penalty - 0.3) < 1e-9                  # fully similar to pick 1 (same genre, same seed)
-+
-+
-+def test_llm_stats_given_vs_live_vs_disabled():
-+    """Explicit suggestions replace the llm call (stats say so); the llm path and no-llm path keep their stats."""
-+    given = run_cycle(cfg(), snapshot(), FakeTmdb(), RecDB(recommended()), None, today=TODAY,
-+                      recommended=recommended(), llm_suggestions=llm_suggestions())
-+    for r in given:
-+        assert r.llm["source"] == "given" and r.llm["lane"] == r.lane
-+        assert r.llm["picked"] <= r.llm["survived_filters"]
-+    live = _run()
-+    assert all(r.llm["lane"] == r.lane and "source" not in r.llm for r in live)
-+    assert [r.llm["survived_filters"] for r in live] == [r.llm["survived_filters"] for r in given]
-+    off = run_cycle(cfg(), snapshot(), FakeTmdb(), RecDB(recommended()), None, today=TODAY)
-+    assert all(r.llm["error"] == "disabled" and r.suggestions == [] for r in off)
-+    # llm_suggestions={} (a replay of a run that had none) is not "ask the llm"
-+    none = run_cycle(cfg(), snapshot(), FakeTmdb(), RecDB(recommended()), FakeLlm(llm_suggestions()), today=TODAY,
-+                     llm_suggestions={})
-+    assert all(r.suggestions == [] and r.llm["source"] == "given" for r in none)
-+
-+
-+def test_explicit_empty_recommended_is_not_the_db_default():
-+    class NoDb:
-+        def recommended_keys(self):
-+            raise AssertionError("an explicit empty set must not fall back to the DB")
-+
-+    run_cycle(cfg(), snapshot(), FakeTmdb(), NoDb(), None, today=TODAY, recommended=set(), llm_suggestions={})
-+
-+
-+def test_profile_to_dict_with_viewers_is_plain_and_prompt_is_unchanged():
-+    import dataclasses
-+
-+    from recommender.llm import build_prompt
-+
-+    for r in _run():
-+        d = r.profile.to_dict()
-+        json.dumps(d)                                           # plain data, serialisable
-+        assert all(isinstance(s["viewers"], list) for s in d["seeds"])
-+        assert any(s["viewers"] for s in d["seeds"])
-+        assert set(d["seeds"][0]["viewers"][0]) == {"user_name", "plex_user_id", "engagement", "finished", "share"}
-+        stripped = dataclasses.replace(
-+            r.profile, seeds=[dataclasses.replace(s, viewers=[]) for s in r.profile.seeds])
-+        prompt = build_prompt(r.lane, r.profile, 10)
-+        assert prompt == build_prompt(r.lane, stripped, 10)     # the viewers never reach the LLM
-+        for s in r.profile.seeds:
-+            for v in s.viewers:
-+                assert v.user_name not in prompt
-+
-+
-+def test_owner_rating_still_counts_toward_strength_but_not_viewers():
-+    """The pseudo-user stays in the engagement maths (strength/engagers unchanged: golden) and is only
-+    absent from viewers; a seed rated only by the owner has no viewers."""
-+    res = _run()
-+    seeds = [s for r in res for s in r.profile.seeds]
-+    assert any(s.engagers and s.viewers for s in seeds)
-+    assert all(len(s.viewers) == s.engagers for s in seeds)
-+
-+
-+
-+# --- T11 review fixes -----------------------------------------------------------------------------
-+GOLDEN_CAP40 = HERE / "golden_cap40.json"
-+
-+
-+def test_pool_cap_picks_unchanged():
-+    """The pool-cap path (300 in prod) against a golden captured from the pre-refactor code (7e00782)."""
-+    c = cfg()
-+    c.discover.max_candidates_per_lane = 40
-+    res = run_cycle(c, snapshot(), FakeTmdb(), RecDB(recommended()), FakeLlm(llm_suggestions()), today=TODAY)
-+    assert capture(res) == json.loads(GOLDEN_CAP40.read_text())
-+
-+
-+def test_mmr_penalty_none_unless_picked_and_select_resets():
-+    from recommender.score import select
-+    r = next(x for x in _run() if x.lane == "movie")
-+    picked = {p.c.key for p in r.picks}
-+    assert all(s.mmr_penalty is None and s.pick_rank is None and s.slot is None
-+               for s in r.ranked if s.c.key not in picked)
-+    first = select(r.ranked, 3, 0.3)
-+    again = select(r.ranked, 1, 0.3)                          # e.g. a counterfactual on the same list
-+    assert [p.c.key for p in again] == [first[0].c.key]
-+    assert all(s.pick_rank is None for s in r.ranked if s.c.key != again[0].c.key)
-+
-+
-+def test_inputs_used_are_returned_and_json_lists_accepted():
-+    as_json = [list(k) for k in sorted(recommended())]            # how run_input stores them
-+    res = run_cycle(cfg(), snapshot(), FakeTmdb(), RecDB(set()), None, today=TODAY,
-+                    recommended=as_json, llm_suggestions=llm_suggestions())
-+    assert capture(res) == json.loads(GOLDEN.read_text())          # lists matched like tuples
-+    inputs = res[0].inputs
++    res = cycle(c)
++    lineage.persist_cycle(d, run, res, cfg=c, snapshot_run_id=run, trigger="schedule")
++    row = d.conn.execute("SELECT * FROM run_input WHERE run_id = ?", (run,)).fetchone()
++    assert row["config_hash"] == lineage.config_hash(c) and json.loads(row["config"]) == c.model_dump(mode="json")
++    inputs = json.loads(row["inputs"])
 +    assert inputs["today"] == TODAY.isoformat()
-+    assert [tuple(k) for k in inputs["recommended"]] == sorted(recommended())
-+    assert all(r.inputs is inputs for r in res)
-+    assert all(r.llm["asked"] == r.llm["resolved"] == len(llm_suggestions()[r.lane]) for r in res)
++    assert sorted(tuple(k) for k in inputs["recommended"]) == sorted(recommended())
++    assert inputs["lanes"] == [r.lane for r in res]
++    for r in res:                                               # every lane, with the full suggestions
++        assert inputs["llm"][r.lane]["suggestions"] == llm_suggestions()[r.lane]
++        assert inputs["llm"][r.lane]["stats"]["resolved"] == len(llm_suggestions()[r.lane])
++    c2 = cfg()
++    c2.output.lanes["movie"].cap = 9                            # e.g. a topoff's raised cap
++    assert lineage.config_hash(c2) != lineage.config_hash(c)
++    assert lineage.config_hash(cfg()) == lineage.config_hash(c)  # stable for the same config
 +
 +
-+def test_owner_rating_affects_strength_but_never_viewers():
-+    from recommender.profile import _lane_profile
-+    det = lambda mt, tid: {"genres": [{"id": 18}], "original_language": "en", "title": f"T{tid}"}
-+    eng = {"__owner_rating__": {("movie", 1): 1.0}, "alex": {("movie", 1): 0.5, ("movie", 2): 1.0},
-+           "seerr_only": {("movie", 1): 0.5}}
-+    p = _lane_profile("movie", eng, det, {("movie", 1): {"alex"}}, 0.9, 5, "2026-11-29", {"alex": 101})
-+    seed1 = next(s for s in p.seeds if s.tmdb_id == 1)
-+    assert [v.user_name for v in seed1.viewers] == ["alex", "seerr_only"]         # owner excluded
-+    assert seed1.engagers == 2 and seed1.finishers == 1
-+    assert next(v for v in seed1.viewers if v.user_name == "seerr_only").plex_user_id is None   # request-only
-+    owner_share = seed1.strength - sum(v.share for v in seed1.viewers)
-+    assert owner_share > 0.01                                       # the owner's rating did add strength
-+    assert abs(sum(v.share for s in p.seeds for v in s.viewers) + owner_share - 1) < 1e-4
++def test_lanes_without_suggestions_are_still_written(tmp_path):
++    d, run = _db(tmp_path)
++    res = run_cycle(cfg(), snapshot(), FakeTmdb(), None, None, today=TODAY, recommended=recommended(),
++                    llm_suggestions={})
++    lineage.persist_cycle(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
++    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input").fetchone()[0])
++    assert set(inputs["llm"]) == {r.lane for r in res} and all(v["suggestions"] == [] for v in inputs["llm"].values())
++
++
++def test_persist_is_one_transaction(tmp_path, monkeypatch):
++    d, run = _db(tmp_path)
++    res = cycle()
++    real = res[1].outcomes
++
++    def broken():
++        out = real()
++        out[0][0].tmdb_id = None                               # a NOT NULL key: fails mid-way
++        return out
++
++    monkeypatch.setattr(res[1], "outcomes", broken)
++    with pytest.raises(Exception):
++        lineage.persist_cycle(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
++    for t in ("run_input", "profile", "seed", "seed_user", "candidate", "candidate_seed"):
++        assert d.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] == 0
++    assert d.conn.execute("SELECT lineage FROM run WHERE id = ?", (run,)).fetchone()[0] is None
++
++
++# --- run_once / CLI wiring ----------------------------------------------------------------------
++def _fake_run_once_env(tmp_path, monkeypatch, *, persist_error=None):
++    from recommender import act, lifecycle
++    c = cfg()
++    c.data_dir = tmp_path
++    d = DB(tmp_path / "engine.db")
++    monkeypatch.setattr(cli, "collect", lambda cfg_, clients, db: snapshot())
++    monkeypatch.setattr(act, "preflight", lambda *a: {})
++    monkeypatch.setattr(act, "add_picks", lambda *a: [])
++    monkeypatch.setattr(lifecycle, "update", lambda *a, **k: {})
++    monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: cycle())
++    if persist_error:
++        def boom(*a, **k):
++            raise persist_error
++        monkeypatch.setattr(lineage, "persist_cycle", boom)
++    return c, d, SimpleNamespace(radarr=None, sonarr=None, tmdb=None), SimpleNamespace(litellm_api_key="")
++
++
++def test_persist_failure_does_not_fail_run(tmp_path, monkeypatch):
++    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch, persist_error=RuntimeError("disk full"))
++    s = cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True, trigger="manual")
++    assert s["lineage"].startswith("lineage not recorded: RuntimeError: disk full")
++    run = d.conn.execute("SELECT * FROM run ORDER BY id DESC LIMIT 1").fetchone()
++    assert run["status"] == "ok" and run["lineage"] == "none"
++    assert json.loads(run["lineage_gaps"]) == ["lineage not recorded"] and run["run_trigger"] == "manual"
++    assert "lineage not recorded" in open(s["report"]).read()
++
++
++@pytest.mark.parametrize("dry_run,trigger,expected", [(False, "manual", "manual"), (False, "schedule", "schedule"),
++                                                       (False, "topoff", "topoff"), (True, "schedule", None)])
++def test_trigger_recorded_schedule_manual_topoff(tmp_path, monkeypatch, dry_run, trigger, expected):
++    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    s = cli.run_once(c, d, clients, secrets, dry_run=dry_run, no_llm=True, trigger=trigger)
++    assert s["lineage"] == "recorded"
++    run = d.conn.execute("SELECT * FROM run ORDER BY id DESC LIMIT 1").fetchone()
++    assert run["run_trigger"] == expected and run["kind"] == ("dry-run" if dry_run else "run")
++    assert run["snapshot_run_id"] == run["id"] and run["lineage"] == "native"
++
++
++def test_cli_commands_pass_their_trigger(tmp_path, monkeypatch):
++    seen = []
++
++    def fake_run_once(cfg_, db, c, secrets, dry_run, no_llm=False, trigger="manual"):
++        seen.append(trigger)
++        if trigger == "schedule":
++            raise SystemExit                                   # leave serve's endless loop
++        return {"added": [], "lanes": {}}
++
++    c = cfg()
++    c.dry_run = False
++    d = DB(tmp_path / "engine.db")
++    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, None))
++    monkeypatch.setattr(cli, "run_once", fake_run_once)
++    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))
++    monkeypatch.setattr(cli, "_next_run", lambda cfg_, now=None: __import__("datetime").datetime(2000, 1, 1).astimezone())
++    args = SimpleNamespace(dry_run=False, no_llm=True, to=["movie=3"])
++    cli.cmd_run(args)
++    cli.cmd_topoff(args)
++    with pytest.raises(SystemExit):
++        cli.cmd_serve(args)
++    assert seen == ["manual", "topoff", "schedule"]
++
++
++# --- T12 (tester additions) -----------------------------------------------------------------------
++def test_persist_twice_same_run_is_clean(tmp_path):
++    """A retry for the same run must either be idempotent or fail leaving the first write intact."""
++    d, run = _db(tmp_path)
++    res = cycle()
++    lineage.persist_cycle(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
++    count = lambda: [d.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
++                     for t in ("run_input", "profile", "seed", "seed_user", "candidate", "candidate_seed")]
++    first = count()
++    try:
++        lineage.persist_cycle(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
++    except Exception:
++        pass
++    assert count() == first
++    assert d.conn.execute("SELECT lineage FROM run WHERE id = ?", (run,)).fetchone()[0] == "native"
++
++
++def test_record_lineage_retry_does_not_mark_good_lineage_none(tmp_path):
++    """record_lineage on a run that already has native lineage must not downgrade it to 'none'."""
++    d, run = _db(tmp_path)
++    res = cycle()
++    assert lineage.record_lineage(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual") is None
++    lineage.record_lineage(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
++    assert d.conn.execute("SELECT lineage FROM run WHERE id = ?", (run,)).fetchone()[0] == "native"
++
++
++def test_busy_db_fails_safe_without_raising(tmp_path, monkeypatch):
++    """Another writer holds the lock: record_lineage reports instead of raising, leaving no partial rows."""
++    import sqlite3
++
++    from recommender import db as dbmod
++    monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_S", 0.2)      # the real 30 s would make this test take a minute
++    d, run = _db(tmp_path)
++    res = cycle()
++    other = sqlite3.connect(tmp_path / "engine.db", timeout=0.1, isolation_level=None)
++    other.execute("BEGIN IMMEDIATE")
++    try:
++        msg = lineage.record_lineage(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
++    finally:
++        other.execute("ROLLBACK")
++        other.close()
++    assert msg and msg.startswith("lineage not recorded")
++    assert not d.conn.in_transaction                         # the engine connection is clean...
++    d.finish_run(run, "ok", {})                              # ...so run_once can finish the run
++    assert d.conn.execute("SELECT COUNT(*) FROM candidate").fetchone()[0] == 0
++
++
++def test_lineage_message_is_bounded(tmp_path):
++    d, run = _db(tmp_path)
++    res = cycle()
++    res[0].outcomes = lambda: (_ for _ in ()).throw(RuntimeError("x" * 5000))
++    msg = lineage.record_lineage(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
++    assert msg.startswith("lineage not recorded: RuntimeError") and len(msg) <= 300
++
++
++def test_config_json_holds_no_secret_fields():
++    blob = lineage.config_json(cfg()).lower()
++    for word in ("api_key", "apikey", "token", "password", "secret"):
++        assert word not in blob
++
++
++def test_topoff_raised_caps_in_run_input_config(tmp_path, monkeypatch):
++    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    c.output.lanes["movie"].cap = 17
++    cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True, trigger="topoff")
++    row = d.conn.execute("SELECT config, config_hash FROM run_input ORDER BY run_id DESC LIMIT 1").fetchone()
++    assert json.loads(row["config"])["output"]["lanes"]["movie"]["cap"] == 17
++    assert row["config_hash"] == lineage.config_hash(c)
++
++
++def test_cmd_topoff_records_raised_caps(tmp_path, monkeypatch):
++    c = cfg()
++    c.data_dir = tmp_path
++    d = DB(tmp_path / "engine.db")
++    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, None))
++    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))
++    seen = {}
++
++    def fake_run_once(cfg_, db, cl, secrets, dry_run, no_llm=False, trigger="manual"):
++        seen["caps"] = {k: v.cap for k, v in cfg_.output.lanes.items()}
++        seen["hash"] = lineage.config_hash(cfg_)
++        return {"added": [], "lanes": {}}
++
++    monkeypatch.setattr(cli, "run_once", fake_run_once)
++    cli.cmd_topoff(SimpleNamespace(dry_run=False, to=["movie=40"]))
++    assert seen["caps"]["movie"] == 40                          # nothing recommended yet: cap = target
++    assert seen["hash"] != lineage.config_hash(cfg())
++
++
++def test_serve_four_day_guard_counts_a_topoff_run(tmp_path, monkeypatch):
++    """A topoff is a kind='run' row, so the Monday slot after it is skipped, as before T12."""
++    import time
++    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True, trigger="topoff")
++    assert d.conn.execute("SELECT run_trigger FROM run WHERE kind = 'run'").fetchone()[0] == "topoff"
++    c.dry_run = False
++    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, None))
++    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))
++    monkeypatch.setattr(cli, "_next_run", lambda cfg_, now=None: __import__("datetime").datetime(2000, 1, 1).astimezone())
++    monkeypatch.setattr(cli, "_kuma", lambda *a: None)
++    ran = []
++    monkeypatch.setattr(cli, "run_once", lambda *a, **k: ran.append(1))
++
++    def stop(_):
++        raise SystemExit
++    monkeypatch.setattr(time, "sleep", stop)
++    with pytest.raises(SystemExit):
++        cli.cmd_serve(SimpleNamespace())
++    assert ran == []                                            # skipped, not run
++
++
++def test_dry_run_command_records_replayed_snapshot_and_no_trigger(tmp_path, monkeypatch):
++    d = DB(tmp_path / "engine.db")
++    snap_run = d.start_run("collect")
++    d.save_snapshot(snap_run, snapshot())
++    c = cfg()
++    c.data_dir = tmp_path
++    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, SimpleNamespace(tmdb=FakeTmdb())))
++    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(litellm_api_key="")))
++    cli.cmd_dry_run(SimpleNamespace(snapshot=snap_run, fresh=False, no_llm=True))
++    row = d.conn.execute("SELECT * FROM run WHERE kind = 'dry-run'").fetchone()
++    assert row["snapshot_run_id"] == snap_run and row["run_trigger"] is None and row["lineage"] == "native"
++    assert d.conn.execute("SELECT COUNT(*) FROM run_input WHERE run_id = ?", (row["id"],)).fetchone()[0] == 1
++
++
++def test_dry_run_summary_and_report_on_lineage_failure(tmp_path, monkeypatch):
++    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch, persist_error=RuntimeError("boom"))
++    s = cli.run_once(c, d, clients, secrets, dry_run=True, no_llm=True, trigger="manual")
++    assert s["lineage"].startswith("lineage not recorded")
++    run = d.conn.execute("SELECT status, run_trigger, lineage FROM run WHERE kind = 'dry-run'").fetchone()
++    assert tuple(run) == ("ok", None, "none")
++    json.dumps(s["lineage"])
++
++
++def test_old_engine_runs_on_db_with_lineage_rows(tmp_path):
++    """The prod engine's db.py (accc5a7) keeps working on a v4 DB that holds lineage rows."""
++    from test_db import _load_engine_v2_db
++    d, run = _db(tmp_path)
++    lineage.persist_cycle(d, run, cycle(), cfg=cfg(), snapshot_run_id=run, trigger="schedule")
++    d.conn.commit()
++    old = _load_engine_v2_db().DB(tmp_path / "engine.db")
++    nxt = old.start_run("run")
++    old.finish_run(nxt, "ok", {"added": 0})
++    old.save_snapshot(nxt, {"x": 1})
++    assert old.load_snapshot(nxt) == {"x": 1}
++    assert old.conn.execute("SELECT COUNT(*) FROM candidate").fetchone()[0] > 0
++    assert d.conn.execute("SELECT run_trigger FROM run WHERE id = ?", (nxt,)).fetchone()[0] is None
++
++
++# --- T12 review fixes -----------------------------------------------------------------------------
++def test_config_hash_ignores_console_settings_but_not_engine_ones():
++    base = lineage.config_hash(cfg())
++    c = cfg()
++    c.discord.dm_allowlist = [123]                       # the T9 staging change
++    c.console.allowed_hosts = ["x"]
++    c.dry_run = not c.dry_run
++    assert lineage.config_hash(c) == base
++    c.scoring.diversity_lambda = 0.31
++    assert lineage.config_hash(c) != base
++
++
++def test_run_inputs_versioned_and_empty_cycle():
++    assert lineage.run_inputs([]) == {"v": 1, "today": None, "recommended": [], "lanes": [], "llm": {}}
++    assert lineage.run_inputs(cycle())["v"] == 1
++
++
++def test_persist_backfill_lineage_and_gaps(tmp_path):
++    d, run = _db(tmp_path)
++    lineage.persist_cycle(d, run, cycle(), cfg=cfg(), snapshot_run_id=run, trigger="manual",
++                          lineage="backfill", gaps=["seed weights not recorded"])
++    row = d.conn.execute("SELECT lineage, lineage_gaps FROM run WHERE id = ?", (run,)).fetchone()
++    assert row[0] == "backfill" and json.loads(row[1]) == ["seed weights not recorded"]
++
++
++def test_topoff_honours_config_dry_run(tmp_path, monkeypatch):
++    seen = []
++    c = cfg()
++    c.dry_run = True
++    d = DB(tmp_path / "engine.db")
++    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, None))
++    monkeypatch.setattr(cli, "run_once", lambda cfg_, db, cl, secrets, dry_run, no_llm=False, trigger="manual":
++                        seen.append(dry_run) or {"added": [], "lanes": {}})
++    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))
++    cli.cmd_topoff(SimpleNamespace(dry_run=False, to=["movie=3"]))
++    assert seen == [True]                                # adds nothing while config says dry_run
++
++
++
++def test_every_config_section_is_classified_for_the_hash():
++    """A new pick-deciding section (rules T28, multipliers T35) must be added to ENGINE_SECTIONS."""
++    fields = set(Config.model_fields)
++    assert fields == set(lineage.ENGINE_SECTIONS) | set(lineage.NON_ENGINE_SECTIONS)
++    assert not set(lineage.ENGINE_SECTIONS) & set(lineage.NON_ENGINE_SECTIONS)
++
++
++def test_gap_mark_never_downgrades_a_backfilled_run(tmp_path, monkeypatch):
++    d, run = _db(tmp_path)
++    lineage.persist_cycle(d, run, cycle(), cfg=cfg(), snapshot_run_id=run, trigger="manual", lineage="backfill")
++
++    def boom(*a, **k):
++        raise RuntimeError("retry failed")
++
++    monkeypatch.setattr(lineage, "persist_cycle", boom)
++    assert lineage.record_lineage(d, run, cycle(), cfg=cfg(), snapshot_run_id=run, trigger="manual")
++    assert d.conn.execute("SELECT lineage FROM run WHERE id = ?", (run,)).fetchone()[0] == "backfill"

@@ -9,6 +9,7 @@ from .baseline import watch_rate
 from .collect import Clients, collect
 from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
 from .db import DB
+from .lineage import record_lineage
 from .llm import LlmSource
 from .pipeline import run_cycle
 from .profile import build_profiles, render
@@ -103,8 +104,11 @@ def cmd_dry_run(args) -> int:
     except Exception:
         db.finish_run(run_id, "failed")
         raise
+    lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_snap, trigger=None)
     when = snap["collected_at"][:10]
     text = render_cycle(cfg, results, when, dry_run=True)
+    if lineage_err:
+        text += f"\n**{lineage_err}**\n"
     out = cfg.data_dir / "reports" / f"dry-run-{when}-run{run_id}.md"
     out.parent.mkdir(exist_ok=True)
     out.write_text(text)
@@ -129,7 +133,8 @@ def _kuma(url: str, status: str, msg: str) -> None:
         log.warning("could not reach Kuma: %s", e)
 
 
-def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False) -> dict:
+def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: str = "manual") -> dict:
+    """One cycle. `trigger` (schedule | manual | topoff) is recorded for live runs; dry runs have none."""
     from . import act, lifecycle
     kind = "dry-run" if dry_run else "run"
     run_id = db.start_run(kind)
@@ -144,15 +149,19 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False) -> dict:
     except Exception as e:
         db.finish_run(run_id, "failed", {"error": str(e)})
         raise
+    lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_id,
+                                 trigger=None if dry_run else trigger)
     when = snap["collected_at"][:10]
     text = render_cycle(cfg, results, when, dry_run=dry_run)
+    if lineage_err:
+        text += f"\n**{lineage_err}**\n"
     text += "\n## This run\n\n" + f"Lifecycle: {json.dumps(life)}\n\n" + (
         "Added: " + "; ".join(f"{a['title']} ({a['year']}) -> {a['app']} [{a['profile']}]" for a in added)
         if added else "Added: nothing") + "\n"
     out = cfg.data_dir / "reports" / f"{kind}-{when}-run{run_id}.md"
     out.parent.mkdir(exist_ok=True)
     out.write_text(text)
-    summary = {"added": added, "lifecycle": life, "report": str(out),
+    summary = {"added": added, "lifecycle": life, "report": str(out), "lineage": lineage_err or "recorded",
                "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,
                                               "sources": sorted(p.c.sources), "features": p.features,
                                               "reason": p.reason} for p in r.picks],
@@ -167,7 +176,7 @@ def cmd_run(args) -> int:
     secrets = Secrets.from_env()
     dry = cfg.dry_run or args.dry_run
     try:
-        s = run_once(cfg, db, c, secrets, dry, args.no_llm)
+        s = run_once(cfg, db, c, secrets, dry, args.no_llm, trigger="manual")
     except Exception as e:
         _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
         raise
@@ -186,8 +195,9 @@ def cmd_topoff(args) -> int:
         want = int(targets.get(lane, have))
         l.cap = max(0, want - have)
         log.info("topoff %s: have %d, target %d -> %d more", lane, have, want, l.cap)
-    s = run_once(cfg, db, c, secrets, args.dry_run)
-    _kuma(secrets.kuma_push_url, "up", f"topoff{' (dry run)' if args.dry_run else ''}: {len(s['added'])} added")
+    dry = cfg.dry_run or args.dry_run            # like `run`: config dry_run wins
+    s = run_once(cfg, db, c, secrets, dry, trigger="topoff")
+    _kuma(secrets.kuma_push_url, "up", f"topoff{' (dry run)' if dry else ''}: {len(s['added'])} added")
     return 0
 
 
@@ -220,7 +230,7 @@ def cmd_serve(args) -> int:
             _time.sleep(60)
             continue
         try:
-            s = run_once(cfg, db, c, secrets, cfg.dry_run)
+            s = run_once(cfg, db, c, secrets, cfg.dry_run, trigger="schedule")
             picks = sum(len(v["picks"]) for v in s["lanes"].values())
             _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked")
         except Exception as e:  # noqa: BLE001 - keep the service alive; Kuma alerts
