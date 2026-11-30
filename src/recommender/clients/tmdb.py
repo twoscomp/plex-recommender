@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
 from typing import Any
 
 from .base import ApiError, BaseClient
 
 DAY = 86400
+log = logging.getLogger(__name__)
 
 
 class Tmdb(BaseClient):
@@ -60,8 +63,72 @@ class Tmdb(BaseClient):
     def trending(self, media_type: str, page: int = 1) -> list[dict]:
         return self.cached(f"/trending/{media_type}/week", 1 * DAY, page=page).get("results", [])
 
+    def tv_status(self, tmdb_id: int) -> dict:
+        """TV details without extras, at most a day old: seasons, last/next episode to air.
+        Returns {} for IDs TMDB no longer knows; that answer is cached too."""
+        try:
+            return self.cached(f"/tv/{tmdb_id}", 1 * DAY)
+        except ApiError as e:
+            if e.status != 404:
+                raise
+            self.db.cache_put("tmdb:" + f"/tv/{tmdb_id}" + "?" + json.dumps({}, sort_keys=True), {})
+            return {}
+
     def search(self, media_type: str, query: str, year: int | None = None) -> list[dict]:
         params = {"query": query}
         if year:
             params["year" if media_type == "movie" else "first_air_date_year"] = year
         return self.cached(f"/search/{media_type}", 30 * DAY, **params).get("results", [])
+
+
+CONSOLE_PREFIX = "console:"
+
+
+class ConsoleCacheView:
+    """engine.db's caches as the console must use them (plan §2.10, R18).
+
+    Reads see the engine's rows first, then the console's own. Writes always go under a `console:`
+    key prefix, so the console never overwrites or adds to what the engine reads:
+    - `http_cache`: engine TMDB rows are the inputs of a Monday run (and of the 7 Dec backfill);
+    - `id_map`: the console resolves with less information than the engine (no live library), so
+      an "unresolved" written under the engine's key would stop the engine trying its own
+      fallbacks for that play.
+    Everything else is passed through to the DB.
+    """
+
+    BUSY_MS = 1000
+
+    def __init__(self, db: Any):
+        self._db = db
+
+    def cache_get(self, key: str, max_age_s: float | None) -> Any | None:
+        hit = self._db.cache_get(key, max_age_s)
+        return hit if hit is not None else self._db.cache_get(CONSOLE_PREFIX + key, max_age_s)
+
+    def cache_put(self, key: str, value: Any) -> None:
+        self._best_effort(self._db.cache_put, CONSOLE_PREFIX + key, value)
+
+    def get_id(self, key: str) -> Any:
+        row = self._db.get_id(key)
+        return row if row is not None else self._db.get_id(CONSOLE_PREFIX + key)
+
+    def put_id(self, key: str, tmdb_id: int | None, media_type: str | None, source: str) -> None:
+        self._best_effort(self._db.put_id, CONSOLE_PREFIX + key, tmdb_id, media_type, source)
+
+    def _best_effort(self, fn: Any, *args: Any) -> None:
+        """It's only a cache: wait briefly for the lock, and on failure roll back and skip, so a
+        busy DB (the old engine's Monday run) never leaves this thread's connection mid-transaction."""
+        conn = self._db.conn
+        prev = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        conn.execute(f"PRAGMA busy_timeout = {self.BUSY_MS}")
+        try:
+            fn(*args)
+        except sqlite3.OperationalError as e:
+            if conn.in_transaction:
+                conn.rollback()
+            log.info("console cache write skipped (%s)", e)
+        finally:
+            conn.execute(f"PRAGMA busy_timeout = {int(prev)}")
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._db, name)

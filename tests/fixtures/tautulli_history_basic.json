@@ -1,0 +1,25 @@
+{
+  "_comment": "Synthetic Tautulli get_history rows (invented users and titles). stopped = NOW + offset seconds.",
+  "rows": [
+    {"row_id": 101, "user_id": 7, "user": "alex", "media_type": "movie", "rating_key": "m1", "guid": "plex://movie/aaa",
+     "title": "Invented Movie", "year": 2024, "watched_status": 1, "live": 0, "offset": 60},
+    {"row_id": 102, "user_id": 7, "user": "alex", "media_type": "movie", "rating_key": "m2", "guid": "plex://movie/bbb",
+     "title": "Half Watched", "year": 2023, "watched_status": 0.5, "live": 0, "offset": 120},
+    {"row_id": 103, "user_id": 8, "user": "sam", "media_type": "episode", "rating_key": "e1", "grandparent_rating_key": "s1",
+     "guid": "plex://episode/ccc", "title": "Ep 10", "grandparent_title": "Ended Show", "parent_media_index": 1,
+     "media_index": 10, "watched_status": 1, "live": 0, "offset": 180},
+    {"row_id": 104, "user_id": 8, "user": "sam", "media_type": "episode", "rating_key": "e2", "grandparent_rating_key": "s1",
+     "guid": "plex://episode/ddd", "title": "Ep 4", "grandparent_title": "Ended Show", "parent_media_index": 2,
+     "media_index": 4, "watched_status": 1, "live": 0, "offset": 240},
+    {"row_id": 105, "user_id": 8, "user": "sam", "media_type": "episode", "rating_key": "e3", "grandparent_rating_key": "s2",
+     "guid": "plex://episode/eee", "title": "Ep 6", "grandparent_title": "Airing Show", "parent_media_index": 3,
+     "media_index": 6, "watched_status": 1, "live": 0, "offset": 300},
+    {"row_id": 106, "user_id": 8, "user": "sam", "media_type": "episode", "rating_key": "e4", "grandparent_rating_key": "s1",
+     "guid": "plex://episode/fff", "title": "Special", "grandparent_title": "Ended Show", "parent_media_index": 0,
+     "media_index": 1, "watched_status": 1, "live": 0, "offset": 360},
+    {"row_id": 107, "user_id": 9, "user": "kai", "media_type": "movie", "rating_key": "m3", "guid": "plex://movie/ggg",
+     "title": "Kids Movie", "year": 2020, "watched_status": 1, "live": 0, "offset": 420},
+    {"row_id": 108, "user_id": 9, "user": "kai", "media_type": "movie", "rating_key": "gone", "guid": "local://123",
+     "title": "Unknown Home Video", "year": null, "watched_status": 1, "live": 0, "offset": 480}
+  ]
+}

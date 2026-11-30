@@ -23,6 +23,12 @@ class Plex(BaseClient):
     def section_items(self, section_id: str) -> list[dict]:
         return self.get(f"/library/sections/{section_id}/all", includeGuids=1)["MediaContainer"].get("Metadata", [])
 
+    def labelled_items(self, section_id: str, label: str) -> list[dict]:
+        """Items of a section carrying a label (e.g. maintainerr_keep_kids), with Guids. The label
+        isn't in the default listing, so it's filtered server-side."""
+        return self.get(f"/library/sections/{section_id}/all", label=label,
+                        includeGuids=1)["MediaContainer"].get("Metadata", [])
+
 
 class PlexProvider(BaseClient):
     """Plex's online metadata service. Resolves plex:// GUIDs even for items no longer in the library."""

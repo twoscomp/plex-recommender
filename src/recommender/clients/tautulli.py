@@ -25,3 +25,17 @@ class Tautulli(BaseClient):
             start += page
             if start >= data["recordsFiltered"]:
                 return rows
+
+    def recent_history(self, section_id: str, after: str, page: int = 1000) -> list[dict]:
+        """Plays in one section (ungrouped) started on or after `after` (YYYY-MM-DD), newest first.
+        Rows carry `row_id` (increasing as sessions are written), `stopped`, `user_id` and
+        `watched_status` (1 = past Tautulli's watched threshold, as the Activity Feed uses).
+        Sessions still in progress are excluded (`include_activity=0`)."""
+        rows, start = [], 0
+        while True:
+            data = self.cmd("get_history", section_id=section_id, after=after, grouping=0, include_activity=0,
+                            length=page, start=start, order_column="date", order_dir="desc")
+            rows += data["data"]
+            start += page
+            if start >= data["recordsFiltered"] or not data["data"]:
+                return rows

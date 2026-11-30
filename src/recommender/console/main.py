@@ -1,7 +1,8 @@
 """`recommender console`: one asyncio loop running the web server and the supervised background loops.
 
 The Discord client runs on this loop too (off without a token). Background loops:
-feedback_retry (T3), identity_sync (T4); later the Tautulli poller, DM sender, digest follow-up.
+feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6); later the DM
+sender and the digest follow-up.
 Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
 """
 
@@ -16,9 +17,13 @@ import uvicorn
 
 from ..config import Config, ConsoleSecrets
 from ..db import DB
+from ..clients.plex import Plex, PlexProvider
 from ..clients.seerr import Seerr
+from ..clients.tautulli import Tautulli
+from ..clients.tmdb import ConsoleCacheView, Tmdb
 from ..feedback.identity import sync_from_seerr
 from ..feedback.store import FeedbackStore
+from ..feedback.watch import WatchPoller
 from .bot import BotHolder, BotState, run_bot
 from .health import Health
 from .supervisor import Supervisor
@@ -45,6 +50,11 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
     supervisor.every("feedback_retry", 15, lambda: store.flush(busy_ms=1000))
     seerr = Seerr(cfg.urls.seerr, secrets.seerr_api_key)
     supervisor.every("identity_sync", 3600, lambda: sync_from_seerr(seerr, store), initial_delay=60)
+    poller = WatchPoller(db=db, store=store, tautulli=Tautulli(cfg.urls.tautulli, secrets.tautulli_api_key),
+                         plex=Plex(cfg.urls.plex, secrets.plex_token), provider=PlexProvider(secrets.plex_token),
+                         tmdb=Tmdb(secrets.tmdb_api_key, ConsoleCacheView(db)), sections=dict(cfg.plex_sections))
+    supervisor.every("tautulli_poll", 600, poller.poll, initial_delay=30)
+    supervisor.every("kids_refresh", 6 * 3600, poller.refresh, initial_delay=6 * 3600)
     token = secrets.discord_bot_token
     bot_state = BotState(enabled=bool(token)) if token else None
     health = Health(db=db, supervisor=supervisor, store=store, discord_enabled=bool(token), bot=bot_state)

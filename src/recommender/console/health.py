@@ -5,7 +5,8 @@ for the length of an outage and clears by itself when it's over (G3: one alert p
 
 - the DB doesn't answer;
 - the Discord gateway has been down for more than 15 minutes, or the bot can't log in;
-- the Tautulli poller (T6) hasn't completed a pass for 30 minutes;
+- the Tautulli poller (T6) hasn't completed a pass for 30 minutes, or the kids list hasn't
+  reloaded for 13 hours;
 - a digest post failed (sticky in kv until the next successful post, T19);
 - the identity sync hasn't succeeded for 3 hours, holds links for users missing from Seerr, or
   can't read some users' Seerr settings;
@@ -29,7 +30,8 @@ from .supervisor import Supervisor
 
 IDENTITY_STALE_S = 3 * 3600
 DIGEST_FAILED_KEY = "health_digest_failed"
-LOOP_MAX_AGE = {"tautulli_poll": 30 * 60}    # loops whose silence is itself a problem
+LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a problem
+                "kids_refresh": 13 * 3600}   # two 6-hourly refreshes missed: the kids list is going stale
 
 
 def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:
