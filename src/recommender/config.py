@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import os
+import re
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class Urls(BaseModel):
@@ -169,12 +171,22 @@ class Discord(BaseModel):
     guild_id: str = ""
     digest_channel_id: str = ""      # Activity Feed channel (a private test channel while staging)
     dm_enabled: bool = False
-    dm_allowlist: list[str] = Field(default_factory=list)  # Plex user IDs; empty = all linked viewers
+    dm_allowlist: list[int] = Field(default_factory=list)  # Plex user IDs; empty = all linked viewers
     digest_enabled: bool = False
     quiet_hours: list[str] = Field(default_factory=lambda: ["22:00", "09:00"])
     dm_cap_per_7d: int = 2
     dm_answer_days: int = 7
     digest_close_days: int = 14
+
+    @field_validator("quiet_hours")
+    @classmethod
+    def _quiet_hours(cls, v: list[str]) -> list[str]:
+        """Two HH:MM times, checked at startup rather than inside the DM loop."""
+        if len(v) != 2 or not all(re.fullmatch(r"\d{2}:\d{2}", t) for t in v):
+            raise ValueError('quiet_hours must be two "HH:MM" times, e.g. ["22:00", "09:00"]')
+        for t in v:
+            dt.time.fromisoformat(t)
+        return v
 
 
 class Summaries(BaseModel):

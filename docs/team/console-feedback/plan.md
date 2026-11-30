@@ -248,6 +248,7 @@ Worst-case text for A: header 60; per pick, heading 12 + title line (title cut a
 - **Scheduling (pure function):**
   - Eligible = linked, not opted out, not kids, finished within 24 h. A finish between 22:00 and 09:00 America/Chicago is held until 09:00.
   - At decision time, if the viewer has fewer than 2 DMs in the rolling 7 days, send the best eligible finish (twosclub picks first, then the most recent). The rest are dropped (M5.3, "dropped, not queued").
+  - **As built in T7** (`feedback/schedule.py`, a pure `decide`): this is read as **one DM per person per decision**, even with 2 free slots (M5.3's "more finishes than slots" could be read as sending up to the free slots at once; two DMs in the same minute is poor, and one binge night shouldn't use the week's budget). Two finishes 10+ minutes apart are separate decisions. Prompts counted toward the cap: `queued`, `sending`, `sent`, `expired` (fails safe); `undeliverable`/`dropped` free the slot. Unlinked or not-allowlisted viewers' events wait up to 24 h, then drop as `unlinked_expired` / `not_allowlisted_expired` (kept apart from `too_old`). The allowlist is a required argument, `discord.dm_allowlist` is `list[int]`, and `quiet_hours` is validated at config load.
   - The container's TZ handling is verified: the engine log shows `next run 2026-12-07T10:00:00-06:00`.
 - **Layout:** Section(TD + TMDB poster thumbnail) + AR(Loved it, It was OK, Not for me, Stop these, plus Not me on the first DM) = **9 components**. 5 buttons is exactly the AR maximum.
 - **Answers and lifecycle:**
