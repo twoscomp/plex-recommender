@@ -1,0 +1,50 @@
+# Review checklist
+
+Bug classes that reached review in console-feedback T1–T6. The main session checks a diff against
+this list **before** the done gate, and the reviewer uses it as a floor, not a ceiling. Add a line
+when a new class of bug gets past the first review.
+
+## Data and SQLite
+- [ ] NULLs: a composite `PRIMARY KEY` or `UNIQUE` accepts NULLs (they're distinct). Key columns `NOT NULL`; nullable parts of a uniqueness rule need an expression index (`IFNULL(x, 0)`).
+- [ ] `INTEGER PRIMARY KEY` is a rowid alias: a NULL insert invents an id, even with `NOT NULL`. Use `INT NOT NULL PRIMARY KEY` when the id comes from outside.
+- [ ] `INSERT OR IGNORE` also swallows NOT NULL/CHECK violations. Use `ON CONFLICT (cols) DO NOTHING`.
+- [ ] A migration that's deployed is frozen. Status columns: free TEXT, values in comments (widening a CHECK means a table rebuild).
+- [ ] Old-engine compatibility: today's engine image (db.py at accc5a7) must still run on the new schema.
+
+## Transactions and the shared DB
+- [ ] Every console write goes through `FeedbackStore.write_now` / `save_or_queue`. Any other write (`DB.put_id`, `cache_put`, raw `execute`) opens an implicit transaction: on a busy timeout it's left open and breaks the thread's later writes. Best-effort writes roll back on failure.
+- [ ] Network calls happen outside transactions; one short transaction after.
+- [ ] The old engine can hold the write lock for its whole Monday lifecycle loop: what does this code do after a 30 s busy timeout?
+- [ ] `save_or_queue` only for idempotent viewer input nothing reads back immediately. State that's read back or acted on (claims, digest rows, cursors, opt-outs) is `write_now`.
+- [ ] The console never writes engine cache rows (`http_cache`, `id_map`): `ConsoleCacheView`, `console:` keys.
+
+## Failing safe
+- [ ] Unclear identity, kids or eligibility → don't link, don't DM, flag for the owner. Missing data must fail closed (no kids list loaded → record nothing).
+- [ ] A guard against bad input must not wedge forever on legitimate input (mass-unlink held for 24 h, not refused forever) or block unrelated progress.
+- [ ] One bad item must not stall everything (skip and count) — but a systematic failure must stall, not discard.
+
+## Errors and visibility
+- [ ] Classify errors: transient (status None, 429, 5xx, **401/403/407 credentials**, DB busy) stop and retry; only row-specific data errors (400/404/410/422, KeyError/TypeError/ValueError) skip.
+- [ ] Every lasting failure is visible: `/healthz` 503 for as long as it lasts and clears by itself (one Kuma alert per outage). Loops whose silence matters are in `LOOP_MAX_AGE`.
+- [ ] Nothing is lost silently: a dropped write/event/answer is logged and counted, and pending work is logged before shutdown.
+- [ ] Viewer-facing handlers always answer (3 s rule), privately, even when they fail.
+
+## Secrets and privacy
+- [ ] Exception text and logs: no response bodies from endpoints that can hold secrets (Seerr notifications), no API keys (Tautulli/TMDB keys are query params), no tokens, no Discord/Plex user IDs. Re-raise status-only with `from None` (the chained original is printed in tracebacks).
+- [ ] `/healthz` and flags are LAN-readable: counts and names only.
+- [ ] Log labels carry kinds and prompt/digest ids, never user IDs.
+
+## Concurrency and time
+- [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.
+- [ ] Windows/cursors move only after success.
+- [ ] Time: `now` injected; America/Chicago wall clock for quiet hours (DST); real clock where the code uses one (cache age).
+- [ ] Event loop: blocking SQLite/HTTP runs in worker threads, never in async handlers.
+
+## Libraries
+- [ ] Third-party behaviour is checked in the installed source (`.venv/lib/python3.12/site-packages/...`), not assumed. Lesson: a closed discord.py client can't log in again.
+- [ ] At least one test exercises the real library object (not only a fake) for the behaviour the code depends on.
+
+## Tests
+- [ ] Each named test in `tasks.md` exists and would fail if its criterion broke.
+- [ ] Property/simulation tests assert they exercised something (non-vacuous).
+- [ ] Fixtures synthetic: invented names, IDs, tokens.
