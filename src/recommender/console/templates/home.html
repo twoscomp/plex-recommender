@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>The twosclub Collection</h1>
+<p class="muted">Discord bot: {{ "on" if discord else "off" }}. Picks, runs and feedback pages come in later releases.</p>
+<h2>Latest runs</h2>
+{% if runs %}
+<table>
+  <thead><tr><th>Run</th><th>Kind</th><th>Status</th><th>Started</th></tr></thead>
+  <tbody>
+  {% for r in runs %}
+    <tr><td>{{ r.id }}</td><td>{{ r.kind }}</td><td>{{ r.status }}</td><td>{{ r.started }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p>No runs yet.</p>
+{% endif %}
+{% endblock %}

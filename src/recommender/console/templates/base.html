@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <title>{% block title %}Recommender console{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='console.css') }}">
+</head>
+{# htmx sends this header on every request it makes; plain forms use {% from "_forms.html" import csrf_field %}{{ csrf_field() }}. #}
+<body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>
+  <header>
+    <a class="brand" href="/">Recommender console</a>
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

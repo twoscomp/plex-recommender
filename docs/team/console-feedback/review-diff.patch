@@ -1,579 +1,1433 @@
-diff --git a/src/recommender/db.py b/src/recommender/db.py
-index 31f8359..25ac654 100644
---- a/src/recommender/db.py
-+++ b/src/recommender/db.py
-@@ -3,11 +3,22 @@
- from __future__ import annotations
- 
- import json
-+import logging
-+import os
-+import re
- import sqlite3
-+import threading
- import time
-+import uuid
- from pathlib import Path
- from typing import Any
- 
-+log = logging.getLogger(__name__)
-+
-+# Seconds a connection waits for another writer's lock before raising "database is locked".
-+# The engine and the console share this file, so waits must outlast the other side's short transactions.
-+BUSY_TIMEOUT_S = 30
-+
- SCHEMA = [
-     # v1
-     """
-@@ -61,19 +72,97 @@ SCHEMA = [
+diff --git a/config.example.yaml b/config.example.yaml
+index a06db96..bb09dd3 100644
+--- a/config.example.yaml
++++ b/config.example.yaml
+@@ -21,3 +21,23 @@ schedule:
+ output:
+   collection_size: 10
+   uhd_shows: []         # TMDB IDs of shows to get WEB-DL (2160p) instead of 1080p
++# Console service (media_plex-recommender-console). The engine ignores these keys.
++console:
++  listen: "0.0.0.0:8080"
++  allowed_hosts:            # Host headers the console answers to; anything else gets 400 (DNS rebinding)
++    - recommender.swarm.localdomain    # NPM proxy host (NPM forwards the original Host)
++    - media_plex-recommender-console   # heartbeat-pusher's /healthz probe on the overlay
++    - localhost
++    - 127.0.0.1
++discord:
++  guild_id: ""              # twosclub server; real IDs only in nuc8-2's config.yaml
++  digest_channel_id: ""     # Activity Feed channel (a private test channel while staging)
++  dm_enabled: false
++  dm_allowlist: []          # Plex user IDs for staged rollout; empty = all linked viewers
++  digest_enabled: false
++summaries:
++  enabled: false
++feedback:                   # how viewer answers move scores (used from T35)
++  min_responses: 8
++  clamp: [0.7, 1.3]
++  answer_weight: 0.5
+diff --git a/pyproject.toml b/pyproject.toml
+index 20d9f31..7c9f8d7 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,9 +4,14 @@ version = "0.1.0"
+ description = "Weekly 'AI Recommended' picks for a shared Plex server"
+ requires-python = ">=3.12"
+ dependencies = [
++  "discord-py>=2.7,<2.8",
++  "fastapi>=0.115",
+   "httpx>=0.27",
++  "jinja2>=3.1",
+   "pydantic>=2.7",
++  "python-multipart>=0.0.9",
+   "pyyaml>=6.0",
++  "uvicorn>=0.30",
  ]
  
+ [project.scripts]
+diff --git a/src/recommender/cli.py b/src/recommender/cli.py
+index 309285e..fc50b2f 100644
+--- a/src/recommender/cli.py
++++ b/src/recommender/cli.py
+@@ -7,7 +7,7 @@ import sys
  
-+_COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/", re.S)
-+
-+
-+def _has_sql(text: str) -> bool:
-+    return bool(_COMMENTS.sub("", text).strip(" \t\n;"))
-+
-+
-+def _statements(script: str) -> list[str]:
-+    """Split a schema script into single statements (executescript would COMMIT our open transaction).
-+
-+    Comment-only remainders, e.g. a note after the last statement, are dropped.
-+    """
-+    out, buf = [], ""
-+    for piece in script.split(";"):
-+        buf += piece + ";"
-+        if sqlite3.complete_statement(buf):
-+            if _has_sql(buf):
-+                out.append(buf.strip())
-+            buf = ""
-+    if _has_sql(buf):
-+        raise ValueError(f"incomplete SQL statement in schema: {buf.strip()[:80]}")
-+    return out
-+
-+
- class DB:
-+    """One connection per thread on a shared SQLite file (WAL, 30 s busy timeout).
-+
-+    The weekly engine and the console process both open this file, so every write transaction must
-+    stay short: commit before any network call.
-+    """
-+
-     def __init__(self, path: str | Path):
--        self.conn = sqlite3.connect(path)
--        self.conn.row_factory = sqlite3.Row
--        self.conn.execute("PRAGMA journal_mode=WAL")
-+        self.path = str(path)
-+        self._memory = self.path == ":memory:"
-+        self._local = threading.local()
-+        self._shared: sqlite3.Connection | None = None
-+        if self._memory:  # separate connections would be separate databases
-+            self._shared = self._connect(check_same_thread=False)
-         self._migrate()
+ from .baseline import watch_rate
+ from .collect import Clients, collect
+-from .config import Secrets, load_config, load_dotenv
++from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
+ from .db import DB
+ from .llm import LlmSource
+ from .pipeline import run_cycle
+@@ -228,6 +228,18 @@ def cmd_serve(args) -> int:
+             _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
  
-+    def _connect(self, check_same_thread: bool = True) -> sqlite3.Connection:
-+        conn = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S, check_same_thread=check_same_thread)
-+        conn.row_factory = sqlite3.Row
-+        conn.execute("PRAGMA journal_mode=WAL")
-+        return conn
+ 
++def cmd_console(args) -> int:
++    """The console service: web pages, Discord bot and feedback loops. Needs no Radarr/Sonarr/LiteLLM keys."""
++    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
++                        format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
++    logging.getLogger("httpx").setLevel(logging.WARNING)
++    load_dotenv()
++    cfg = load_config(args.config)
++    secrets = ConsoleSecrets.from_env()
++    from .console.main import run  # web and Discord deps load only for this command
++    return run(cfg, secrets)
++
++
+ def main(argv=None) -> int:
+     ap = argparse.ArgumentParser(prog="recommender")
+     ap.add_argument("-c", "--config", help="config.yaml (default $RECOMMENDER_CONFIG or /data/config.yaml)")
+@@ -248,6 +260,7 @@ def main(argv=None) -> int:
+     r.add_argument("--no-llm", action="store_true")
+     r.set_defaults(fn=cmd_run)
+     sub.add_parser("serve", help="run weekly on the configured schedule").set_defaults(fn=cmd_serve)
++    sub.add_parser("console", help="console service: web pages on :8080, Discord bot, feedback loops").set_defaults(fn=cmd_console)
+     t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
+     t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")
+     t.add_argument("--dry-run", action="store_true")
+diff --git a/src/recommender/config.py b/src/recommender/config.py
+index f3d3be3..f246afd 100644
+--- a/src/recommender/config.py
++++ b/src/recommender/config.py
+@@ -115,12 +115,29 @@ class Secrets(BaseModel):
+ 
+     @classmethod
+     def from_env(cls) -> "Secrets":
+-        names = cls.model_fields.keys()
+-        values = {n: os.environ.get(n.upper(), "") for n in names}
+-        missing = [n.upper() for n, f in cls.model_fields.items() if f.is_required() and not values[n]]
+-        if missing:
+-            raise SystemExit(f"missing environment variables: {', '.join(missing)}")
+-        return cls(**values)
++        return cls(**_from_env(cls))
++
++
++class ConsoleSecrets(BaseModel):
++    """The console's secrets. No Radarr, Sonarr or LiteLLM keys, so the console can't add titles."""
++    tmdb_api_key: str
++    tautulli_api_key: str
++    plex_token: str
++    seerr_api_key: str
++    discord_bot_token: str = ""   # absent: the bot stays off, the console still runs
++
++    @classmethod
++    def from_env(cls) -> "ConsoleSecrets":
++        return cls(**_from_env(cls))
++
++
++def _from_env(model: type[BaseModel]) -> dict[str, str]:
++    """Read each field from the upper-cased env var; exit naming (never printing) the missing ones."""
++    values = {n: os.environ.get(n.upper(), "") for n in model.model_fields}
++    missing = [n.upper() for n, f in model.model_fields.items() if f.is_required() and not values[n]]
++    if missing:
++        raise SystemExit(f"missing environment variables: {', '.join(missing)}")
++    return values
+ 
+ 
+ class Lifecycle(BaseModel):
+@@ -133,6 +150,43 @@ class Schedule(BaseModel):
+     time: str = "10:00"
+ 
+ 
++class Console(BaseModel):
++    listen: str = "0.0.0.0:8080"
++    # Host names the console answers to. Requests with any other Host header are refused, which
++    # stops DNS rebinding from turning a web page into a same-origin client (there's no login).
++    # The deployment names (NPM host, Swarm service name for the health probe) are set in
++    # config.yaml, so a missing one fails loudly (400) at deploy rather than silently.
++    allowed_hosts: list[str] = Field(default_factory=lambda: ["localhost", "127.0.0.1"])
 +
 +    @property
-+    def conn(self) -> sqlite3.Connection:
-+        if self._shared is not None:
-+            return self._shared
-+        conn = getattr(self._local, "conn", None)
-+        if conn is None:
-+            conn = self._local.conn = self._connect()
-+        return conn
-+
-     def _migrate(self) -> None:
--        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
--        for i, script in enumerate(SCHEMA[version:], start=version + 1):
--            self.conn.executescript(script)
--            self.conn.execute(f"PRAGMA user_version = {i}")
--        self.conn.commit()
-+        conn = self.conn
-+        version = conn.execute("PRAGMA user_version").fetchone()[0]
-+        if version >= len(SCHEMA):
-+            return
-+        if version > 0 and not self._memory:
-+            self._premigration_copy(version + 1)
-+        conn.execute("BEGIN IMMEDIATE")  # one migrator at a time, across processes
-+        try:
-+            version = conn.execute("PRAGMA user_version").fetchone()[0]  # someone may have migrated meanwhile
-+            for i, script in enumerate(SCHEMA[version:], start=version + 1):
-+                for stmt in _statements(script):
-+                    conn.execute(stmt)
-+                conn.execute(f"PRAGMA user_version = {i}")
-+            conn.commit()
-+        except BaseException:
-+            conn.rollback()
-+            raise
-+
-+    def _premigration_copy(self, next_version: int) -> None:
-+        """Copy the DB to <path>.pre-v<next_version> before changing its schema. Never overwrites a copy."""
-+        target = f"{self.path}.pre-v{next_version}"
-+        if os.path.exists(target):
-+            log.info("pre-migration copy %s already exists, keeping it", target)
-+            return
-+        tmp = f"{target}.{uuid.uuid4().hex}.tmp"  # unique even across containers that are all PID 1
-+        try:
-+            self.conn.execute("VACUUM INTO ?", (tmp,))
-+            try:
-+                os.link(tmp, target)  # atomic, and fails instead of replacing if another process got there first
-+                log.info("pre-migration copy written: %s", target)
-+            except FileExistsError:
-+                log.info("pre-migration copy %s written by another process, keeping it", target)
-+        finally:  # never leave a partial copy behind, e.g. after ENOSPC
-+            if os.path.exists(tmp):
-+                os.remove(tmp)
- 
-     # --- id_map -------------------------------------------------------------
-     def get_id(self, key: str) -> sqlite3.Row | None:
-diff --git a/src/recommender/lifecycle.py b/src/recommender/lifecycle.py
-index 1ce7019..39befee 100644
---- a/src/recommender/lifecycle.py
-+++ b/src/recommender/lifecycle.py
-@@ -22,6 +22,12 @@ def _ts(iso: str | None) -> float | None:
-     return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() if iso else None
- 
- 
-+def _write(db: DB, sql: str, params: tuple) -> None:
-+    """One statement, committed at once: never hold the write lock across the Arr calls in this loop."""
-+    db.conn.execute(sql, params)
-+    db.conn.commit()
++    def host_port(self) -> tuple[str, int]:
++        """"8080", "127.0.0.1:9000", "[::]:8080" -> (host, port); no host means all interfaces."""
++        host, _, port = self.listen.rpartition(":")
++        return host.strip("[]") or "0.0.0.0", int(port)
 +
 +
- def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool, now: float | None = None) -> dict:
-     now = now or time.time()
-     lc = cfg.lifecycle
-@@ -58,11 +64,11 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
-                     dates = [_ts(f["dateAdded"]) for f in files if f.get("dateAdded")]
-                     imported = min(dates) if dates else None
-             if imported:
--                db.conn.execute("UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid))
-+                _write(db, "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid))
-                 status = "imported"
-                 stats["newly_imported"] += 1
-             elif status == "added" and now - r["added_at"] > lc.download_grace_days * DAY:
--                db.conn.execute("UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,))
-+                _write(db, "UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,))
-                 status = "failed_download"
-                 stats["failed_download"] += 1
-         imp = db.conn.execute("SELECT imported_at FROM recommendation WHERE id=?", (rid,)).fetchone()[0]
-@@ -79,15 +85,15 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
-                     len({k for k, d in eps if imp <= d <= window_end}) >= max(1, (s1_total or 2) // 2)
-                     for eps in s1_eps.get(r["tmdb_id"], {}).values())
-             if converted:
--                db.conn.execute("UPDATE recommendation SET status='converted' WHERE id=?", (rid,))
--                stats["converted"] += 1
-+                # promote before recording: if the process dies in between, the next run still promotes
-                 if r["media_type"] == "tv" and not dry_run:
-                     _promote(sonarr, r["arr_id"], r["title"])
-                     stats["promoted"] += 1
-+                _write(db, "UPDATE recommendation SET status='converted' WHERE id=?", (rid,))
-+                stats["converted"] += 1
-             elif now > window_end:
--                db.conn.execute("UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,))
-+                _write(db, "UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,))
-                 stats["not_converted"] += 1
--    db.conn.commit()
++class Discord(BaseModel):
++    guild_id: str = ""
++    digest_channel_id: str = ""      # Activity Feed channel (a private test channel while staging)
++    dm_enabled: bool = False
++    dm_allowlist: list[str] = Field(default_factory=list)  # Plex user IDs; empty = all linked viewers
++    digest_enabled: bool = False
++    quiet_hours: list[str] = Field(default_factory=lambda: ["22:00", "09:00"])
++    dm_cap_per_7d: int = 2
++    dm_answer_days: int = 7
++    digest_close_days: int = 14
++
++
++class Summaries(BaseModel):
++    enabled: bool = False
++
++
++class Feedback(BaseModel):
++    min_responses: int = 8
++    clamp: list[float] = Field(default_factory=lambda: [0.7, 1.3])
++    answer_weight: float = 0.5
++
++
+ class Config(BaseModel):
+     dry_run: bool = True
+     data_dir: Path = Path("/data")
+@@ -147,6 +201,11 @@ class Config(BaseModel):
+     output: Output = Output()
+     lifecycle: Lifecycle = Lifecycle()
+     schedule: Schedule = Schedule()
++    # Console service only; the engine ignores these (and older engine images ignore unknown keys).
++    console: Console = Console()
++    discord: Discord = Discord()
++    summaries: Summaries = Summaries()
++    feedback: Feedback = Feedback()
  
-     stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run))
-     return dict(stats)
-diff --git a/tests/test_db.py b/tests/test_db.py
+     @property
+     def db_path(self) -> Path:
+diff --git a/src/recommender/console/__init__.py b/src/recommender/console/__init__.py
 new file mode 100644
-index 0000000..b9c9c1d
+index 0000000..e69de29
+diff --git a/src/recommender/console/health.py b/src/recommender/console/health.py
+new file mode 100644
+index 0000000..ac13265
 --- /dev/null
-+++ b/tests/test_db.py
-@@ -0,0 +1,270 @@
-+import sqlite3
-+import threading
++++ b/src/recommender/console/health.py
+@@ -0,0 +1,36 @@
++"""`/healthz` state: 200 when the console can serve, 503 with the reasons when it can't.
 +
-+import pytest
-+
-+from recommender import db as dbmod
-+from recommender.db import DB, SCHEMA
-+
-+V3_TEST = """
-+    CREATE TABLE t3 (a INTEGER, note TEXT);   -- a comment; with a semicolon
-+    INSERT INTO t3 VALUES (1, 'x;y');
++T2 checks that the DB answers. The Discord gateway, Tautulli poller and digest checks (plan §2.1,
++G3) plug in here in T5. Without a bot token Discord is reported as "off", which is healthy.
 +"""
 +
++from __future__ import annotations
 +
-+def _make_v2_with_data(path):
-+    d = DB(path)
-+    d.conn.execute("INSERT INTO http_cache VALUES ('k', '1', 0)")
-+    d.conn.commit()
-+    d.conn.close()
++from dataclasses import dataclass
++from typing import Any
 +
-+
-+def test_busy_timeout_set(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    assert d.conn.execute("PRAGMA busy_timeout").fetchone()[0] == dbmod.BUSY_TIMEOUT_S * 1000 == 30000
-+    assert d.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
++from ..db import DB
++from .supervisor import Supervisor
 +
 +
-+def test_connection_per_thread(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    main = d.conn
-+    seen = []
-+    t = threading.Thread(target=lambda: seen.append(d.conn))
-+    t.start(); t.join()
-+    assert seen[0] is not main
-+    assert d.conn is main  # stable within a thread
++@dataclass
++class Health:
++    db: DB
++    supervisor: Supervisor
++    discord_enabled: bool = False
 +
-+
-+def test_memory_db_shared_across_threads():
-+    d = DB(":memory:")
-+    d.conn.execute("INSERT INTO http_cache VALUES ('k', '1', 0)")
-+    d.conn.commit()
-+    out = []
-+    t = threading.Thread(target=lambda: out.append(d.conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0]))
-+    t.start(); t.join()
-+    assert out == [1]
-+
-+
-+def test_fresh_db_gets_all_versions_and_no_copy(tmp_path):
-+    p = tmp_path / "e.db"
-+    d = DB(p)
-+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
-+    assert not list(tmp_path.glob("e.db.pre-v*"))
-+
-+
-+def test_premigration_copy(tmp_path, monkeypatch):
-+    p = tmp_path / "e.db"
-+    _make_v2_with_data(p)
-+    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
-+    d = DB(p)
-+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 3
-+    assert d.conn.execute("SELECT note FROM t3").fetchone()[0] == "x;y"
-+    copy = tmp_path / "e.db.pre-v3"
-+    assert copy.exists()
-+    c = sqlite3.connect(copy)
-+    assert c.execute("PRAGMA user_version").fetchone()[0] == 2
-+    assert c.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == 1
-+    assert c.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='t3'").fetchone()[0] == 0
-+    assert not list(tmp_path.glob("*.tmp"))
-+
-+
-+def test_premigration_copy_never_overwritten(tmp_path, monkeypatch):
-+    p = tmp_path / "e.db"
-+    _make_v2_with_data(p)
-+    (tmp_path / "e.db.pre-v3").write_bytes(b"older copy")
-+    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
-+    DB(p)
-+    assert (tmp_path / "e.db.pre-v3").read_bytes() == b"older copy"
-+
-+
-+def test_failed_migration_rolls_back(tmp_path, monkeypatch):
-+    p = tmp_path / "e.db"
-+    _make_v2_with_data(p)
-+    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + ["CREATE TABLE ok3 (a); CREATE TABLE broken ("])
-+    with pytest.raises(Exception):
-+        DB(p)
-+    c = sqlite3.connect(p)
-+    assert c.execute("PRAGMA user_version").fetchone()[0] == 2
-+    assert c.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='ok3'").fetchone()[0] == 0
-+
-+
-+def test_concurrent_migrate_once(tmp_path, monkeypatch):
-+    p = tmp_path / "e.db"
-+    _make_v2_with_data(p)
-+    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
-+    n = 6
-+    barrier = threading.Barrier(n)
-+    errors, dbs = [], []
-+
-+    def open_db():
++    def check(self) -> tuple[bool, dict[str, Any]]:
++        problems: list[str] = []
 +        try:
-+            barrier.wait()
-+            dbs.append(DB(p))
-+        except Exception as e:  # noqa: BLE001 - surfaced by the assert below
-+            errors.append(e)
++            schema = self.db.conn.execute("PRAGMA user_version").fetchone()[0]
++        except Exception as e:  # noqa: BLE001 - reported, not raised
++            schema = None
++            problems.append(f"db: {type(e).__name__}")
++        body = {
++            "status": "ok" if not problems else "unhealthy",
++            "problems": problems,
++            "schema": schema,
++            "discord": "on" if self.discord_enabled else "off",
++            "loops": {n: s.as_dict() for n, s in self.supervisor.states().items()},
++        }
++        return not problems, body
+diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
+new file mode 100644
+index 0000000..623525f
+--- /dev/null
++++ b/src/recommender/console/main.py
+@@ -0,0 +1,85 @@
++"""`recommender console`: one asyncio loop running the web server and the supervised background loops.
 +
-+    threads = [threading.Thread(target=open_db) for _ in range(n)]
-+    for t in threads:
-+        t.start()
-+    for t in threads:
-+        t.join()
-+    assert errors == []
-+    c = sqlite3.connect(p)
-+    assert c.execute("PRAGMA user_version").fetchone()[0] == 3
-+    assert c.execute("SELECT COUNT(*) FROM t3").fetchone()[0] == 1  # the INSERT ran exactly once
-+    assert (tmp_path / "e.db.pre-v3").exists()
-+    assert not list(tmp_path.glob("*.tmp"))
++The Discord client joins this loop in T5 (bot off without a token). Background loops register on
++the supervisor in later tasks (identity sync, Tautulli poller, DM sender, digest follow-up).
++Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import logging
++import signal
++
++import uvicorn
++
++from ..config import Config, ConsoleSecrets
++from ..db import DB
++from .health import Health
++from .supervisor import Supervisor
++from .web import create_app
++
++log = logging.getLogger(__name__)
 +
 +
-+def test_other_writer_waits_for_lock_instead_of_failing(tmp_path):
-+    p = tmp_path / "e.db"
-+    a = DB(p)
-+    a.conn.execute("BEGIN IMMEDIATE")
-+    a.conn.execute("INSERT INTO http_cache VALUES ('a', '1', 0)")
++class _Server(uvicorn.Server):
++    """uvicorn re-raises SIGTERM after shutting down, which kills the process before the loops
++    (and, from T5, the Discord client) are closed. `serve` installs its own handlers instead."""
++
++    @contextlib.contextmanager
++    def capture_signals(self):
++        yield
++
++
++def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
++    """Wire the parts without starting anything (used by `run` and by tests)."""
++    db = db or DB(cfg.db_path)
++    supervisor = Supervisor()
++    health = Health(db=db, supervisor=supervisor, discord_enabled=bool(secrets.discord_bot_token))
++    app = create_app(cfg, db, health)
++    return app, supervisor, health
++
++
++async def serve(cfg: Config, secrets: ConsoleSecrets) -> int:
++    """Serve until a stop signal (exit code 0). If the background loops ever stop, which the
++    supervisor should never allow, stop too and return 1, so Swarm restarts the service
++    instead of leaving a web server up with no feedback work behind it."""
++    app, supervisor, health = build(cfg, secrets)
++    if not health.discord_enabled:
++        log.info("DISCORD_BOT_TOKEN not set: Discord bot off")
++    host, port = cfg.console.host_port
++    server = _Server(uvicorn.Config(app, host=host, port=port, log_config=None,
++                            access_log=False, proxy_headers=False))
++    loop = asyncio.get_running_loop()
++    for sig in (signal.SIGTERM, signal.SIGINT):
++        loop.add_signal_handler(sig, _stop, server, sig)
++    loops = asyncio.create_task(supervisor.run(), name="supervisor")
++    web = asyncio.create_task(server.serve(), name="web")
++    code = 0
++    try:
++        await asyncio.wait({loops, web}, return_when=asyncio.FIRST_COMPLETED)
++        if loops.done():
++            exc = None if loops.cancelled() else loops.exception()
++            log.error("background loops stopped unexpectedly (%s): stopping the console",
++                      type(exc).__name__ if exc else "returned", exc_info=exc)
++            code = 1
++            server.should_exit = True
++        await web
++    finally:
++        for t in (loops, web):
++            t.cancel()
++        await asyncio.gather(loops, web, return_exceptions=True)
++        log.info("console stopped")
++    return code
++
++
++def _stop(server: uvicorn.Server, sig: signal.Signals) -> None:
++    log.info("%s received: stopping", sig.name)
++    if server.should_exit:          # second signal: don't wait for open connections
++        server.force_exit = True
++    server.should_exit = True
++
++
++def run(cfg: Config, secrets: ConsoleSecrets) -> int:
++    return asyncio.run(serve(cfg, secrets))
+diff --git a/src/recommender/console/static/console.css b/src/recommender/console/static/console.css
+new file mode 100644
+index 0000000..080f151
+--- /dev/null
++++ b/src/recommender/console/static/console.css
+@@ -0,0 +1,10 @@
++:root { --fg: #1d1d1f; --muted: #6e6e73; --bg: #fff; --line: #e5e5ea; --accent: #b4561e; }
++@media (prefers-color-scheme: dark) { :root { --fg: #f2f2f7; --muted: #a1a1a6; --bg: #1c1c1e; --line: #3a3a3c; --accent: #f0a050; } }
++* { box-sizing: border-box; }
++body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
++header { padding: 12px 16px; border-bottom: 1px solid var(--line); }
++.brand { color: var(--accent); font-weight: 600; text-decoration: none; }
++main { max-width: 960px; margin: 0 auto; padding: 16px; }
++.muted { color: var(--muted); }
++table { width: 100%; border-collapse: collapse; }
++th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+diff --git a/src/recommender/console/supervisor.py b/src/recommender/console/supervisor.py
+new file mode 100644
+index 0000000..21f1fc7
+--- /dev/null
++++ b/src/recommender/console/supervisor.py
+@@ -0,0 +1,116 @@
++"""Background loops for the console, each isolated: a crash is logged and retried with backoff.
++
++A loop is one pass of work (`fn`) repeated every `every` seconds. A pass that raises never stops
++the other loops, the web server or the bot: the supervisor logs it, waits (doubling from
++`backoff_min` up to `backoff_max`) and tries again. Sync passes run in a worker thread, so a slow
++SQLite write or HTTP call never blocks the event loop (DB connections are per thread).
++"""
++
++from __future__ import annotations
++
++import asyncio
++import inspect
++import logging
++import time
++from dataclasses import dataclass, field
++from typing import Any, Awaitable, Callable
++
++log = logging.getLogger(__name__)
++
++Pass = Callable[[], Awaitable[Any] | Any]
++
++
++@dataclass
++class LoopState:
++    name: str
++    every: float
++    runs: int = 0
++    failures: int = 0              # consecutive; reset by a good pass
++    last_ok_at: float | None = None
++    last_error: str | None = None
++    last_error_at: float | None = None
++
++    def as_dict(self) -> dict[str, Any]:
++        return {"every_s": self.every, "runs": self.runs, "failures": self.failures,
++                "last_ok_at": self.last_ok_at, "last_error": self.last_error, "last_error_at": self.last_error_at}
++
++
++@dataclass
++class _Loop:
++    state: LoopState
++    fn: Pass
++    initial_delay: float
++
++
++@dataclass
++class Supervisor:
++    backoff_min: float = 5.0
++    backoff_max: float = 600.0
++    clock: Callable[[], float] = time.time
++    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
++    _loops: dict[str, _Loop] = field(default_factory=dict)
++    _started: bool = False
++
++    def every(self, name: str, seconds: float, fn: Pass, initial_delay: float = 0.0) -> None:
++        if self._started:
++            raise RuntimeError(f"loop {name!r} registered after the supervisor started; it would never run")
++        if name in self._loops:
++            raise ValueError(f"loop {name!r} already registered")
++        self._loops[name] = _Loop(LoopState(name, seconds), fn, initial_delay)
++
++    def states(self) -> dict[str, LoopState]:
++        return {n: lp.state for n, lp in self._loops.items()}
++
++    def backoff(self, failures: int) -> float:
++        return min(self.backoff_max, self.backoff_min * 2 ** min(max(0, failures - 1), 30))
++
++    async def run_pass(self, name: str) -> bool:
++        """Run one pass of a loop and record the outcome. Never raises (except cancellation)."""
++        lp = self._loops[name]
++        st = lp.state
++        try:
++            if inspect.iscoroutinefunction(lp.fn):
++                await lp.fn()
++            else:
++                res = await asyncio.to_thread(lp.fn)
++                if inspect.isawaitable(res):   # e.g. a lambda wrapping an async call
++                    await res
++        except asyncio.CancelledError:
++            raise
++        except (Exception, SystemExit) as e:  # noqa: BLE001 - isolation is the point; logged with traceback
++            st.runs += 1
++            st.failures += 1
++            # Only the type: /healthz is readable by any LAN device, and exception text can carry
++            # URLs with API keys or Discord IDs. The full message and traceback go to the log.
++            st.last_error = type(e).__name__
++            st.last_error_at = self.clock()
++            log.exception("loop %s failed (%d in a row); retrying in %.0f s", name, st.failures, self.backoff(st.failures))
++            return False
++        st.runs += 1
++        if st.failures:
++            log.info("loop %s recovered after %d failures", name, st.failures)
++        st.failures = 0
++        st.last_ok_at = self.clock()
++        return True
++
++    async def _run_loop(self, name: str) -> None:
++        lp = self._loops[name]
++        if lp.initial_delay:
++            await self.sleep(lp.initial_delay)
++        while True:
++            ok = await self.run_pass(name)
++            await self.sleep(lp.state.every if ok else self.backoff(lp.state.failures))
++
++    async def run(self) -> None:
++        """Run every registered loop until cancelled."""
++        self._started = True
++        if not self._loops:
++            log.info("no background loops registered")
++            await asyncio.Event().wait()
++        tasks = [asyncio.create_task(self._run_loop(n), name=f"loop:{n}") for n in self._loops]
++        try:
++            await asyncio.gather(*tasks)
++        finally:
++            for t in tasks:
++                t.cancel()
++            await asyncio.gather(*tasks, return_exceptions=True)
+diff --git a/src/recommender/console/templates/_forms.html b/src/recommender/console/templates/_forms.html
+new file mode 100644
+index 0000000..13c73ea
+--- /dev/null
++++ b/src/recommender/console/templates/_forms.html
+@@ -0,0 +1 @@
++{% macro csrf_field() %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endmacro %}
+diff --git a/src/recommender/console/templates/base.html b/src/recommender/console/templates/base.html
+new file mode 100644
+index 0000000..3aa6d60
+--- /dev/null
++++ b/src/recommender/console/templates/base.html
+@@ -0,0 +1,19 @@
++<!doctype html>
++<html lang="en">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <meta name="csrf-token" content="{{ csrf_token() }}">
++  <title>{% block title %}Recommender console{% endblock %}</title>
++  <link rel="stylesheet" href="{{ url_for('static', path='console.css') }}">
++</head>
++{# htmx sends this header on every request it makes; plain forms use {% from "_forms.html" import csrf_field %}{{ csrf_field() }}. #}
++<body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>
++  <header>
++    <a class="brand" href="/">Recommender console</a>
++  </header>
++  <main>
++    {% block content %}{% endblock %}
++  </main>
++</body>
++</html>
+diff --git a/src/recommender/console/templates/home.html b/src/recommender/console/templates/home.html
+new file mode 100644
+index 0000000..bb2b7de
+--- /dev/null
++++ b/src/recommender/console/templates/home.html
+@@ -0,0 +1,18 @@
++{% extends "base.html" %}
++{% block content %}
++<h1>The twosclub Collection</h1>
++<p class="muted">Discord bot: {{ "on" if discord else "off" }}. Picks, runs and feedback pages come in later releases.</p>
++<h2>Latest runs</h2>
++{% if runs %}
++<table>
++  <thead><tr><th>Run</th><th>Kind</th><th>Status</th><th>Started</th></tr></thead>
++  <tbody>
++  {% for r in runs %}
++    <tr><td>{{ r.id }}</td><td>{{ r.kind }}</td><td>{{ r.status }}</td><td>{{ r.started }}</td></tr>
++  {% endfor %}
++  </tbody>
++</table>
++{% else %}
++<p>No runs yet.</p>
++{% endif %}
++{% endblock %}
+diff --git a/src/recommender/console/web.py b/src/recommender/console/web.py
+new file mode 100644
+index 0000000..95517b1
+--- /dev/null
++++ b/src/recommender/console/web.py
+@@ -0,0 +1,213 @@
++"""The console web app: FastAPI + Jinja2, LAN only, no login (D3 (b), accepted risk R17).
++
++Because anyone on the LAN can open it, the protections are about *other web pages*, not users:
++
++- Host allowlist (`console.allowed_hosts`): stops DNS rebinding, where a hostile page re-points its
++  own name at the console and becomes "same origin".
++- CSRF on every request other than GET/HEAD/OPTIONS, enforced by middleware so a new POST route can't forget it:
++  Origin (or, failing that, Referer) must match Host, and a token issued by this process must be
++  present (`X-CSRF-Token` header for htmx, `csrf_token` field for urlencoded forms).
++- Security headers: no framing (clickjacking), same-origin referrers, scripts and styles from self.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import hmac
++import logging
++import secrets
++import time
++from pathlib import Path
++from typing import Any, Callable
++from urllib.parse import parse_qs, urlsplit
++
++from fastapi import FastAPI, Request
++from fastapi.responses import JSONResponse
++from fastapi.staticfiles import StaticFiles
++from fastapi.templating import Jinja2Templates
++from starlette.datastructures import Headers, MutableHeaders
++from starlette.middleware.trustedhost import TrustedHostMiddleware
++from starlette.responses import PlainTextResponse
++from starlette.types import ASGIApp, Message, Receive, Scope, Send
++
++from ..config import Config
++from ..db import DB
++from .health import Health
++
++log = logging.getLogger(__name__)
++
++HERE = Path(__file__).parent
++SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}   # everything else needs the CSRF checks
++SECURITY_HEADERS = {
++    "content-security-policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
++    "x-frame-options": "DENY",
++    "x-content-type-options": "nosniff",
++    "referrer-policy": "same-origin",
++}
++
++
++class CsrfTokens:
++    """Signed, expiring tokens. The key lives only in this process, so a restart means reloading the page.
++
++    Tokens aren't tied to a user (there are no users); what they prove is that the form came from a
++    page this console served, which a page on another origin can't read.
++    """
++
++    def __init__(self, key: bytes | None = None, max_age_s: float = 7 * 86400,
++                 clock: Callable[[], float] = time.time):
++        self._key = key or secrets.token_bytes(32)
++        self.max_age_s = max_age_s
++        self._clock = clock
++
++    def _sig(self, issued: str) -> str:
++        return hmac.new(self._key, issued.encode(), hashlib.sha256).hexdigest()
++
++    def issue(self) -> str:
++        issued = str(int(self._clock()))
++        return f"{issued}.{self._sig(issued)}"
++
++    def valid(self, token: str | None) -> bool:
++        if not token or "." not in token:
++            return False
++        issued, sig = token.split(".", 1)
++        if not issued.isdigit() or not hmac.compare_digest(sig.encode("utf-8", "replace"), self._sig(issued).encode()):
++            return False
++        age = self._clock() - int(issued)
++        return -60 <= age <= self.max_age_s
++
++
++def _netloc(url: str) -> str:
++    try:
++        return urlsplit(url).netloc.lower()
++    except ValueError:
++        return ""
++
++
++class CsrfMiddleware:
++    def __init__(self, app: ASGIApp, tokens: CsrfTokens, max_body: int = 1 << 20):
++        self.app = app
++        self.tokens = tokens
++        self.max_body = max_body
++
++    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++        if scope["type"] != "http" or scope["method"] in SAFE_METHODS:
++            await self.app(scope, receive, send)
++            return
++        headers = Headers(scope=scope)
++        if problem := self._origin_problem(headers):
++            await self._refuse(scope, receive, send, problem)
++            return
++        token = headers.get("x-csrf-token")
++        if token is None:
++            ctype = headers.get("content-type", "").split(";")[0].strip().lower()
++            if ctype != "application/x-www-form-urlencoded":
++                await self._refuse(scope, receive, send, "missing CSRF token")
++                return
++            try:
++                body = await self._read_body(receive)
++            except _Disconnected:
++                return   # never hand a route a truncated form
++            if body is None:
++                await PlainTextResponse("request body too large", status_code=413)(scope, receive, send)
++                return
++            token = parse_qs(body.decode("utf-8", "replace")).get("csrf_token", [None])[0]
++            receive = _replay(body, receive)
++        if not self.tokens.valid(token):
++            await self._refuse(scope, receive, send, "invalid or expired CSRF token: reload the page")
++            return
++        await self.app(scope, receive, send)
++
++    @staticmethod
++    def _origin_problem(headers: Headers) -> str | None:
++        host = headers.get("host", "").lower()
++        origin = headers.get("origin")
++        if origin is not None:
++            return None if origin != "null" and _netloc(origin) == host else "cross-origin request"
++        referer = headers.get("referer")
++        if referer is not None:
++            return None if _netloc(referer) == host else "cross-origin referer"
++        return "missing Origin and Referer"
++
++    async def _read_body(self, receive: Receive) -> bytes | None:
++        chunks, size = [], 0
++        while True:
++            msg = await receive()
++            if msg["type"] != "http.request":
++                raise _Disconnected
++            chunk = msg.get("body", b"")
++            size += len(chunk)
++            if size > self.max_body:
++                return None
++            chunks.append(chunk)
++            if not msg.get("more_body"):
++                break
++        return b"".join(chunks)
++
++    @staticmethod
++    async def _refuse(scope: Scope, receive: Receive, send: Send, reason: str) -> None:
++        log.warning("refused %s %s: %s", scope["method"], scope["path"], reason)
++        await PlainTextResponse(f"forbidden: {reason}", status_code=403)(scope, receive, send)
++
++
++class _Disconnected(Exception):
++    pass
++
++
++def _replay(body: bytes, receive: Receive) -> Receive:
++    sent = False
++
++    async def replay() -> Message:
++        nonlocal sent
++        if not sent:
++            sent = True
++            return {"type": "http.request", "body": body, "more_body": False}
++        return await receive()
++
++    return replay
++
++
++class SecurityHeadersMiddleware:
++    def __init__(self, app: ASGIApp):
++        self.app = app
++
++    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++        if scope["type"] != "http":
++            await self.app(scope, receive, send)
++            return
++
++        async def with_headers(msg: Message) -> None:
++            if msg["type"] == "http.response.start":
++                h = MutableHeaders(scope=msg)
++                for k, v in SECURITY_HEADERS.items():
++                    h.setdefault(k, v)
++            await send(msg)
++
++        await self.app(scope, receive, with_headers)
++
++
++def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None = None) -> FastAPI:
++    tokens = tokens or CsrfTokens()
++    app = FastAPI(title="Plex recommender console", docs_url=None, redoc_url=None, openapi_url=None)
++    templates = Jinja2Templates(directory=HERE / "templates")
++    templates.env.globals["csrf_token"] = tokens.issue
++    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
++
++    @app.api_route("/healthz", methods=["GET", "HEAD"])  # HEAD for probes like `wget --spider`
++    def healthz() -> JSONResponse:
++        ok, body = health.check()
++        return JSONResponse(body, status_code=200 if ok else 503)
++
++    @app.get("/")
++    def home(request: Request) -> Any:
++        rows = db.conn.execute(
++            "SELECT id, kind, status, started_at, finished_at FROM run ORDER BY id DESC LIMIT 5").fetchall()
++        runs = [{**dict(r), "started": time.strftime("%a %d %b %Y %H:%M", time.localtime(r["started_at"]))}
++                for r in rows]
++        return templates.TemplateResponse(request, "home.html", {"runs": runs, "discord": health.discord_enabled})
++
++    # Starlette: the last middleware added runs first. Host check, then headers, then CSRF.
++    app.add_middleware(CsrfMiddleware, tokens=tokens)
++    app.add_middleware(SecurityHeadersMiddleware)
++    app.add_middleware(TrustedHostMiddleware, allowed_hosts=cfg.console.allowed_hosts)
++    app.state.csrf = tokens
++    return app
+diff --git a/tests/test_supervisor.py b/tests/test_supervisor.py
+new file mode 100644
+index 0000000..dbc7a07
+--- /dev/null
++++ b/tests/test_supervisor.py
+@@ -0,0 +1,197 @@
++import asyncio
++import threading
++
++from recommender.console.supervisor import Supervisor
++
++
++class FakeTime:
++    """Clock and sleep that advance instantly, so loop timing is tested without waiting."""
++
++    def __init__(self):
++        self.now = 1000.0
++        self.sleeps: list[float] = []
++
++    def clock(self):
++        return self.now
++
++    async def sleep(self, s):
++        self.sleeps.append(s)
++        self.now += s
++        await asyncio.sleep(0)
++
++
++def _run_until(sup, cond, limit=200):
++    async def go():
++        task = asyncio.create_task(sup.run())
++        for _ in range(limit):
++            await asyncio.sleep(0)
++            if cond():
++                break
++        task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++    asyncio.run(go())
++
++
++def test_loop_crash_isolated(caplog):
++    """A loop that keeps raising is logged and backed off; the other loop keeps its normal pace."""
++    t = FakeTime()
++    sup = Supervisor(backoff_min=5, backoff_max=40, clock=t.clock, sleep=t.sleep)
++    good = []
++
++    async def crashing():
++        raise RuntimeError("boom")
++
++    async def healthy():
++        good.append(t.now)
++
++    sup.every("crashing", 60, crashing)
++    sup.every("healthy", 60, healthy)
++    _run_until(sup, lambda: sup.states()["crashing"].failures >= 5 and len(good) >= 5)
++
++    bad, ok = sup.states()["crashing"], sup.states()["healthy"]
++    assert bad.failures >= 5 and bad.last_ok_at is None
++    assert bad.last_error == "RuntimeError"   # type only: /healthz is LAN-readable
++    assert ok.failures == 0 and ok.runs >= 5 and ok.last_error is None
++    assert "loop crashing failed" in caplog.text and "boom" in caplog.text  # with traceback
++    assert [sup.backoff(n) for n in range(1, 6)] == [5, 10, 20, 40, 40]   # doubling, capped
++
++
++def test_backoff_resets_after_success():
++    t = FakeTime()
++    sup = Supervisor(backoff_min=5, backoff_max=600, clock=t.clock, sleep=t.sleep)
++    calls = []
++
++    async def flaky():
++        calls.append(1)
++        if len(calls) <= 2:
++            raise ValueError("not yet")
++
++    sup.every("flaky", 60, flaky)
++    _run_until(sup, lambda: len(calls) >= 4)
++    st = sup.states()["flaky"]
++    assert st.failures == 0 and st.last_ok_at is not None
++    assert st.last_error == "ValueError"   # kept until replaced
++    assert t.sleeps[:4] == [5, 10, 60, 60]
++
++
++def test_sync_pass_runs_in_worker_thread():
++    """Sync passes (SQLite, HTTP) must not block the event loop."""
++    t = FakeTime()
++    sup = Supervisor(clock=t.clock, sleep=t.sleep)
++    seen = []
++    sup.every("sync", 60, lambda: seen.append(threading.current_thread() is threading.main_thread()))
++
++    async def go():
++        return await sup.run_pass("sync")
++
++    assert asyncio.run(go()) is True
++    assert seen == [False]
++
++
++def test_system_exit_in_pass_is_isolated():
++    t = FakeTime()
++    sup = Supervisor(clock=t.clock, sleep=t.sleep)
++
++    def exits():
++        raise SystemExit("missing environment variables: X")
++
++    sup.every("exits", 60, exits)
++    assert asyncio.run(sup.run_pass("exits")) is False
++    assert sup.states()["exits"].failures == 1
++
++
++def test_initial_delay_and_duplicate_name():
++    import pytest
++    t = FakeTime()
++    sup = Supervisor(clock=t.clock, sleep=t.sleep)
++    sup.every("later", 60, lambda: None, initial_delay=30)
++    with pytest.raises(ValueError):
++        sup.every("later", 60, lambda: None)
++    _run_until(sup, lambda: sup.states()["later"].runs >= 1)
++    assert t.sleeps[0] == 30
++
++
++def test_no_loops_runs_until_cancelled():
++    sup = Supervisor()
++
++    async def go():
++        task = asyncio.create_task(sup.run())
++        await asyncio.sleep(0.01)
++        assert not task.done()
++        task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++
++    asyncio.run(go())
++
++
++# --- T2 review fixes -------------------------------------------------------------------------------
++def test_backoff_never_overflows():
++    sup = Supervisor(backoff_min=5, backoff_max=600)
++    assert sup.backoff(1025) == sup.backoff(10_000) == 600
++
++
++def test_long_failure_streak_leaves_siblings_running():
++    """Past ~1025 straight failures the old backoff overflowed and took every loop down."""
++    t = FakeTime()
++    sup = Supervisor(backoff_min=5, backoff_max=600, clock=t.clock, sleep=t.sleep)
++    good = []
++
++    def crashing():
++        raise RuntimeError("down for a week")
++
++    async def healthy():
++        good.append(1)
++
++    sup.every("crashing", 60, crashing)
++    sup.every("healthy", 60, healthy)
++    sup._loops["crashing"].state.failures = 1100   # as if it had been failing for days
++    _run_until(sup, lambda: sup.states()["crashing"].failures >= 1110, limit=2000)
++    assert sup.states()["crashing"].failures >= 1110
++    assert len(good) >= 5
++
++
++def test_sync_callable_returning_coroutine_is_awaited():
++    t = FakeTime()
++    sup = Supervisor(clock=t.clock, sleep=t.sleep)
 +    done = []
 +
-+    def write():
-+        b = DB(p)
-+        b.conn.execute("INSERT INTO http_cache VALUES ('b', '1', 0)")
-+        b.conn.commit()
-+        done.append(True)
++    async def poll():
++        done.append(1)
 +
-+    t = threading.Thread(target=write)
-+    t.start()
-+    t.join(0.3)
-+    assert done == []          # still waiting, not failed
-+    a.conn.commit()
-+    t.join(5)
-+    assert done == [True]
++    async def failing():
++        raise ValueError("bad")
++
++    sup.every("wrapped", 60, lambda: poll())
++    sup.every("wrapped_fail", 60, lambda: failing())
++    assert asyncio.run(sup.run_pass("wrapped")) is True and done == [1]
++    assert asyncio.run(sup.run_pass("wrapped_fail")) is False
++    assert sup.states()["wrapped_fail"].last_error == "ValueError"
 +
 +
-+# --- added by tester (T1) -----------------------------------------------------------------------
-+def test_statement_splitter_matches_executescript_on_real_schema():
-+    """Splitting SCHEMA into statements must build exactly the schema executescript builds."""
-+    ref = sqlite3.connect(":memory:")
-+    for script in SCHEMA:
-+        ref.executescript(script)
-+    split = sqlite3.connect(":memory:")
-+    n = 0
-+    for script in SCHEMA:
-+        for stmt in dbmod._statements(script):
-+            split.execute(stmt)
-+            n += 1
-+    q = "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
-+    assert ref.execute(q).fetchall() == split.execute(q).fetchall()
-+    assert n > len(SCHEMA)
++def test_last_error_is_type_only(caplog):
++    t = FakeTime()
++    sup = Supervisor(clock=t.clock, sleep=t.sleep)
++
++    def leaky():
++        raise RuntimeError("GET http://tautulli/api/v2?apikey=SECRET123 failed")
++
++    sup.every("leaky", 60, leaky)
++    asyncio.run(sup.run_pass("leaky"))
++    assert sup.states()["leaky"].last_error == "RuntimeError"
++    assert "SECRET123" not in str(sup.states()["leaky"].as_dict())
++    assert "SECRET123" in caplog.text    # the owner can still read it in the service log
 +
 +
-+def test_splitter_keeps_semicolons_in_strings_and_comments_and_rejects_partial():
-+    stmts = dbmod._statements(V3_TEST)
-+    assert len(stmts) == 2 and "'x;y'" in stmts[1]
-+    with pytest.raises(ValueError):
-+        dbmod._statements("CREATE TABLE a (x); INSERT INTO a VALUES ('unterminated")
++def test_register_after_start_refused():
++    import pytest
++    sup = Supervisor()
++
++    async def go():
++        task = asyncio.create_task(sup.run())
++        await asyncio.sleep(0)
++        with pytest.raises(RuntimeError):
++            sup.every("late", 60, lambda: None)
++        task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++
++    asyncio.run(go())
+diff --git a/tests/test_web.py b/tests/test_web.py
+new file mode 100644
+index 0000000..79195d4
+--- /dev/null
++++ b/tests/test_web.py
+@@ -0,0 +1,492 @@
++import pytest
++from fastapi.testclient import TestClient
++
++from recommender.config import Config, ConsoleSecrets, Secrets
++from recommender.console.main import build
++from recommender.console.web import CsrfTokens
++from recommender.db import DB
++
++HOST = "recommender.swarm.localdomain"
++BASE = f"http://{HOST}"
 +
 +
-+def test_memory_db_migrates_without_copy_and_is_current(tmp_path, monkeypatch):
-+    monkeypatch.chdir(tmp_path)
-+    d = DB(":memory:")
-+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
-+    assert list(tmp_path.iterdir()) == []  # no file, no pre-v copy
++def _cfg(tmp_path, **console):
++    console.setdefault("allowed_hosts", [HOST, "media_plex-recommender-console", "localhost"])
++    return Config.model_validate({
++        "data_dir": str(tmp_path),
++        "urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
++        "console": console,
++    })
 +
 +
-+def test_old_engine_5s_connection_coexists_with_newer_schema(tmp_path, monkeypatch):
-+    """Today's engine (plain connect, 5 s timeout, schema v2) must read and write a migrated DB."""
-+    p = tmp_path / "e.db"
-+    _make_v2_with_data(p)
-+    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
-+    DB(p)
-+    old = sqlite3.connect(p)  # default timeout 5 s, like the pre-T1 DB class
-+    old.row_factory = sqlite3.Row
-+    old.execute("PRAGMA journal_mode=WAL")
-+    assert old.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == 1
-+    old.execute("INSERT INTO http_cache VALUES ('k2', '2', 0)")
-+    old.execute("INSERT INTO run (started_at, kind, status) VALUES (0, 'live', 'running')")
-+    old.commit()
-+    assert old.execute("PRAGMA user_version").fetchone()[0] == 3
++def _secrets(token=""):
++    return ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="t", plex_token="t", seerr_api_key="t",
++                          discord_bot_token=token)
 +
 +
-+def test_new_db_reopened_at_current_version_makes_no_copy(tmp_path):
-+    p = tmp_path / "e.db"
-+    DB(p)
-+    DB(p)
-+    assert not list(tmp_path.glob("e.db.pre-v*"))
++@pytest.fixture
++def app(tmp_path):
++    app, _sup, _health = build(_cfg(tmp_path), _secrets())
++
++    @app.post("/test/echo")  # stands in for the rules/identity POST routes of later tasks
++    async def echo():
++        return {"ok": True}
++
++    return app
 +
 +
-+def test_concurrent_migrate_once_across_processes(tmp_path):
-+    """Separate OS processes race to migrate the same v2 file; INSERT in v3 must run once."""
-+    import os
++@pytest.fixture
++def client(app):
++    return TestClient(app, base_url=BASE)
++
++
++def test_healthz_ok_without_discord(client):
++    r = client.get("/healthz")
++    assert r.status_code == 200
++    body = r.json()
++    assert body["status"] == "ok" and body["discord"] == "off" and body["problems"] == []
++    assert body["schema"] >= 2
++
++
++def test_healthz_503_when_db_fails(tmp_path):
++    app, _sup, health = build(_cfg(tmp_path), _secrets())
++
++    class Broken:
++        @property
++        def conn(self):
++            raise OSError("disk gone")
++
++    health.db = Broken()
++    r = TestClient(app, base_url=BASE).get("/healthz")
++    assert r.status_code == 503
++    assert r.json()["problems"] == ["db: OSError"]
++
++
++def test_healthz_reports_discord_on_with_token(tmp_path):
++    app, _sup, _health = build(_cfg(tmp_path), _secrets(token="x"))
++    assert TestClient(app, base_url=BASE).get("/healthz").json()["discord"] == "on"
++
++
++def test_base_page_renders_runs_and_token(tmp_path):
++    db = DB(tmp_path / "engine.db")
++    db.start_run("run")
++    app, _sup, _health = build(_cfg(tmp_path), _secrets(), db=db)
++    r = TestClient(app, base_url=BASE).get("/")
++    assert r.status_code == 200
++    assert "Latest runs" in r.text and "<td>run</td>" in r.text
++    assert 'name="csrf-token"' in r.text and "X-CSRF-Token" in r.text
++    assert r.headers["x-frame-options"] == "DENY"
++    assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
++    assert TestClient(app, base_url=BASE).get("/static/console.css").status_code == 200
++
++
++def test_post_requires_csrf(app, client):
++    tok = app.state.csrf.issue()
++    same = {"Origin": BASE}
++    # no Origin and no Referer
++    assert client.post("/test/echo", headers={"X-CSRF-Token": tok}).status_code == 403
++    # another site's page posting with a stolen-looking token
++    assert client.post("/test/echo", headers={"Origin": "http://evil.example", "X-CSRF-Token": tok}).status_code == 403
++    assert client.post("/test/echo", headers={"Origin": "null", "X-CSRF-Token": tok}).status_code == 403
++    assert client.post("/test/echo", headers={"Referer": "http://evil.example/x", "X-CSRF-Token": tok}).status_code == 403
++    # same origin, but no token / a bad token
++    assert client.post("/test/echo", headers=same).status_code == 403
++    assert client.post("/test/echo", headers={**same, "X-CSRF-Token": "123.abc"}).status_code == 403
++    assert client.post("/test/echo", headers=same, data={"csrf_token": "nope"}).status_code == 403
++    # JSON or multipart bodies must carry the header; a body field isn't read
++    assert client.post("/test/echo", headers=same, json={"csrf_token": tok}).status_code == 403
++    # accepted: htmx header, urlencoded form field, Referer fallback
++    assert client.post("/test/echo", headers={**same, "X-CSRF-Token": tok}).json() == {"ok": True}
++    assert client.post("/test/echo", headers=same, data={"csrf_token": tok, "x": "1"}).json() == {"ok": True}
++    assert client.post("/test/echo", headers={"Referer": f"{BASE}/rules", "X-CSRF-Token": tok}).status_code == 200
++    # other unsafe methods are covered too, even on routes that don't exist
++    assert client.delete("/test/echo", headers=same).status_code == 403
++    assert client.put("/anything", headers=same).status_code == 403
++
++
++def test_form_body_still_reaches_route_after_csrf_check(tmp_path):
++    from fastapi import Request
++    app, _sup, _health = build(_cfg(tmp_path), _secrets())
++
++    @app.post("/test/form")
++    async def form(request: Request):
++        return dict(await request.form())
++
++    tok = app.state.csrf.issue()
++    r = TestClient(app, base_url=BASE).post("/test/form", headers={"Origin": BASE},
++                                            data={"csrf_token": tok, "title": "Knives Out"})
++    assert r.json() == {"csrf_token": tok, "title": "Knives Out"}
++
++
++def test_oversized_form_refused(app, client):
++    tok = app.state.csrf.issue()
++    r = client.post("/test/echo", headers={"Origin": BASE}, data={"csrf_token": tok, "x": "a" * (2 << 20)})
++    assert r.status_code == 413
++
++
++def test_csrf_token_expiry_and_forgery():
++    now = [1_000_000.0]
++    a = CsrfTokens(key=b"k" * 32, max_age_s=100, clock=lambda: now[0])
++    tok = a.issue()
++    assert a.valid(tok)
++    assert not CsrfTokens(key=b"j" * 32, clock=lambda: now[0]).valid(tok)  # other process / restart
++    issued, sig = tok.split(".")
++    assert not a.valid(f"{int(issued) + 50}.{sig}")                      # tampered timestamp
++    now[0] += 101
++    assert not a.valid(tok)
++    assert not a.valid(None) and not a.valid("") and not a.valid("x.y")
++
++
++def test_unknown_host_refused(app):
++    """DNS rebinding: a hostile name pointed at the console must not be served."""
++    r = TestClient(app, base_url="http://evil.example").get("/")
++    assert r.status_code == 400
++    tok = app.state.csrf.issue()
++    r = TestClient(app, base_url="http://evil.example").post(
++        "/test/echo", headers={"Origin": "http://evil.example", "X-CSRF-Token": tok})
++    assert r.status_code == 400
++
++
++def test_healthcheck_hostname_and_port_allowed(app):
++    assert TestClient(app, base_url="http://media_plex-recommender-console:8080").get("/healthz").status_code == 200
++
++
++def test_no_api_docs_exposed(client):
++    for path in ("/docs", "/redoc", "/openapi.json"):
++        assert client.get(path).status_code == 404
++
++
++def test_console_secrets_need_no_arr_keys(monkeypatch):
++    for name in ("RADARR_API_KEY", "SONARR_API_KEY", "LITELLM_API_KEY", "KUMA_PUSH_URL", "DISCORD_BOT_TOKEN"):
++        monkeypatch.delenv(name, raising=False)
++    for name in ("TMDB_API_KEY", "TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
++        monkeypatch.setenv(name, "x")
++    s = ConsoleSecrets.from_env()
++    assert s.discord_bot_token == ""
++    assert not {"radarr_api_key", "sonarr_api_key", "litellm_api_key", "kuma_push_url"} & set(ConsoleSecrets.model_fields)
++    with pytest.raises(SystemExit):   # the engine's Secrets still needs them
++        Secrets.from_env()
++
++
++def test_console_secrets_missing_names_only(monkeypatch, capsys):
++    monkeypatch.setenv("TMDB_API_KEY", "secret-value-123")
++    for name in ("TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
++        monkeypatch.delenv(name, raising=False)
++    with pytest.raises(SystemExit) as e:
++        ConsoleSecrets.from_env()
++    assert "TAUTULLI_API_KEY" in str(e.value) and "secret-value-123" not in str(e.value)
++
++
++def test_console_config_defaults_and_listen():
++    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
++    assert cfg.console.host_port == ("0.0.0.0", 8080)
++    assert cfg.discord.dm_enabled is False and cfg.discord.digest_enabled is False
++    assert cfg.summaries.enabled is False
++    assert cfg.discord.dm_cap_per_7d == 2 and cfg.discord.quiet_hours == ["22:00", "09:00"]
++
++
++def test_example_config_loads():
++    import pathlib
++
++    import yaml
++    raw = yaml.safe_load((pathlib.Path(__file__).parent.parent / "config.example.yaml").read_text())
++    cfg = Config.model_validate(raw)
++    assert cfg.console.listen == "0.0.0.0:8080"
++
++
++def test_engine_import_does_not_load_web_deps():
++    """Engine commands shouldn't pay for FastAPI/discord.py imports (256 MB service)."""
 +    import subprocess
 +    import sys
-+    import textwrap
-+    import time
-+    from pathlib import Path
-+
-+    p = tmp_path / "e.db"
-+    _make_v2_with_data(p)
-+    src = str(Path(dbmod.__file__).resolve().parent.parent)
-+    go = tmp_path / "go"
-+    code = textwrap.dedent(f"""
-+        import os, sys, time
-+        sys.path.insert(0, {src!r})
-+        from recommender import db as m
-+        m.SCHEMA = m.SCHEMA + [{V3_TEST!r}]
-+        while not os.path.exists({str(go)!r}):
-+            time.sleep(0.005)
-+        m.DB({str(p)!r})
-+    """)
-+    procs = [subprocess.Popen([sys.executable, "-I", "-c", code], stderr=subprocess.PIPE) for _ in range(4)]
-+    time.sleep(1.0)  # let every child finish importing and start polling
-+    go.write_text("x")
-+    errs = []
-+    for pr in procs:
-+        _, err = pr.communicate(timeout=60)
-+        if pr.returncode != 0:
-+            errs.append(err.decode()[-400:])
-+    assert errs == []
-+    c = sqlite3.connect(p)
-+    assert c.execute("PRAGMA user_version").fetchone()[0] == 3
-+    assert c.execute("SELECT COUNT(*) FROM t3").fetchone()[0] == 1
-+    assert (tmp_path / "e.db.pre-v3").exists()
-+    assert not list(tmp_path.glob("*.tmp"))
-+    cp = sqlite3.connect(tmp_path / "e.db.pre-v3")
-+    assert cp.execute("PRAGMA user_version").fetchone()[0] == 2
++    code = "import sys, recommender.cli; print(any(m in sys.modules for m in ('fastapi', 'discord', 'uvicorn')))"
++    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.strip()
++    assert out == "False"
 +
 +
-+def test_splitter_allows_trailing_comment():
-+    assert dbmod._statements("CREATE TABLE a (x);\n  -- a note at the end\n  /* and another */\n") == ["CREATE TABLE a (x);"]
-+    with pytest.raises(ValueError):
-+        dbmod._statements("CREATE TABLE a (x);\nCREATE TABLE b (y)  -- no terminator")
++# ---- extra CSRF / host / method probes (T2 tester) ----
++
++def test_token_after_large_field_still_accepted(app, client):
++    tok = app.state.csrf.issue()
++    r = client.post("/test/echo", headers={"Origin": BASE}, data={"big": "a" * 500_000, "csrf_token": tok})
++    assert r.status_code == 200
 +
 +
-+def test_vacuum_failure_aborts_migration_cleanly(tmp_path, monkeypatch):
-+    p = tmp_path / "e.db"
-+    _make_v2_with_data(p)
-+    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
-+
-+    class BadUUID:  # tmp path inside a directory that doesn't exist, so VACUUM INTO fails
-+        hex = "missing-dir/x"
-+
-+    monkeypatch.setattr(dbmod.uuid, "uuid4", lambda: BadUUID())
-+    with pytest.raises(sqlite3.OperationalError):
-+        DB(p)
-+    c = sqlite3.connect(p)
-+    assert c.execute("PRAGMA user_version").fetchone()[0] == 2
-+    assert not list(tmp_path.glob("e.db.pre-v*"))
++def test_origin_port_or_host_mismatch_refused(app, client):
++    tok = app.state.csrf.issue()
++    for origin in (f"{BASE}:8080", f"http://{HOST}.evil.example", f"http://evil.example/{HOST}",
++                   f"http://{HOST}@evil.example"):
++        r = client.post("/test/echo", headers={"Origin": origin, "X-CSRF-Token": tok})
++        assert r.status_code == 403, origin
 +
 +
-+def test_link_failure_removes_tmp_and_aborts(tmp_path, monkeypatch):
-+    p = tmp_path / "e.db"
-+    _make_v2_with_data(p)
-+    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
-+
-+    def no_link(src, dst):
-+        raise PermissionError("hard links not supported")
-+
-+    monkeypatch.setattr(dbmod.os, "link", no_link)
-+    with pytest.raises(PermissionError):
-+        DB(p)
-+    assert not list(tmp_path.glob("*.tmp"))
-+    assert not (tmp_path / "e.db.pre-v3").exists()
-+    assert sqlite3.connect(p).execute("PRAGMA user_version").fetchone()[0] == 2
-diff --git a/tests/test_lifecycle.py b/tests/test_lifecycle.py
-index 0aa46fd..363d8d2 100644
---- a/tests/test_lifecycle.py
-+++ b/tests/test_lifecycle.py
-@@ -39,3 +39,114 @@ def test_rotation_keeps_newest_n_imported_per_library():
-     r2 = FakeArr()
-     rotate(cfg, db, snap, r2, s, dry_run=True)
-     assert r2.calls == []
++def test_origin_and_host_case_insensitive(app):
++    tok = app.state.csrf.issue()
++    c = TestClient(app, base_url="http://Recommender.Swarm.LocalDomain")
++    r = c.post("/test/echo", headers={"Origin": f"http://{HOST.upper()}", "X-CSRF-Token": tok})
++    assert r.status_code == 200
 +
 +
-+class FakeRadarr(FakeArr):
-+    """Radarr whose history call lets a second connection write, as the console would mid-run."""
-+
-+    def __init__(self, on_history):
-+        super().__init__()
-+        self.on_history = on_history
-+        self.history_calls = 0
-+
-+    def movie_history(self, movie_id):
-+        self.history_calls += 1
-+        self.on_history(self.history_calls)
-+        return [{"eventType": "downloadFolderImported", "date": "2026-11-20T00:00:00Z"}]
++def test_origin_scheme_behind_tls_proxy_accepted(app, client):
++    """The proxy may terminate TLS, so Origin is https while the console sees http. Same host is OK."""
++    tok = app.state.csrf.issue()
++    r = client.post("/test/echo", headers={"Origin": f"https://{HOST}", "X-CSRF-Token": tok})
++    assert r.status_code == 200
 +
 +
-+def test_writer_not_blocked_during_lifecycle(tmp_path):
-+    import sqlite3
++def test_head_healthz_allowed(client):
++    """HEAD-based probes (busybox `wget --spider`, some Kuma setups) must not get 405."""
++    assert client.head("/healthz").status_code == 200
 +
-+    from recommender.lifecycle import update
 +
++def test_safe_methods_not_blocked(app, client):
++    assert client.get("/healthz").status_code == 200
++    # OPTIONS passes the CSRF layer (it's the route layer's 405, not 403)
++    assert client.options("/test/echo").status_code != 403
++
++
++def test_csrf_failure_blocks_route_side_effects(tmp_path):
++    hits = []
++    app, _sup, _health = build(_cfg(tmp_path), _secrets())
++
++    @app.post("/test/side")
++    async def side():
++        hits.append(1)
++        return {}
++
++    c = TestClient(app, base_url=BASE)
++    c.post("/test/side", headers={"Origin": BASE})
++    c.post("/test/side", headers={"Origin": "http://evil.example", "X-CSRF-Token": app.state.csrf.issue()})
++    assert hits == []
++
++
++def _asgi_post(app, messages, headers):
++    """Drive the ASGI app directly with a multi-message (chunked) request body."""
++    import asyncio
++    sent = []
++    queue = list(messages)
++
++    async def receive():
++        return queue.pop(0) if queue else {"type": "http.disconnect"}
++
++    async def send(msg):
++        sent.append(msg)
++
++    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
++             "scheme": "http", "path": "/test/form", "raw_path": b"/test/form", "query_string": b"",
++             "root_path": "", "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
++             "client": ("127.0.0.1", 1), "server": (HOST, 80)}
++    asyncio.run(app(scope, receive, send))
++    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
++    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
++    return status, body
++
++
++def test_multi_message_body_token_in_last_chunk_and_replayed(tmp_path):
++    import json
++
++    from fastapi import Request
++    app, _sup, _health = build(_cfg(tmp_path), _secrets())
++
++    @app.post("/test/form")
++    async def form(request: Request):
++        return dict(await request.form())
++
++    tok = app.state.csrf.issue()
++    parts = [f"title=Knives+Out&csrf_".encode(), f"token={tok}&z=".encode(), b"1"]
++    msgs = [{"type": "http.request", "body": p, "more_body": i < len(parts) - 1} for i, p in enumerate(parts)]
++    hdrs = {"host": HOST, "origin": BASE, "content-type": "application/x-www-form-urlencoded"}
++    status, body = _asgi_post(app, msgs, hdrs)
++    assert status == 200
++    assert json.loads(body) == {"title": "Knives Out", "csrf_token": tok, "z": "1"}
++
++
++def test_multi_message_body_without_token_refused_and_oversize_413(tmp_path):
++    app, _sup, _health = build(_cfg(tmp_path), _secrets())
++
++    @app.post("/test/form")
++    async def form():
++        return {}
++
++    hdrs = {"host": HOST, "origin": BASE, "content-type": "application/x-www-form-urlencoded"}
++    msgs = [{"type": "http.request", "body": b"a=1&", "more_body": True},
++            {"type": "http.request", "body": b"b=2", "more_body": False}]
++    assert _asgi_post(app, msgs, hdrs)[0] == 403
++    big = [{"type": "http.request", "body": b"x" * 600_000, "more_body": True} for _ in range(2)]
++    big.append({"type": "http.request", "body": b"", "more_body": False})
++    assert _asgi_post(app, big, hdrs)[0] == 413
++
++
++def test_crashing_loop_does_not_stop_web_app(tmp_path):
++    """The web app keeps serving (/healthz 200, loop failure visible) while a supervised loop crashes."""
++    import asyncio
++
++    import httpx
++    app, sup, _health = build(_cfg(tmp_path), _secrets())
++
++    async def crashing():
++        raise RuntimeError("boom")
++
++    sup.every("crashing", 0.01, crashing)
++    sup.backoff_min = sup.backoff_max = 0.01
++
++    async def go():
++        task = asyncio.create_task(sup.run())
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as c:
++            for _ in range(100):
++                await asyncio.sleep(0.01)
++                if sup.states()["crashing"].failures >= 3:
++                    break
++            r = await c.get("/healthz")
++            home = await c.get("/")
++        alive = not task.done()
++        task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++        return r, home, alive
++
++    r, home, alive = asyncio.run(go())
++    assert alive and home.status_code == 200
++    assert r.status_code == 200   # T5 decides whether loop failures turn /healthz 503
++    assert r.json()["loops"]["crashing"]["failures"] >= 3
++
++
++# --- T2 review fixes -------------------------------------------------------------------------------
++def test_non_ascii_csrf_token_is_403_not_500(app, client):
++    same = {"Origin": BASE}
++    assert client.post("/test/echo", headers={**same, "X-CSRF-Token": "1.é".encode()}).status_code == 403
++    assert client.post("/test/echo", headers=same, data={"csrf_token": "1.é"}).status_code == 403
++    assert not CsrfTokens().valid("1.é")
++
++
++def test_disconnect_mid_body_never_reaches_route(tmp_path):
++    import asyncio
++
++    from recommender.console.web import CsrfMiddleware
++    tokens = CsrfTokens()
++    called = []
++
++    async def inner(scope, receive, send):
++        called.append(1)
++
++    mw = CsrfMiddleware(inner, tokens)
++    msgs = [{"type": "http.request", "body": f"csrf_token={tokens.issue()}&tmdb_id=12".encode(), "more_body": True},
++            {"type": "http.disconnect"}]
++    sent = []
++
++    async def receive():
++        return msgs.pop(0)
++
++    async def send(msg):
++        sent.append(msg)
++
++    scope = {"type": "http", "method": "POST", "path": "/rules",
++             "headers": [(b"host", HOST.encode()), (b"origin", BASE.encode()),
++                         (b"content-type", b"application/x-www-form-urlencoded")]}
++    asyncio.run(mw(scope, receive, send))
++    assert called == [] and sent == []
++
++
++def test_custom_methods_need_csrf(client):
++    r = client.request("PROPFIND", "/test/echo", headers={"Origin": BASE})
++    assert r.status_code == 403
++
++
++def test_allowed_hosts_from_config(tmp_path):
++    app, _sup, _h = build(_cfg(tmp_path, allowed_hosts=["console.lan"]), _secrets())
++    assert TestClient(app, base_url="http://console.lan").get("/healthz").status_code == 200
++    assert TestClient(app, base_url=BASE).get("/healthz").status_code == 400
++
++
++def test_default_allowed_hosts_are_local_only():
 +    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
-+    path = tmp_path / "e.db"
-+    db = DB(path)
-+    now = time.time()
-+    for i in range(2):
-+        db.conn.execute("""INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources,
-+                           features, added_at, arr_id, status) VALUES (1,'movie','movie',?,?,0.5,'[]','{}',?,?,'added')""",
-+                        (200 + i, f"m{i}", now - DAY, 20 + i))
-+    db.conn.commit()
-+    other_writes = []
-+
-+    def other_process_writes(call_no):
-+        # second call happens after row 1 was marked imported; a held lock would make this raise
-+        other = sqlite3.connect(path, timeout=0.2)
-+        other.execute("INSERT INTO http_cache VALUES (?, '1', 0)", (f"console:{call_no}",))
-+        other.commit()
-+        other.close()
-+        other_writes.append(call_no)
-+
-+    radarr = FakeRadarr(other_process_writes)
-+    snap = {"radarr": [{"id": 20 + i, "has_file": True, "file_added": None, "tags": []} for i in range(2)],
-+            "sonarr": [], "plays": []}
-+    stats = update(cfg, db, snap, radarr, FakeArr(), dry_run=True, now=now)
-+    assert other_writes == [1, 2]
-+    assert stats["newly_imported"] == 2
-+    statuses = [r[0] for r in db.conn.execute("SELECT status FROM recommendation ORDER BY id")]
-+    assert statuses == ["imported", "imported"]
++    assert cfg.console.allowed_hosts == ["localhost", "127.0.0.1"]
 +
 +
-+def _cfg():
-+    return Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
++def test_example_config_allows_deployment_hosts():
++    import pathlib
++
++    import yaml
++    raw = yaml.safe_load((pathlib.Path(__file__).parent.parent / "config.example.yaml").read_text())
++    hosts = Config.model_validate(raw).console.allowed_hosts
++    assert {"recommender.swarm.localdomain", "media_plex-recommender-console"} <= set(hosts)
 +
 +
-+def test_failure_midway_keeps_progress_and_rerun_finishes(tmp_path):
-+    import pytest
-+
-+    from recommender.lifecycle import update
-+
-+    db = DB(tmp_path / "e.db")
-+    now = time.time()
-+    for i in range(2):
-+        db.conn.execute("""INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources,
-+                           features, added_at, arr_id, status) VALUES (1,'movie','movie',?,?,0.5,'[]','{}',?,?,'added')""",
-+                        (300 + i, f"m{i}", now - DAY, 40 + i))
-+    db.conn.commit()
-+    snap = {"radarr": [{"id": 40 + i, "has_file": True, "file_added": None, "tags": []} for i in range(2)],
-+            "sonarr": [], "plays": []}
-+
-+    def boom_on_second(call_no):
-+        if call_no == 2:
-+            raise RuntimeError("Radarr went away")
-+
-+    with pytest.raises(RuntimeError):
-+        update(_cfg(), db, snap, FakeRadarr(boom_on_second), FakeArr(), dry_run=True, now=now)
-+    fresh = DB(tmp_path / "e.db")  # what the next run sees
-+    assert [r[0] for r in fresh.conn.execute("SELECT status FROM recommendation ORDER BY id")] == ["imported", "added"]
-+    stats = update(_cfg(), fresh, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=True, now=now)
-+    assert stats["newly_imported"] == 1
++@pytest.mark.parametrize("listen,expected", [
++    ("0.0.0.0:8080", ("0.0.0.0", 8080)), ("8080", ("0.0.0.0", 8080)), (":8080", ("0.0.0.0", 8080)),
++    ("127.0.0.1:9000", ("127.0.0.1", 9000)), ("[::]:8080", ("::", 8080)),
++])
++def test_listen_parsing(listen, expected):
++    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
++                                 "console": {"listen": listen}})
++    assert cfg.console.host_port == expected
 +
 +
-+def test_show_promoted_before_marked_converted(tmp_path):
-+    from recommender.lifecycle import update
++def test_cli_console_uses_console_secrets(tmp_path, monkeypatch):
++    from recommender import cli
++    from recommender.console import main as cmain
++    (tmp_path / "config.yaml").write_text(
++        f"data_dir: {tmp_path}\nurls: {{tautulli: '', plex: '', seerr: '', radarr: '', sonarr: ''}}\n")
++    monkeypatch.chdir(tmp_path)   # no .env here
++    for name in ("RADARR_API_KEY", "SONARR_API_KEY", "LITELLM_API_KEY"):
++        monkeypatch.delenv(name, raising=False)
++    for name in ("TMDB_API_KEY", "TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
++        monkeypatch.setenv(name, "x")
++    seen = []
++    monkeypatch.setattr(cmain, "run", lambda cfg, secrets: seen.append(secrets) or 7)
++    assert cli.main(["-c", str(tmp_path / "config.yaml"), "console"]) == 7
++    assert isinstance(seen[0], ConsoleSecrets)
 +
-+    db = DB(tmp_path / "e.db")
-+    now = time.time()
-+    imported = now - 10 * DAY
-+    db.conn.execute("""INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources,
-+                       features, added_at, arr_id, imported_at, status)
-+                       VALUES (1,'tv','tv',500,'Show',0.5,'[]','{}',?,50,?,'imported')""", (imported, imported))
-+    db.conn.commit()
-+    status_during_promote = []
 +
-+    class FakeSonarr(FakeArr):
-+        def one(self, series_id):
-+            return {"seasons": [{"seasonNumber": 1, "monitored": True, "statistics": {"totalEpisodeCount": 2}},
-+                                {"seasonNumber": 2, "monitored": False}]}
++def _free_port():
++    import socket
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
 +
-+        def update(self, s):
-+            status_during_promote.append(db.conn.execute("SELECT status FROM recommendation").fetchone()[0])
 +
-+        def search_series(self, series_id):
-+            pass
++def test_serve_exits_1_when_loops_die(tmp_path, monkeypatch):
++    import asyncio
 +
-+    plays = [{"media_type": "tv", "percent_complete": 100, "season": 1, "tmdb_id": 500, "user": "u",
-+              "episode_key": k, "date": imported + DAY} for k in ("e1", "e2")]
-+    snap = {"radarr": [], "sonarr": [{"id": 50, "tags": []}], "plays": plays}
-+    stats = update(_cfg(), db, snap, FakeArr(), FakeSonarr(), dry_run=False, now=now)
-+    assert stats["promoted"] == 1 and stats["converted"] == 1
-+    assert status_during_promote == ["imported"]  # not yet recorded when Sonarr was changed
-+    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"
++    from recommender.console import main as cmain
++
++    class DeadSupervisor(cmain.Supervisor):
++        async def run(self):
++            raise RuntimeError("supervisor bug")
++
++    monkeypatch.setattr(cmain, "Supervisor", DeadSupervisor)
++    cfg = _cfg(tmp_path, listen=f"127.0.0.1:{_free_port()}")
++    assert asyncio.run(asyncio.wait_for(cmain.serve(cfg, _secrets()), 10)) == 1
++
++
++def test_real_process_sigterm_exits_0(tmp_path):
++    """The real command: serves /healthz, and SIGTERM (Swarm stop) gives a clean exit 0."""
++    import os
++    import signal
++    import subprocess
++    import sys
++    import time
++
++    import httpx
++    port = _free_port()
++    (tmp_path / "config.yaml").write_text(
++        f"data_dir: {tmp_path}\nurls: {{tautulli: '', plex: '', seerr: '', radarr: '', sonarr: ''}}\n"
++        f"console: {{listen: '127.0.0.1:{port}'}}\n")
++    env = {"PATH": os.environ.get("PATH", ""), "TMDB_API_KEY": "x", "TAUTULLI_API_KEY": "x",
++           "PLEX_TOKEN": "x", "SEERR_API_KEY": "x"}
++    p = subprocess.Popen([sys.executable, "-m", "recommender.cli", "-c", str(tmp_path / "config.yaml"), "console"],
++                         cwd=tmp_path, env=env, stderr=subprocess.PIPE, text=True)
++    try:
++        for _ in range(100):
++            try:
++                if httpx.get(f"http://127.0.0.1:{port}/healthz", timeout=0.5).status_code == 200:
++                    break
++            except httpx.HTTPError:
++                time.sleep(0.1)
++        else:
++            raise AssertionError("console didn't come up")
++        p.send_signal(signal.SIGTERM)
++        _, err = p.communicate(timeout=15)
++    finally:
++        if p.poll() is None:
++            p.kill()
++    assert p.returncode == 0, err[-500:]
++    assert "console stopped" in err

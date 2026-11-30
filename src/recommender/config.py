@@ -115,12 +115,29 @@ class Secrets(BaseModel):
 
     @classmethod
     def from_env(cls) -> "Secrets":
-        names = cls.model_fields.keys()
-        values = {n: os.environ.get(n.upper(), "") for n in names}
-        missing = [n.upper() for n, f in cls.model_fields.items() if f.is_required() and not values[n]]
-        if missing:
-            raise SystemExit(f"missing environment variables: {', '.join(missing)}")
-        return cls(**values)
+        return cls(**_from_env(cls))
+
+
+class ConsoleSecrets(BaseModel):
+    """The console's secrets. No Radarr, Sonarr or LiteLLM keys, so the console can't add titles."""
+    tmdb_api_key: str
+    tautulli_api_key: str
+    plex_token: str
+    seerr_api_key: str
+    discord_bot_token: str = ""   # absent: the bot stays off, the console still runs
+
+    @classmethod
+    def from_env(cls) -> "ConsoleSecrets":
+        return cls(**_from_env(cls))
+
+
+def _from_env(model: type[BaseModel]) -> dict[str, str]:
+    """Read each field from the upper-cased env var; exit naming (never printing) the missing ones."""
+    values = {n: os.environ.get(n.upper(), "") for n in model.model_fields}
+    missing = [n.upper() for n, f in model.model_fields.items() if f.is_required() and not values[n]]
+    if missing:
+        raise SystemExit(f"missing environment variables: {', '.join(missing)}")
+    return values
 
 
 class Lifecycle(BaseModel):
@@ -131,6 +148,43 @@ class Lifecycle(BaseModel):
 class Schedule(BaseModel):
     weekday: int = 0          # Monday = 0 (local time, TZ env)
     time: str = "10:00"
+
+
+class Console(BaseModel):
+    listen: str = "0.0.0.0:8080"
+    # Host names the console answers to. Requests with any other Host header are refused, which
+    # stops DNS rebinding from turning a web page into a same-origin client (there's no login).
+    # The deployment names (NPM host, Swarm service name for the health probe) are set in
+    # config.yaml, so a missing one fails loudly (400) at deploy rather than silently.
+    allowed_hosts: list[str] = Field(default_factory=lambda: ["localhost", "127.0.0.1"])
+
+    @property
+    def host_port(self) -> tuple[str, int]:
+        """"8080", "127.0.0.1:9000", "[::]:8080" -> (host, port); no host means all interfaces."""
+        host, _, port = self.listen.rpartition(":")
+        return host.strip("[]") or "0.0.0.0", int(port)
+
+
+class Discord(BaseModel):
+    guild_id: str = ""
+    digest_channel_id: str = ""      # Activity Feed channel (a private test channel while staging)
+    dm_enabled: bool = False
+    dm_allowlist: list[str] = Field(default_factory=list)  # Plex user IDs; empty = all linked viewers
+    digest_enabled: bool = False
+    quiet_hours: list[str] = Field(default_factory=lambda: ["22:00", "09:00"])
+    dm_cap_per_7d: int = 2
+    dm_answer_days: int = 7
+    digest_close_days: int = 14
+
+
+class Summaries(BaseModel):
+    enabled: bool = False
+
+
+class Feedback(BaseModel):
+    min_responses: int = 8
+    clamp: list[float] = Field(default_factory=lambda: [0.7, 1.3])
+    answer_weight: float = 0.5
 
 
 class Config(BaseModel):
@@ -147,6 +201,11 @@ class Config(BaseModel):
     output: Output = Output()
     lifecycle: Lifecycle = Lifecycle()
     schedule: Schedule = Schedule()
+    # Console service only; the engine ignores these (and older engine images ignore unknown keys).
+    console: Console = Console()
+    discord: Discord = Discord()
+    summaries: Summaries = Summaries()
+    feedback: Feedback = Feedback()
 
     @property
     def db_path(self) -> Path:

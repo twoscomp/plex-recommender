@@ -7,7 +7,7 @@ import sys
 
 from .baseline import watch_rate
 from .collect import Clients, collect
-from .config import Secrets, load_config, load_dotenv
+from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
 from .db import DB
 from .llm import LlmSource
 from .pipeline import run_cycle
@@ -228,6 +228,18 @@ def cmd_serve(args) -> int:
             _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
 
 
+def cmd_console(args) -> int:
+    """The console service: web pages, Discord bot and feedback loops. Needs no Radarr/Sonarr/LiteLLM keys."""
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    load_dotenv()
+    cfg = load_config(args.config)
+    secrets = ConsoleSecrets.from_env()
+    from .console.main import run  # web and Discord deps load only for this command
+    return run(cfg, secrets)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="recommender")
     ap.add_argument("-c", "--config", help="config.yaml (default $RECOMMENDER_CONFIG or /data/config.yaml)")
@@ -248,6 +260,7 @@ def main(argv=None) -> int:
     r.add_argument("--no-llm", action="store_true")
     r.set_defaults(fn=cmd_run)
     sub.add_parser("serve", help="run weekly on the configured schedule").set_defaults(fn=cmd_serve)
+    sub.add_parser("console", help="console service: web pages on :8080, Discord bot, feedback loops").set_defaults(fn=cmd_console)
     t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
     t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")
     t.add_argument("--dry-run", action="store_true")

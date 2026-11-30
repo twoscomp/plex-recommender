@@ -1,40 +1,44 @@
-Task: T1    Date: 2026-11-30    Result: PASS
-Suite: 39/39  (command: uv run pytest -q; run 3 times, stable. Before my additions: 33/33)
+Task: T2    Date: 2026-11-30    Result: PASS (after review re-run; see last section)
+Suite: 96/96 passed  (command: uv run pytest -q)
 
-Named T1 tests, all present and meaningful:
-- tests/test_lifecycle.py::test_writer_not_blocked_during_lifecycle: a second connection (0.2 s timeout) writes during each Radarr history call, after row 1 is already marked imported. It would raise "database is locked" under the old single end-of-loop commit (confirmed failing against old code by main session). Covers "commits per row".
-- tests/test_db.py::test_premigration_copy: v2 file with data, v3 added; asserts copy is v2 (no t3, data kept), v3 applied, splitter handles `;` in string/comment, no .tmp left.
-- tests/test_db.py::test_concurrent_migrate_once: 6 threads on a barrier; v3 INSERT runs once, copy exists, no tmp.
-- tests/test_db.py::test_busy_timeout_set: PRAGMA busy_timeout = 30000, journal_mode wal.
-- Also already present: connection_per_thread, memory shared across threads, fresh DB makes no copy, copy never overwritten, failed migration rolls back, other writer waits for the lock.
+New/changed tests (all added to tests/test_web.py; existing tests untouched):
+- test_token_after_large_field_still_accepted — urlencoded token after a 500 KB field is found (M1.10 CSRF)
+- test_origin_port_or_host_mismatch_refused — Origin with another port, suffix host, path trick, userinfo trick all 403
+- test_origin_and_host_case_insensitive — Host/Origin case differences accepted
+- test_origin_scheme_behind_tls_proxy_accepted — https Origin with same host passes (scheme is deliberately not compared; NPM may terminate TLS)
+- test_head_healthz_allowed — HEAD /healthz returns 200 (FAILS, see below)
+- test_safe_methods_not_blocked — GET passes; OPTIONS isn't refused by the CSRF layer
+- test_csrf_failure_blocks_route_side_effects — a refused POST never runs the route
+- test_multi_message_body_token_in_last_chunk_and_replayed — raw ASGI, 3 body messages, token in 2nd chunk, route still receives full form
+- test_multi_message_body_without_token_refused_and_oversize_413 — chunked without token 403; chunked >1 MB 413
+- test_crashing_loop_does_not_stop_web_app — supervisor with a crashing loop runs alongside the app; / and /healthz stay 200, failures visible in /healthz loops (T5 decides 503)
 
-New tests added by me (tests/test_db.py):
-- test_statement_splitter_matches_executescript_on_real_schema: splitting the real SCHEMA yields the identical sqlite_master as executescript.
-- test_splitter_keeps_semicolons_in_strings_and_comments_and_rejects_partial: `;` inside strings/comments is kept; an unterminated string raises ValueError.
-- test_memory_db_migrates_without_copy_and_is_current: ":memory:" reaches the current version and creates no files.
-- test_old_engine_5s_connection_coexists_with_newer_schema: a plain sqlite3.connect (5 s timeout, the old engine's behaviour) reads and writes http_cache and run on a DB migrated to v3.
-- test_new_db_reopened_at_current_version_makes_no_copy: reopening at current version makes no pre-v copy.
-- test_concurrent_migrate_once_across_processes: 4 real OS processes (python -I subprocesses) released together by a file flag race to migrate a v2 file; all exit 0, user_version 3, v3 INSERT runs once, copy is v2, no tmp files.
+Covered by existing tests: M1.10 scaffold and CSRF matrix (test_post_requires_csrf), M1.1 app side (unknown Host 400, no /docs), G1 (test_engine_import_does_not_load_web_deps), supervisor isolation/backoff/SystemExit/thread (test_supervisor.py), ConsoleSecrets (no Radarr/Sonarr/LiteLLM keys, names-only errors), healthz 200/503, config defaults and example file.
 
-Failures: none against source. One of my own first drafts was wrong (I expected the splitter to reject "CREATE TABLE b (" but sqlite3.complete_statement ignores parentheses); I fixed the test, not src.
-
-Observations (not failures, no src change requested):
-- _statements only catches unterminated strings/comments/triggers. An unbalanced statement such as "CREATE TABLE b (;" passes the splitter and fails at execute(); the failure is rolled back (covered by test_failed_migration_rolls_back).
-- The premigration copy runs before BEGIN IMMEDIATE and is keyed to version+1 and linked with os.link, so the first copy wins and is never replaced. The cross-process test exercises this race.
+Failures:
+- tests/test_web.py::test_head_healthz_allowed — HEAD /healthz gives 405 Method Not Allowed. Cause: src/recommender/console/web.py `@app.get("/healthz")` (FastAPI GET routes don't answer HEAD). Impact: any HEAD-based healthcheck (busybox `wget --spider`, a Kuma HTTP monitor set to HEAD) would report the console down. Not a stated acceptance criterion; fix with `@app.api_route("/healthz", methods=["GET","HEAD"])` or delete the test if the probe is known to use GET. Left failing on purpose rather than weakened.
 
 Untested criteria (and why):
-- Cross-process crash mid-migration (kill -9 while holding BEGIN IMMEDIATE): not simulated; SQLite guarantees rollback and the in-process failure rollback is tested.
-- 30 s timeout actually elapsing: not tested (would slow the suite); only the pragma value is asserted, plus waiting behaviour with a shorter hold.
-- lifecycle.rotate and other lifecycle write paths are not checked for lock-holding; T1 only names update.
+- Real uvicorn/SIGTERM exit 0 and port 8080 binding: not in pytest (needs a live socket and process); covered only by the main session's manual smoke test on 127.0.0.1:18080. I did not start the server.
+- "Not reachable from the internet" (M1.1): ops, verified in T27.
+- Cross-user/wrong-token-key across restart: covered at unit level only (test_csrf_token_expiry_and_forgery).
+- Dockerfile install with uv 0.5.11: not run (no network).
 
-## Re-run after review fixes (2026-11-30)
-Result: PASS    Suite: 45/45 (uv run pytest -q; 44/44 before my addition)
-Checked that the 5 new tests prove the fixes:
-- test_splitter_allows_trailing_comment: comment-only remainder dropped; unterminated statement still raises.
-- test_vacuum_failure_aborts_migration_cleanly: forced VACUUM INTO failure (uuid hex pointing at a missing dir) aborts, user_version stays 2, no copy.
-- test_link_failure_removes_tmp_and_aborts: os.link failure leaves no .tmp, no copy, version 2.
-- test_failure_midway_keeps_progress_and_rerun_finishes: row 1 committed before Radarr failure, rerun finishes row 2.
-- test_show_promoted_before_marked_converted: status is still 'imported' while Sonarr is being changed, 'converted' after.
-Added: tests/test_lifecycle.py::test_failed_promote_leaves_status_for_retry (Sonarr failure leaves status 'imported' so the next run retries).
-The file::memory: branch removal needs no test (":memory:" is still covered by test_memory_db_*).
-Failures: none. Source bugs: none.
+Re-run (2026-11-30, after source fix):
+Result: PASS    Suite: 77/77  (command: uv run pytest -q)
+The HEAD /healthz finding is fixed (web.py:188 `api_route("/healthz", methods=["GET","HEAD"])`); tests/test_web.py::test_head_healthz_allowed now passes. No test was changed or weakened. The "Failures" section above describes the first run only.
+
+Re-run after review (2026-11-30):
+Result: PASS    Suite: 96/96  (command: uv run pytest -q)
+Review fix -> test that fails if it regresses (no new tests needed; no test weakened):
+1. Backoff overflow / serve stops if supervisor ends -> test_backoff_never_overflows, test_long_failure_streak_leaves_siblings_running (supervisor); test_serve_exits_1_when_loops_die (web)
+2. No route call after http.disconnect mid-body -> test_disconnect_mid_body_never_reaches_route
+3. Non-ASCII token is 403 not 500 -> test_non_ascii_csrf_token_is_403_not_500
+4. Sync callable returning an awaitable is awaited -> test_sync_callable_returning_coroutine_is_awaited
+5. last_error holds only the exception type -> test_last_error_is_type_only
+6. CSRF on every method except GET/HEAD/OPTIONS -> test_custom_methods_need_csrf (PROPFIND 403)
+7. allowed_hosts default and example config -> test_default_allowed_hosts_are_local_only, test_example_config_allows_deployment_hosts, test_allowed_hosts_from_config
+8. `[::]:8080` listen -> test_listen_parsing (parametrized, includes [::]:8080)
+9. Register after run() starts raises -> test_register_after_start_refused
+Also present: test_real_process_sigterm_exits_0 (real process, SIGTERM -> exit 0), test_cli_console_uses_console_secrets. No leftover console process after the run.
+Still untested: Dockerfile build with uv 0.5.11 (no network); T27 internet-reachability check.
