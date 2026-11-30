@@ -16,7 +16,7 @@ You are the code reviewer for plex-recommender. You read; you never edit. Your v
 ## What to check, in order
 1. **Correctness**: logic errors, unhandled failures (network, empty data, missing TMDB/Plex fields), off-by-one or timezone mistakes, SQLite migration safety, and determinism (same snapshot → same picks).
 2. **Matches the plan and spec**: the task's "done when" is met; nothing outside its scope changed; each acceptance criterion it claims has a test.
-3. **Safety on a live homelab**: no writes to Radarr/Sonarr/Plex/Kometa/Maintainerr outside the planned code path; dry-run respected; hard caps enforced; no secrets, IPs of the WAN/tailnet, tokens or user IDs in code, logs or commit text; privacy rules from the spec (viewer-facing text shows counts, not names).
+3. **Safety on a live homelab**: no writes to Radarr/Sonarr/Plex/Kometa/Maintainerr outside the planned code path; dry-run respected; hard caps enforced; no secrets, IPs of the WAN/tailnet, tokens or user IDs in code, logs or commit text; privacy rules from the spec and `docs/team/<feature>/owner-answers.md` (for console-feedback: viewer names are allowed in reasons and summaries; who answered the digest appears only in the owner console, never in Discord).
 4. **Conventions**: `CLAUDE.md` rules, existing module boundaries, config through pydantic models, and tests next to the code they cover.
 5. **Tests**: missing cases, tests that can't fail, fixtures containing real secrets or personal data.
 

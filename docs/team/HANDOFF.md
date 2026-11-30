@@ -1,5 +1,7 @@
 # Handoff: where feature work paused (2026-11-30)
 
+> **Update 2026-11-30 (later):** the console + viewer-feedback feature has passed the spec and plan stages. The owner answered all open questions (`docs/team/console-feedback/owner-answers.md`) and approved `spec.md` and `plan.md`. Build follows `docs/team/console-feedback/tasks.md` from T1, one task at a time, with the tester and reviewer gating each. The "Where work paused", "Next steps" and "Open questions" sections below are history. Privacy fix item: superseded (owner answer 8). New owner actions: O1 (copy the 29 Nov backup off nuc8-2) and O1b (backup right after the 7 Dec run), see plan §5.
+
 Read `CLAUDE.md` first, then this file. The next session continues the feature work from here using the Team workflow.
 
 ## What exists and is live
