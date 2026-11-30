@@ -1,0 +1,63 @@
+# Handoff: where feature work paused (2026-11-30)
+
+Read `CLAUDE.md` first, then this file. The next session continues the feature work from here using the Team workflow.
+
+## What exists and is live
+- **Engine (phases 0–4):** Swarm service `media_plex-recommender` on nuc8-2, image built locally on nuc8-2, data at `/servarrData/plex-recommender/` (`config.yaml`, `engine.db`, `reports/`).
+  - Runs weekly, Mondays 10:00 America/Chicago.
+  - Adds 3 movies, 2 shows, 1 anime movie and 1 anime show to Radarr/Sonarr with tag `recommended`. Shows get season 1 only.
+  - Kometa shows the picks as "The twosclub Collection" (`· TV`, `· Anime`, `· Anime Movies`), newest 10 per library, pinned to Home.
+  - Operations: `../smarthomeserver/docs/media.md` (sections "The twosclub Collection", "Home and library layout", "Cleanup rules (Maintainerr)").
+  - Design and decisions: `../smarthomeserver/docs/recommendation-engine-design.md`, `docs/decisions.md` (entries 23–25).
+- **Done 2026-11-29/30:**
+  - First live run (7 picks), plus a one-time top-off (25 picks).
+  - Plex Home and library layout cleaned up (`../smarthomeserver/tools/plex_hub_layout.py`, run by hand when a collection is recreated).
+  - Maintainerr fixes: an inverted keep-label check; Anime Movies had no Radarr link; the requested-movie rule now needs 90 idle days.
+  - Kids content is auto-kept with the `maintainerr_keep_kids` label via Kometa.
+  - John Wick, Ballerina and Dune are kept.
+  - MyAnimeList lists are display-only and no longer exempt from cleanup.
+- **Backup:** `engine.db` before the lineage work: `nuc8-2:~/backups/engine-backup-20261130-prelineage.db` (also in `/servarrData/plex-recommender/`).
+
+## Where work paused
+Feature: **recommendation console + viewer feedback** (feature folder: `docs/team/console-feedback/`, not created yet). The owner's ask:
+- an owner console to see *why* picks were made (a lineage graph: viewers → seeds → candidates → picks → outcomes, including converted picks feeding later runs)
+- tuning without code changes
+- a way for viewers to give feedback after watching, probably via Discord because adoption of a web portal on TV clients is doubtful
+- maybe, later, a viewer portal that goes beyond Plex's layout
+
+Two research documents exist, written by one-off agents before the team was defined. Treat them as input, not as an approved spec or plan:
+- `docs/product-brief.md`: product lead.
+- `docs/tech-options.md`: technical lead, with a concrete schema migration v3, FastAPI + htmx + Cytoscape inside the engine container, a Discord bot in gateway mode, and LAN-only exposure.
+
+The leads mostly agree. Feedback should start in parallel with the console, because it's the only fast signal. A prompt after watching can't catch "seen elsewhere", which needs a weekly digest. The portal is deferred.
+
+**One real disagreement:** whether tuning controls belong in the MVP. The product lead says later, since without outcome data tuning only follows the owner's taste. The technical lead says now, since a what-if preview is cheap (0.8 s). The owner explicitly asked for tuning. Put it to the owner as a decision.
+
+## Next steps
+1. Ask the owner the open questions below (they haven't been answered yet).
+2. `product` agent: write `docs/team/console-feedback/spec.md` from `docs/product-brief.md` plus the answers.
+3. `technical` agent: write `plan.md` and `tasks.md` from the spec and `docs/tech-options.md`.
+4. The owner approves the plan. Then build task by task, with the tester and reviewer passing on each.
+
+Small known items, tracked separately (not part of the feature unless the spec pulls them in):
+- **Privacy fix:** viewer-facing reason text says "someone watched X", which identifies one person. Show counts of 3 or more only.
+- **Dec 7:** the next weekly run (the previous slot was skipped because of the manual runs).
+- **Before Dec 29:** owner review of the Leaving Soon queues (Movies 47, Anime Series 21 / 5.7 TB). Then check that the `newton` pool drops to about 75% from 87%.
+- **Mid-March 2027:** the decision on retiring Steven Lu's list. Criteria are in the design doc, §6.
+
+## Open questions for the owner (consolidated from both leads; defaults in parentheses)
+1. **Discord reach and bot:** How many of the ~37 active viewers are in the twosclub Discord? Is there one server and a channel they read? OK to add a "twosclub" bot (gateway mode, no public endpoint, only send messages and slash commands)? *(Yes, one bot in the existing server.)*
+2. **What triggers a feedback prompt:** a DM after *any* finished movie or TV season (~6–8 a week server-wide, at most 1 per person per day, one-tap stop), or only after a twosclub pick (~1–2 a week, too few to learn from)? *(Any finished title.)*
+3. **Weekly digest of picks** in a shared channel, with reactions (seen it / want it / not for me) visible to others? Which channel? *(Yes. Use the channel where Tautulli's "Activity Feed" already posts "{user} has watched {title}".)*
+4. **Identity mapping:** use the Discord IDs friends entered in Seerr (12 of 29 active viewers, 62% of plays), map the rest by hand in the console, and ask friends to add theirs in Seerr? *(Yes.)*
+5. **Effect of feedback:** should it change future picks automatically (within the existing bounded feedback multipliers), or only appear in the console until the owner decides? *(Automatic within bounds, and visible in the console.)*
+6. **Console access:** LAN-only at `recommender.swarm.localdomain` behind the LAN access list, remote use over Tailscale, owner only (or a co-admin too)? *(LAN-only, owner only.)*
+7. **Tuning authority and the MVP:** tuning in the first version? Do changes apply at the next Monday run without other review? A "run now" button that adds titles immediately (typed confirmation; hard caps of 5 per library per week, 12 total)? *(Tuning in the MVP with preview; yes, Monday; run-now with confirmation.)*
+8. **Who sees names:** may the owner console name the viewers who drove a pick, while viewer-facing text shows counts of 3 or more only? *(Yes.)*
+9. **Kids:** where do the kids watch: the owner's account, a managed user per kid, or a shared family profile? *(Assume managed users: never prompted, never linked, optionally kept out of seeds.)*
+10. **Portal:** mainly for the owner or for viewers? Would extra Plex rows maintained by the engine cover most of it for now? *(Defer the portal; build rows first.)*
+
+## Access notes
+- **Dev:** `uv sync`, `uv run recommender -c config.dev.yaml dry-run` (LAN hostnames; keys in `.env`, never printed).
+- **Prod:** deploy steps are in `README.md` and `../smarthomeserver/docs/media.md`. SSH aliases `nuc8-1` (manager; fish shell, so pipe `bash -s`) and `nuc8-2`.
+- Ask before destructive or live changes, per `../smarthomeserver/AGENTS.md`.
