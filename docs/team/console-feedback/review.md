@@ -1,18 +1,21 @@
-# Review: T10 migration v4 (lineage schema)
+# Review: T11 pipeline captures lineage without changing picks
 
-**Final verdict: PASS** (re-checked by the same reviewer; suite 428/428)
+**Final verdict: PASS** (re-checked by the same reviewer; suite 445/445)
 
 ## Re-check: PASS
-All fixes correct, nothing new. Its one minor (three tester tests asserting `user_version == 4`) was applied: they use `len(SCHEMA)`. Note: `run_followup` keeps the latest status only, so retry/failure history goes to the run report or the log (T19/T38).
+No findings; the fixes don't change picks and the new tests can fail. Notes: T12 treats the shared `LaneResult.inputs` as read-only (tasks.md). The real-data checks ran on fresh `.backup` copies of `data/engine.db`, which is still at v2 (never migrated in place), so each copy migrated to the current v4 including the new columns.
 
-## First review: PASS, four minors (fixed)
-- `run_followup` had no uniqueness rule; a restart could double-record an outcome, and a later UNIQUE would fail on prod duplicates. **Fixed:** `UNIQUE (run_id, kind)` (latest status, upserted); the summaries drift check logs in kv. Plan §2.2 records it.
-- `seed_user_run` was redundant with the PK; viewer lookups had no index. **Fixed:** replaced by `seed_user_viewer (plex_user_id)`.
-- `run.trigger` relied on SQLite's keyword fallback. **Fixed:** renamed `run_trigger` (plan, tasks updated); checklist line added.
-- Two tests hard-coded `user_version == 4`. **Fixed:** `len(SCHEMA)`.
+## First review: PASS, seven minors (fixed)
+Verified observation-only, line by line: drop order, overflow slicing, select's choice, the explicit-input defaults, dataclass defaults; the LLM prompt (and so its cache key) is unchanged.
 
-Missing tests added: NULL cases for every remaining key column; `test_v4_key_shapes_later_tasks_rely_on` (one title in two lanes, both edge directions, duplicate run_response refused, run_followup upsert); `test_old_queries_still_work` checks the version after the old engine opens it.
+- `mmr_penalty` defaulted to 0.0, so a runner-up looked "unpenalised". **Fixed:** None unless picked. Test: `test_mmr_penalty_none_unless_picked_and_select_resets`.
+- `select` left stale marks on a second call (previews/counterfactuals). **Fixed:** it clears slot/pick_rank/mmr_penalty first. Same test.
+- The `recommended` set used wasn't returned (re-reading after `add_picks` would break replay). **Fixed:** `LaneResult.inputs` (`today`, `recommended`), and `recommended` accepts JSON lists. Test: `test_inputs_used_are_returned_and_json_lists_accepted`.
+- Given suggestions had report-breaking stats. **Fixed:** asked/returned/resolved = given count. T12 stores `r.llm` in `run_input` (tasks.md).
+- A lane missing from given suggestions is silently empty. **Recorded:** T12 writes every enabled lane; replay raises on a missing lane (T14 in tasks.md).
+- The owner-rating test didn't prove the filter matters; no request-only viewer. **Fixed:** `test_owner_rating_affects_strength_but_never_viewers`.
+- The pool-cap test checked bookkeeping only. **Fixed:** `golden_cap40.json` captured from the pre-refactor code (7e00782); `test_pool_cap_picks_unchanged`.
 
-Notes carried into tasks.md: T11 skips `__owner_rating__` in seed viewers and stores `main_genre` in `candidate.features`; T12 stores full LLM suggestions in `run_input.inputs`; T13 archives negative answers; T16b writes `recommendation_event`; T32 decides preview persistence; T11 restores the dev DB from its pre-v4 copy before the dry-run check. Checklist: never ADD COLUMN to `id_map`/`http_cache`/`snapshot` (positional inserts). Runbook T9: worktree of the T8 commit, a SCHEMA-length check on the built image, hotfixes branched off 923d3f4. `run.lineage` NULL means none (comment added).
+Taken now while v4 is editable: `candidate.pick_rank/slot/main_genre/genres`, `seed_user.share` (contribution to the seed's strength). Real-data check re-run after the fixes: old (7e00782) vs new on dev DB snapshots 1 and 10, cache-only TMDB: identical.
 
-Before review, the tester's first pass was FAIL: `response_blob.hash TEXT PRIMARY KEY` accepted NULLs (SQLite quirk for non-INTEGER PKs). **Fixed:** `TEXT NOT NULL PRIMARY KEY`; checklist line added.
+The tester's first pass: PASS (441), with a mutation check showing the golden test catches decision changes; it added a reserved-slot test (the only mutation the golden missed) and direct tests for the 7 drop sites the fixture doesn't reach.

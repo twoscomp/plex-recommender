@@ -29,6 +29,12 @@ class Scored:
     reason: str
     genres: list[str] = field(default_factory=list)
     new_release: bool = False
+    # lineage (observation only)
+    main_genre: str | None = None        # the genre bucket feedback multipliers use (T35)
+    rank: int | None = None              # 1-based position by score among the lane's survivors
+    pick_rank: int | None = None         # 1-based pick order, if picked
+    mmr_penalty: float | None = None     # diversity penalty when picked (0 for reserved slots); None if not picked
+    slot: str | None = None              # how it was picked: new_release | mmr
 
 
 # --- exclusion sets from the snapshot ------------------------------------------------
@@ -165,50 +171,55 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
     f, sc = cfg.filters, cfg.scoring
     drops: Counter = Counter()
     survivors: list[tuple[Candidate, dict]] = []
+
+    def drop(c: Candidate, why: str) -> None:
+        drops[why] += 1
+        c.drop_reason = why
+
     for c in cands:
         # cheap checks first (no TMDB call)
         if c.adult:
-            drops["adult"] += 1; continue
+            drop(c, "adult"); continue
         if c.key in ex.have:
-            drops["already_have"] += 1; continue
+            drop(c, "already_have"); continue
         if c.key in ex.recommended:
-            drops["recommended_before"] += 1; continue
+            drop(c, "recommended_before"); continue
         if c.key in ex.watched:
-            drops["watched"] += 1; continue
+            drop(c, "watched"); continue
         if set(c.genre_ids) & set(f.exclude_genres):
-            drops["excluded_genre"] += 1; continue
+            drop(c, "excluded_genre"); continue
         min_votes = f.min_votes_movie if c.media_type == "movie" else f.min_votes_tv
         if c.vote_count < min_votes:
-            drops["too_few_votes"] += 1; continue
+            drop(c, "too_few_votes"); continue
         floor = f.min_rating_anime if lane.startswith("anime") else f.min_rating
         if c.vote_average < floor or bayes(c.vote_average, c.vote_count, 50, sc.bayes_c) < f.min_bayes:
-            drops["low_rating"] += 1; continue
+            drop(c, "low_rating"); continue
         d = tmdb.details(c.media_type, c.tmdb_id)
         if not d:
-            drops["tmdb_missing"] += 1; continue
+            drop(c, "tmdb_missing"); continue
         if d.get("adult"):
-            drops["adult"] += 1; continue
+            drop(c, "adult"); continue
         if lane_of_details(c.media_type, d) != lane:
-            drops["lane_mismatch"] += 1; continue
+            drop(c, "lane_mismatch"); continue
         if keyword_ids(d) & set(f.exclude_keywords):
-            drops["excluded_keyword"] += 1; continue
+            drop(c, "excluded_keyword"); continue
         if c.media_type == "movie":
             if f.franchise_rule and not franchise_ok(d, tmdb, ex):
-                drops["mid_franchise"] += 1; continue
+                drop(c, "mid_franchise"); continue
             if (d.get("runtime") or 999) < f.min_runtime_movie:
-                drops["short"] += 1; continue
+                drop(c, "short"); continue
             if not movie_released(d, today, f.theatrical_grace_days):
                 if not (f.anticipated_sequels and anticipated_sequel(d, tmdb, ex, today, f)):
-                    drops["not_released"] += 1; continue
+                    drop(c, "not_released"); continue
                 c.sources.add("anticipated")
         else:
             tvdb = (d.get("external_ids") or {}).get("tvdb_id")
             if not tvdb:
-                drops["no_tvdb_id"] += 1; continue
+                drop(c, "no_tvdb_id"); continue
             if tvdb in ex.have_tvdb:
-                drops["already_have"] += 1; continue
+                drop(c, "already_have"); continue
             if not season1_aired(d):
-                drops["not_released"] += 1; continue
+                drop(c, "not_released"); continue
         survivors.append((c, d))
 
     # Reverse affinity: does the candidate's own TMDB recommendation list contain the server's
@@ -224,6 +235,7 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
             share = seed_rank[(c.media_type, sid)] * (1 / (1 + pos / 20)) / norm
             c.seed_affinity += share
             c.seeds[sid] = c.seeds.get(sid, 0) + share
+            c.seeds_rev[sid] = c.seeds_rev.get(sid, 0) + share
 
     seed_titles = {s.tmdb_id: (s.title, s.engagers) for s in profile.seeds}
     seed_engagers = {s.tmdb_id: s.engagers for s in profile.seeds}
@@ -274,8 +286,11 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
         main_genre = next((GENRE_NAMES[x] for x in g if GENRE_NAMES.get(x) in profile.genres), top_genre)
         out.append(Scored(c=c, details=d, features={k: round(v, 4) for k, v in feats.items()},
                           score=round(score, 5), reason=reason_for(feats, c, seed_titles, main_genre),
-                          genres=[GENRE_NAMES.get(x, str(x)) for x in g], new_release=is_new))
+                          genres=[GENRE_NAMES.get(x, str(x)) for x in g], new_release=is_new,
+                          main_genre=main_genre))
     out.sort(key=lambda s: (-s.score, s.c.tmdb_id))
+    for i, s in enumerate(out, 1):
+        s.rank = i
     return out, drops
 
 
@@ -288,15 +303,23 @@ def _similarity(a: Scored, b: Scored) -> float:
 def select(scored: list[Scored], cap: int, diversity_lambda: float, new_release_slots: int = 0) -> list[Scored]:
     """Reserved slots first: the best new releases (if any qualify). Then greedy MMR:
     next pick = argmax(score - lambda * max similarity to the picks so far)."""
+    for s in scored:                     # a second select on the same list mustn't inherit the first one's marks
+        s.slot = s.pick_rank = s.mmr_penalty = None
     picks: list[Scored] = [s for s in scored if s.new_release][: min(new_release_slots, cap)]
+    for s in picks:
+        s.slot, s.mmr_penalty = "new_release", 0.0
     pool = [s for s in scored if s not in picks]
     while pool and len(picks) < cap:
         def mmr(s: Scored) -> tuple[float, int]:
             sim = max((_similarity(s, p) for p in picks), default=0.0)
             return (-(s.score - diversity_lambda * sim), s.c.tmdb_id)
         best = min(pool, key=mmr)
+        best.slot = "mmr"
+        best.mmr_penalty = round(diversity_lambda * max((_similarity(best, p) for p in picks), default=0.0), 5)
         picks.append(best)
         pool.remove(best)
+    for i, s in enumerate(picks, 1):
+        s.pick_rank = i
     return picks
 
 

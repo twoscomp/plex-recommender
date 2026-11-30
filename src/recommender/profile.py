@@ -76,6 +76,16 @@ def episodes_aired(details: dict) -> int:
 
 
 @dataclass
+class SeedViewer:
+    """Someone whose viewing made this a seed (lineage; the owner's star ratings aren't a viewer)."""
+    user_name: str
+    plex_user_id: int | None     # from plays; None for request-only engagement (Seerr names)
+    engagement: float            # decayed engagement with this title (before per-user normalization)
+    finished: bool
+    share: float = 0.0           # this viewer's contribution to the seed's strength (shares sum to it, with the owner's)
+
+
+@dataclass
 class Seed:
     tmdb_id: int
     media_type: str
@@ -87,6 +97,7 @@ class Seed:
     rank_score: float        # strength * sqrt(1 + engagers): what seeds are ordered by
     genres: list[str]
     language: str
+    viewers: list[SeedViewer] = field(default_factory=list)
 
 
 @dataclass
@@ -184,11 +195,14 @@ def build_profiles(snap: dict, tmdb: Tmdb, *, half_life_days: float = 240, user_
             continue
         by_lane[lane_of_details(mt, det(mt, tid))][user][(mt, tid)] = w
 
-    return {lane: _lane_profile(lane, eng, det, finished, user_cap, seeds_per_lane.get(lane, 15), snap["collected_at"])
+    user_ids = {p["user"]: p.get("user_id") for p in snap["plays"]}
+    return {lane: _lane_profile(lane, eng, det, finished, user_cap, seeds_per_lane.get(lane, 15), snap["collected_at"],
+                                user_ids)
             for lane, eng in by_lane.items()}
 
 
-def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at) -> TasteProfile:
+def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, user_ids=None) -> TasteProfile:
+    user_ids = user_ids or {}
     shares = _cap_shares({u: math.sqrt(sum(t.values())) for u, t in eng.items()}, user_cap)
     genres, langs, decades, media = defaultdict(float), defaultdict(float), defaultdict(float), defaultdict(float)
     title_strength: dict[tuple[str, int], float] = defaultdict(float)
@@ -225,6 +239,11 @@ def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at) -> 
             strength=round(title_strength[k], 5), finishers=len(finished.get(k, ())), engagers=engagers[k],
             rank_score=round(rank[k], 5),
             genres=[GENRE_NAMES.get(g, str(g)) for g in genres_of(d)], language=lang_bucket(d),
+            viewers=sorted((SeedViewer(user_name=u, plex_user_id=user_ids.get(u), engagement=round(t[k], 5),
+                                       finished=u in finished.get(k, ()),
+                                       share=round(shares[u] * t[k] / sum(t.values()), 6))
+                            for u, t in eng.items() if k in t and u != "__owner_rating__"),
+                           key=lambda v: (-v.engagement, v.user_name)),
         ))
 
     r = lambda d: {k: round(v, 4) for k, v in sorted(_normalize(d).items(), key=lambda kv: (-kv[1], kv[0]))}

@@ -1,25 +1,41 @@
-Task: T10    Date: 2026-11-30    Result: FAIL
-Suite: 426/427  (command: uv run pytest -q)   [1 failed, 426 passed]
+Task: T11    Date: 2026-11-30    Result: PASS
+Suite: 441/441  (command: uv run pytest -q)   (434 before; 7 tests added by the tester)
 
-New/changed tests (tests/test_db.py, "T10" sections):
-- test_v3_to_v4_on_fixture_db (implementer) — v3 fixture with feedback data migrates, v3 data kept, pre-v4 copy at v3.
-- test_v4_idempotent (implementer) — reopen x3: schema unchanged, copy not rewritten, no v5 copy.
-- test_v4_key_columns_refuse_nulls (implementer) — spot-checks 4 tables.
-- test_old_queries_still_work (implementer) — prod engine db.py (accc5a7) and T8 store paths on v4.
-- test_v4_has_every_planned_table_column_index_and_pk (added) — exact column lists/order, PK columns, index columns and tables vs plan §2.2.
-- test_v4_every_composite_pk_column_refuses_null (added) — every PK column of every v4 table is NOT NULL and an insert with it NULL raises. FAILS, see below.
-- test_v4_duplicate_pk_refused (added) — candidate PK uniqueness.
-- test_v2_to_v4_in_one_go (added) — v2 -> v4 in one migration, integrity ok, single pre-v3 copy.
-- test_failed_v4_rolls_back_to_v3_and_keeps_copy (added) — a broken statement late in v4 leaves v3 intact (no v4 tables, ALTERs rolled back, data kept), pre-v4 copy exists, retry succeeds.
-- test_old_engine_open_while_console_migrates (added) — old engine connection opened on v3 keeps start_run/finish_run working after the console migrates to v4.
+New/changed tests (tests/test_pipeline_golden.py; golden.json untouched):
+- test_drop_reasons_on_sites_the_fixture_never_reaches: the golden fixture reaches 10 of the 17 drop sites; this checks
+  tmdb_missing, adult (details), lane_mismatch, excluded_keyword, mid_franchise, short, not_released, excluded_genre,
+  no_tvdb_id and already_have (tvdb) are each counted and stamped on `drop_reason` (all_candidates have a drop reason).
+- test_reserved_new_release_slot_beats_higher_ranked_titles: select's reserved slot (slot=new_release, penalty 0, pick_rank 1)
+  vs no slot; `ranked` identical either way. The golden had no case where the reserved slot changes a pick.
+- test_mmr_penalty_is_the_diversity_term: mmr_penalty = lambda * max similarity (0 for the first pick), pick_rank order.
+- test_llm_stats_given_vs_live_vs_disabled: `source: given` only on the explicit path; llm path and no-llm path keep their
+  old stats; `llm_suggestions={}` is "given, none", not "ask the llm".
+- test_explicit_empty_recommended_is_not_the_db_default: `recommended=set()` must not fall back to the DB.
+- test_profile_to_dict_with_viewers_is_plain_and_prompt_is_unchanged: to_dict is JSON-serialisable with viewer fields;
+  `llm.build_prompt` is identical with viewers stripped and holds no viewer name.
+- test_owner_rating_still_counts_toward_strength_but_not_viewers: len(viewers) == engagers, viewers non-empty somewhere.
+Already in the dev's tests and checked: test_picks_unchanged, test_forward_reverse_seed_weights,
+test_all_candidates_have_outcome_and_drop_reason, test_seed_users_engagement_finished (skips __owner_rating__),
+test_pool_cap_overflow_is_accounted_for, test_explicit_inputs_give_the_same_picks. Existing test_score/test_profile pass unchanged.
 
-Failures:
-- tests/test_db.py::test_v4_every_composite_pk_column_refuses_null — response_blob.hash is "TEXT PRIMARY KEY" with no NOT NULL. SQLite does not enforce NOT NULL on non-INTEGER primary keys, so NULL hashes insert, and repeatedly (verified: two rows with hash NULL). Source: src/recommender/db.py, v4 `CREATE TABLE response_blob`. Fix: `hash TEXT NOT NULL PRIMARY KEY`. Low risk (the hash is computed in code), but it is exactly the NOT NULL key-column rule this task applied elsewhere, and v4 freezes once deployed. The plan §2.2 text has the same omission, so update the plan too. (Same pattern exists in v3 `kv.key`, already frozen; out of scope.)
+Mutation check (scratch copy in the scratchpad, not src; golden test result):
+- Caught by test_picks_unchanged: diversity lambda halved, reverse affinity zeroed, forward affinity scaled, pool cap +1,
+  recommended set ignored, LLM suggestions truncated, drop reason renamed, an exclusion site disabled.
+- NOT caught by the golden alone (so I added tests above): reserved new-release slots disabled (now caught by the slot test);
+  also the penalty/prompt/owner-viewer/empty-input mutations are caught by the new tests.
+- Still not caught anywhere (fixture has no case): `too_few_votes` boundary (`<` vs `<=` / +1) and the MMR tie-break by
+  tmdb_id. Boundary-only; no fixture candidate sits on either edge. Not a T11 regression risk, noted.
+
+Failures: none.
 
 Untested criteria (and why):
-- T8 DmService / WatchPoller on v4: no dedicated test added. tests/test_dm.py and tests/test_watch.py build fresh DB() instances, which are now v4 (len(SCHEMA)), so they already run on v4 and pass. test_old_queries_still_work covers the store write paths.
-- Pipeline writing lineage rows (T11) and the replay/backfill: out of scope for T10.
+- "dry-run --snapshot 1 --no-llm on the dev DB gives identical picks": done by the main session on DB copies (not repeated;
+  needs the dev DB). The synthetic golden covers the same logic.
+- Note for T12 (not a failure): the T10-review note says main_genre goes "into candidate.features". It is on
+  `Scored.main_genre` (features dict deliberately unchanged, since golden compares it). T12 must persist it into
+  `candidate.features` (or the genre column) from `Scored.main_genre`.
+- Note: `Seed.viewers` carries plex_user_id; `TasteProfile.to_dict` (unused in src today) now includes it. build_prompt
+  does not use it (tested). Anything that later logs or serialises to_dict should drop it.
 
-## Re-run after fixes (main session, 2026-11-30)
-Result: PASS. Suite: 428/428 (command: uv run pytest -q).
-Fixed: `response_blob.hash TEXT NOT NULL PRIMARY KEY` (the tester's failing test now passes); from the review: `run.run_trigger` (renamed), `run_followup_one` UNIQUE (run_id, kind), `seed_user_viewer` index replaces `seed_user_run`. The tester's shape test updated to the new names; added `test_v4_key_shapes_later_tasks_rely_on`, more NULL cases, and a version check after the old engine opens v4.
+## Re-run after review fixes (main session, 2026-11-30)
+Result: PASS. Suite: 445/445. Added `test_pool_cap_picks_unchanged` (golden_cap40.json from 7e00782), `test_mmr_penalty_none_unless_picked_and_select_resets`, `test_inputs_used_are_returned_and_json_lists_accepted`, `test_owner_rating_affects_strength_but_never_viewers`; v4 column expectations updated (candidate pick_rank/slot/main_genre/genres, seed_user share). Real-data comparison re-run: identical on snapshots 1 and 10.

@@ -142,6 +142,8 @@ CREATE TABLE run_followup (run_id INTEGER, kind TEXT, status TEXT, detail TEXT, 
 CREATE UNIQUE INDEX run_followup_one ON run_followup (run_id, kind);  -- latest status, upserted (T10 review)
 CREATE INDEX ... ON candidate(run_id, lane, outcome); ON seed(media_type, tmdb_id); ON seed_user(plex_user_id);
 ```
+**Added in T11 (v4 still editable):** `candidate` gains `pick_rank`, `slot`, `main_genre`, `genres`; `mmr_penalty` is NULL unless picked; `seed_user` gains `share` (the viewer's contribution to the seed's strength; `engagement` is the raw decayed engagement).
+
 **As built in T10:** typed columns, NOT NULL keys, `run_input.run_id INT NOT NULL PRIMARY KEY`, `response_blob.hash TEXT NOT NULL PRIMARY KEY`; the column is `run.run_trigger` (`trigger` is an SQL keyword); `run.lineage` NULL means none (runs before v4); `run_followup` keeps one row per (run, kind) with its latest status, and the summaries drift check logs in `kv`.
 
 `seed_user` is keyed by name because the profile keys engagement by Tautulli `user` (requests use Seerr's `plexUsername`, an existing quirk). `plex_user_id` is filled where plays give it.

@@ -35,8 +35,12 @@ class Candidate:
     adult: bool
     sources: set[str] = field(default_factory=set)
     seed_affinity: float = 0.0
-    seeds: dict[int, float] = field(default_factory=dict)  # seed tmdb_id -> contribution
+    seeds: dict[int, float] = field(default_factory=dict)  # seed tmdb_id -> contribution (both directions)
     llm_why: str | None = None
+    # lineage (observation only: nothing below changes a decision)
+    seeds_fwd: dict[int, float] = field(default_factory=dict)   # found in the seed's own recommendations
+    seeds_rev: dict[int, float] = field(default_factory=dict)   # the seed is in this title's recommendations
+    drop_reason: str | None = None                               # why it left the lane, if it did
 
     @property
     def key(self) -> tuple[str, int]:
@@ -76,7 +80,10 @@ def _bayes(c: Candidate, m: float = 500, prior: float = 6.8) -> float:
 
 
 def discover_lane(lane: str, profile: TasteProfile, tmdb: Tmdb, cfg: Config,
-                  llm_suggestions: list[dict] | None = None, today=None) -> list[Candidate]:
+                  llm_suggestions: list[dict] | None = None, today=None,
+                  overflow: list[Candidate] | None = None) -> list[Candidate]:
+    """The lane's candidate pool. Candidates cut by `max_candidates_per_lane` are appended to
+    `overflow` (if given) with drop reason `pool_cap`, so lineage can account for them."""
     mt = media_type_of(lane)
     pool = Pool(lane)
     d = cfg.discover
@@ -96,6 +103,7 @@ def discover_lane(lane: str, profile: TasteProfile, tmdb: Tmdb, cfg: Config,
             share = seed.rank_score * w / total
             c.seed_affinity += share
             c.seeds[seed.tmdb_id] = c.seeds.get(seed.tmdb_id, 0) + share
+            c.seeds_fwd[seed.tmdb_id] = c.seeds_fwd.get(seed.tmdb_id, 0) + share
 
     # discover: top-rated within the lane's favourite genres and languages
     floor = 300 if mt == "movie" else 100
@@ -147,7 +155,12 @@ def discover_lane(lane: str, profile: TasteProfile, tmdb: Tmdb, cfg: Config,
         top_aff = max((c.seed_affinity for c in items), default=1) or 1
         pre = lambda c: (0.6 * c.seed_affinity / top_aff + 0.4 * (_bayes(c) - 5) / 4
                          + (1 if {"llm", "new_release"} & c.sources else 0))
-        items = sorted(items, key=lambda c: (-pre(c), c.tmdb_id))[: d.max_candidates_per_lane]
+        ordered = sorted(items, key=lambda c: (-pre(c), c.tmdb_id))
+        items = ordered[: d.max_candidates_per_lane]
+        if overflow is not None:
+            for c in ordered[d.max_candidates_per_lane:]:
+                c.drop_reason = "pool_cap"
+                overflow.append(c)
     log.info("lane %s: %d candidates (%s)", lane, len(items),
              ", ".join(f"{s} {sum(s in c.sources for c in items)}" for s in ("seed_recs", "discover", "new_release", "trending", "llm")))
     return sorted(items, key=lambda c: c.tmdb_id)

@@ -215,8 +215,9 @@ SCHEMA = [
         tmdb_id         INTEGER NOT NULL,
         plex_user_id    INTEGER,                      -- where plays give it
         user_name       TEXT NOT NULL,
-        engagement      REAL,
+        engagement      REAL,                         -- raw decayed engagement with the title
         finished        INTEGER,
+        share           REAL,                         -- contribution to the seed's strength
         PRIMARY KEY (run_id, lane, media_type, tmdb_id, user_name)
     );
     CREATE INDEX seed_user_viewer ON seed_user (plex_user_id);   -- a viewer across runs (console views)
@@ -235,9 +236,13 @@ SCHEMA = [
         rank            INTEGER,
         features        TEXT,                         -- JSON
         multipliers     TEXT,                         -- JSON
-        mmr_penalty     REAL,
+        mmr_penalty     REAL,                         -- NULL unless picked
         new_release     INTEGER,
         reason          TEXT,
+        pick_rank       INTEGER,                      -- pick order, NULL unless picked
+        slot            TEXT,                         -- new_release | mmr | pinned (T30), NULL unless picked
+        main_genre      TEXT,                         -- the genre bucket feedback multipliers use (T35)
+        genres          TEXT,                         -- JSON list (explaining an MMR skip needs it)
         PRIMARY KEY (run_id, lane, media_type, tmdb_id)
     );
     CREATE INDEX candidate_outcome ON candidate (run_id, lane, outcome);
