@@ -1,18 +1,45 @@
-"""`/healthz` state: 200 when the console can serve, 503 with the reasons when it can't.
+"""`/healthz`: 200 when the console is doing its job, 503 with the reasons when the owner should look.
 
-T2 checks that the DB answers. The Discord gateway, Tautulli poller and digest checks (plan §2.1,
-G3) plug in here in T5. Without a bot token Discord is reported as "off", which is healthy.
+Kuma's push monitor alerts once per change of state, so every condition here is one that holds
+for the length of an outage and clears by itself when it's over (G3: one alert per outage):
+
+- the DB doesn't answer;
+- the Discord gateway has been down for more than 15 minutes, or the bot can't log in;
+- the Tautulli poller (T6) hasn't completed a pass for 30 minutes;
+- a digest post failed (sticky in kv until the next successful post, T19);
+- the identity sync hasn't succeeded for 3 hours, holds links for users missing from Seerr, or
+  can't read some users' Seerr settings;
+- feedback writes are stuck or were lost (`FeedbackStore.problems`).
+
+Without a bot token Discord is "off", which is healthy. Problem texts carry counts, never IDs.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
-from typing import Any
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
 
 from ..db import DB
-from ..feedback.store import FeedbackStore
+from ..feedback.store import FeedbackStore, kv_set
+from .bot import BotState
 from .supervisor import Supervisor
+
+IDENTITY_STALE_S = 3 * 3600
+DIGEST_FAILED_KEY = "health_digest_failed"
+LOOP_MAX_AGE = {"tautulli_poll": 30 * 60}    # loops whose silence is itself a problem
+
+
+def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:
+    """Called (inside `write_now`) when a digest post fails; `/healthz` stays 503 until cleared."""
+    kv_set(conn, DIGEST_FAILED_KEY, json.dumps({"at": at, "detail": detail[:200]}))
+
+
+def clear_digest_failed(conn: sqlite3.Connection) -> None:
+    """Called (inside `write_now`) after a digest post succeeds."""
+    conn.execute("DELETE FROM kv WHERE key = ?", (DIGEST_FAILED_KEY,))
 
 
 @dataclass
@@ -21,18 +48,41 @@ class Health:
     supervisor: Supervisor
     store: FeedbackStore | None = None
     discord_enabled: bool = False
+    bot: BotState | None = None
+    clock: Callable[[], float] = time.time
+    started_at: float = field(default_factory=time.time)
+    loop_max_age: dict[str, float] = field(default_factory=lambda: dict(LOOP_MAX_AGE))
+
+    def _kv(self, key: str) -> dict[str, Any] | None:
+        try:
+            row = self.db.conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+            value = json.loads(row[0]) if row else None
+        except Exception:  # noqa: BLE001 - the DB check reports DB trouble; a corrupt value isn't an outage
+            return None
+        return value if isinstance(value, dict) else None
 
     def _identity_problems(self) -> list[str]:
-        try:
-            row = self.db.conn.execute("SELECT value FROM kv WHERE key = 'identity_sync_last'").fetchone()
-            last = json.loads(row[0]) if row else {}
-        except Exception:  # noqa: BLE001 - the DB check above reports DB trouble
-            return []
+        last = self._kv("identity_sync_last") or {}
         out = []
+        since = last.get("at") or self.started_at
+        if self.clock() - since > IDENTITY_STALE_S:
+            out.append(f"identity sync: no successful pass for {(self.clock() - since) / 3600:.0f} h")
         if last.get("held"):
             out.append(f"identity sync: {last['held']} links kept for users missing from Seerr (check Seerr)")
         if last.get("unreadable"):
             out.append(f"identity sync: {last['unreadable']} users' Seerr settings couldn't be read")
+        return out
+
+    def _loop_problems(self) -> list[str]:
+        out = []
+        states = self.supervisor.states()
+        for name, max_age in self.loop_max_age.items():
+            st = states.get(name)
+            if st is None:
+                continue
+            since = st.last_ok_at or self.started_at
+            if self.clock() - since > max_age:
+                out.append(f"{name}: no successful pass for {(self.clock() - since) / 60:.0f} min")
         return out
 
     def check(self) -> tuple[bool, dict[str, Any]]:
@@ -42,14 +92,25 @@ class Health:
         except Exception as e:  # noqa: BLE001 - reported, not raised
             schema = None
             problems.append(f"db: {type(e).__name__}")
+        if self.bot is not None:
+            problems += self.bot.problems()
+        if self._kv(DIGEST_FAILED_KEY):
+            problems.append("digest: the last post failed (see the run report)")
+        problems += self._loop_problems()
+        problems += self._identity_problems()
         if self.store is not None:
             problems += self.store.problems()
-        problems += self._identity_problems()
+        if not self.discord_enabled:
+            discord = "off"
+        elif self.bot is None:
+            discord = "on"
+        else:
+            discord = "connected" if self.bot.connected else "disconnected"
         body = {
             "status": "ok" if not problems else "unhealthy",
             "problems": problems,
             "schema": schema,
-            "discord": "on" if self.discord_enabled else "off",
+            "discord": discord,
             "loops": {n: s.as_dict() for n, s in self.supervisor.states().items()},
             "feedback_queue": ({"pending": self.store.pending(), "refused": self.store.refused,
                                 "failed": self.store.failed} if self.store else None),

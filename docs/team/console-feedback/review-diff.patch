@@ -1,1196 +1,1303 @@
-diff --git a/src/recommender/clients/base.py b/src/recommender/clients/base.py
-index aed951e..e00e020 100644
---- a/src/recommender/clients/base.py
-+++ b/src/recommender/clients/base.py
-@@ -14,7 +14,9 @@ RETRY_STATUS = {429, 500, 502, 503, 504}
- 
- 
- class ApiError(RuntimeError):
--    pass
-+    def __init__(self, message: str, status: int | None = None):
-+        super().__init__(message)
-+        self.status = status
- 
- 
- class BaseClient:
-@@ -38,7 +40,8 @@ class BaseClient:
-             else:
-                 if r.status_code not in RETRY_STATUS or attempt == self.retries:
-                     if r.is_error:
--                        raise ApiError(f"{self.name}: {method} {path}: HTTP {r.status_code}: {r.text[:200]}")
-+                        raise ApiError(f"{self.name}: {method} {path}: HTTP {r.status_code}: {r.text[:200]}",
-+                                       status=r.status_code)
-                     return r
-                 wait = float(r.headers.get("Retry-After", delay))
-                 log.warning("%s: %s %s: HTTP %s; retrying in %.0fs", self.name, method, path, r.status_code, wait)
-diff --git a/src/recommender/clients/seerr.py b/src/recommender/clients/seerr.py
-index 1c4847e..609eb88 100644
---- a/src/recommender/clients/seerr.py
-+++ b/src/recommender/clients/seerr.py
-@@ -1,6 +1,6 @@
- from __future__ import annotations
- 
--from .base import BaseClient
-+from .base import ApiError, BaseClient
- 
- 
- class Seerr(BaseClient):
-@@ -17,3 +17,45 @@ class Seerr(BaseClient):
-             skip += take
-             if skip >= page["pageInfo"]["results"]:
-                 return out
+diff --git a/src/recommender/console/bot.py b/src/recommender/console/bot.py
+new file mode 100644
+index 0000000..02c2ba5
+--- /dev/null
++++ b/src/recommender/console/bot.py
+@@ -0,0 +1,230 @@
++"""The console's Discord side: gateway client, button/select dispatch, and REST member search.
 +
-+    def users(self) -> list[dict]:
-+        """All Seerr users (id, plexId, plexUsername, displayName, ...).
++- Off without a token: the console runs the same, `/healthz` says "discord: off".
++- Default intents only (no privileged ones), and `allowed_mentions` none on the client, so no message
++  the bot sends can ping anyone unless a later call explicitly allows it (M6.2).
++- Components carry their state in `custom_id`: `dm:…` (DM buttons, T8), `dg:…` (digest selects,
++  T20) and `dgc:…` (digest change buttons, T20). They're registered as dynamic items, so they keep
++  working across restarts; until a task registers a handler, they answer "not active" privately.
++- Gateway state feeds `/healthz` (G3): down for more than 15 minutes is one 503 until it's back.
++- Member search uses REST `GET /guilds/{id}/members/search`, which needs no privileged intent
++  (listing members would need GUILD_MEMBERS).
++"""
 +
-+        Pages advance by what actually came back, and a short list raises: the identity sync
-+        unlinks users missing from it, so a silently partial list would unlink real viewers.
-+        """
-+        out: list[dict] = []
-+        while True:
-+            page = self.get("/api/v1/user", take=100, skip=len(out))
-+            total = page["pageInfo"]["results"]
-+            out += page["results"]
-+            if len(out) >= total:
-+                if len({u["id"] for u in out}) != len(out):   # a server ignoring `skip` repeats page 1
-+                    raise ApiError("seerr: user list has repeated users; paging isn't working")
-+                return out
-+            if not page["results"]:
-+                raise ApiError(f"seerr: user list stopped at {len(out)} of {total}")
++from __future__ import annotations
 +
-+    def discord_ids(self, user_id: int) -> list[str]:
-+        """The Discord IDs a user saved in their Seerr notification settings, and nothing else.
++import asyncio
++import logging
++import time
++from dataclasses import dataclass
++from typing import Any, Awaitable, Callable
 +
-+        The response also carries Pushover/Pushbullet tokens and other settings: it's reduced to
-+        the Discord IDs here and never logged or stored (plan R15).
-+        """
++import discord
++
++from ..clients.base import BaseClient
++
++log = logging.getLogger(__name__)
++
++Handler = Callable[[discord.Interaction, str], Awaitable[None]]
++NOT_ACTIVE = "This button isn't active right now."
++FAILED = "Sorry, that didn't work. Please try again in a minute."
++GATEWAY_GRACE_S = 15 * 60
++
++
++@dataclass
++class BotState:
++    """What `/healthz` needs to know about the gateway."""
++    enabled: bool
++    clock: Callable[[], float] = time.time
++    connected: bool = False
++    down_since: float | None = None     # set from start: never connecting is an outage too
++    fatal: str | None = None            # e.g. a bad token: retrying won't help
++
++    def __post_init__(self) -> None:
++        if self.enabled and self.down_since is None:
++            self.down_since = self.clock()
++
++    def up(self) -> None:
++        if not self.connected:
++            log.info("discord gateway connected")
++        self.connected, self.down_since = True, None
++
++    def down(self) -> None:
++        if self.connected:
++            log.warning("discord gateway disconnected")
++        self.connected = False
++        if self.down_since is None:
++            self.down_since = self.clock()
++
++    def problems(self) -> list[str]:
++        if not self.enabled:
++            return []
++        if self.fatal:
++            return [f"discord: {self.fatal}"]
++        if self.down_since is not None and self.clock() - self.down_since > GATEWAY_GRACE_S:
++            return [f"discord gateway down for {(self.clock() - self.down_since) / 60:.0f} min"]
++        return []
++
++
++async def dispatch(prefix: str, rest: str, interaction: discord.Interaction) -> None:
++    handler: Handler | None = getattr(interaction.client, "handlers", {}).get(prefix)
++    if handler is None:
++        await interaction.response.send_message(NOT_ACTIVE, ephemeral=True)
++        return
++    try:
++        await handler(interaction, rest)
++    except Exception:  # noqa: BLE001 - the viewer gets a private answer, the log the traceback
++        log.exception("%s handler failed", prefix)
 +        try:
-+            body = self.get(f"/api/v1/user/{int(user_id)}/settings/notifications")
-+        except ApiError as e:
-+            # The usual message carries the start of the response body, which here can hold
-+            # those tokens: re-raise with the status only, and drop the original from the chain.
-+            raise ApiError(f"seerr: notification settings of Seerr user {int(user_id)}: "
-+                           f"HTTP {e.status or 'error'}", status=e.status) from None
-+        except ValueError:               # a 200 that isn't JSON (the decode error quotes the body)
-+            raise ApiError(f"seerr: notification settings of Seerr user {int(user_id)}: not JSON") from None
-+        if not isinstance(body, dict):
-+            raise ApiError(f"seerr: notification settings of Seerr user {int(user_id)}: unexpected shape")
-+        ids = body.get("discordIds")
-+        if ids is None and body.get("discordId"):      # older Seerr/Overseerr: a single string
-+            ids = [body["discordId"]]
-+        if isinstance(ids, (str, int)):                 # a lone value where a list was expected
-+            ids = [ids]
-+        return [str(i).strip() for i in (ids or []) if str(i).strip()]
++            if interaction.response.is_done():
++                await interaction.followup.send(FAILED, ephemeral=True)
++            else:
++                await interaction.response.send_message(FAILED, ephemeral=True)
++        except Exception:  # noqa: BLE001 - the interaction may have expired
++            log.warning("couldn't tell the viewer that the %s handler failed", prefix)
++
++
++class DmButton(discord.ui.DynamicItem[discord.ui.Button], template=r"dm:(?P<rest>[\w:.-]{1,96})\Z"):
++    def __init__(self, rest: str, label: str = "-", style: discord.ButtonStyle = discord.ButtonStyle.secondary):
++        super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"dm:{rest}"))
++        self.rest = rest
++
++    @classmethod
++    async def from_custom_id(cls, interaction, item, match, /):  # type: ignore[override]
++        # this replaces the real button in the dispatched view, so keep its look
++        return cls(match["rest"], label=item.label or "-", style=item.style)
++
++    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
++        await dispatch("dm", self.rest, interaction)
++
++
++class DigestSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"dg:(?P<rest>[\w:.-]{1,96})\Z"):
++    def __init__(self, rest: str, options: list[discord.SelectOption] | None = None, placeholder: str | None = None):
++        super().__init__(discord.ui.Select(custom_id=f"dg:{rest}", placeholder=placeholder,
++                                           options=options or [discord.SelectOption(label="-")]))
++        self.rest = rest
++
++    @classmethod
++    async def from_custom_id(cls, interaction, item, match, /):  # type: ignore[override]
++        return cls(match["rest"], options=list(item.options) or None, placeholder=item.placeholder)
++
++    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
++        await dispatch("dg", self.rest, interaction)
++
++
++class DigestChangeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"dgc:(?P<rest>[\w:.-]{1,96})\Z"):
++    def __init__(self, rest: str, label: str = "-", style: discord.ButtonStyle = discord.ButtonStyle.secondary):
++        super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"dgc:{rest}"))
++        self.rest = rest
++
++    @classmethod
++    async def from_custom_id(cls, interaction, item, match, /):  # type: ignore[override]
++        return cls(match["rest"], label=item.label or "-", style=item.style)
++
++    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
++        await dispatch("dgc", self.rest, interaction)
++
++
++DYNAMIC_ITEMS = (DmButton, DigestSelect, DigestChangeButton)
++
++
++class ConsoleBot(discord.Client):
++    def __init__(self, state: BotState, handlers: dict[str, Handler] | None = None):
++        discord.VoiceClient.warn_nacl = discord.VoiceClient.warn_dave = False   # no voice: not a warning
++        super().__init__(intents=discord.Intents.default(), allowed_mentions=discord.AllowedMentions.none())
++        self.state = state
++        self.handlers: dict[str, Handler] = handlers if handlers is not None else {}   # shared, not copied
++
++    async def setup_hook(self) -> None:
++        self.add_dynamic_items(*DYNAMIC_ITEMS)
++
++    async def on_ready(self) -> None:
++        self.state.up()
++
++    async def on_resumed(self) -> None:
++        self.state.up()
++
++    async def on_disconnect(self) -> None:
++        self.state.down()
++
++
++FATAL = (discord.LoginFailure, discord.PrivilegedIntentsRequired)
++
++
++class BotHolder:
++    """The current Discord client. A closed discord.py client can't log in again (`close()` leaves
++    `client.loop` unset and `login()` won't restore it), so every (re)start builds a fresh one.
++    Handlers live here and are shared by every client, so T8/T20 can register them once."""
++
++    def __init__(self, state: BotState, handlers: dict[str, Handler] | None = None):
++        self.state = state
++        self.handlers: dict[str, Handler] = handlers if handlers is not None else {}
++        self.client: ConsoleBot | None = None
++
++    def new(self) -> ConsoleBot:
++        self.client = ConsoleBot(self.state, self.handlers)
++        return self.client
++
++    def ready_client(self) -> ConsoleBot | None:
++        """The client if it can send right now, else None (closed during backoff, not logged in
++        yet, or stopped by a fatal error). Take it once per send, on the event loop."""
++        c = self.client
++        return c if c is not None and c.is_ready() and not c.is_closed() else None
++
++    async def close(self) -> None:
++        if self.client is not None:
++            await self.client.close()
++
++
++async def run_bot(factory: Callable[[], Any], token: str, state: BotState, *, backoff_min: float = 5.0,
++                  backoff_max: float = 600.0, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
++    """Keep the gateway connected until cancelled. discord.py reconnects by itself; after an error
++    that escapes `start` (e.g. Discord unreachable at login), this starts a *new* client from
++    `factory`, with backoff, and gives up only on errors retrying can't fix."""
++    failures = 0
++    while True:
++        client = factory()
++        try:
++            await client.start(token)
++            return                        # start() returned: the client was closed on purpose
++        except asyncio.CancelledError:
++            raise
++        except FATAL as e:
++            state.down()
++            state.fatal = "login failed (check the bot token)" if isinstance(e, discord.LoginFailure) \
++                else "the bot asks for a privileged intent it doesn't have"
++            log.error("discord bot stopped: %s", state.fatal)
++            return
++        except Exception as e:  # noqa: BLE001 - logged; retried with backoff
++            state.down()
++            failures += 1
++            wait = min(backoff_max, backoff_min * 2 ** min(failures - 1, 30))
++            detail = str(e).replace(token, "***")[:200] if token else str(e)[:200]
++            log.warning("discord bot error (%s: %s); restarting in %.0f s", type(e).__name__, detail, wait)
++            try:
++                await client.close()
++            except Exception:  # noqa: BLE001
++                pass
++            await sleep(wait)
++
++
++class DiscordRest(BaseClient):
++    """Discord REST calls that don't need the gateway. Sync, with retries that sleep: call it from a
++    worker thread (or a sync route), with `retries=0` or 1 for interactive use (T26)."""
++    name = "discord"
++
++    def __init__(self, token: str, **kw):
++        super().__init__("https://discord.com/api/v10",
++                         headers={"Authorization": f"Bot {token}",
++                                  "User-Agent": "DiscordBot (https://discord.com, 1.0) plex-recommender"},
++                         timeout=15, **kw)
++
++    def search_members(self, guild_id: str, query: str, limit: int = 10) -> list[dict[str, Any]]:
++        """Members whose username or nickname starts with `query` (M4.2), via the search endpoint."""
++        if not query.strip():
++            return []
++        rows = self.get(f"/guilds/{int(guild_id)}/members/search", query=query.strip()[:100],
++                        limit=max(1, min(int(limit), 100)))
++        return [{"id": m["user"]["id"], "username": m["user"].get("username"),
++                 "display": m.get("nick") or m["user"].get("global_name") or m["user"].get("username")}
++                for m in rows if not m["user"].get("bot")]
 diff --git a/src/recommender/console/health.py b/src/recommender/console/health.py
-index 50696f2..764402d 100644
+index 764402d..96bb931 100644
 --- a/src/recommender/console/health.py
 +++ b/src/recommender/console/health.py
-@@ -6,6 +6,7 @@ G3) plug in here in T5. Without a bot token Discord is reported as "off", which
+@@ -1,19 +1,46 @@
+-"""`/healthz` state: 200 when the console can serve, 503 with the reasons when it can't.
++"""`/healthz`: 200 when the console is doing its job, 503 with the reasons when the owner should look.
+ 
+-T2 checks that the DB answers. The Discord gateway, Tautulli poller and digest checks (plan §2.1,
+-G3) plug in here in T5. Without a bot token Discord is reported as "off", which is healthy.
++Kuma's push monitor alerts once per change of state, so every condition here is one that holds
++for the length of an outage and clears by itself when it's over (G3: one alert per outage):
++
++- the DB doesn't answer;
++- the Discord gateway has been down for more than 15 minutes, or the bot can't log in;
++- the Tautulli poller (T6) hasn't completed a pass for 30 minutes;
++- a digest post failed (sticky in kv until the next successful post, T19);
++- the identity sync hasn't succeeded for 3 hours, holds links for users missing from Seerr, or
++  can't read some users' Seerr settings;
++- feedback writes are stuck or were lost (`FeedbackStore.problems`).
++
++Without a bot token Discord is "off", which is healthy. Problem texts carry counts, never IDs.
+ """
  
  from __future__ import annotations
  
-+import json
- from dataclasses import dataclass
- from typing import Any
+ import json
+-from dataclasses import dataclass
+-from typing import Any
++import sqlite3
++import time
++from dataclasses import dataclass, field
++from typing import Any, Callable
  
-@@ -21,6 +22,19 @@ class Health:
+ from ..db import DB
+-from ..feedback.store import FeedbackStore
++from ..feedback.store import FeedbackStore, kv_set
++from .bot import BotState
+ from .supervisor import Supervisor
+ 
++IDENTITY_STALE_S = 3 * 3600
++DIGEST_FAILED_KEY = "health_digest_failed"
++LOOP_MAX_AGE = {"tautulli_poll": 30 * 60}    # loops whose silence is itself a problem
++
++
++def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:
++    """Called (inside `write_now`) when a digest post fails; `/healthz` stays 503 until cleared."""
++    kv_set(conn, DIGEST_FAILED_KEY, json.dumps({"at": at, "detail": detail[:200]}))
++
++
++def clear_digest_failed(conn: sqlite3.Connection) -> None:
++    """Called (inside `write_now`) after a digest post succeeds."""
++    conn.execute("DELETE FROM kv WHERE key = ?", (DIGEST_FAILED_KEY,))
++
+ 
+ @dataclass
+ class Health:
+@@ -21,20 +48,43 @@ class Health:
+     supervisor: Supervisor
      store: FeedbackStore | None = None
      discord_enabled: bool = False
++    bot: BotState | None = None
++    clock: Callable[[], float] = time.time
++    started_at: float = field(default_factory=time.time)
++    loop_max_age: dict[str, float] = field(default_factory=lambda: dict(LOOP_MAX_AGE))
  
+-    def _identity_problems(self) -> list[str]:
++    def _kv(self, key: str) -> dict[str, Any] | None:
+         try:
+-            row = self.db.conn.execute("SELECT value FROM kv WHERE key = 'identity_sync_last'").fetchone()
+-            last = json.loads(row[0]) if row else {}
+-        except Exception:  # noqa: BLE001 - the DB check above reports DB trouble
+-            return []
++            row = self.db.conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
++            value = json.loads(row[0]) if row else None
++        except Exception:  # noqa: BLE001 - the DB check reports DB trouble; a corrupt value isn't an outage
++            return None
++        return value if isinstance(value, dict) else None
++
 +    def _identity_problems(self) -> list[str]:
-+        try:
-+            row = self.db.conn.execute("SELECT value FROM kv WHERE key = 'identity_sync_last'").fetchone()
-+            last = json.loads(row[0]) if row else {}
-+        except Exception:  # noqa: BLE001 - the DB check above reports DB trouble
-+            return []
++        last = self._kv("identity_sync_last") or {}
+         out = []
++        since = last.get("at") or self.started_at
++        if self.clock() - since > IDENTITY_STALE_S:
++            out.append(f"identity sync: no successful pass for {(self.clock() - since) / 3600:.0f} h")
+         if last.get("held"):
+             out.append(f"identity sync: {last['held']} links kept for users missing from Seerr (check Seerr)")
+         if last.get("unreadable"):
+             out.append(f"identity sync: {last['unreadable']} users' Seerr settings couldn't be read")
+         return out
+ 
++    def _loop_problems(self) -> list[str]:
 +        out = []
-+        if last.get("held"):
-+            out.append(f"identity sync: {last['held']} links kept for users missing from Seerr (check Seerr)")
-+        if last.get("unreadable"):
-+            out.append(f"identity sync: {last['unreadable']} users' Seerr settings couldn't be read")
++        states = self.supervisor.states()
++        for name, max_age in self.loop_max_age.items():
++            st = states.get(name)
++            if st is None:
++                continue
++            since = st.last_ok_at or self.started_at
++            if self.clock() - since > max_age:
++                out.append(f"{name}: no successful pass for {(self.clock() - since) / 60:.0f} min")
 +        return out
 +
      def check(self) -> tuple[bool, dict[str, Any]]:
          problems: list[str] = []
          try:
-@@ -30,6 +44,7 @@ class Health:
+@@ -42,14 +92,25 @@ class Health:
+         except Exception as e:  # noqa: BLE001 - reported, not raised
+             schema = None
              problems.append(f"db: {type(e).__name__}")
++        if self.bot is not None:
++            problems += self.bot.problems()
++        if self._kv(DIGEST_FAILED_KEY):
++            problems.append("digest: the last post failed (see the run report)")
++        problems += self._loop_problems()
++        problems += self._identity_problems()
          if self.store is not None:
              problems += self.store.problems()
-+        problems += self._identity_problems()
+-        problems += self._identity_problems()
++        if not self.discord_enabled:
++            discord = "off"
++        elif self.bot is None:
++            discord = "on"
++        else:
++            discord = "connected" if self.bot.connected else "disconnected"
          body = {
              "status": "ok" if not problems else "unhealthy",
              "problems": problems,
+             "schema": schema,
+-            "discord": "on" if self.discord_enabled else "off",
++            "discord": discord,
+             "loops": {n: s.as_dict() for n, s in self.supervisor.states().items()},
+             "feedback_queue": ({"pending": self.store.pending(), "refused": self.store.refused,
+                                 "failed": self.store.failed} if self.store else None),
 diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
-index 287f62e..6b7a68f 100644
+index 6b7a68f..f7041ea 100644
 --- a/src/recommender/console/main.py
 +++ b/src/recommender/console/main.py
-@@ -1,7 +1,7 @@
+@@ -1,6 +1,6 @@
  """`recommender console`: one asyncio loop running the web server and the supervised background loops.
  
--The Discord client joins this loop in T5 (bot off without a token). Background loops register on
--the supervisor in later tasks (identity sync, Tautulli poller, DM sender, digest follow-up).
-+The Discord client joins this loop in T5 (bot off without a token). Background loops:
-+feedback_retry (T3), identity_sync (T4); later the Tautulli poller, DM sender, digest follow-up.
+-The Discord client joins this loop in T5 (bot off without a token). Background loops:
++The Discord client runs on this loop too (off without a token). Background loops:
+ feedback_retry (T3), identity_sync (T4); later the Tautulli poller, DM sender, digest follow-up.
  Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
  """
- 
-@@ -16,6 +16,8 @@ import uvicorn
- 
- from ..config import Config, ConsoleSecrets
- from ..db import DB
-+from ..clients.seerr import Seerr
-+from ..feedback.identity import sync_from_seerr
+@@ -19,6 +19,7 @@ from ..db import DB
+ from ..clients.seerr import Seerr
+ from ..feedback.identity import sync_from_seerr
  from ..feedback.store import FeedbackStore
++from .bot import BotHolder, BotState, run_bot
  from .health import Health
  from .supervisor import Supervisor
-@@ -40,6 +42,8 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
-     store = FeedbackStore(db)
-     # short busy wait: nobody waits on a retry pass, but answers arriving meanwhile wait for its lock
+ from .web import create_app
+@@ -28,7 +29,7 @@ log = logging.getLogger(__name__)
+ 
+ class _Server(uvicorn.Server):
+     """uvicorn re-raises SIGTERM after shutting down, which kills the process before the loops
+-    (and, from T5, the Discord client) are closed. `serve` installs its own handlers instead."""
++    and the Discord client are closed. `serve` installs its own handlers instead."""
+ 
+     @contextlib.contextmanager
+     def capture_signals(self):
+@@ -44,27 +45,34 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
      supervisor.every("feedback_retry", 15, lambda: store.flush(busy_ms=1000))
-+    seerr = Seerr(cfg.urls.seerr, secrets.seerr_api_key)
-+    supervisor.every("identity_sync", 3600, lambda: sync_from_seerr(seerr, store), initial_delay=60)
-     health = Health(db=db, supervisor=supervisor, store=store, discord_enabled=bool(secrets.discord_bot_token))
+     seerr = Seerr(cfg.urls.seerr, secrets.seerr_api_key)
+     supervisor.every("identity_sync", 3600, lambda: sync_from_seerr(seerr, store), initial_delay=60)
+-    health = Health(db=db, supervisor=supervisor, store=store, discord_enabled=bool(secrets.discord_bot_token))
++    token = secrets.discord_bot_token
++    bot_state = BotState(enabled=bool(token)) if token else None
++    health = Health(db=db, supervisor=supervisor, store=store, discord_enabled=bool(token), bot=bot_state)
      app = create_app(cfg, db, health)
      app.state.store = store
-diff --git a/src/recommender/feedback/identity.py b/src/recommender/feedback/identity.py
-new file mode 100644
-index 0000000..a36173a
---- /dev/null
-+++ b/src/recommender/feedback/identity.py
-@@ -0,0 +1,330 @@
-+"""Which Discord person each Plex account belongs to (M4), and how much of the audience that covers.
-+
-+A wrong link DMs one friend about another friend's viewing, the worst failure in the spec. Every
-+unclear case therefore leaves the account unlinked and flagged for the owner:
-+
-+- a Seerr user with several Discord IDs, or one that isn't a Discord ID;
-+- the same Discord ID on two or more Plex accounts in Seerr: none of them gets it from Seerr
-+  (a manual link the owner made keeps it);
-+- an ID removed in Seerr, or a user gone from Seerr, removes the Seerr link. A pass that would drop
-+  most Seerr links at once keeps those links (flagged) for 24 h and syncs everyone else; a Seerr
-+  list without Plex accounts is refused; a user whose settings can't be read keeps their link.
-+  Held links and unreadable users turn `/healthz` 503, so the owner hears about it.
-+
-+Manual links and unlinks (`manual_lock`, set by the owner in T26), and any link not made by Seerr,
-+are never changed by the sync. Discord IDs must be canonical (ASCII digits, no leading zero).
-+Flags the sync sets start with "seerr:" and are cleared when the problem goes away; other flags
-+(such as "not_me" from a DM) are left alone. Discord IDs are never logged.
-+"""
-+
-+from __future__ import annotations
-+
-+import json
-+import logging
-+import re
-+import sqlite3
-+import time
-+from collections import defaultdict
-+from dataclasses import dataclass, field
-+from typing import Any
-+
-+from ..clients.base import ApiError
-+from ..clients.seerr import Seerr
-+from ..db import DB
-+from .store import FeedbackStore, kv_get, kv_set
-+
-+log = logging.getLogger(__name__)
-+
-+# Discord snowflakes in canonical form: ASCII digits, no leading zero. Anything else is refused, so
-+# "0111..." or non-ASCII digits can't pass as a second, different-looking copy of someone's ID.
-+DISCORD_ID = re.compile(r"[1-9][0-9]{16,19}", re.ASCII)
-+# A pass that would drop more than this many Seerr links as "gone from Seerr", and over half of
-+# them, is refused: more likely a partial Seerr answer than people leaving.
-+MASS_UNLINK_MIN = 3
-+SEERR_FLAG = "seerr:"
-+ACTIVE_DAYS = 365
-+
-+
-+@dataclass
-+class SeerrUser:
-+    plex_user_id: int
-+    plex_name: str
-+    discord_ids: list[str] | None      # None: Seerr wouldn't give this user's notification settings
-+
-+
-+@dataclass
-+class SyncReport:
-+    seen: int = 0
-+    linked: int = 0
-+    unlinked: int = 0
-+    flagged: int = 0
-+    locked: int = 0
-+    held: int = 0          # links kept although the user is missing from Seerr (suspect pass)
-+    unreadable: int = 0    # users whose Seerr settings couldn't be read (links left as they were)
-+    changes: list[str] = field(default_factory=list)   # plex names and what happened, for the console
-+
-+    def summary(self) -> str:
-+        out = (f"{self.seen} Seerr users with a Plex account: {self.linked} linked, {self.unlinked} unlinked, "
-+               f"{self.flagged} flagged, {self.locked} manual (untouched)")
-+        if self.held:
-+            out += f", {self.held} links kept for users missing from Seerr"
-+        if self.unreadable:
-+            out += f", {self.unreadable} users' Seerr settings unreadable"
-+        return out
-+
-+
-+def fetch_seerr_users(seerr: Seerr) -> list[SeerrUser]:
-+    """Network part, outside any DB transaction. Users without a Plex account are skipped."""
-+    users = seerr.users()
-+    if not users:
-+        raise RuntimeError("Seerr returned no users; not syncing (it would unlink everyone)")
-+    by_plex: dict[int, SeerrUser] = {}
-+    for u in users:
-+        plex_id = u.get("plexId")
-+        if not plex_id:
-+            continue
-+        name = u.get("plexUsername") or u.get("displayName") or u.get("username") or f"plex {plex_id}"
++    app.state.bot = BotHolder(bot_state) if bot_state else None   # handlers are added by T8/T20
+     return app, supervisor, health
+ 
+ 
+ async def serve(cfg: Config, secrets: ConsoleSecrets) -> int:
+-    """Serve until a stop signal (exit code 0). If the background loops ever stop, which the
+-    supervisor should never allow, stop too and return 1, so Swarm restarts the service
+-    instead of leaving a web server up with no feedback work behind it."""
++    """Serve until a stop signal (exit code 0). If the background loops or the web server stop by
++    themselves, stop and return 1, so Swarm restarts the service. A Discord bot that can't stay
++    connected doesn't stop the console: `/healthz` reports it."""
+     app, supervisor, health = build(cfg, secrets)
+-    if not health.discord_enabled:
++    bot: BotHolder | None = app.state.bot
++    if bot is None:
+         log.info("DISCORD_BOT_TOKEN not set: Discord bot off")
+     host, port = cfg.console.host_port
+-    server = _Server(uvicorn.Config(app, host=host, port=port, log_config=None,
+-                            access_log=False, proxy_headers=False))
++    # 5 s for open requests on stop: with the bot and feedback flush, it fits Swarm's grace period
++    server = _Server(uvicorn.Config(app, host=host, port=port, log_config=None, access_log=False,
++                                    proxy_headers=False, timeout_graceful_shutdown=5))
+     loop = asyncio.get_running_loop()
+     for sig in (signal.SIGTERM, signal.SIGINT):
+         loop.add_signal_handler(sig, _stop, server, sig)
+     loops = asyncio.create_task(supervisor.run(), name="supervisor")
+     web = asyncio.create_task(server.serve(), name="web")
++    discord_task = (asyncio.create_task(run_bot(bot.new, secrets.discord_bot_token, bot.state), name="discord")
++                    if bot else None)
+     code = 0
+     try:
+         await asyncio.wait({loops, web}, return_when=asyncio.FIRST_COMPLETED)
+@@ -75,17 +83,30 @@ async def serve(cfg: Config, secrets: ConsoleSecrets) -> int:
+             code = 1
+             server.should_exit = True
+         await web
++        if code == 0 and not getattr(server, "stop_signal", False):
++            log.error("web server stopped by itself: stopping the console")
++            code = 1
+     finally:
+         for t in (loops, web):
+             t.cancel()
+         await asyncio.gather(loops, web, return_exceptions=True)
+-        await asyncio.to_thread(health.store.shutdown)
 +        try:
-+            ids: list[str] | None = seerr.discord_ids(u["id"])
-+        except ApiError as e:            # one bad user mustn't stop everyone else's sync
-+            log.warning("identity sync: %s", e)
-+            ids = None
-+        pid = int(plex_id)
-+        if pid in by_plex:               # two Seerr users on one Plex account: pool their IDs, so
-+            prev = by_plex[pid].discord_ids             # differing ones are flagged as "several"
-+            by_plex[pid].discord_ids = None if prev is None or ids is None else prev + ids
-+        else:
-+            by_plex[pid] = SeerrUser(pid, name, ids)
-+    if not by_plex:
-+        raise RuntimeError("Seerr returned users but none with a Plex account (plexId hidden?); not syncing")
-+    return list(by_plex.values())
-+
-+
-+def _n(name: str) -> str:
-+    """An account name as it appears inside flag text (the flag separator can't occur in it)."""
-+    return name.replace("|", "/")
-+
-+
-+def _wanted(user: SeerrUser) -> tuple[str | None, str | None]:
-+    """(discord id, problem) from what the user saved in Seerr."""
-+    ids = sorted(set(user.discord_ids or []))
-+    if not ids:
-+        return None, None
-+    bad = [i for i in ids if not DISCORD_ID.fullmatch(i)]
-+    if bad:
-+        return None, f"{SEERR_FLAG} the Discord ID saved in Seerr isn't a valid Discord user ID"
-+    if len(ids) > 1:
-+        return None, f"{SEERR_FLAG} several Discord IDs saved in Seerr ({len(ids)})"
-+    return ids[0], None
-+
-+
-+UNREADABLE = f"{SEERR_FLAG} couldn't read this user's Seerr notification settings; link left as it was"
-+HELD = f"{SEERR_FLAG} missing from Seerr; link kept until confirmed (removed after 24 h)"
-+HOLD_S = 86400
-+GONE = f"{SEERR_FLAG} no longer in Seerr"     # kept on the unlinked row until they're back or the owner acts
-+
-+
-+def apply_sync(conn: sqlite3.Connection, users: list[SeerrUser], now: float) -> SyncReport:
-+    """DB part, inside one `write_now` transaction."""
-+    rep = SyncReport(seen=len(users))
-+    rows = {r["plex_user_id"]: dict(r) for r in conn.execute("SELECT * FROM identity")}
-+    unreadable = {u.plex_user_id for u in users if u.discord_ids is None}
-+    wanted: dict[int, tuple[str | None, str | None]] = {u.plex_user_id: _wanted(u) for u in users}
-+    names = {u.plex_user_id: u.plex_name for u in users}
-+
-+    def owned_by_owner(r: dict[str, Any]) -> bool:
-+        """Manual links/unlinks, and any link not made by Seerr: the sync never changes them."""
-+        return bool(r["manual_lock"]) or (r["discord_user_id"] is not None and r["source"] != "seerr")
-+
-+    # Users missing from Seerr. If a pass would drop most Seerr links at once, it's more likely a
-+    # partial answer than people leaving: their links are kept, flagged, for up to 24 h, while
-+    # everyone present is still synced normally.
-+    present = set(wanted)
-+    gone = [pid for pid, r in rows.items()
-+            if pid not in present and not owned_by_owner(r) and r["source"] == "seerr" and r["discord_user_id"]]
-+    missing = {int(k): v for k, v in json.loads(kv_get(conn, "identity_missing") or "{}").items()}
-+    missing = {pid: missing.get(pid, now) for pid in gone}
-+    kv_set(conn, "identity_missing", json.dumps({str(k): v for k, v in missing.items()}))
-+    seerr_links = sum(1 for r in rows.values() if r["source"] == "seerr" and r["discord_user_id"])
-+    suspect = len(gone) > MASS_UNLINK_MIN and len(gone) * 2 > seerr_links
-+    held = {pid for pid in gone if suspect and now - missing[pid] < HOLD_S}
-+    if held:
-+        log.warning("identity sync: %d of %d Seerr links belong to users missing from Seerr; keeping them for now",
-+                    len(gone), seerr_links)
-+
-+    # Links kept as they are this pass block anyone else from taking their IDs.
-+    blocker = {r["discord_user_id"]: pid for pid, r in rows.items() if r["discord_user_id"] and (
-+        owned_by_owner(r) or pid in held or (pid in unreadable and r["source"] == "seerr"))}
-+
-+    # The same Discord ID claimed by several Plex accounts in Seerr: nobody gets it from Seerr.
-+    claims: dict[str, list[int]] = defaultdict(list)
-+    for pid, (did, _) in wanted.items():
-+        if did:
-+            claims[did].append(pid)
-+    for did, pids in claims.items():
-+        if len(pids) > 1:
-+            for pid in pids:
-+                others = ", ".join(sorted(_n(names[o]) for o in pids if o != pid))
-+                wanted[pid] = (None, f"{SEERR_FLAG} the same Discord ID is saved in Seerr for {others}")
-+
-+    decisions: list[tuple[dict[str, Any], str | None, str | None]] = []
-+    flag_only: list[tuple[dict[str, Any], str | None]] = []
-+    for u in sorted(users, key=lambda u: u.plex_user_id):
-+        pid = u.plex_user_id
-+        row = rows.get(pid)
-+        did, problem = wanted[pid]
-+        if row is None:
-+            conn.execute("INSERT INTO identity (plex_user_id, plex_name, updated_at) VALUES (?, ?, ?)",
-+                         (pid, u.plex_name, now))
-+            row = {"plex_user_id": pid, "plex_name": u.plex_name, "discord_user_id": None, "source": None,
-+                   "manual_lock": 0, "flagged": None}
-+        elif row["plex_name"] != u.plex_name:
-+            conn.execute("UPDATE identity SET plex_name = ? WHERE plex_user_id = ?", (u.plex_name, pid))
-+        if owned_by_owner(row):
-+            rep.locked += 1
-+            if _strip_sync_flags(row["flagged"]) != row["flagged"]:   # the owner has decided
-+                conn.execute("UPDATE identity SET flagged = ? WHERE plex_user_id = ?",
-+                             (_strip_sync_flags(row["flagged"]), pid))
-+            continue
-+        if pid in unreadable:
-+            rep.unreadable += 1
-+            flag_only.append((row, UNREADABLE))
-+            continue
-+        if did and blocker.get(did, pid) != pid:
-+            holder = rows[blocker[did]]["plex_name"]
-+            how = "linked by hand to" if owned_by_owner(rows[blocker[did]]) else "still linked to"
-+            did, problem = None, f"{SEERR_FLAG} the Discord ID saved in Seerr is {how} {_n(holder)}"
-+        decisions.append((row, did, problem))
-+
-+    for pid in gone:
-+        if pid in held:
-+            rep.held += 1
-+            flag_only.append((rows[pid], HELD))
-+        else:
-+            decisions.append((rows[pid], None, GONE))
-+    for pid, r in rows.items():          # stale sync flags on accounts gone from Seerr
-+        if pid in present:
-+            continue
-+        if owned_by_owner(r):            # the owner has decided: no sync flags at all
-+            if _strip_sync_flags(r["flagged"]) != r["flagged"]:
-+                conn.execute("UPDATE identity SET flagged = ? WHERE plex_user_id = ?",
-+                             (_strip_sync_flags(r["flagged"]), pid))
-+            continue
-+        if r["discord_user_id"]:
-+            continue
-+        keep = GONE if has_flag(r["flagged"], GONE) else None
-+        if _join_flags(_strip_sync_flags(r["flagged"]), keep) != r["flagged"]:
-+            decisions.append((r, None, keep))
-+
-+    for row, problem in flag_only:
-+        flag = _join_flags(_strip_sync_flags(row["flagged"]), problem)
-+        rep.flagged += 1
-+        if flag != row["flagged"]:
-+            conn.execute("UPDATE identity SET flagged = ?, updated_at = ? WHERE plex_user_id = ?",
-+                         (flag, now, row["plex_user_id"]))
-+
-+    # Two phases, so an ID moving from one account to another never trips UNIQUE mid-way:
-+    # first release every Seerr link that changes, then set the new state.
-+    for row, did, _ in decisions:
-+        if row["discord_user_id"] and row["source"] == "seerr" and row["discord_user_id"] != did:
-+            conn.execute("UPDATE identity SET discord_user_id = NULL WHERE plex_user_id = ?", (row["plex_user_id"],))
-+    for row, did, problem in decisions:
-+        _set_link(conn, rep, row, did, problem, now)
-+    return rep
-+
-+
-+def _set_link(conn: sqlite3.Connection, rep: SyncReport, row: dict[str, Any], did: str | None,
-+              problem: str | None, now: float) -> None:
-+    pid, name = row["plex_user_id"], row["plex_name"]
-+    old_flag = row["flagged"]
-+    flag = _join_flags(_strip_sync_flags(old_flag), problem)
-+    if did and row["discord_user_id"] != did:
-+        conn.execute("UPDATE identity SET discord_user_id = ?, source = 'seerr', flagged = ?, updated_at = ?"
-+                     " WHERE plex_user_id = ?", (did, flag, now, pid))
-+        rep.linked += 1
-+        rep.changes.append(f"{name}: linked from Seerr")
-+    elif not did and row["discord_user_id"] and row["source"] == "seerr":
-+        conn.execute("UPDATE identity SET discord_user_id = NULL, flagged = ?, updated_at = ?"
-+                     " WHERE plex_user_id = ?", (flag, now, pid))
-+        rep.unlinked += 1
-+        rep.changes.append(f"{name}: Seerr link removed" + (f" ({problem.removeprefix(SEERR_FLAG).strip()})"
-+                                                             if problem else ""))
-+    elif flag != old_flag:
-+        conn.execute("UPDATE identity SET flagged = ?, updated_at = ? WHERE plex_user_id = ?", (flag, now, pid))
-+    if problem:
-+        rep.flagged += 1
-+
-+
-+def has_flag(flagged: str | None, flag: str) -> bool:
-+    """Whether a flag is set (flags are joined with " | "; test membership, never equality)."""
-+    return flag in (flagged or "").split(" | ")
-+
-+
-+def add_flag(flagged: str | None, flag: str) -> str:
-+    """Add a flag (e.g. T8's "not_me") without dropping the others."""
-+    return flagged if has_flag(flagged, flag) else _join_flags(flagged, flag)  # type: ignore[return-value]
-+
-+
-+def _strip_sync_flags(flagged: str | None) -> str | None:
-+    """Keep flags set elsewhere (e.g. "not_me"); drop the ones this sync owns."""
-+    parts = [p for p in (flagged or "").split(" | ") if p and not p.startswith(SEERR_FLAG)]
-+    return " | ".join(parts) or None
-+
-+
-+def _join_flags(kept: str | None, problem: str | None) -> str | None:
-+    return " | ".join(p for p in (kept, problem) if p) or None
-+
-+
-+def sync_from_seerr(seerr: Seerr, store: FeedbackStore, now: float | None = None) -> SyncReport:
-+    """One sync pass: fetch from Seerr, then apply in one short transaction."""
-+    users = fetch_seerr_users(seerr)
-+    at = now if now is not None else time.time()
-+
-+    def apply(c: sqlite3.Connection) -> SyncReport:
-+        rep = apply_sync(c, users, at)
-+        kv_set(c, "identity_sync_last", json.dumps({"at": at, "summary": rep.summary(), "changes": rep.changes,
-+                                                    "held": rep.held, "unreadable": rep.unreadable}))
-+        return rep
-+
-+    rep = store.write_now(apply)
-+    log.info("identity sync: %s", rep.summary())
-+    return rep
-+
-+
-+# --- coverage (M4.5, S5) ------------------------------------------------------------------------
-+
-+def coverage(db: DB) -> dict[str, Any] | None:
-+    """Linked active viewers out of active viewers, and their share of plays, from the latest snapshot.
-+
-+    Active = played something in the 365 days up to the snapshot's newest play. Plays are the snapshot's play rows
-+    (resolved titles). None when there's no snapshot yet.
-+    """
-+    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
-+    if row is None:
-+        return None
-+    snap = db.load_snapshot(row["run_id"])
-+    plays = snap.get("plays", [])
-+    if not plays:
-+        return {"snapshot_run": row["run_id"], "active": 0, "linked": 0, "plays": 0, "linked_plays": 0,
-+                "share": None, "unlinked": []}
-+    end = max(p["date"] for p in plays)
-+    start = end - ACTIVE_DAYS * 86400
-+    per_user: dict[int, dict[str, Any]] = {}
-+    for p in plays:
-+        if p["date"] < start:
-+            continue
-+        u = per_user.setdefault(p["user_id"], {"plex_user_id": p["user_id"], "name": p["user"], "plays": 0})
-+        u["plays"] += 1
-+    linked_ids = {r[0] for r in db.conn.execute("SELECT plex_user_id FROM identity WHERE discord_user_id IS NOT NULL")}
-+    total = sum(u["plays"] for u in per_user.values())
-+    linked_plays = sum(u["plays"] for pid, u in per_user.items() if pid in linked_ids)
-+    unlinked = sorted((u for pid, u in per_user.items() if pid not in linked_ids), key=lambda u: -u["plays"])
-+    return {
-+        "snapshot_run": row["run_id"],
-+        "active": len(per_user),
-+        "linked": sum(1 for pid in per_user if pid in linked_ids),
-+        "plays": total,
-+        "linked_plays": linked_plays,
-+        "share": round(linked_plays / total, 3) if total else None,
-+        "unlinked": unlinked,          # the owner's list to map by hand (M4.2), most plays first
-+    }
-diff --git a/tests/test_identity.py b/tests/test_identity.py
++            if discord_task is not None:  # first, so it can't start a new client mid-close
++                discord_task.cancel()
++                await asyncio.gather(discord_task, return_exceptions=True)
++            if bot is not None:
++                await asyncio.wait_for(bot.close(), 5)
++        except BaseException:  # noqa: BLE001 - incl. a close task cancelled mid-way; stopping anyway
++            log.warning("discord client didn't close cleanly")
++        finally:                          # held answers get their last chance whatever happened above
++            await asyncio.to_thread(health.store.shutdown)
+         log.info("console stopped")
+     return code
+ 
+ 
+ def _stop(server: uvicorn.Server, sig: signal.Signals) -> None:
+     log.info("%s received: stopping", sig.name)
++    server.stop_signal = True       # type: ignore[attr-defined]
+     if server.should_exit:          # second signal: don't wait for open connections
+         server.force_exit = True
+     server.should_exit = True
+diff --git a/tests/test_bot.py b/tests/test_bot.py
 new file mode 100644
-index 0000000..f82146c
+index 0000000..5a5c78a
 --- /dev/null
-+++ b/tests/test_identity.py
-@@ -0,0 +1,699 @@
-+"""Identity sync from Seerr and coverage (T4). Synthetic users and IDs only."""
++++ b/tests/test_bot.py
+@@ -0,0 +1,595 @@
++"""Discord bot core (T5): client settings, component dispatch, restarts, REST member search."""
 +
-+import json
-+import logging
-+import re
++import asyncio
 +
++import discord
 +import httpx
 +import pytest
 +
 +from recommender.clients.base import ApiError
-+from recommender.clients.seerr import Seerr
++from recommender.console.bot import (NOT_ACTIVE, BotState, ConsoleBot, DigestChangeButton, DigestSelect,
++                                     DiscordRest, DmButton, run_bot)
++
++
++def test_allowed_mentions_none_default():
++    b = ConsoleBot(BotState(enabled=True))
++    m = b.allowed_mentions
++    assert (m.everyone, m.users, m.roles, m.replied_user) == (False, False, False, False)
++    i = b.intents
++    assert i == discord.Intents.default()
++    assert not (i.members or i.presences or i.message_content)       # no privileged intents
++
++
++def test_dynamic_items_registered_for_dm_dg_dgc():
++    b = ConsoleBot(BotState(enabled=True))
++    asyncio.run(b.setup_hook())
++    patterns = {p.pattern for p in b._connection._view_store._dynamic_items}
++    assert patterns == {DmButton.__discord_ui_compiled_template__.pattern,
++                        DigestSelect.__discord_ui_compiled_template__.pattern,
++                        DigestChangeButton.__discord_ui_compiled_template__.pattern}
++
++
++@pytest.mark.parametrize("cls,custom_id,rest", [
++    (DmButton, "dm:42:loved", "42:loved"), (DigestSelect, "dg:7:1234", "7:1234"),
++    (DigestChangeButton, "dgc:7:1234:want", "7:1234:want"),
++])
++def test_templates_parse_their_prefix_only(cls, custom_id, rest):
++    pat = cls.__discord_ui_compiled_template__
++    assert pat.fullmatch(custom_id)["rest"] == rest
++    others = {"dm:1", "dg:1", "dgc:1"} - {custom_id.split(":")[0] + ":1"}
++    for other in others:
++        assert not pat.fullmatch(other)
++    assert len(cls(rest).item.custom_id) <= 100
++
++
++class FakeResponse:
++    def __init__(self):
++        self.sent = []
++
++    async def send_message(self, content, ephemeral=False):
++        self.sent.append((content, ephemeral))
++
++
++class FakeInteraction:
++    def __init__(self, client):
++        self.client = client
++        self.response = FakeResponse()
++
++
++def test_unregistered_prefix_answers_not_active_privately():
++    b = ConsoleBot(BotState(enabled=True))
++    it = FakeInteraction(b)
++    asyncio.run(DmButton("42:loved").callback(it))
++    assert it.response.sent == [(NOT_ACTIVE, True)]
++
++
++def test_registered_handler_gets_the_state():
++    seen = []
++
++    async def handler(interaction, rest):
++        seen.append(rest)
++
++    b = ConsoleBot(BotState(enabled=True), handlers={"dgc": handler})
++    asyncio.run(DigestChangeButton("7:1234:want").callback(FakeInteraction(b)))
++    assert seen == ["7:1234:want"]
++
++
++def test_gateway_events_drive_state():
++    now = [0.0]
++    st = BotState(enabled=True, clock=lambda: now[0])
++    b = ConsoleBot(st)
++    asyncio.run(b.on_ready())
++    assert st.connected and st.down_since is None
++    now[0] = 50.0
++    asyncio.run(b.on_disconnect())
++    assert not st.connected and st.down_since == 50.0
++    now[0] = 60.0
++    asyncio.run(b.on_disconnect())                       # repeated disconnects keep the first time
++    assert st.down_since == 50.0
++    asyncio.run(b.on_resumed())
++    assert st.connected and st.down_since is None
++
++
++# --- run_bot ------------------------------------------------------------------------------------------
++class FakeClient:
++    def __init__(self, outcomes):
++        self.outcomes = list(outcomes)
++        self.starts = self.closes = self.clears = 0
++
++    async def start(self, token):
++        self.starts += 1
++        o = self.outcomes.pop(0)
++        if isinstance(o, BaseException):
++            raise o
++
++    async def close(self):
++        self.closes += 1
++
++    def clear(self):
++        self.clears += 1
++
++    def __call__(self):           # stands in for the factory: run_bot builds a client per attempt
++        return self
++
++
++def _run(client, state):
++    sleeps = []
++
++    async def sleep(s):
++        sleeps.append(s)
++
++    asyncio.run(run_bot(client, "tok", state, sleep=sleep))
++    return sleeps
++
++
++def test_run_bot_restarts_after_errors_with_backoff():
++    st = BotState(enabled=True)
++    c = FakeClient([OSError("net"), RuntimeError("x"), None])
++    assert _run(c, st) == [5.0, 10.0]
++    assert c.starts == 3 and c.closes == 2 and st.fatal is None
++
++
++def test_run_bot_gives_up_on_bad_token():
++    st = BotState(enabled=True)
++    c = FakeClient([discord.LoginFailure("bad")])
++    assert _run(c, st) == []
++    assert st.fatal and "token" in st.fatal and st.problems() == [f"discord: {st.fatal}"]
++
++
++def test_run_bot_gives_up_on_privileged_intents():
++    st = BotState(enabled=True)
++    c = FakeClient([discord.PrivilegedIntentsRequired(None)])
++    _run(c, st)
++    assert "privileged" in st.fatal
++
++
++# --- REST member search -------------------------------------------------------------------------------
++def test_member_search_uses_search_endpoint():
++    seen = []
++
++    def handler(req):
++        seen.append(req)
++        return httpx.Response(200, json=[
++            {"user": {"id": "111111111111111111", "username": "alex", "global_name": "Alex"}, "nick": None},
++            {"user": {"id": "222222222222222222", "username": "sam", "global_name": None}, "nick": "Sammy"},
++            {"user": {"id": "999999999999999999", "username": "somebot", "bot": True}, "nick": None},
++        ])
++
++    rest = DiscordRest("tok", transport=httpx.MockTransport(handler))
++    out = rest.search_members("123456789012345678", "a", limit=500)
++    req = seen[0]
++    assert req.url.path == "/api/v10/guilds/123456789012345678/members/search"
++    assert req.url.params["query"] == "a" and req.url.params["limit"] == "100"
++    assert req.headers["Authorization"] == "Bot tok"
++    assert out == [{"id": "111111111111111111", "username": "alex", "display": "Alex"},
++                   {"id": "222222222222222222", "username": "sam", "display": "Sammy"}]
++    assert rest.search_members("123456789012345678", "  ") == [] and len(seen) == 1
++
++
++def test_member_search_error_carries_no_token():
++    rest = DiscordRest("secret-token-xyz", retries=0,
++                       transport=httpx.MockTransport(lambda r: httpx.Response(403, json={"message": "Missing Access"})))
++    with pytest.raises(ApiError) as e:
++        rest.search_members("123", "a")
++    assert "secret-token-xyz" not in str(e.value) and e.value.status == 403
++
++
++def test_member_search_rejects_non_numeric_guild():
++    rest = DiscordRest("tok", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=[])))
++    with pytest.raises(ValueError):
++        rest.search_members("../users/@me", "a")
++
++
++# --- serve(): bot lifecycle and exit codes (T2 review notes) ------------------------------------------
++def _cfg_secrets(tmp_path, token=""):
++    import socket
++
++    from recommender.config import Config, ConsoleSecrets
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        port = s.getsockname()[1]
++    cfg = Config.model_validate({"data_dir": str(tmp_path), "console": {"listen": f"127.0.0.1:{port}"},
++                                 "urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
++    return cfg, ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="t", plex_token="t", seerr_api_key="t",
++                               discord_bot_token=token)
++
++
++def test_serve_returns_1_when_web_server_stops_by_itself(tmp_path, monkeypatch):
++    from recommender.console import main as cmain
++
++    async def quits(self, sockets=None):
++        return None
++
++    monkeypatch.setattr(cmain._Server, "serve", quits)
++    cfg, secrets = _cfg_secrets(tmp_path)
++    assert asyncio.run(asyncio.wait_for(cmain.serve(cfg, secrets), 10)) == 1
++
++
++def test_serve_closes_bot_on_shutdown(tmp_path, monkeypatch):
++    from recommender.console import main as cmain
++    events = []
++
++    async def fake_run_bot(factory, token, state, **kw):
++        factory()                                     # builds the client the holder will close
++        events.append(("start", token))
++        await asyncio.Event().wait()
++
++    async def fake_close(self):
++        events.append(("close",))
++
++    async def stops_soon(self, sockets=None):
++        await asyncio.sleep(0.05)
++        self.stop_signal = True                       # as if SIGTERM arrived
++
++    monkeypatch.setattr(cmain, "run_bot", fake_run_bot)
++    monkeypatch.setattr(ConsoleBot, "close", fake_close)
++    monkeypatch.setattr(cmain._Server, "serve", stops_soon)
++    cfg, secrets = _cfg_secrets(tmp_path, token="tok")
++    assert asyncio.run(asyncio.wait_for(cmain.serve(cfg, secrets), 10)) == 0
++    assert events == [("start", "tok"), ("close",)]
++
++
++def test_uvicorn_graceful_timeout_set(tmp_path, monkeypatch):
++    from recommender.console import main as cmain
++    seen = {}
++
++    async def capture(self, sockets=None):
++        seen["timeout"] = self.config.timeout_graceful_shutdown
++        self.stop_signal = True
++
++    monkeypatch.setattr(cmain._Server, "serve", capture)
++    cfg, secrets = _cfg_secrets(tmp_path)
++    asyncio.run(asyncio.wait_for(cmain.serve(cfg, secrets), 10))
++    assert seen["timeout"] == 5
++
++
++# --- extra probes (tester, T5) ------------------------------------------------------------------------
++def test_gateway_blips_reset_the_15min_clock():
++    now = [0.0]
++    st = BotState(enabled=True, clock=lambda: now[0])
++    st.up()
++    for _ in range(5):                                   # 5 blips of 14 min each: never an alert
++        st.down()
++        now[0] += 14 * 60
++        assert st.problems() == []
++        st.up()
++        now[0] += 60
++    st.down()
++    now[0] += 15 * 60
++    assert st.problems() == []                           # exactly 15 min: not yet
++    now[0] += 1
++    assert len(st.problems()) == 1
++
++
++def test_fatal_persists_and_wins_over_connected():
++    st = BotState(enabled=True)
++    st.fatal = "login failed (check the bot token)"
++    st.up()
++    assert st.problems() == ["discord: login failed (check the bot token)"]
++
++
++def test_disabled_state_never_reports():
++    st = BotState(enabled=False)
++    st.fatal = "x"
++    assert st.problems() == []
++
++
++def test_template_length_limits_fit_custom_id_100():
++    for cls, prefix in ((DmButton, "dm"), (DigestSelect, "dg"), (DigestChangeButton, "dgc")):
++        pat = cls.__discord_ui_compiled_template__
++        assert pat.fullmatch(f"{prefix}:" + "a" * 96)
++        assert not pat.fullmatch(f"{prefix}:" + "a" * 97)
++        assert len(cls("a" * 96).item.custom_id) <= 100
++
++
++def test_run_bot_backoff_is_capped():
++    st = BotState(enabled=True)
++    c = FakeClient([OSError("n")] * 12 + [None])
++    sleeps = _run(c, st)
++    assert max(sleeps) == 600.0 and sleeps[:4] == [5.0, 10.0, 20.0, 40.0]
++
++
++def test_run_bot_cancelled_during_backoff_sleep():
++    st = BotState(enabled=True)
++    c = FakeClient([OSError("n"), None])
++
++    async def main():
++        started = asyncio.Event()
++
++        async def slow(_s):
++            started.set()
++            await asyncio.Event().wait()
++
++        t = asyncio.create_task(run_bot(c, "tok", st, sleep=slow))
++        await started.wait()
++        t.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await t
++
++    asyncio.run(main())
++    assert c.starts == 1
++
++
++def test_run_bot_cancelled_inside_start_propagates():
++    class Hang(FakeClient):
++        async def start(self, token):
++            await asyncio.Event().wait()
++
++    async def main():
++        t = asyncio.create_task(run_bot(Hang([]), "tok", BotState(enabled=True)))
++        await asyncio.sleep(0.01)
++        t.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await t
++
++    asyncio.run(main())
++
++
++def test_run_bot_close_failure_is_swallowed():
++    class BadClose(FakeClient):
++        async def close(self):
++            raise RuntimeError("close failed")
++
++    st = BotState(enabled=True)
++    c = BadClose([OSError("n"), None])
++    _run(c, st)
++    assert c.starts == 2
++
++
++def test_token_not_in_logs_on_errors(caplog):
++    import logging
++    caplog.set_level(logging.DEBUG)
++    st = BotState(enabled=True)
++    _run(FakeClient([OSError("connect with tok-SECRET failed"), discord.LoginFailure("tok-SECRET")]), st)
++    assert "tok-SECRET" not in caplog.text
++    assert "tok-SECRET" not in repr(st.problems())
++
++
++def test_serve_exit_code_0_when_bot_gives_up_but_web_runs(tmp_path, monkeypatch):
++    from recommender.console import main as cmain
++
++    async def fatal_run_bot(client, token, state, **kw):
++        state.fatal = "login failed (check the bot token)"      # task ends at once
++
++    async def fake_close(self):
++        pass
++
++    async def stops_later(self, sockets=None):
++        await asyncio.sleep(0.2)
++        self.stop_signal = True
++
++    monkeypatch.setattr(cmain, "run_bot", fatal_run_bot)
++    monkeypatch.setattr(ConsoleBot, "close", fake_close)
++    monkeypatch.setattr(cmain._Server, "serve", stops_later)
++    cfg, secrets = _cfg_secrets(tmp_path, token="tok")
++    assert asyncio.run(asyncio.wait_for(cmain.serve(cfg, secrets), 10)) == 0
++
++
++def test_serve_bot_crash_with_exception_doesnt_stop_console(tmp_path, monkeypatch):
++    from recommender.console import main as cmain
++
++    async def crashing(client, token, state, **kw):
++        raise RuntimeError("unexpected")
++
++    async def fake_close(self):
++        pass
++
++    async def stops_later(self, sockets=None):
++        await asyncio.sleep(0.2)
++        self.stop_signal = True
++
++    monkeypatch.setattr(cmain, "run_bot", crashing)
++    monkeypatch.setattr(ConsoleBot, "close", fake_close)
++    monkeypatch.setattr(cmain._Server, "serve", stops_later)
++    cfg, secrets = _cfg_secrets(tmp_path, token="tok")
++    assert asyncio.run(asyncio.wait_for(cmain.serve(cfg, secrets), 10)) == 0
++
++
++def test_serve_close_timeout_doesnt_hang(tmp_path, monkeypatch):
++    from recommender.console import main as cmain
++
++    async def idle(client, token, state, **kw):
++        await asyncio.Event().wait()
++
++    async def hang_close(self):
++        await asyncio.Event().wait()
++
++    async def stops(self, sockets=None):
++        self.stop_signal = True
++
++    real_wait_for = asyncio.wait_for
++
++    async def fast_wait_for(aw, timeout):
++        return await real_wait_for(aw, 0.1 if timeout == 5 else timeout)
++
++    monkeypatch.setattr(cmain, "run_bot", idle)
++    monkeypatch.setattr(ConsoleBot, "close", hang_close)
++    monkeypatch.setattr(cmain._Server, "serve", stops)
++    monkeypatch.setattr(cmain.asyncio, "wait_for", fast_wait_for)
++    cfg, secrets = _cfg_secrets(tmp_path, token="tok")
++    assert asyncio.run(real_wait_for(cmain.serve(cfg, secrets), 10)) == 0
++
++
++# --- a handler that raises still answers the viewer privately ----------------------------------------
++class FakeResponse2:
++    def __init__(self, done):
++        self.done, self.sent = done, []
++
++    def is_done(self):
++        return self.done
++
++    async def send_message(self, content, ephemeral=False):
++        self.sent.append(("response", content, ephemeral))
++
++
++class FakeFollowup:
++    def __init__(self):
++        self.sent = []
++
++    async def send(self, content, ephemeral=False):
++        self.sent.append(("followup", content, ephemeral))
++
++
++@pytest.mark.parametrize("deferred", [False, True])
++def test_raising_handler_answers_privately(deferred, caplog):
++    from recommender.console.bot import FAILED
++
++    async def boom(interaction, rest):
++        raise RuntimeError("db busy")
++
++    b = ConsoleBot(BotState(enabled=True), handlers={"dm": boom})
++    it = FakeInteraction(b)
++    it.response, it.followup = FakeResponse2(deferred), FakeFollowup()
++    asyncio.run(DmButton("1:loved").callback(it))
++    sent = it.followup.sent if deferred else it.response.sent
++    assert sent == [("followup" if deferred else "response", FAILED, True)]
++    assert "dm handler failed" in caplog.text and "db busy" in caplog.text
++
++
++# --- T5 review: real discord.py objects ---------------------------------------------------------------
++def test_restart_uses_a_fresh_client_with_a_working_loop(monkeypatch):
++    """A closed discord.py client can't log in again (loop left MISSING): each attempt needs a new one."""
++    import aiohttp
++
++    from recommender.console.bot import BotHolder
++    holder = BotHolder(BotState(enabled=True))
++    seen = []
++
++    async def static_login(self, token):
++        seen.append((holder.client, holder.client.loop is asyncio.get_running_loop()))
++        if len(seen) == 1:
++            raise aiohttp.ClientConnectionError("discord unreachable")
++        raise discord.LoginFailure("stop here")
++
++    monkeypatch.setattr(discord.http.HTTPClient, "static_login", static_login)
++
++    async def no_sleep(s):
++        pass
++
++    asyncio.run(run_bot(holder.new, "tok", holder.state, sleep=no_sleep))
++    (c1, loop_ok1), (c2, loop_ok2) = seen
++    assert c1 is not c2 and loop_ok1 and loop_ok2
++    assert c2.handlers is holder.handlers                    # handlers registered once, shared by all
++
++
++def test_repeated_restarts_keep_the_first_down_time():
++    now = [100.0]
++    st = BotState(enabled=True, clock=lambda: now[0])
++    st.up()
++    outcomes = [OSError("a"), OSError("b"), OSError("c"), None]
++    c = FakeClient(outcomes)
++
++    async def tick(s):
++        now[0] += s
++
++    st.down()                                                # gateway lost at t=100
++    asyncio.run(run_bot(c, "tok", st, sleep=tick))
++    assert st.down_since == 100.0                            # not reset by each restart: no flapping
++
++
++def _message(components, v2=False):
++    from types import SimpleNamespace
++    comps = [discord.components._component_factory(c) for c in components]
++    return SimpleNamespace(id=1, flags=discord.MessageFlags._from_value(1 << 15 if v2 else 0),
++                           components=comps, interaction_metadata=None)
++
++
++def _interaction(bot, message, custom_id, component_type, values=None):
++    from types import SimpleNamespace
++    data = {"custom_id": custom_id, "component_type": component_type}
++    if values is not None:
++        data["values"] = values
++    return SimpleNamespace(client=bot, message=message, data=data, response=FakeResponse(), user=None)
++
++
++@pytest.mark.parametrize("v2", [False, True])
++def test_dispatch_through_discord_view_store(v2):
++    """A message sent earlier (before a restart) reaches our handler via discord.py's own dispatch."""
++    got = []
++
++    async def on_dm(interaction, rest):
++        got.append(("dm", rest))
++
++    async def on_dg(interaction, rest):
++        got.append(("dg", rest, interaction.data.get("values")))
++
++    b = ConsoleBot(BotState(enabled=True), handlers={"dm": on_dm, "dg": on_dg})
++    asyncio.run(b.setup_hook())
++    store = b._connection._view_store
++    buttons = {"type": 1, "components": [
++        {"type": 2, "style": 1, "label": "Loved it", "custom_id": "dm:42:loved"},
++        {"type": 2, "style": 4, "label": "Stop these", "custom_id": "dm:42:stop"}]}
++    select = {"type": 1, "components": [{"type": 3, "custom_id": "dg:7:1234", "placeholder": "Your answer",
++                                         "options": [{"label": "Want it", "value": "want"},
++                                                     {"label": "Seen it", "value": "seen"}]}]}
++
++    async def go():
++        store.dispatch_view(2, "dm:42:stop", _interaction(b, _message([buttons], v2), "dm:42:stop", 2))
++        store.dispatch_view(3, "dg:7:1234", _interaction(b, _message([select], v2), "dg:7:1234", 3, ["seen"]))
++        for _ in range(50):
++            await asyncio.sleep(0.01)
++            if len(got) == 2:
++                break
++
++    asyncio.run(go())
++    assert ("dm", "42:stop") in got and ("dg", "7:1234", ["seen"]) in got
++
++
++def test_dispatched_items_keep_the_real_look():
++    from types import SimpleNamespace
++    btn = discord.ui.Button(label="Loved it", style=discord.ButtonStyle.success, custom_id="dm:1:loved")
++    item = asyncio.run(DmButton.from_custom_id(None, btn, DmButton.__discord_ui_compiled_template__.fullmatch("dm:1:loved")))
++    assert item.item.label == "Loved it" and item.item.style == discord.ButtonStyle.success
++    sel = discord.ui.Select(custom_id="dg:7:1", placeholder="Your answer",
++                            options=[discord.SelectOption(label="Want it", value="want")])
++    d = asyncio.run(DigestSelect.from_custom_id(None, sel, DigestSelect.__discord_ui_compiled_template__.fullmatch("dg:7:1")))
++    assert [o.value for o in d.item.options] == ["want"] and d.item.placeholder == "Your answer"
++
++
++def test_bad_custom_ids_fail_at_build_time():
++    with pytest.raises(ValueError):
++        DmButton("x" * 97)                                   # would exceed Discord's 100 characters
++    with pytest.raises(ValueError):
++        DmButton("has space")
++
++
++# --- T5 re-review --------------------------------------------------------------------------------------
++def test_store_shutdown_runs_even_if_bot_close_is_cancelled(tmp_path, monkeypatch):
++    from recommender.console import main as cmain
++    from recommender.feedback.store import FeedbackStore
++    flushed = []
++
++    async def fake_run_bot(factory, token, state, **kw):
++        factory()
++        await asyncio.Event().wait()
++
++    async def cancelled_close(self):
++        raise asyncio.CancelledError()                # the close task was cancelled under us
++
++    async def stops_soon(self, sockets=None):
++        await asyncio.sleep(0.05)
++        self.stop_signal = True
++
++    monkeypatch.setattr(cmain, "run_bot", fake_run_bot)
++    monkeypatch.setattr(ConsoleBot, "close", cancelled_close)
++    monkeypatch.setattr(cmain._Server, "serve", stops_soon)
++    monkeypatch.setattr(FeedbackStore, "shutdown", lambda self, timeout_s=3.0: flushed.append(True))
++    cfg, secrets = _cfg_secrets(tmp_path, token="tok")
++    assert asyncio.run(asyncio.wait_for(cmain.serve(cfg, secrets), 10)) == 0
++    assert flushed == [True]
++
++
++def test_ready_client_only_when_usable():
++    from recommender.console.bot import BotHolder
++    h = BotHolder(BotState(enabled=True))
++    assert h.ready_client() is None                   # nothing built yet
++    c = h.new()
++    assert h.ready_client() is None                   # built, not logged in / not READY
++    async def ready_then_closed():
++        c._ready = asyncio.Event()
++        c._ready.set()
++        assert h.ready_client() is c
++        await c.close()                               # e.g. run_bot's backoff after an error
++        assert h.ready_client() is None
++
++    asyncio.run(ready_then_closed())
+diff --git a/tests/test_health.py b/tests/test_health.py
+new file mode 100644
+index 0000000..61b5323
+--- /dev/null
++++ b/tests/test_health.py
+@@ -0,0 +1,192 @@
++"""/healthz conditions (T5, G3): each holds for the length of an outage and clears by itself."""
++
++import json
++
++import pytest
++from fastapi.testclient import TestClient
++
++from recommender.config import Config, ConsoleSecrets
++from recommender.console import health as hm
++from recommender.console.bot import BotState
++from recommender.console.health import Health, clear_digest_failed, mark_digest_failed
++from recommender.console.main import build
++from recommender.console.supervisor import Supervisor
 +from recommender.db import DB
-+from recommender.feedback import identity as idm
-+from recommender.feedback.identity import SeerrUser, apply_sync, coverage, sync_from_seerr
-+from recommender.feedback.store import FeedbackStore
-+
-+ALEX, SAM, KAI, JO = "111111111111111111", "222222222222222222", "333333333333333333", "444444444444444444"
-+SECRET = "pushbullet-token-abc123"
++from recommender.feedback.store import FeedbackStore, kv_set
 +
 +
-+def seerr_server(users, notif, page_size=None):
-+    """A fake Seerr: users is a list of Seerr user dicts, notif maps Seerr user id -> notification settings."""
-+    calls = []
++class Clock:
++    def __init__(self, t=1_000_000.0):
++        self.t = t
 +
-+    def handler(req: httpx.Request):
-+        calls.append(req.url.path)
-+        assert req.headers["X-Api-Key"] == "k"
-+        if req.url.path == "/api/v1/user":
-+            skip, take = int(req.url.params["skip"]), int(req.url.params["take"])
-+            take = page_size or take
-+            return httpx.Response(200, json={"pageInfo": {"results": len(users)}, "results": users[skip:skip + take]})
-+        m = re.fullmatch(r"/api/v1/user/(\d+)/settings/notifications", req.url.path)
-+        if m:
-+            return httpx.Response(200, json=notif[int(m.group(1))])
-+        return httpx.Response(404, json={"message": "not found"})
-+
-+    return Seerr("http://seerr", "k", transport=httpx.MockTransport(handler)), calls
-+
-+
-+def notif_body(ids):
-+    """Shaped like Seerr 3.5.1's response, including other people's secrets the sync must drop."""
-+    return {"discordIds": ids, "discordEnabled": True, "emailEnabled": False, "pgpKey": "-----BEGIN PGP-----",
-+            "pushbulletAccessToken": SECRET, "pushoverApplicationToken": SECRET + "-po",
-+            "pushoverUserKey": SECRET + "-pu", "telegramChatId": "-100123", "webPushEnabled": False,
-+            "notificationTypes": {"discord": 0}}
-+
-+
-+def _ids(db):
-+    return {r["plex_name"]: r["discord_user_id"] for r in db.conn.execute("SELECT * FROM identity")}
-+
-+
-+def _flags(db):
-+    return {r["plex_name"]: r["flagged"] for r in db.conn.execute("SELECT * FROM identity") if r["flagged"]}
-+
-+
-+def _sync(db, users, now=1000.0):
-+    return FeedbackStore(db).write_now(lambda c: apply_sync(c, users, now))
++    def __call__(self):
++        return self.t
 +
 +
 +@pytest.fixture
-+def db():
-+    return DB(":memory:")
-+
-+
-+# --- Seerr client ------------------------------------------------------------------------------------
-+def test_seerr_sync_extracts_only_discord_ids(caplog):
-+    caplog.set_level(logging.DEBUG)
-+    users = [{"id": 1, "plexId": 101, "plexUsername": "alex"},
-+             {"id": 2, "plexId": None, "username": "local-only"},        # no Plex account: skipped
-+             {"id": 3, "plexId": 103, "plexUsername": "sam"}]
-+    seerr, calls = seerr_server(users, {1: notif_body([ALEX]), 3: notif_body([])})
-+    d = DB(":memory:")
-+    rep = sync_from_seerr(seerr, FeedbackStore(d), now=5.0)
-+    assert _ids(d) == {"alex": ALEX, "sam": None}
-+    assert "/api/v1/user/2/settings/notifications" not in calls
-+    stored = json.dumps([dict(r) for r in d.conn.execute("SELECT * FROM identity")])
-+    everything = stored + caplog.text + repr(rep)
-+    for leaked in (SECRET, "PGP", "-100123"):
-+        assert leaked not in everything
-+    assert ALEX not in caplog.text                                     # Discord IDs aren't logged either
-+    assert d.conn.execute("SELECT source, updated_at FROM identity WHERE plex_name='alex'").fetchone()[:] == ("seerr", 5.0)
-+
-+
-+def test_seerr_users_paginates():
-+    users = [{"id": i, "plexId": 1000 + i, "plexUsername": f"u{i}"} for i in range(1, 251)]
-+    seerr, _ = seerr_server(users, {})
-+    assert [u["id"] for u in seerr.users()] == list(range(1, 251))
-+
-+
-+def test_discord_ids_older_single_field_and_blanks():
-+    seerr, _ = seerr_server([], {1: {"discordId": ALEX, "pushbulletAccessToken": SECRET},
-+                                 2: {"discordIds": [" ", ""]}, 3: {}})
-+    assert seerr.discord_ids(1) == [ALEX]
-+    assert seerr.discord_ids(2) == [] and seerr.discord_ids(3) == []
-+
-+
-+def test_empty_seerr_aborts_instead_of_unlinking_everyone(db):
-+    _sync(db, [SeerrUser(101, "alex", [ALEX])])
-+    seerr, _ = seerr_server([], {})
-+    with pytest.raises(RuntimeError):
-+        sync_from_seerr(seerr, FeedbackStore(db))
-+    assert _ids(db) == {"alex": ALEX}
-+
-+
-+def test_seerr_error_changes_nothing(db):
-+    _sync(db, [SeerrUser(101, "alex", [ALEX])])
-+
-+    def handler(req):
-+        return httpx.Response(401, json={"message": "Unauthorized"})
-+
-+    seerr = Seerr("http://seerr", "k", transport=httpx.MockTransport(handler), retries=0)
-+    with pytest.raises(ApiError):
-+        sync_from_seerr(seerr, FeedbackStore(db))
-+    assert _ids(db) == {"alex": ALEX}
-+
-+
-+# --- sync rules --------------------------------------------------------------------------------------
-+def test_manual_lock_survives_sync(db):
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [SAM])])
-+    # the owner relinks alex by hand and unlinks sam by hand (T26 sets manual_lock)
-+    db.conn.execute("UPDATE identity SET discord_user_id = ?, source = 'manual', manual_lock = 1 WHERE plex_user_id = 101", (KAI,))
-+    db.conn.execute("UPDATE identity SET discord_user_id = NULL, source = 'manual', manual_lock = 1 WHERE plex_user_id = 102")
-+    db.conn.commit()
-+    rep = _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [SAM])])
-+    assert _ids(db) == {"alex": KAI, "sam": None}
-+    assert rep.locked == 2 and rep.linked == 0
-+
-+
-+def test_conflicting_discord_id_flagged_not_linked(db):
-+    """Two Plex accounts with the same Discord ID in Seerr: neither gets it (M4.4), both flagged."""
-+    _sync(db, [SeerrUser(101, "alex", [ALEX])])
-+    assert _ids(db) == {"alex": ALEX}
-+    rep = _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [ALEX])])
-+    assert _ids(db) == {"alex": None, "sam": None}            # the earlier holder loses it too
-+    flags = _flags(db)
-+    assert "same Discord ID" in flags["alex"] and "sam" in flags["alex"]
-+    assert "same Discord ID" in flags["sam"] and "alex" in flags["sam"]
-+    assert ALEX not in json.dumps(flags)
-+    assert rep.unlinked == 1 and rep.flagged == 2
-+    # resolved in Seerr: sam removes it, alex gets it back and the flags clear
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [])])
-+    assert _ids(db) == {"alex": ALEX, "sam": None} and _flags(db) == {}
-+
-+
-+def test_seerr_cant_take_a_manually_linked_discord_id(db):
-+    db.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, manual_lock)"
-+                    " VALUES (101, 'alex', ?, 'manual', 1)", (ALEX,))
-+    db.conn.commit()
-+    _sync(db, [SeerrUser(102, "sam", [ALEX])])
-+    assert _ids(db) == {"alex": ALEX, "sam": None}
-+    assert "linked by hand to alex" in _flags(db)["sam"]
-+
-+
-+def test_several_or_invalid_ids_flagged_not_linked(db):
-+    _sync(db, [SeerrUser(101, "alex", [ALEX, SAM]), SeerrUser(102, "sam", ["sam#1234"]),
-+               SeerrUser(103, "kai", [KAI, KAI])])                      # the same ID twice is one ID
-+    assert _ids(db) == {"alex": None, "sam": None, "kai": KAI}
-+    assert "several Discord IDs" in _flags(db)["alex"] and "isn't a valid" in _flags(db)["sam"]
-+
-+
-+def test_removed_in_seerr_or_gone_from_seerr_unlinks(db):
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [SAM])])
-+    rep = _sync(db, [SeerrUser(101, "alex", [])])                         # alex cleared it; sam left Seerr
-+    assert _ids(db) == {"alex": None, "sam": None}
-+    assert rep.unlinked == 2
-+    assert "no longer in Seerr" in _flags(db)["sam"] and "alex" not in _flags(db)
-+
-+
-+def test_id_moving_between_accounts_in_one_sync(db):
-+    """sam takes over the ID alex gives up in the same sync: no UNIQUE failure mid-way."""
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [SAM])])
-+    _sync(db, [SeerrUser(101, "alex", [JO]), SeerrUser(102, "sam", [ALEX])])
-+    assert _ids(db) == {"alex": JO, "sam": ALEX}
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [JO])])   # and a swap
-+    assert _ids(db) == {"alex": ALEX, "sam": JO}
-+
-+
-+def test_not_me_flag_kept_seerr_flags_cleared(db):
-+    _sync(db, [SeerrUser(101, "alex", [ALEX])])
-+    db.conn.execute("UPDATE identity SET flagged = 'not_me' WHERE plex_user_id = 101")
-+    db.conn.commit()
-+    _sync(db, [SeerrUser(101, "alex", [ALEX])])
-+    assert _flags(db) == {"alex": "not_me"}
-+
-+
-+def test_plex_name_follows_seerr_and_unchanged_sync_writes_nothing(db):
-+    _sync(db, [SeerrUser(101, "alex", [ALEX])], now=1.0)
-+    rep = _sync(db, [SeerrUser(101, "alex", [ALEX])], now=2.0)
-+    assert rep.linked == rep.unlinked == rep.flagged == 0
-+    assert db.conn.execute("SELECT updated_at FROM identity").fetchone()[0] == 1.0
-+    _sync(db, [SeerrUser(101, "alex_new", [ALEX])], now=3.0)
-+    assert _ids(db) == {"alex_new": ALEX}
-+
-+
-+def test_sync_is_one_transaction(db, monkeypatch):
-+    """A failure half-way leaves the identity table exactly as it was."""
-+    _sync(db, [SeerrUser(101, "alex", [ALEX])])
-+    real = idm._set_link
-+    n = {"calls": 0}
-+
-+    def boom(*a, **k):
-+        n["calls"] += 1
-+        if n["calls"] == 2:
-+            raise RuntimeError("mid-sync")
-+        return real(*a, **k)
-+
-+    monkeypatch.setattr(idm, "_set_link", boom)
-+    with pytest.raises(RuntimeError):
-+        _sync(db, [SeerrUser(101, "alex", []), SeerrUser(102, "sam", [SAM])])
-+    assert _ids(db) == {"alex": ALEX}
-+
-+
-+# --- coverage ----------------------------------------------------------------------------------------
-+DAY = 86400
-+
-+
-+def _snapshot(db, plays):
-+    run = db.start_run("collect")
-+    db.save_snapshot(run, {"plays": plays})
-+
-+
-+def _play(uid, name, date):
-+    return {"user_id": uid, "user": name, "date": date, "tmdb_id": 1, "media_type": "movie"}
-+
-+
-+def test_coverage_share_of_plays(db):
-+    assert coverage(db) is None
-+    now = 1_800_000_000
-+    plays = ([_play(101, "alex", now - i * DAY) for i in range(6)]
-+             + [_play(102, "sam", now - i * DAY) for i in range(3)]
-+             + [_play(103, "kai", now - 10 * DAY)]
-+             + [_play(104, "jo", now - 400 * DAY)])                       # not active: over a year ago
-+    _snapshot(db, plays)
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(103, "kai", [KAI])])
-+    c = coverage(db)
-+    assert (c["active"], c["linked"], c["plays"], c["linked_plays"]) == (3, 2, 10, 7)
-+    assert c["share"] == 0.7
-+    assert [(u["name"], u["plays"]) for u in c["unlinked"]] == [("sam", 3)]
-+
-+
-+def test_coverage_with_empty_snapshot(db):
-+    _snapshot(db, [])
-+    assert coverage(db)["share"] is None
-+
-+
-+# --- console wiring ----------------------------------------------------------------------------------
-+def test_console_registers_hourly_identity_sync(tmp_path):
-+    from recommender.config import Config, ConsoleSecrets
-+    from recommender.console.main import build
-+    cfg = Config.model_validate({"data_dir": str(tmp_path),
-+                                 "urls": {"tautulli": "", "plex": "", "seerr": "http://seerr", "radarr": "", "sonarr": ""}})
-+    secrets = ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="t", plex_token="t", seerr_api_key="k")
-+    _app, sup, _h = build(cfg, secrets)
-+    st = sup.states()["identity_sync"]
-+    assert st.every == 3600
-+
-+
-+# --- added by the tester (T4 probes) --------------------------------------------------------------------
-+def test_three_way_claim_of_one_id_links_nobody(db):
-+    _sync(db, [SeerrUser(101, "alex", [ALEX])])
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [ALEX]), SeerrUser(103, "kai", [ALEX])])
-+    assert _ids(db) == {"alex": None, "sam": None, "kai": None}
-+    f = _flags(db)
-+    assert set(f) == {"alex", "sam", "kai"}
-+    assert "sam" in f["alex"] and "kai" in f["alex"]
-+    # two give it up: the last claimant gets it and every flag clears
-+    _sync(db, [SeerrUser(101, "alex", []), SeerrUser(102, "sam", []), SeerrUser(103, "kai", [ALEX])])
-+    assert _ids(db) == {"alex": None, "sam": None, "kai": ALEX} and _flags(db) == {}
-+
-+
-+def test_conflict_with_a_manual_locked_claimant_leaves_the_lock_alone(db):
-+    db.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, manual_lock)"
-+                    " VALUES (101, 'alex', ?, 'manual', 1)", (ALEX,))
-+    db.conn.commit()
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [ALEX]), SeerrUser(103, "kai", [ALEX])])
-+    assert _ids(db) == {"alex": ALEX, "sam": None, "kai": None}
-+    assert db.conn.execute("SELECT manual_lock, source, flagged FROM identity WHERE plex_user_id = 101").fetchone()[:] \
-+        == (1, "manual", None)
-+    assert set(_flags(db)) == {"sam", "kai"}
-+
-+
-+def test_manual_lock_row_gone_from_seerr_is_kept(db):
-+    db.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, manual_lock)"
-+                    " VALUES (101, 'alex', ?, 'manual', 1)", (ALEX,))
-+    db.conn.commit()
-+    _sync(db, [SeerrUser(102, "sam", [])])
-+    assert _ids(db) == {"alex": ALEX, "sam": None}
-+
-+
-+def test_changed_plex_id_is_a_different_account(db):
-+    """Identity is keyed on plexId: a new plexId does not inherit the old row; the old link is released."""
-+    _sync(db, [SeerrUser(101, "alex", [ALEX])])
-+    _sync(db, [SeerrUser(201, "alex", [ALEX])])
-+    rows = {r["plex_user_id"]: r["discord_user_id"] for r in db.conn.execute("SELECT * FROM identity")}
-+    assert rows == {101: None, 201: ALEX}
-+
-+
-+def test_discord_ids_not_in_flags_or_logs(db, caplog):
-+    caplog.set_level(logging.DEBUG)
-+    seerr, _ = seerr_server(
-+        [{"id": 1, "plexId": 101, "plexUsername": "alex"}, {"id": 2, "plexId": 102, "plexUsername": "sam"},
-+         {"id": 3, "plexId": 103, "plexUsername": "kai"}],
-+        {1: notif_body([ALEX]), 2: notif_body([ALEX]), 3: notif_body([KAI, JO])})
-+    rep = sync_from_seerr(seerr, FeedbackStore(db))
-+    text = caplog.text + json.dumps(_flags(db)) + repr(rep) + rep.summary()
-+    for did in (ALEX, KAI, JO):
-+        assert did not in text
-+
-+
-+def test_api_error_for_notifications_does_not_carry_secrets(db):
-+    """A 500 whose body echoes the user's settings: the raised error (which the supervisor logs) must not hold them."""
-+    def handler(req):
-+        if req.url.path == "/api/v1/user":
-+            return httpx.Response(200, json={"pageInfo": {"results": 1},
-+                                             "results": [{"id": 1, "plexId": 101, "plexUsername": "alex"}]})
-+        return httpx.Response(500, json=notif_body([ALEX]))
-+
-+    seerr = Seerr("http://seerr", "k", transport=httpx.MockTransport(handler), retries=0)
-+    with pytest.raises(ApiError) as e:            # the client error itself carries no body...
-+        seerr.discord_ids(1)
-+    assert SECRET not in str(e.value) and ALEX not in str(e.value)
-+    rep = sync_from_seerr(seerr, FeedbackStore(db))   # ...and the sync skips that user, flagged
-+    assert rep.unreadable == 1 and "couldn't read" in _flags(db)["alex"]
-+    assert SECRET not in json.dumps(_flags(db))
-+
-+
-+def test_users_pagination_exactly_one_and_two_pages():
-+    for n in (100, 101, 200):
-+        users = [{"id": i, "plexId": 1000 + i} for i in range(1, n + 1)]
-+        seerr, calls = seerr_server(users, {})
-+        assert len(seerr.users()) == n
-+        assert calls.count("/api/v1/user") == (n + 99) // 100
-+
-+
-+def test_seerr_user_without_names_gets_fallback_name(db):
-+    seerr, _ = seerr_server([{"id": 1, "plexId": 101}], {1: notif_body([ALEX])})
-+    sync_from_seerr(seerr, FeedbackStore(db))
-+    assert _ids(db) == {"plex 101": ALEX}
-+
-+
-+def test_coverage_ignores_identity_rows_without_plays(db):
-+    now = 1_800_000_000
-+    _snapshot(db, [_play(101, "alex", now), _play(102, "sam", now)])
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(900, "ghost", [KAI]), SeerrUser(901, "idle", [])])
-+    c = coverage(db)
-+    assert (c["active"], c["linked"], c["plays"], c["linked_plays"], c["share"]) == (2, 1, 2, 1, 0.5)
-+    assert [u["name"] for u in c["unlinked"]] == ["sam"]
-+
-+
-+def test_coverage_uses_latest_snapshot_and_window_boundary(db):
-+    now = 1_800_000_000
-+    _snapshot(db, [_play(101, "alex", now)])
-+    _snapshot(db, [_play(102, "sam", now), _play(103, "kai", now - 365 * DAY), _play(104, "jo", now - 365 * DAY - 1)])
-+    c = coverage(db)
-+    assert c["active"] == 2 and {u["name"] for u in c["unlinked"]} == {"sam", "kai"}
-+
-+
-+# --- T4 test-pass fixes ------------------------------------------------------------------------------
-+def test_settings_error_logged_with_traceback_has_no_secrets(caplog):
-+    """The supervisor logs failures with log.exception: the chained original must not carry the body."""
-+    def handler(req):
-+        if req.url.path == "/api/v1/user":
-+            return httpx.Response(200, json={"pageInfo": {"results": 1}, "results": [{"id": 1, "plexId": 101}]})
-+        return httpx.Response(500, json=notif_body([ALEX]))      # an error page echoing the settings
-+
-+    seerr = Seerr("http://seerr", "k", transport=httpx.MockTransport(handler), retries=0)
-+    sync_from_seerr(seerr, FeedbackStore(DB(":memory:")))         # logs a warning for that user
-+    with pytest.raises(ApiError) as e:
-+        seerr.discord_ids(1)
-+    logging.getLogger("t").exception("loop identity_sync failed", exc_info=e.value)
-+    assert e.value.status == 500 and e.value.__cause__ is None and e.value.__suppress_context__
-+    for leaked in (SECRET, ALEX, "PGP"):
-+        assert leaked not in caplog.text and leaked not in str(e.value)
-+
-+
-+def test_users_complete_when_server_caps_page_size():
-+    users = [{"id": i, "plexId": 1000 + i} for i in range(1, 121)]
-+    seerr, calls = seerr_server(users, {}, page_size=50)          # asks for 100, gets 50 at a time
-+    assert [u["id"] for u in seerr.users()] == list(range(1, 121))
-+
-+
-+def test_users_short_list_raises_instead_of_unlinking():
-+    def handler(req):
-+        skip = int(req.url.params["skip"])
-+        rows = [{"id": i, "plexId": 1000 + i} for i in range(1, 51)] if skip == 0 else []
-+        return httpx.Response(200, json={"pageInfo": {"results": 120}, "results": rows})
-+
-+    seerr = Seerr("http://seerr", "k", transport=httpx.MockTransport(handler))
-+    with pytest.raises(ApiError, match="stopped at 50 of 120"):
-+        seerr.users()
-+
-+
-+# --- T4 review fixes ---------------------------------------------------------------------------------
-+def test_non_canonical_id_cant_pose_as_a_second_id(db):
-+    """'0111…' or non-ASCII digits would parse to the same Discord user: refused, never linked."""
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", ["0" + ALEX]),
-+               SeerrUser(103, "kai", ["١١١١١١١١١١١١١١١١١١"])])                    # Arabic-Indic digits
-+    assert _ids(db) == {"alex": ALEX, "sam": None, "kai": None}
-+    assert "isn't a valid" in _flags(db)["sam"] and "isn't a valid" in _flags(db)["kai"]
-+
-+
-+def test_users_without_plex_ids_abort_instead_of_unlinking():
-+    users = [{"id": 1, "plexId": None, "username": "a"}, {"id": 2, "username": "b"}]
-+    seerr, _ = seerr_server(users, {})
-+    d = DB(":memory:")
-+    _sync(d, [SeerrUser(101, "alex", [ALEX])])
-+    with pytest.raises(RuntimeError, match="none with a Plex account"):
-+        sync_from_seerr(seerr, FeedbackStore(d))
-+    assert _ids(d) == {"alex": ALEX}
-+
-+
-+def test_mass_absence_held_for_24h_while_present_users_still_sync(db):
-+    every = [SeerrUser(100 + i, f"u{i}", [str(10 ** 17 + i)]) for i in range(8)]
-+    _sync(db, every, now=0.0)
-+    # a partial Seerr answer: only 2 of 8 come back, and u0 has fixed a mistyped ID meanwhile
-+    fixed = [SeerrUser(100, "u0", [str(10 ** 17 + 99)]), every[1]]
-+    rep = _sync(db, fixed, now=10.0)
-+    ids = _ids(db)
-+    assert ids["u0"] == str(10 ** 17 + 99)                       # the present user's fix applied anyway
-+    assert all(ids[f"u{i}"] for i in range(2, 8)) and rep.held == 6   # the missing ones kept...
-+    assert all("missing from Seerr" in _flags(db)[f"u{i}"] for i in range(2, 8))   # ...and flagged
-+    _sync(db, every, now=3600.0)                                  # they're back: flags clear
-+    assert _flags(db) == {} and all(_ids(db).values())
-+
-+
-+def test_mass_absence_accepted_after_24h(db):
-+    every = [SeerrUser(100 + i, f"u{i}", [str(10 ** 17 + i)]) for i in range(8)]
-+    _sync(db, every, now=0.0)
-+    assert _sync(db, every[:2], now=100.0).held == 6
-+    assert _sync(db, every[:2], now=100.0 + idm.HOLD_S / 2).held == 6
-+    rep = _sync(db, every[:2], now=100.0 + idm.HOLD_S + 1)        # still missing a day later: real
-+    assert rep.held == 0 and rep.unlinked == 6
-+    assert sum(1 for v in _ids(db).values() if v) == 2
-+
-+
-+def test_few_leaving_is_normal(db):
-+    every = [SeerrUser(100 + i, f"u{i}", [str(10 ** 17 + i)]) for i in range(8)]
-+    _sync(db, every)
-+    rep = _sync(db, every[:6])
-+    assert rep.held == 0 and sum(1 for v in _ids(db).values() if v) == 6
-+
-+
-+def test_held_link_blocks_its_id_from_others(db):
-+    every = [SeerrUser(100 + i, f"u{i}", [str(10 ** 17 + i)]) for i in range(8)]
-+    _sync(db, every, now=0.0)
-+    _sync(db, [every[0], SeerrUser(101, "u1", [str(10 ** 17 + 5)])], now=10.0)   # u1 claims held u5's ID
-+    assert _ids(db)["u5"] == str(10 ** 17 + 5) and _ids(db)["u1"] is None
-+    assert "still linked to u5" in _flags(db)["u1"]
-+
-+
-+def test_healthz_reports_held_links_and_unreadable_users(tmp_path):
-+    from fastapi.testclient import TestClient
-+
-+    from recommender.config import Config, ConsoleSecrets
-+    from recommender.console.main import build
++def clock():
++    return Clock()
++
++
++def _health(clock, bot=None, sup=None):
++    db = DB(":memory:")
++    return Health(db=db, supervisor=sup or Supervisor(), store=FeedbackStore(db, clock=clock),
++                  discord_enabled=bot is not None, bot=bot, clock=clock, started_at=clock())
++
++
++def _fresh_identity(h, clock):
++    FeedbackStore(h.db).write_now(lambda c: kv_set(c, "identity_sync_last", json.dumps({"at": clock()})))
++
++
++def test_gateway_down_15min_503_once(clock):
++    st = BotState(enabled=True, clock=clock)
++    h = _health(clock, bot=st)
++    _fresh_identity(h, clock)
++    states = []
++    for minute in range(0, 31):                    # never connects for 30 minutes
++        clock.t = 1_000_000.0 + minute * 60
++        _fresh_identity(h, clock)
++        states.append(h.check()[0])
++    # healthy through the 15-minute grace, then unhealthy without flapping: one alert
++    assert states[:16] == [True] * 16 and states[16:] == [False] * 15
++    flips = sum(1 for a, b in zip(states, states[1:]) if a != b)
++    assert flips == 1
++    st.up()
++    assert h.check()[0] is True                    # recovers by itself
++    st.down()
++    clock.t += 14 * 60
++    assert h.check()[0] is True                    # a short blip doesn't alert
++    clock.t += 2 * 60
++    ok, body = h.check()
++    assert not ok and body["problems"] == ["discord gateway down for 16 min"]
++
++
++def test_bot_off_is_healthy(clock):
++    h = _health(clock)
++    _fresh_identity(h, clock)
++    clock.t += 86400
++    _fresh_identity(h, clock)
++    ok, body = h.check()
++    assert ok and body["discord"] == "off"
++
++
++def test_digest_failure_sticky_until_success(clock):
++    h = _health(clock)
++    _fresh_identity(h, clock)
++    s = FeedbackStore(h.db)
++    s.write_now(lambda c: mark_digest_failed(c, "HTTP 403 Missing Access", clock()))
++    for _ in range(3):
++        clock.t += 3600
++        _fresh_identity(h, clock)
++        ok, body = h.check()
++        assert not ok and body["problems"] == ["digest: the last post failed (see the run report)"]
++    s.write_now(clear_digest_failed)
++    assert h.check()[0] is True
++
++
++def test_identity_sync_stale_after_3h(clock):
++    h = _health(clock)
++    assert h.check()[0] is True                    # just started: no sync yet is fine
++    clock.t += hm.IDENTITY_STALE_S + 1
++    ok, body = h.check()
++    assert not ok and "identity sync: no successful pass" in body["problems"][0]
++    _fresh_identity(h, clock)
++    assert h.check()[0] is True
++
++
++def test_poller_silence_over_30min_is_a_problem(clock):
++    sup = Supervisor(clock=clock)
++    sup.every("tautulli_poll", 600, lambda: None)
++    h = _health(clock, sup=sup)
++    _fresh_identity(h, clock)
++    clock.t += 29 * 60
++    _fresh_identity(h, clock)
++    assert h.check()[0] is True
++    clock.t += 2 * 60
++    _fresh_identity(h, clock)
++    ok, body = h.check()
++    assert not ok and body["problems"] == ["tautulli_poll: no successful pass for 31 min"]
++    sup.states()["tautulli_poll"].last_ok_at = clock()
++    assert h.check()[0] is True
++
++
++def test_corrupt_kv_values_dont_break_healthz(clock):
++    h = _health(clock)
++    _fresh_identity(h, clock)
++    FeedbackStore(h.db).write_now(lambda c: kv_set(c, hm.DIGEST_FAILED_KEY, "[1, 2]"))
++    assert h.check()[0] is True
++
++
++def test_problem_texts_carry_no_ids(clock):
++    st = BotState(enabled=True, clock=clock)
++    h = _health(clock, bot=st)
++    FeedbackStore(h.db).write_now(lambda c: mark_digest_failed(c, "channel 123456789012345678 gone", clock()))
++    clock.t += hm.IDENTITY_STALE_S + 1
++    _, body = h.check()
++    assert "123456789012345678" not in json.dumps(body["problems"])
++
++
++def test_console_with_token_reports_discord_state(tmp_path):
 +    cfg = Config.model_validate({"data_dir": str(tmp_path),
 +                                 "urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
-+    app, _sup, health = build(cfg, ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="t", plex_token="t",
-+                                                  seerr_api_key="t"))
-+    client = TestClient(app, base_url="http://localhost")
-+    assert client.get("/healthz").status_code == 200
-+    FeedbackStore(health.db).write_now(lambda c: idm.kv_set(c, "identity_sync_last", json.dumps(
-+        {"held": 6, "unreadable": 1})))
-+    r = client.get("/healthz")
-+    assert r.status_code == 503 and len(r.json()["problems"]) == 2
++    secrets = ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="t", plex_token="t", seerr_api_key="t",
++                             discord_bot_token="tok")
++    app, _sup, health = build(cfg, secrets)
++    assert app.state.bot is not None and health.bot is app.state.bot.state
++    body = TestClient(app, base_url="http://localhost").get("/healthz").json()
++    assert body["discord"] == "disconnected"
++    health.bot.up()
++    assert TestClient(app, base_url="http://localhost").get("/healthz").json()["discord"] == "connected"
 +
 +
-+def test_unreadable_user_keeps_link_and_others_sync():
-+    users = [{"id": 1, "plexId": 101, "plexUsername": "alex"}, {"id": 2, "plexId": 102, "plexUsername": "sam"}]
-+    good = {2: notif_body([SAM])}
-+
-+    def handler(req):
-+        if req.url.path == "/api/v1/user":
-+            return httpx.Response(200, json={"pageInfo": {"results": 2}, "results": users})
-+        if req.url.path.endswith("/1/settings/notifications"):
-+            return httpx.Response(404, json={"message": "gone"})
-+        return httpx.Response(200, json=good[2])
-+
-+    d = DB(":memory:")
-+    _sync(d, [SeerrUser(101, "alex", [ALEX])])
-+    seerr = Seerr("http://seerr", "k", transport=httpx.MockTransport(handler), retries=0)
-+    rep = sync_from_seerr(seerr, FeedbackStore(d))
-+    assert _ids(d) == {"alex": ALEX, "sam": SAM} and rep.unreadable == 1
-+
-+
-+def test_pipe_in_account_name_doesnt_corrupt_flags(db):
-+    users = [SeerrUser(101, "sam", [ALEX]), SeerrUser(102, "Sam | Priya", [ALEX])]
-+    _sync(db, users)
-+    first = _flags(db)
-+    _sync(db, users)
-+    assert _flags(db) == first and "Sam / Priya" in first["sam"]
-+    _sync(db, [SeerrUser(101, "sam", [ALEX]), SeerrUser(102, "Sam | Priya", [])])
-+    assert _flags(db) == {}
++def test_digest_failure_and_gateway_clear_independently(clock):
++    st = BotState(enabled=True, clock=clock)
++    h = _health(clock, bot=st)
++    s = FeedbackStore(h.db)
++    s.write_now(lambda c: mark_digest_failed(c, "x", clock()))
++    clock.t += 20 * 60
++    _fresh_identity(h, clock)
++    ok, body = h.check()
++    assert not ok and len(body["problems"]) == 2
++    st.up()
++    ok, body = h.check()
++    assert not ok and body["problems"] == ["digest: the last post failed (see the run report)"]
++    st.down()
++    s.write_now(clear_digest_failed)
++    ok, body = h.check()
++    assert ok and body["discord"] == "disconnected"
 +
 +
-+def test_flag_helpers():
-+    assert idm.add_flag(None, "not_me") == "not_me"
-+    f = idm.add_flag("seerr: several Discord IDs saved in Seerr (2)", "not_me")
-+    assert idm.has_flag(f, "not_me") and idm.add_flag(f, "not_me") == f
-+    assert not idm.has_flag("not_me_please", "not_me")
++def test_fatal_bot_is_503_even_when_connected_flag_set(clock):
++    st = BotState(enabled=True, clock=clock)
++    h = _health(clock, bot=st)
++    _fresh_identity(h, clock)
++    st.fatal = "login failed (check the bot token)"
++    ok, body = h.check()
++    assert not ok and body["problems"] == ["discord: login failed (check the bot token)"]
 +
 +
-+def test_duplicate_plex_id_in_seerr():
-+    users = [{"id": 1, "plexId": 101, "plexUsername": "alex"}, {"id": 2, "plexId": 101, "plexUsername": "alex2"},
-+             {"id": 3, "plexId": 102, "plexUsername": "sam"}, {"id": 4, "plexId": 102, "plexUsername": "sam2"}]
-+    seerr, _ = seerr_server(users, {1: notif_body([ALEX]), 2: notif_body([KAI]),
-+                                    3: notif_body([SAM]), 4: notif_body([SAM])})
-+    d = DB(":memory:")
-+    sync_from_seerr(seerr, FeedbackStore(d))
-+    assert _ids(d) == {"alex": None, "sam": SAM}             # differing IDs: flagged; the same ID: fine
-+    assert "several Discord IDs" in _flags(d)["alex"]
++def test_identity_stale_boundary_and_recorded_at_wins(clock):
++    h = _health(clock)
++    _fresh_identity(h, clock)
++    clock.t += hm.IDENTITY_STALE_S
++    assert h.check()[0] is True                    # exactly 3 h: not yet
++    clock.t += 1
++    assert h.check()[0] is False
 +
 +
-+def test_users_repeated_page_raises():
-+    def handler(req):                                        # ignores skip: always page 1
-+        return httpx.Response(200, json={"pageInfo": {"results": 4},
-+                                         "results": [{"id": 1, "plexId": 1}, {"id": 2, "plexId": 2}]})
-+
-+    seerr = Seerr("http://seerr", "k", transport=httpx.MockTransport(handler))
-+    with pytest.raises(ApiError, match="repeated users"):
-+        seerr.users()
++def test_poller_not_registered_is_not_a_problem(clock):
++    h = _health(clock)
++    _fresh_identity(h, clock)
++    assert h.check()[0] is True
 +
 +
-+def test_not_me_kept_when_link_removed_or_moved(db):
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [SAM])])
-+    db.conn.execute("UPDATE identity SET flagged = 'not_me'")
-+    db.conn.commit()
-+    _sync(db, [SeerrUser(101, "alex", [KAI]), SeerrUser(102, "sam", [])])   # alex moved; sam removed
-+    assert _ids(db) == {"alex": KAI, "sam": None}
-+    assert _flags(db) == {"alex": "not_me", "sam": "not_me"}
-+    _sync(db, [SeerrUser(101, "alex", [KAI, JO]), SeerrUser(102, "sam", [])])   # plus a Seerr problem
-+    assert _flags(db)["alex"].startswith("not_me | seerr:")
-+    _sync(db, [SeerrUser(101, "alex", [KAI]), SeerrUser(102, "sam", [])])
-+    assert _flags(db)["alex"] == "not_me"                                      # problem gone, not_me kept
-+
-+
-+def test_sync_flag_clears_for_unlinked_user_who_left_seerr(db):
-+    _sync(db, [SeerrUser(101, "alex", [ALEX, SAM]), SeerrUser(102, "sam", [SAM])])
-+    assert "several" in _flags(db)["alex"]
-+    _sync(db, [SeerrUser(102, "sam", [SAM])])
-+    assert "alex" not in _flags(db)
-+
-+
-+def test_locked_row_loses_stale_sync_flag(db):
-+    _sync(db, [SeerrUser(101, "alex", [ALEX, SAM])])
-+    db.conn.execute("UPDATE identity SET discord_user_id = ?, source = 'manual', manual_lock = 1", (ALEX,))
-+    db.conn.commit()
-+    _sync(db, [SeerrUser(101, "alex", [ALEX, SAM])])
-+    assert _flags(db) == {} and _ids(db) == {"alex": ALEX}
-+
-+
-+def test_unlocked_manual_link_is_still_never_changed(db):
-+    db.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, manual_lock)"
-+                    " VALUES (101, 'alex', ?, 'manual', 0)", (ALEX,))
-+    db.conn.commit()
-+    _sync(db, [SeerrUser(101, "alex", [KAI]), SeerrUser(102, "sam", [ALEX])])
-+    assert _ids(db) == {"alex": ALEX, "sam": None}
-+    assert "linked by hand to alex" in _flags(db)["sam"]
-+
-+
-+def test_sync_under_held_lock_changes_nothing_then_applies(tmp_path, monkeypatch):
-+    import sqlite3
-+
-+    from recommender import db as dbmod
-+    monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_S", 0.2)
-+    p = tmp_path / "e.db"
-+    d = DB(p)
-+    seerr, _ = seerr_server([{"id": 1, "plexId": 101, "plexUsername": "alex"}], {1: notif_body([ALEX])})
-+    other = sqlite3.connect(p, isolation_level=None)
-+    other.execute("BEGIN IMMEDIATE")                       # the old engine mid-lifecycle
-+    try:
-+        with pytest.raises(sqlite3.OperationalError):
-+            sync_from_seerr(seerr, FeedbackStore(d))
-+        assert _ids(d) == {}
-+    finally:
-+        other.execute("COMMIT")
-+    sync_from_seerr(seerr, FeedbackStore(d))               # the supervisor's next pass
-+    assert _ids(d) == {"alex": ALEX}
-+
-+
-+def test_discord_ids_string_instead_of_list():
-+    seerr, _ = seerr_server([], {1: {"discordIds": ALEX}, 2: {"discordIds": int(ALEX)}})
-+    assert seerr.discord_ids(1) == [ALEX] and seerr.discord_ids(2) == [ALEX]
-+
-+
-+def test_last_sync_report_kept_for_console():
-+    from recommender.feedback.store import kv_get
-+    seerr, _ = seerr_server([{"id": 1, "plexId": 101, "plexUsername": "alex"}], {1: notif_body([ALEX])})
-+    d = DB(":memory:")
-+    sync_from_seerr(seerr, FeedbackStore(d), now=7.0)
-+    last = json.loads(kv_get(d.conn, "identity_sync_last"))
-+    assert last["at"] == 7.0 and last["changes"] == ["alex: linked from Seerr"] and ALEX not in json.dumps(last)
-+
-+
-+def test_unreadable_flag_clears_when_settings_readable_again(db):
-+    users = [{"id": 1, "plexId": 101, "plexUsername": "alex"}, {"id": 2, "plexId": 102, "plexUsername": "sam"}]
-+    state = {"down": False}
-+
-+    def handler(req):
-+        if req.url.path == "/api/v1/user":
-+            return httpx.Response(200, json={"pageInfo": {"results": 2}, "results": users})
-+        if req.url.path.startswith("/api/v1/user/1/") and state["down"]:
-+            return httpx.Response(500, json=notif_body([ALEX]))
-+        n = 1 if "/user/1/" in req.url.path else 2
-+        return httpx.Response(200, json=notif_body([ALEX if n == 1 else SAM]))
-+
-+    seerr = Seerr("http://seerr", "k", transport=httpx.MockTransport(handler), retries=0)
-+    store = FeedbackStore(db)
-+    sync_from_seerr(seerr, store, now=1.0)
-+    state["down"] = True
-+    rep = sync_from_seerr(seerr, store, now=2.0)
-+    assert rep.unreadable == 1 and _ids(db) == {"alex": ALEX, "sam": SAM} and "alex" in _flags(db)
-+    state["down"] = False
-+    rep = sync_from_seerr(seerr, store, now=3.0)
-+    assert rep.unreadable == 0 and _flags(db) == {} and _ids(db) == {"alex": ALEX, "sam": SAM}
-+
-+
-+# --- T4 second re-review ------------------------------------------------------------------------------
-+def test_no_longer_in_seerr_flag_stays_until_back(db):
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [SAM])])
-+    _sync(db, [SeerrUser(101, "alex", [ALEX])])
-+    _sync(db, [SeerrUser(101, "alex", [ALEX])])                    # a later pass keeps it visible
-+    assert _flags(db) == {"sam": idm.GONE}
-+    _sync(db, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [SAM])])
-+    assert _flags(db) == {} and _ids(db)["sam"] == SAM
-+
-+
-+def test_non_json_settings_make_one_user_unreadable(caplog):
-+    users = [{"id": 1, "plexId": 101, "plexUsername": "alex"}, {"id": 2, "plexId": 102, "plexUsername": "sam"}]
-+
-+    def handler(req):
-+        if req.url.path == "/api/v1/user":
-+            return httpx.Response(200, json={"pageInfo": {"results": 2}, "results": users})
-+        if "/1/" in req.url.path:
-+            return httpx.Response(200, text=f"<html>{SECRET}</html>")
-+        if "/2/" in req.url.path:
-+            return httpx.Response(200, json=[SAM])                 # a list where a dict belongs
-+        raise AssertionError(req.url.path)
-+
-+    seerr = Seerr("http://seerr", "k", transport=httpx.MockTransport(handler), retries=0)
-+    d = DB(":memory:")
-+    rep = sync_from_seerr(seerr, FeedbackStore(d))
-+    assert rep.unreadable == 2 and SECRET not in caplog.text
-+
-+
-+def test_healthz_back_to_200_after_clean_sync(tmp_path):
-+    from fastapi.testclient import TestClient
-+
-+    from recommender.config import Config, ConsoleSecrets
-+    from recommender.console.main import build
++def test_healthz_http_503_for_gateway(tmp_path):
 +    cfg = Config.model_validate({"data_dir": str(tmp_path),
 +                                 "urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
-+    app, _sup, health = build(cfg, ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="t", plex_token="t",
-+                                                  seerr_api_key="t"))
-+    client = TestClient(app, base_url="http://localhost")
-+    store = FeedbackStore(health.db)
-+    users = [{"id": 1, "plexId": 101, "plexUsername": "alex"}]
-+    bad = Seerr("http://seerr", "k", retries=0, transport=httpx.MockTransport(
-+        lambda r: httpx.Response(200, json={"pageInfo": {"results": 1}, "results": users})
-+        if r.url.path == "/api/v1/user" else httpx.Response(500, json={})))
-+    sync_from_seerr(bad, store, now=1.0)
-+    assert client.get("/healthz").status_code == 503
-+    good, _ = seerr_server(users, {1: notif_body([ALEX])})
-+    sync_from_seerr(good, store, now=2.0)
-+    assert client.get("/healthz").status_code == 200
-+
-+
-+def test_missing_again_restarts_the_hold(db):
-+    every = [SeerrUser(100 + i, f"u{i}", [str(10 ** 17 + i)]) for i in range(8)]
-+    _sync(db, every, now=0.0)
-+    _sync(db, every[:2], now=10.0)                                 # missing: hold starts
-+    _sync(db, every, now=idm.HOLD_S - 10)                          # back
-+    rep = _sync(db, every[:2], now=idm.HOLD_S + 20)                # missing again: a fresh 24 h
-+    assert rep.held == 6 and all(_ids(db).values())
-+
-+
-+def test_held_then_locked_row_drops_out_of_the_hold(db):
-+    every = [SeerrUser(100 + i, f"u{i}", [str(10 ** 17 + i)]) for i in range(8)]
-+    _sync(db, every, now=0.0)
-+    _sync(db, every[:2], now=10.0)
-+    db.conn.execute("UPDATE identity SET source = 'manual', manual_lock = 1 WHERE plex_user_id = 105")
-+    db.conn.commit()
-+    _sync(db, every[:2], now=20.0)
-+    missing = json.loads(idm.kv_get(db.conn, "identity_missing"))
-+    assert "105" not in missing and len(missing) == 5
-+    assert "u5" not in _flags(db) and _ids(db)["u5"] == str(10 ** 17 + 5)
-+
-+
-+def test_healthz_survives_corrupt_sync_record(tmp_path):
-+    from fastapi.testclient import TestClient
-+
-+    from recommender.config import Config, ConsoleSecrets
-+    from recommender.console.main import build
-+    cfg = Config.model_validate({"data_dir": str(tmp_path),
-+                                 "urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
-+    app, _sup, health = build(cfg, ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="t", plex_token="t",
-+                                                  seerr_api_key="t"))
-+    FeedbackStore(health.db).write_now(lambda c: idm.kv_set(c, "identity_sync_last", "{not json"))
-+    assert TestClient(app, base_url="http://localhost").get("/healthz").status_code == 200
++    secrets = ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="t", plex_token="t", seerr_api_key="t",
++                             discord_bot_token="tok")
++    app, _sup, health = build(cfg, secrets)
++    health.bot.fatal = "login failed (check the bot token)"
++    r = TestClient(app, base_url="http://localhost").get("/healthz")
++    assert r.status_code == 503 and "tok" not in r.text.replace("token", "")
+diff --git a/tests/test_identity.py b/tests/test_identity.py
+index f82146c..9b2137f 100644
+--- a/tests/test_identity.py
++++ b/tests/test_identity.py
+@@ -658,10 +658,11 @@ def test_healthz_back_to_200_after_clean_sync(tmp_path):
+     bad = Seerr("http://seerr", "k", retries=0, transport=httpx.MockTransport(
+         lambda r: httpx.Response(200, json={"pageInfo": {"results": 1}, "results": users})
+         if r.url.path == "/api/v1/user" else httpx.Response(500, json={})))
+-    sync_from_seerr(bad, store, now=1.0)
++    import time
++    sync_from_seerr(bad, store, now=time.time())
+     assert client.get("/healthz").status_code == 503
+     good, _ = seerr_server(users, {1: notif_body([ALEX])})
+-    sync_from_seerr(good, store, now=2.0)
++    sync_from_seerr(good, store, now=time.time())
+     assert client.get("/healthz").status_code == 200
+ 
+ 
+diff --git a/tests/test_web.py b/tests/test_web.py
+index 79195d4..39f1568 100644
+--- a/tests/test_web.py
++++ b/tests/test_web.py
+@@ -64,7 +64,7 @@ def test_healthz_503_when_db_fails(tmp_path):
+ 
+ def test_healthz_reports_discord_on_with_token(tmp_path):
+     app, _sup, _health = build(_cfg(tmp_path), _secrets(token="x"))
+-    assert TestClient(app, base_url=BASE).get("/healthz").json()["discord"] == "on"
++    assert TestClient(app, base_url=BASE).get("/healthz").json()["discord"] == "disconnected"  # not started
+ 
+ 
+ def test_base_page_renders_runs_and_token(tmp_path):

@@ -1,37 +1,21 @@
-# Review: T4 identity sync from Seerr, plus coverage
+# Review: T5 Discord bot core and health (G3)
 
-**Final verdict: PASS** (fourth review; tester PASS 191/191)
+**Final verdict: PASS** (third review; tester PASS 243/243)
 
-## Third re-review: PASS
+## Second re-review: PASS
+The shutdown flush and `ready_client()` are correct for discord.py 2.7.1. Its note was applied: `test_ready_client_only_when_usable` now also covers a ready client that then closes.
 
-The GONE flag, non-JSON settings and owner-owned absent rows are all correct and tested; no new wrong-link or wedge path; no secret or Discord ID leaks. The unused test line it noted was removed.
+## First re-review: PASS, one minor (fixed)
+A stop signal during `run_bot`'s close-after-error could cancel the client's close task, so `serve()`'s `bot.close()` raised `CancelledError` past `except Exception` and skipped `store.shutdown` (held answers lost). **Fixed:** nested try/except BaseException/finally, so the flush always runs. Test: `test_store_shutdown_runs_even_if_bot_close_is_cancelled`. Also from its T8 notes: `BotHolder.ready_client()` (test `test_ready_client_only_when_usable`), and T8 in tasks.md says the sender runs on the event loop and takes it once per send.
 
-## Second re-review: PASS, with two minors (fixed)
+## First review: CHANGES REQUESTED
 
-- "no longer in Seerr" cleared after one pass. **Fixed:** kept on the unlinked row until the user is back or the owner acts. Test: `test_no_longer_in_seerr_flag_stays_until_back`.
-- A 200 response that isn't JSON (or isn't a dict) for one user aborted the pass. **Fixed:** `discord_ids` re-raises as a status-only `ApiError` (`from None`, as the decode error quotes the body), so that user is unreadable. Test: `test_non_json_settings_make_one_user_unreadable`.
-- While adding the reviewer's missing tests, `test_held_then_locked_row_drops_out_of_the_hold` found that a locked row *absent* from Seerr kept its HELD flag. **Fixed:** owner-owned rows lose sync flags whether present or not.
+1. **[blocker] The bot could never reconnect after a restart.** In discord.py 2.7.1, `Client.close()` leaves `client.loop = MISSING`, and `login()` re-runs its setup only when `loop` is the original sentinel, so `clear()` + `start()` on the same client fails (heartbeat thread, every dispatch). One failed login at startup (Discord unreachable) would have killed DMs and digest answers until a manual restart. Verified in `client.py`. **Fixed:** `run_bot` takes a factory and builds a fresh `ConsoleBot` per attempt; `BotHolder` exposes the current client and one shared handler map (T8/T20 register handlers once). Each new client re-registers the dynamic items in `setup_hook`. Shutdown cancels the bot task before closing the client. Test: `test_restart_uses_a_fresh_client_with_a_working_loop` (real `ConsoleBot`, patched `static_login`).
+2. **[minor] test-results.md was stale** after the post-tester `dispatch` change. Re-run requested.
+3. **[minor] Dispatched items lost the real button labels and select options** (`from_custom_id` built placeholders, which discord.py swaps into the view). **Fixed:** built from the real item. Test: `test_dispatched_items_keep_the_real_look`.
+4. **[minor] Templates weren't end-anchored**, so a too-long or bad custom_id passed construction and failed later. **Fixed:** `\Z`. Test: `test_bad_custom_ids_fail_at_build_time`.
+5. **[minor] `DiscordRest` sleeps on retries.** Noted on T26: call from a worker thread with `retries=0` or 1.
 
-Missing tests added: `test_healthz_back_to_200_after_clean_sync` (through the real sync), `test_missing_again_restarts_the_hold`, `test_held_then_locked_row_drops_out_of_the_hold`, `test_healthz_survives_corrupt_sync_record` (`json.loads` moved inside the try). Notes recorded in tasks.md: T5 makes `/healthz` 503 when `identity_sync_last.at` is older than about 3 h; T9 never adds a container HEALTHCHECK on `/healthz`. Left for T26: a way to acknowledge a permanently unreadable user.
+Missing tests added: the real restart test above; `test_dispatch_through_discord_view_store` (legacy and Components V2 messages from component payloads, through discord.py's own `dispatch_view`); `test_repeated_restarts_keep_the_first_down_time`. The restart log now includes the exception message with the token redacted.
 
-## Re-review: CHANGES REQUESTED (both fixed)
-
-1. **[major] The mass-unlink guard wedged the sync for good on a legitimate cleanup**, and blocked every other change meanwhile, including a user correcting a mistyped ID, so the wrong person kept getting DMs. It wasn't visible. **Fixed:** a suspect pass now syncs present users normally and keeps the missing users' links, flagged, for up to 24 h (tracked per user in kv `identity_missing`); after that they're removed. Held links block their IDs from others. Held links and users with unreadable Seerr settings (now skipped and flagged instead of aborting the pass) are written to `identity_sync_last` and make `/healthz` 503. Tests: `test_mass_absence_held_for_24h_while_present_users_still_sync`, `test_mass_absence_accepted_after_24h`, `test_few_leaving_is_normal`, `test_held_link_blocks_its_id_from_others`, `test_unreadable_user_keeps_link_and_others_sync`, `test_healthz_reports_held_links_and_unreadable_users`.
-2. **[minor] The flag separator could occur in account names**, so a flag grew every pass and looked foreign. **Fixed:** names in flag text have `|` replaced. Test: `test_pipe_in_account_name_doesnt_corrupt_flags`.
-
-Notes taken: `add_flag`/`has_flag` helpers (test `test_flag_helpers`), referenced from T8 and T26 in tasks.md.
-
-## First review: PASS, with six minors (all fixed before commit)
-
-1. **Non-canonical Discord IDs could link one person to two accounts** (leading zero, non-ASCII digits pass `\d`; strings differ, so the conflict check and UNIQUE miss it). **Fixed:** `[1-9][0-9]{16,19}` with `re.ASCII`, fullmatch. Test: `test_non_canonical_id_cant_pose_as_a_second_id`.
-2. **Users returned without any `plexId` would unlink everyone.** **Fixed:** that aborts. Also, a pass that would drop more than 3 links, and over half of them, as gone from Seerr is refused. Tests: `test_users_without_plex_ids_abort_instead_of_unlinking`, `test_mass_unlink_refused`.
-3. **Duplicate `plexId`s (double INSERT, hourly failure) and servers ignoring `skip`.** **Fixed:** the Discord IDs of Seerr users sharing a Plex account are pooled (differing IDs → "several", flagged); `users()` raises on repeated users. Tests: `test_duplicate_plex_id_in_seerr`, `test_users_repeated_page_raises`.
-4. **`seerr:` flags didn't always clear** (unlinked users who left Seerr; rows the owner later locked). **Fixed** for both. Tests: `test_sync_flag_clears_for_unlinked_user_who_left_seerr`, `test_locked_row_loses_stale_sync_flag`.
-5. **An unlocked manual link could be overwritten, or cause a UNIQUE failure.** **Fixed:** any link not made by Seerr is treated like a locked one. Test: `test_unlocked_manual_link_is_still_never_changed`.
-6. **A new Seerr problem on a `not_me` row was counted but not stored.** **Fixed:** flags are joined (`not_me | seerr: …`). Test: `test_not_me_kept_when_link_removed_or_moved`.
-
-Missing tests added: all of the above, plus `test_sync_under_held_lock_changes_nothing_then_applies` and `test_discord_ids_string_instead_of_list` (a lone value is treated as one ID).
-
-Notes taken: `clients/base.py` and `console/main.py` added to T4's file list; the last sync report (names only) is kept in `kv` `identity_sync_last` for T26; the coverage docstring now matches the code. Left for T26: cache the snapshot per `run_id` for coverage. Accepted: IDs typed into Seerr are trusted as entered (spec risk, mitigated by Not me in T8).
-
-Earlier, the tester's first run was FAIL: `ApiError` text could carry the notification settings body (other users' tokens) into logs. Fixed with a status-only re-raise `from None` before review.
+Checked by the reviewer: DynamicItem usage otherwise matches 2.7.1 (messages sent days earlier dispatch once the items are registered); `dispatch` meets the 3 s rule; no token logging; `/healthz` conditions hold for the outage and clear by themselves; `serve()` ordering and exit codes. Watch after T9: the T4 `held`/`unreadable` conditions could flip hourly if Seerr fails intermittently for one user.

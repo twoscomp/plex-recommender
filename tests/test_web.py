@@ -64,7 +64,7 @@ def test_healthz_503_when_db_fails(tmp_path):
 
 def test_healthz_reports_discord_on_with_token(tmp_path):
     app, _sup, _health = build(_cfg(tmp_path), _secrets(token="x"))
-    assert TestClient(app, base_url=BASE).get("/healthz").json()["discord"] == "on"
+    assert TestClient(app, base_url=BASE).get("/healthz").json()["discord"] == "disconnected"  # not started
 
 
 def test_base_page_renders_runs_and_token(tmp_path):

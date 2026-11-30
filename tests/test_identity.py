@@ -658,10 +658,11 @@ def test_healthz_back_to_200_after_clean_sync(tmp_path):
     bad = Seerr("http://seerr", "k", retries=0, transport=httpx.MockTransport(
         lambda r: httpx.Response(200, json={"pageInfo": {"results": 1}, "results": users})
         if r.url.path == "/api/v1/user" else httpx.Response(500, json={})))
-    sync_from_seerr(bad, store, now=1.0)
+    import time
+    sync_from_seerr(bad, store, now=time.time())
     assert client.get("/healthz").status_code == 503
     good, _ = seerr_server(users, {1: notif_body([ALEX])})
-    sync_from_seerr(good, store, now=2.0)
+    sync_from_seerr(good, store, now=time.time())
     assert client.get("/healthz").status_code == 200
 
 
