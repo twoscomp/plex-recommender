@@ -1,0 +1,579 @@
+diff --git a/src/recommender/db.py b/src/recommender/db.py
+index 31f8359..25ac654 100644
+--- a/src/recommender/db.py
++++ b/src/recommender/db.py
+@@ -3,11 +3,22 @@
+ from __future__ import annotations
+ 
+ import json
++import logging
++import os
++import re
+ import sqlite3
++import threading
+ import time
++import uuid
+ from pathlib import Path
+ from typing import Any
+ 
++log = logging.getLogger(__name__)
++
++# Seconds a connection waits for another writer's lock before raising "database is locked".
++# The engine and the console share this file, so waits must outlast the other side's short transactions.
++BUSY_TIMEOUT_S = 30
++
+ SCHEMA = [
+     # v1
+     """
+@@ -61,19 +72,97 @@ SCHEMA = [
+ ]
+ 
+ 
++_COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/", re.S)
++
++
++def _has_sql(text: str) -> bool:
++    return bool(_COMMENTS.sub("", text).strip(" \t\n;"))
++
++
++def _statements(script: str) -> list[str]:
++    """Split a schema script into single statements (executescript would COMMIT our open transaction).
++
++    Comment-only remainders, e.g. a note after the last statement, are dropped.
++    """
++    out, buf = [], ""
++    for piece in script.split(";"):
++        buf += piece + ";"
++        if sqlite3.complete_statement(buf):
++            if _has_sql(buf):
++                out.append(buf.strip())
++            buf = ""
++    if _has_sql(buf):
++        raise ValueError(f"incomplete SQL statement in schema: {buf.strip()[:80]}")
++    return out
++
++
+ class DB:
++    """One connection per thread on a shared SQLite file (WAL, 30 s busy timeout).
++
++    The weekly engine and the console process both open this file, so every write transaction must
++    stay short: commit before any network call.
++    """
++
+     def __init__(self, path: str | Path):
+-        self.conn = sqlite3.connect(path)
+-        self.conn.row_factory = sqlite3.Row
+-        self.conn.execute("PRAGMA journal_mode=WAL")
++        self.path = str(path)
++        self._memory = self.path == ":memory:"
++        self._local = threading.local()
++        self._shared: sqlite3.Connection | None = None
++        if self._memory:  # separate connections would be separate databases
++            self._shared = self._connect(check_same_thread=False)
+         self._migrate()
+ 
++    def _connect(self, check_same_thread: bool = True) -> sqlite3.Connection:
++        conn = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S, check_same_thread=check_same_thread)
++        conn.row_factory = sqlite3.Row
++        conn.execute("PRAGMA journal_mode=WAL")
++        return conn
++
++    @property
++    def conn(self) -> sqlite3.Connection:
++        if self._shared is not None:
++            return self._shared
++        conn = getattr(self._local, "conn", None)
++        if conn is None:
++            conn = self._local.conn = self._connect()
++        return conn
++
+     def _migrate(self) -> None:
+-        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+-        for i, script in enumerate(SCHEMA[version:], start=version + 1):
+-            self.conn.executescript(script)
+-            self.conn.execute(f"PRAGMA user_version = {i}")
+-        self.conn.commit()
++        conn = self.conn
++        version = conn.execute("PRAGMA user_version").fetchone()[0]
++        if version >= len(SCHEMA):
++            return
++        if version > 0 and not self._memory:
++            self._premigration_copy(version + 1)
++        conn.execute("BEGIN IMMEDIATE")  # one migrator at a time, across processes
++        try:
++            version = conn.execute("PRAGMA user_version").fetchone()[0]  # someone may have migrated meanwhile
++            for i, script in enumerate(SCHEMA[version:], start=version + 1):
++                for stmt in _statements(script):
++                    conn.execute(stmt)
++                conn.execute(f"PRAGMA user_version = {i}")
++            conn.commit()
++        except BaseException:
++            conn.rollback()
++            raise
++
++    def _premigration_copy(self, next_version: int) -> None:
++        """Copy the DB to <path>.pre-v<next_version> before changing its schema. Never overwrites a copy."""
++        target = f"{self.path}.pre-v{next_version}"
++        if os.path.exists(target):
++            log.info("pre-migration copy %s already exists, keeping it", target)
++            return
++        tmp = f"{target}.{uuid.uuid4().hex}.tmp"  # unique even across containers that are all PID 1
++        try:
++            self.conn.execute("VACUUM INTO ?", (tmp,))
++            try:
++                os.link(tmp, target)  # atomic, and fails instead of replacing if another process got there first
++                log.info("pre-migration copy written: %s", target)
++            except FileExistsError:
++                log.info("pre-migration copy %s written by another process, keeping it", target)
++        finally:  # never leave a partial copy behind, e.g. after ENOSPC
++            if os.path.exists(tmp):
++                os.remove(tmp)
+ 
+     # --- id_map -------------------------------------------------------------
+     def get_id(self, key: str) -> sqlite3.Row | None:
+diff --git a/src/recommender/lifecycle.py b/src/recommender/lifecycle.py
+index 1ce7019..39befee 100644
+--- a/src/recommender/lifecycle.py
++++ b/src/recommender/lifecycle.py
+@@ -22,6 +22,12 @@ def _ts(iso: str | None) -> float | None:
+     return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() if iso else None
+ 
+ 
++def _write(db: DB, sql: str, params: tuple) -> None:
++    """One statement, committed at once: never hold the write lock across the Arr calls in this loop."""
++    db.conn.execute(sql, params)
++    db.conn.commit()
++
++
+ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool, now: float | None = None) -> dict:
+     now = now or time.time()
+     lc = cfg.lifecycle
+@@ -58,11 +64,11 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
+                     dates = [_ts(f["dateAdded"]) for f in files if f.get("dateAdded")]
+                     imported = min(dates) if dates else None
+             if imported:
+-                db.conn.execute("UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid))
++                _write(db, "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid))
+                 status = "imported"
+                 stats["newly_imported"] += 1
+             elif status == "added" and now - r["added_at"] > lc.download_grace_days * DAY:
+-                db.conn.execute("UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,))
++                _write(db, "UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,))
+                 status = "failed_download"
+                 stats["failed_download"] += 1
+         imp = db.conn.execute("SELECT imported_at FROM recommendation WHERE id=?", (rid,)).fetchone()[0]
+@@ -79,15 +85,15 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
+                     len({k for k, d in eps if imp <= d <= window_end}) >= max(1, (s1_total or 2) // 2)
+                     for eps in s1_eps.get(r["tmdb_id"], {}).values())
+             if converted:
+-                db.conn.execute("UPDATE recommendation SET status='converted' WHERE id=?", (rid,))
+-                stats["converted"] += 1
++                # promote before recording: if the process dies in between, the next run still promotes
+                 if r["media_type"] == "tv" and not dry_run:
+                     _promote(sonarr, r["arr_id"], r["title"])
+                     stats["promoted"] += 1
++                _write(db, "UPDATE recommendation SET status='converted' WHERE id=?", (rid,))
++                stats["converted"] += 1
+             elif now > window_end:
+-                db.conn.execute("UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,))
++                _write(db, "UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,))
+                 stats["not_converted"] += 1
+-    db.conn.commit()
+ 
+     stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run))
+     return dict(stats)
+diff --git a/tests/test_db.py b/tests/test_db.py
+new file mode 100644
+index 0000000..b9c9c1d
+--- /dev/null
++++ b/tests/test_db.py
+@@ -0,0 +1,270 @@
++import sqlite3
++import threading
++
++import pytest
++
++from recommender import db as dbmod
++from recommender.db import DB, SCHEMA
++
++V3_TEST = """
++    CREATE TABLE t3 (a INTEGER, note TEXT);   -- a comment; with a semicolon
++    INSERT INTO t3 VALUES (1, 'x;y');
++"""
++
++
++def _make_v2_with_data(path):
++    d = DB(path)
++    d.conn.execute("INSERT INTO http_cache VALUES ('k', '1', 0)")
++    d.conn.commit()
++    d.conn.close()
++
++
++def test_busy_timeout_set(tmp_path):
++    d = DB(tmp_path / "e.db")
++    assert d.conn.execute("PRAGMA busy_timeout").fetchone()[0] == dbmod.BUSY_TIMEOUT_S * 1000 == 30000
++    assert d.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
++
++
++def test_connection_per_thread(tmp_path):
++    d = DB(tmp_path / "e.db")
++    main = d.conn
++    seen = []
++    t = threading.Thread(target=lambda: seen.append(d.conn))
++    t.start(); t.join()
++    assert seen[0] is not main
++    assert d.conn is main  # stable within a thread
++
++
++def test_memory_db_shared_across_threads():
++    d = DB(":memory:")
++    d.conn.execute("INSERT INTO http_cache VALUES ('k', '1', 0)")
++    d.conn.commit()
++    out = []
++    t = threading.Thread(target=lambda: out.append(d.conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0]))
++    t.start(); t.join()
++    assert out == [1]
++
++
++def test_fresh_db_gets_all_versions_and_no_copy(tmp_path):
++    p = tmp_path / "e.db"
++    d = DB(p)
++    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
++    assert not list(tmp_path.glob("e.db.pre-v*"))
++
++
++def test_premigration_copy(tmp_path, monkeypatch):
++    p = tmp_path / "e.db"
++    _make_v2_with_data(p)
++    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
++    d = DB(p)
++    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 3
++    assert d.conn.execute("SELECT note FROM t3").fetchone()[0] == "x;y"
++    copy = tmp_path / "e.db.pre-v3"
++    assert copy.exists()
++    c = sqlite3.connect(copy)
++    assert c.execute("PRAGMA user_version").fetchone()[0] == 2
++    assert c.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == 1
++    assert c.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='t3'").fetchone()[0] == 0
++    assert not list(tmp_path.glob("*.tmp"))
++
++
++def test_premigration_copy_never_overwritten(tmp_path, monkeypatch):
++    p = tmp_path / "e.db"
++    _make_v2_with_data(p)
++    (tmp_path / "e.db.pre-v3").write_bytes(b"older copy")
++    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
++    DB(p)
++    assert (tmp_path / "e.db.pre-v3").read_bytes() == b"older copy"
++
++
++def test_failed_migration_rolls_back(tmp_path, monkeypatch):
++    p = tmp_path / "e.db"
++    _make_v2_with_data(p)
++    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + ["CREATE TABLE ok3 (a); CREATE TABLE broken ("])
++    with pytest.raises(Exception):
++        DB(p)
++    c = sqlite3.connect(p)
++    assert c.execute("PRAGMA user_version").fetchone()[0] == 2
++    assert c.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='ok3'").fetchone()[0] == 0
++
++
++def test_concurrent_migrate_once(tmp_path, monkeypatch):
++    p = tmp_path / "e.db"
++    _make_v2_with_data(p)
++    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
++    n = 6
++    barrier = threading.Barrier(n)
++    errors, dbs = [], []
++
++    def open_db():
++        try:
++            barrier.wait()
++            dbs.append(DB(p))
++        except Exception as e:  # noqa: BLE001 - surfaced by the assert below
++            errors.append(e)
++
++    threads = [threading.Thread(target=open_db) for _ in range(n)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join()
++    assert errors == []
++    c = sqlite3.connect(p)
++    assert c.execute("PRAGMA user_version").fetchone()[0] == 3
++    assert c.execute("SELECT COUNT(*) FROM t3").fetchone()[0] == 1  # the INSERT ran exactly once
++    assert (tmp_path / "e.db.pre-v3").exists()
++    assert not list(tmp_path.glob("*.tmp"))
++
++
++def test_other_writer_waits_for_lock_instead_of_failing(tmp_path):
++    p = tmp_path / "e.db"
++    a = DB(p)
++    a.conn.execute("BEGIN IMMEDIATE")
++    a.conn.execute("INSERT INTO http_cache VALUES ('a', '1', 0)")
++    done = []
++
++    def write():
++        b = DB(p)
++        b.conn.execute("INSERT INTO http_cache VALUES ('b', '1', 0)")
++        b.conn.commit()
++        done.append(True)
++
++    t = threading.Thread(target=write)
++    t.start()
++    t.join(0.3)
++    assert done == []          # still waiting, not failed
++    a.conn.commit()
++    t.join(5)
++    assert done == [True]
++
++
++# --- added by tester (T1) -----------------------------------------------------------------------
++def test_statement_splitter_matches_executescript_on_real_schema():
++    """Splitting SCHEMA into statements must build exactly the schema executescript builds."""
++    ref = sqlite3.connect(":memory:")
++    for script in SCHEMA:
++        ref.executescript(script)
++    split = sqlite3.connect(":memory:")
++    n = 0
++    for script in SCHEMA:
++        for stmt in dbmod._statements(script):
++            split.execute(stmt)
++            n += 1
++    q = "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
++    assert ref.execute(q).fetchall() == split.execute(q).fetchall()
++    assert n > len(SCHEMA)
++
++
++def test_splitter_keeps_semicolons_in_strings_and_comments_and_rejects_partial():
++    stmts = dbmod._statements(V3_TEST)
++    assert len(stmts) == 2 and "'x;y'" in stmts[1]
++    with pytest.raises(ValueError):
++        dbmod._statements("CREATE TABLE a (x); INSERT INTO a VALUES ('unterminated")
++
++
++def test_memory_db_migrates_without_copy_and_is_current(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    d = DB(":memory:")
++    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
++    assert list(tmp_path.iterdir()) == []  # no file, no pre-v copy
++
++
++def test_old_engine_5s_connection_coexists_with_newer_schema(tmp_path, monkeypatch):
++    """Today's engine (plain connect, 5 s timeout, schema v2) must read and write a migrated DB."""
++    p = tmp_path / "e.db"
++    _make_v2_with_data(p)
++    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
++    DB(p)
++    old = sqlite3.connect(p)  # default timeout 5 s, like the pre-T1 DB class
++    old.row_factory = sqlite3.Row
++    old.execute("PRAGMA journal_mode=WAL")
++    assert old.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == 1
++    old.execute("INSERT INTO http_cache VALUES ('k2', '2', 0)")
++    old.execute("INSERT INTO run (started_at, kind, status) VALUES (0, 'live', 'running')")
++    old.commit()
++    assert old.execute("PRAGMA user_version").fetchone()[0] == 3
++
++
++def test_new_db_reopened_at_current_version_makes_no_copy(tmp_path):
++    p = tmp_path / "e.db"
++    DB(p)
++    DB(p)
++    assert not list(tmp_path.glob("e.db.pre-v*"))
++
++
++def test_concurrent_migrate_once_across_processes(tmp_path):
++    """Separate OS processes race to migrate the same v2 file; INSERT in v3 must run once."""
++    import os
++    import subprocess
++    import sys
++    import textwrap
++    import time
++    from pathlib import Path
++
++    p = tmp_path / "e.db"
++    _make_v2_with_data(p)
++    src = str(Path(dbmod.__file__).resolve().parent.parent)
++    go = tmp_path / "go"
++    code = textwrap.dedent(f"""
++        import os, sys, time
++        sys.path.insert(0, {src!r})
++        from recommender import db as m
++        m.SCHEMA = m.SCHEMA + [{V3_TEST!r}]
++        while not os.path.exists({str(go)!r}):
++            time.sleep(0.005)
++        m.DB({str(p)!r})
++    """)
++    procs = [subprocess.Popen([sys.executable, "-I", "-c", code], stderr=subprocess.PIPE) for _ in range(4)]
++    time.sleep(1.0)  # let every child finish importing and start polling
++    go.write_text("x")
++    errs = []
++    for pr in procs:
++        _, err = pr.communicate(timeout=60)
++        if pr.returncode != 0:
++            errs.append(err.decode()[-400:])
++    assert errs == []
++    c = sqlite3.connect(p)
++    assert c.execute("PRAGMA user_version").fetchone()[0] == 3
++    assert c.execute("SELECT COUNT(*) FROM t3").fetchone()[0] == 1
++    assert (tmp_path / "e.db.pre-v3").exists()
++    assert not list(tmp_path.glob("*.tmp"))
++    cp = sqlite3.connect(tmp_path / "e.db.pre-v3")
++    assert cp.execute("PRAGMA user_version").fetchone()[0] == 2
++
++
++def test_splitter_allows_trailing_comment():
++    assert dbmod._statements("CREATE TABLE a (x);\n  -- a note at the end\n  /* and another */\n") == ["CREATE TABLE a (x);"]
++    with pytest.raises(ValueError):
++        dbmod._statements("CREATE TABLE a (x);\nCREATE TABLE b (y)  -- no terminator")
++
++
++def test_vacuum_failure_aborts_migration_cleanly(tmp_path, monkeypatch):
++    p = tmp_path / "e.db"
++    _make_v2_with_data(p)
++    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
++
++    class BadUUID:  # tmp path inside a directory that doesn't exist, so VACUUM INTO fails
++        hex = "missing-dir/x"
++
++    monkeypatch.setattr(dbmod.uuid, "uuid4", lambda: BadUUID())
++    with pytest.raises(sqlite3.OperationalError):
++        DB(p)
++    c = sqlite3.connect(p)
++    assert c.execute("PRAGMA user_version").fetchone()[0] == 2
++    assert not list(tmp_path.glob("e.db.pre-v*"))
++
++
++def test_link_failure_removes_tmp_and_aborts(tmp_path, monkeypatch):
++    p = tmp_path / "e.db"
++    _make_v2_with_data(p)
++    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA + [V3_TEST])
++
++    def no_link(src, dst):
++        raise PermissionError("hard links not supported")
++
++    monkeypatch.setattr(dbmod.os, "link", no_link)
++    with pytest.raises(PermissionError):
++        DB(p)
++    assert not list(tmp_path.glob("*.tmp"))
++    assert not (tmp_path / "e.db.pre-v3").exists()
++    assert sqlite3.connect(p).execute("PRAGMA user_version").fetchone()[0] == 2
+diff --git a/tests/test_lifecycle.py b/tests/test_lifecycle.py
+index 0aa46fd..363d8d2 100644
+--- a/tests/test_lifecycle.py
++++ b/tests/test_lifecycle.py
+@@ -39,3 +39,114 @@ def test_rotation_keeps_newest_n_imported_per_library():
+     r2 = FakeArr()
+     rotate(cfg, db, snap, r2, s, dry_run=True)
+     assert r2.calls == []
++
++
++class FakeRadarr(FakeArr):
++    """Radarr whose history call lets a second connection write, as the console would mid-run."""
++
++    def __init__(self, on_history):
++        super().__init__()
++        self.on_history = on_history
++        self.history_calls = 0
++
++    def movie_history(self, movie_id):
++        self.history_calls += 1
++        self.on_history(self.history_calls)
++        return [{"eventType": "downloadFolderImported", "date": "2026-11-20T00:00:00Z"}]
++
++
++def test_writer_not_blocked_during_lifecycle(tmp_path):
++    import sqlite3
++
++    from recommender.lifecycle import update
++
++    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
++    path = tmp_path / "e.db"
++    db = DB(path)
++    now = time.time()
++    for i in range(2):
++        db.conn.execute("""INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources,
++                           features, added_at, arr_id, status) VALUES (1,'movie','movie',?,?,0.5,'[]','{}',?,?,'added')""",
++                        (200 + i, f"m{i}", now - DAY, 20 + i))
++    db.conn.commit()
++    other_writes = []
++
++    def other_process_writes(call_no):
++        # second call happens after row 1 was marked imported; a held lock would make this raise
++        other = sqlite3.connect(path, timeout=0.2)
++        other.execute("INSERT INTO http_cache VALUES (?, '1', 0)", (f"console:{call_no}",))
++        other.commit()
++        other.close()
++        other_writes.append(call_no)
++
++    radarr = FakeRadarr(other_process_writes)
++    snap = {"radarr": [{"id": 20 + i, "has_file": True, "file_added": None, "tags": []} for i in range(2)],
++            "sonarr": [], "plays": []}
++    stats = update(cfg, db, snap, radarr, FakeArr(), dry_run=True, now=now)
++    assert other_writes == [1, 2]
++    assert stats["newly_imported"] == 2
++    statuses = [r[0] for r in db.conn.execute("SELECT status FROM recommendation ORDER BY id")]
++    assert statuses == ["imported", "imported"]
++
++
++def _cfg():
++    return Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
++
++
++def test_failure_midway_keeps_progress_and_rerun_finishes(tmp_path):
++    import pytest
++
++    from recommender.lifecycle import update
++
++    db = DB(tmp_path / "e.db")
++    now = time.time()
++    for i in range(2):
++        db.conn.execute("""INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources,
++                           features, added_at, arr_id, status) VALUES (1,'movie','movie',?,?,0.5,'[]','{}',?,?,'added')""",
++                        (300 + i, f"m{i}", now - DAY, 40 + i))
++    db.conn.commit()
++    snap = {"radarr": [{"id": 40 + i, "has_file": True, "file_added": None, "tags": []} for i in range(2)],
++            "sonarr": [], "plays": []}
++
++    def boom_on_second(call_no):
++        if call_no == 2:
++            raise RuntimeError("Radarr went away")
++
++    with pytest.raises(RuntimeError):
++        update(_cfg(), db, snap, FakeRadarr(boom_on_second), FakeArr(), dry_run=True, now=now)
++    fresh = DB(tmp_path / "e.db")  # what the next run sees
++    assert [r[0] for r in fresh.conn.execute("SELECT status FROM recommendation ORDER BY id")] == ["imported", "added"]
++    stats = update(_cfg(), fresh, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=True, now=now)
++    assert stats["newly_imported"] == 1
++
++
++def test_show_promoted_before_marked_converted(tmp_path):
++    from recommender.lifecycle import update
++
++    db = DB(tmp_path / "e.db")
++    now = time.time()
++    imported = now - 10 * DAY
++    db.conn.execute("""INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources,
++                       features, added_at, arr_id, imported_at, status)
++                       VALUES (1,'tv','tv',500,'Show',0.5,'[]','{}',?,50,?,'imported')""", (imported, imported))
++    db.conn.commit()
++    status_during_promote = []
++
++    class FakeSonarr(FakeArr):
++        def one(self, series_id):
++            return {"seasons": [{"seasonNumber": 1, "monitored": True, "statistics": {"totalEpisodeCount": 2}},
++                                {"seasonNumber": 2, "monitored": False}]}
++
++        def update(self, s):
++            status_during_promote.append(db.conn.execute("SELECT status FROM recommendation").fetchone()[0])
++
++        def search_series(self, series_id):
++            pass
++
++    plays = [{"media_type": "tv", "percent_complete": 100, "season": 1, "tmdb_id": 500, "user": "u",
++              "episode_key": k, "date": imported + DAY} for k in ("e1", "e2")]
++    snap = {"radarr": [], "sonarr": [{"id": 50, "tags": []}], "plays": plays}
++    stats = update(_cfg(), db, snap, FakeArr(), FakeSonarr(), dry_run=False, now=now)
++    assert stats["promoted"] == 1 and stats["converted"] == 1
++    assert status_during_promote == ["imported"]  # not yet recorded when Sonarr was changed
++    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"

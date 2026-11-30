@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import re
 import sqlite3
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger(__name__)
+
+# Seconds a connection waits for another writer's lock before raising "database is locked".
+# The engine and the console share this file, so waits must outlast the other side's short transactions.
+BUSY_TIMEOUT_S = 30
 
 SCHEMA = [
     # v1
@@ -61,19 +72,97 @@ SCHEMA = [
 ]
 
 
+_COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/", re.S)
+
+
+def _has_sql(text: str) -> bool:
+    return bool(_COMMENTS.sub("", text).strip(" \t\n;"))
+
+
+def _statements(script: str) -> list[str]:
+    """Split a schema script into single statements (executescript would COMMIT our open transaction).
+
+    Comment-only remainders, e.g. a note after the last statement, are dropped.
+    """
+    out, buf = [], ""
+    for piece in script.split(";"):
+        buf += piece + ";"
+        if sqlite3.complete_statement(buf):
+            if _has_sql(buf):
+                out.append(buf.strip())
+            buf = ""
+    if _has_sql(buf):
+        raise ValueError(f"incomplete SQL statement in schema: {buf.strip()[:80]}")
+    return out
+
+
 class DB:
+    """One connection per thread on a shared SQLite file (WAL, 30 s busy timeout).
+
+    The weekly engine and the console process both open this file, so every write transaction must
+    stay short: commit before any network call.
+    """
+
     def __init__(self, path: str | Path):
-        self.conn = sqlite3.connect(path)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.path = str(path)
+        self._memory = self.path == ":memory:"
+        self._local = threading.local()
+        self._shared: sqlite3.Connection | None = None
+        if self._memory:  # separate connections would be separate databases
+            self._shared = self._connect(check_same_thread=False)
         self._migrate()
 
+    def _connect(self, check_same_thread: bool = True) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S, check_same_thread=check_same_thread)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        if self._shared is not None:
+            return self._shared
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._local.conn = self._connect()
+        return conn
+
     def _migrate(self) -> None:
-        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        for i, script in enumerate(SCHEMA[version:], start=version + 1):
-            self.conn.executescript(script)
-            self.conn.execute(f"PRAGMA user_version = {i}")
-        self.conn.commit()
+        conn = self.conn
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version >= len(SCHEMA):
+            return
+        if version > 0 and not self._memory:
+            self._premigration_copy(version + 1)
+        conn.execute("BEGIN IMMEDIATE")  # one migrator at a time, across processes
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]  # someone may have migrated meanwhile
+            for i, script in enumerate(SCHEMA[version:], start=version + 1):
+                for stmt in _statements(script):
+                    conn.execute(stmt)
+                conn.execute(f"PRAGMA user_version = {i}")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+    def _premigration_copy(self, next_version: int) -> None:
+        """Copy the DB to <path>.pre-v<next_version> before changing its schema. Never overwrites a copy."""
+        target = f"{self.path}.pre-v{next_version}"
+        if os.path.exists(target):
+            log.info("pre-migration copy %s already exists, keeping it", target)
+            return
+        tmp = f"{target}.{uuid.uuid4().hex}.tmp"  # unique even across containers that are all PID 1
+        try:
+            self.conn.execute("VACUUM INTO ?", (tmp,))
+            try:
+                os.link(tmp, target)  # atomic, and fails instead of replacing if another process got there first
+                log.info("pre-migration copy written: %s", target)
+            except FileExistsError:
+                log.info("pre-migration copy %s written by another process, keeping it", target)
+        finally:  # never leave a partial copy behind, e.g. after ENOSPC
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
     # --- id_map -------------------------------------------------------------
     def get_id(self, key: str) -> sqlite3.Row | None:

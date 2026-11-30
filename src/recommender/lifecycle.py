@@ -22,6 +22,12 @@ def _ts(iso: str | None) -> float | None:
     return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() if iso else None
 
 
+def _write(db: DB, sql: str, params: tuple) -> None:
+    """One statement, committed at once: never hold the write lock across the Arr calls in this loop."""
+    db.conn.execute(sql, params)
+    db.conn.commit()
+
+
 def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool, now: float | None = None) -> dict:
     now = now or time.time()
     lc = cfg.lifecycle
@@ -58,11 +64,11 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
                     dates = [_ts(f["dateAdded"]) for f in files if f.get("dateAdded")]
                     imported = min(dates) if dates else None
             if imported:
-                db.conn.execute("UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid))
+                _write(db, "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid))
                 status = "imported"
                 stats["newly_imported"] += 1
             elif status == "added" and now - r["added_at"] > lc.download_grace_days * DAY:
-                db.conn.execute("UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,))
+                _write(db, "UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,))
                 status = "failed_download"
                 stats["failed_download"] += 1
         imp = db.conn.execute("SELECT imported_at FROM recommendation WHERE id=?", (rid,)).fetchone()[0]
@@ -79,15 +85,15 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
                     len({k for k, d in eps if imp <= d <= window_end}) >= max(1, (s1_total or 2) // 2)
                     for eps in s1_eps.get(r["tmdb_id"], {}).values())
             if converted:
-                db.conn.execute("UPDATE recommendation SET status='converted' WHERE id=?", (rid,))
-                stats["converted"] += 1
+                # promote before recording: if the process dies in between, the next run still promotes
                 if r["media_type"] == "tv" and not dry_run:
                     _promote(sonarr, r["arr_id"], r["title"])
                     stats["promoted"] += 1
+                _write(db, "UPDATE recommendation SET status='converted' WHERE id=?", (rid,))
+                stats["converted"] += 1
             elif now > window_end:
-                db.conn.execute("UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,))
+                _write(db, "UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,))
                 stats["not_converted"] += 1
-    db.conn.commit()
 
     stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run))
     return dict(stats)
