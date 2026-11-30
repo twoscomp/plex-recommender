@@ -6,6 +6,7 @@ G3) plug in here in T5. Without a bot token Discord is reported as "off", which 
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +22,19 @@ class Health:
     store: FeedbackStore | None = None
     discord_enabled: bool = False
 
+    def _identity_problems(self) -> list[str]:
+        try:
+            row = self.db.conn.execute("SELECT value FROM kv WHERE key = 'identity_sync_last'").fetchone()
+            last = json.loads(row[0]) if row else {}
+        except Exception:  # noqa: BLE001 - the DB check above reports DB trouble
+            return []
+        out = []
+        if last.get("held"):
+            out.append(f"identity sync: {last['held']} links kept for users missing from Seerr (check Seerr)")
+        if last.get("unreadable"):
+            out.append(f"identity sync: {last['unreadable']} users' Seerr settings couldn't be read")
+        return out
+
     def check(self) -> tuple[bool, dict[str, Any]]:
         problems: list[str] = []
         try:
@@ -30,6 +44,7 @@ class Health:
             problems.append(f"db: {type(e).__name__}")
         if self.store is not None:
             problems += self.store.problems()
+        problems += self._identity_problems()
         body = {
             "status": "ok" if not problems else "unhealthy",
             "problems": problems,

@@ -14,7 +14,9 @@ RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
 class ApiError(RuntimeError):
-    pass
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 class BaseClient:
@@ -38,7 +40,8 @@ class BaseClient:
             else:
                 if r.status_code not in RETRY_STATUS or attempt == self.retries:
                     if r.is_error:
-                        raise ApiError(f"{self.name}: {method} {path}: HTTP {r.status_code}: {r.text[:200]}")
+                        raise ApiError(f"{self.name}: {method} {path}: HTTP {r.status_code}: {r.text[:200]}",
+                                       status=r.status_code)
                     return r
                 wait = float(r.headers.get("Retry-After", delay))
                 log.warning("%s: %s %s: HTTP %s; retrying in %.0fs", self.name, method, path, r.status_code, wait)

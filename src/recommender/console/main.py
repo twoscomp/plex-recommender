@@ -1,7 +1,7 @@
 """`recommender console`: one asyncio loop running the web server and the supervised background loops.
 
-The Discord client joins this loop in T5 (bot off without a token). Background loops register on
-the supervisor in later tasks (identity sync, Tautulli poller, DM sender, digest follow-up).
+The Discord client joins this loop in T5 (bot off without a token). Background loops:
+feedback_retry (T3), identity_sync (T4); later the Tautulli poller, DM sender, digest follow-up.
 Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
 """
 
@@ -16,6 +16,8 @@ import uvicorn
 
 from ..config import Config, ConsoleSecrets
 from ..db import DB
+from ..clients.seerr import Seerr
+from ..feedback.identity import sync_from_seerr
 from ..feedback.store import FeedbackStore
 from .health import Health
 from .supervisor import Supervisor
@@ -40,6 +42,8 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
     store = FeedbackStore(db)
     # short busy wait: nobody waits on a retry pass, but answers arriving meanwhile wait for its lock
     supervisor.every("feedback_retry", 15, lambda: store.flush(busy_ms=1000))
+    seerr = Seerr(cfg.urls.seerr, secrets.seerr_api_key)
+    supervisor.every("identity_sync", 3600, lambda: sync_from_seerr(seerr, store), initial_delay=60)
     health = Health(db=db, supervisor=supervisor, store=store, discord_enabled=bool(secrets.discord_bot_token))
     app = create_app(cfg, db, health)
     app.state.store = store
