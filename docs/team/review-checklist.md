@@ -24,6 +24,7 @@ when a new class of bug gets past the first review.
 - [ ] One bad item must not stall everything (skip and count) — but a systematic failure must stall, not discard.
 
 ## Errors and visibility
+- [ ] Lifecycle edits (expiry, closing, status redraws) keep the viewer's way out: a Stop must stay reversible by the viewer after the message closes.
 - [ ] Classify errors: transient (status None, 429, 5xx, **401/403/407 credentials**, DB busy) stop and retry; only row-specific data errors (400/404/410/422, KeyError/TypeError/ValueError) skip.
 - [ ] Every lasting failure is visible: `/healthz` 503 for as long as it lasts and clears by itself (one Kuma alert per outage). Loops whose silence matters are in `LOOP_MAX_AGE`.
 - [ ] Nothing is lost silently: a dropped write/event/answer is logged and counted, and pending work is logged before shutdown.
@@ -35,6 +36,7 @@ when a new class of bug gets past the first review.
 - [ ] Log labels carry kinds and prompt/digest ids, never user IDs.
 
 ## Concurrency and time
+- [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.
 - [ ] Windows/cursors move only after success.
 - [ ] Time: `now` injected; America/Chicago wall clock for quiet hours (DST); real clock where the code uses one (cache age).

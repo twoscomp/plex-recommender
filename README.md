@@ -44,8 +44,13 @@ This flatters the baseline: Maintainerr deletes unwatched movies from Radarr, so
 
 ## Deployment
 
-Swarm service on nuc8-2, defined in `smarthomeserver/media.yaml` (phase 4). The image is built on nuc8-2:
+Swarm service on nuc8-2, defined in `smarthomeserver/media.yaml` (phase 4). The image is built on nuc8-2,
+tagged with the commit only:
 
 ```bash
-ssh nuc8-2 'cd ~/plex-recommender && git pull && docker build -t plex-recommender:$(git rev-parse --short HEAD) -t plex-recommender:latest .'
+ssh nuc8-2 'cd ~/plex-recommender && git pull && docker build -t plex-recommender:$(git rev-parse --short HEAD) .'
 ```
+
+**Don't tag `:latest`.** Until the engine deploy in console-feedback T17, the engine service runs today's
+`:latest` and must not change (owner decision P-2); retagging it would swap the engine's code at its next
+restart. From T17 on, both services pin an explicit `<sha>` in `media.yaml`.
