@@ -1,21 +1,17 @@
-# Review: T14 replay and explain
+# Review: T15 same-day catch-up after a missed slot (D4 (a))
 
-**Final verdict: PASS** (same reviewer, two re-checks; suite 553/553)
+**Final verdict: PASS** (same reviewer, two re-checks; suite 579/579, also under TZ=UTC)
 
 ## First review: CHANGES REQUESTED (all fixed)
-1. **[major] The explain dict changed shape by branch, and could be blank** (no-lineage and unknown shapes missing keys; empty reasons). **Fixed:** one fixed `KEYS` set built from message defaults; `_checked` enforces it; contract documented. Test: `test_every_shape_has_the_same_keys_and_nothing_blank` (picked, ranked, dropped, unknown, no lineage, lineage failed).
-2. **[minor] A missing weight showed as None and was sorted by raw value**, though scoring treats it as 0. **Fixed:** 0.0 when weights were recorded; None plus a gap only when they weren't. Test: `test_missing_weight_counts_as_zero_and_ranks_last`.
-3. **[minor] The LLM-lane check was near tautological.** **Fixed:** checked against the rebuilt config's enabled lanes. Test: `test_replay_lane_missing_from_inputs_but_enabled_in_config`.
-4. **[minor] Broken stored data escaped as tracebacks (exit 1 = "differs").** **Fixed:** a missing snapshot, invalid config, bad or null date all raise ReplayUnavailable (exit 2); explain's usage errors return 2.
-
-Notes applied: ISO times with offset, the viewer "a Plex account (name unknown)", "not added (see the run report)", deterministic ordering, unused test imports removed. Missing tests added (dry_run/data_dir override, zero-pick lane, lineage-failed run, inputs reaching run_cycle).
+1. **[major] The catch-up could run a slot the 4-day guard had skipped** (manual run Thu 20:00 → Mon 10:00 skipped, no row → restart Mon 20:30 is more than 4 days after the manual run → second batch). **Fixed:** the guard is measured from the slot (the missed one on a catch-up). Tests: `test_catch_up_never_runs_a_slot_the_guard_skipped`, `test_catch_up_runs_when_the_slot_itself_was_clear_of_the_guard`; a mutation (guard from now) fails.
+2. **[minor] DST: slots in `now`'s fixed offset fired at 09:00 CST in the week after the fall-back** (a catch-up miss, and an existing double-run drift). **Fixed at the root:** `_next_run` and `_prev_slot` compute in local wall-clock time. Tests: fall-back and spring-forward serve simulations at 10:00 local, a failed slot run in the DST week; a mutation (fixed offset) fails both.
+Missing tests added: dry-run and collect rows in live config don't block; a 'running' row blocks; serve started exactly at the slot runs it (this used to skip the week). Kuma messages say "catch-up, ".
 
 ## Re-check: PASS
-Notes applied: a blank that slips through becomes a message plus a named gap (no 500 on the why page); `sources` and `other_lanes` messages; full contract comment; `--json` keeps `KEYS` order.
+Minor test issues fixed: `test_next_run_is_next_monday_10am` depended on the host TZ (now the shared `chicago_tz` fixture in conftest); `test_serve_four_day_guard_counts_a_topoff_run` was vacuous with a slot in 2000 (now slot = now, topoff aged 0 days skipped, 5 days run).
 
-## Second re-check: PASS
-Note applied: a scored title with an empty genre list is "none", not a bug (test `test_scored_title_with_no_genres_is_none_not_a_bug`).
+## Second re-check: PASS, nothing new.
 
-Carried into tasks.md: T16 (backfilled-run comparison against `recommendation`), T23 (render KEYS as is), T30 (the `pinned` outcome), T35 (multipliers/rules as list or message).
+Carried: T17 rehearsal logs `_next_run(cfg)` inside the image (TZ=America/Chicago → 10:00-06:00). Checklist: three new lines (guards on catch-up paths, wall-clock schedules, vacuous clock patches).
 
-The tester's first pass: PASS (538), plus a mutation check on the pick comparison.
+The tester's first pass: PASS (571) with a mutation check of the start-only check.

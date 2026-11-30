@@ -95,7 +95,7 @@ def test_anticipated_sequel():
     assert not anticipated_sequel(d, FakeTmdb(), watched_by(5), dt.date(2026, 10, 1), f)  # too early
 
 
-def test_next_run_is_next_monday_10am():
+def test_next_run_is_next_monday_10am(chicago_tz):
     import datetime as dt
     from types import SimpleNamespace
     from recommender.cli import _next_run

@@ -266,26 +266,35 @@ def test_cmd_topoff_records_raised_caps(tmp_path, monkeypatch):
     assert seen["hash"] != lineage.config_hash(cfg())
 
 
-def test_serve_four_day_guard_counts_a_topoff_run(tmp_path, monkeypatch):
-    """A topoff is a kind='run' row, so the Monday slot after it is skipped, as before T12."""
+@pytest.mark.parametrize("age_days,runs", [(0.0, False), (5.0, True)])
+def test_serve_four_day_guard_counts_a_topoff_run(tmp_path, monkeypatch, age_days, runs):
+    """A topoff is a kind='run' row, so a Monday slot less than 4 days after it is skipped, as before
+    T12; one more than 4 days after it runs. The slot is "now", so the guard compares a real age."""
+    import datetime as dt
     import time
     c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
     cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True, trigger="topoff")
     assert d.conn.execute("SELECT run_trigger FROM run WHERE kind = 'run'").fetchone()[0] == "topoff"
+    d.conn.execute("UPDATE run SET started_at = started_at - ? WHERE kind = 'run'", (age_days * 86400,))
+    d.conn.commit()
     c.dry_run = False
     monkeypatch.setattr(cli, "_setup", lambda args: (c, d, None))
     monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))
-    monkeypatch.setattr(cli, "_next_run", lambda cfg_, now=None: __import__("datetime").datetime(2000, 1, 1).astimezone())
+    monkeypatch.setattr(cli, "_next_run", lambda cfg_, now=None: dt.datetime.now().astimezone())  # the slot is now
     monkeypatch.setattr(cli, "_kuma", lambda *a: None)
     ran = []
-    monkeypatch.setattr(cli, "run_once", lambda *a, **k: ran.append(1))
+
+    def fake_run_once(*a, **k):
+        ran.append(1)
+        raise SystemExit
 
     def stop(_):
         raise SystemExit
+    monkeypatch.setattr(cli, "run_once", fake_run_once)
     monkeypatch.setattr(time, "sleep", stop)
     with pytest.raises(SystemExit):
         cli.cmd_serve(SimpleNamespace())
-    assert ran == []                                            # skipped, not run
+    assert ran == ([1] if runs else [])                         # skipped when recent, run when not
 
 
 def test_dry_run_command_records_replayed_snapshot_and_no_trigger(tmp_path, monkeypatch):

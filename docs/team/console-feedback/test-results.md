@@ -1,24 +1,29 @@
-Task: T14    Date: 2026-11-30    Result: PASS
-Suite: 538/538 passed  (command: uv run pytest -q)
+Task: T15    Date: 2026-11-30    Result: PASS
+Suite: 571/571  (command: uv run pytest -q)
 
-New/changed tests (tests/test_replay.py and tests/test_explain.py were already there, 15 and 11 tests; added tests/test_replay_extra.py, 8 tests):
-- test_replay_extra.py::test_recommended_set_matters_in_replay — emptying the recorded `recommended` changes the replay (differs, or the archive lacks the extra fetches); the replay uses the recorded set (M2.3).
-- ::test_today_is_taken_from_the_run_input — changing `today` changes the replay (T11/T12 inputs note).
-- ::test_stored_non_engine_sections_are_ignored — stored discord, console, dry_run=False, data_dir and an unknown section are ignored; dry_run forced on, data_dir replaced, replay still identical (T12 note).
-- ::test_replay_with_some_lanes_missing_from_inputs — replay compares only the recorded lanes.
-- ::test_explain_by_rec_id_when_rec_from_other_run — explain(rec_id) reports the recommendation's own run; JSON-serialisable; no "None" in the render.
-- ::test_render_and_json_every_shape_no_none — picked, ranked, dropped, unknown (native run) and unknown (no lineage) all serialise and render without "None".
-- ::test_explain_no_blank_fields_for_native_shapes — up to 60 candidates of every outcome: features, seeds, rank, runners_up, added, rules and multipliers are never empty or None (M1.5).
-- ::test_engine_sections_all_fields_of_config_classified — every Config field is in ENGINE_SECTIONS or NON_ENGINE_SECTIONS.
-- Mutation check: replacing the pick comparison in replay() (`if recorded != replayed...` -> `if False`) makes test_replay.py::test_replay_diff_exit_1 fail; source restored afterwards (git shows explain.py unchanged).
+New/changed tests (tests/test_cli.py, 18 total; 13 existing from the build, 5 added; `simulate` gained `schedule` and `fail` kwargs with defaults):
+- test_catch_up_after_missed_slot, test_catch_up_just_inside_12h — start under 12 h after the slot with no run since: one run at once, trigger schedule.
+- test_no_catch_up_after_12h (12 h, 13 h, 3 d) — waits for next week.
+- test_no_double_run_with_4_day_guard — live ok run 2 days earlier: no run, one Kuma "skipped", no per-minute retry.
+- test_non_default_schedule (added) — Friday 18:30 slot: catch-up at +5 h, none at +13 h.
+- test_failed_catch_up_logged_then_waits_for_next_week (added) — run_once raises: one attempt, one Kuma "down", no tight loop.
+- test_topoff_or_manual_run_after_slot_suppresses_catch_up (added) — topoff/manual are kind 'run', so they suppress it.
+- test_run_just_before_the_slot_does_not_suppress (added) — run 5 h before slot is not "since"; guard skips it once.
+- test_collect_kind_does_not_suppress (added) — a 'collect' run is not the kind serve makes.
+- test_dst_week_slot_in_offset_of_now (added) — pins slot computation in now's fixed offset.
+- Existing: failed run since slot suppresses, dry-run kind handling, before-slot unchanged, next week still on time, helper boundaries (incl. exactly-at-slot).
+
+Mutation check: re-checking `_missed_slot` after the guard skip (every loop) makes test_no_double_run_with_4_day_guard and test_run_just_before_the_slot_does_not_suppress fail. Source restored afterwards (verified; full suite run on the restored source).
 
 Failures: none.
 
-Untested criteria / caveats:
-- The recommended-set and today tests hit the "archive lacks a response" branch (a changed input needs requests the run never made), not a clean pick diff. They still prove both inputs are read from run_input, but not that an already-recommended title stays excluded. Proving that needs a fixture whose recommended set excludes a title without changing the fetches.
-- Partly enabled lanes: the fixture config has all lanes, so only the "compare the recorded lanes" path is tested; a run with a lane disabled in config isn't built.
-- A "None" in the render of a no-lineage pick is covered; feedback rendering is covered in test_explain.py.
-- explain fields rules and multipliers are placeholder strings until T28-T31/T35.
+Notes (not failures):
+- Topoff runs count as "a run since the slot" because they share kind 'run'; this is the intended suppression, since topoff has a 4-day guard interplay anyway.
+- DST: the slot is computed in now's UTC offset, so across a change prev can be off by 1 h from the wall-clock slot; the 12 h window shifts by 1 h at most, which doesn't matter. Not tested with a real tz database (the tz is a fixed offset in tests).
+- A manual live run in the 4 days before the slot still suppresses the catch-up via the guard (logged and Kuma "skipped"), as designed.
+
+Untested criteria (and why):
+- Real wall-clock `_now`/`_sleep` (monkeypatched by design; no live sleeping).
 
 ## Re-run after review fixes (main session)
-Result: PASS. Suite: 553/553 (final). Covered: the fixed explain shape with nothing blank (picked, ranked, dropped, unknown, no lineage, lineage failed), a missing weight counting as 0, replay's dry_run and data_dir overrides plus non-engine sections dropped (the allowlist assertion is now meaningful), a lane enabled in the config but missing from the inputs, broken stored data giving exit 2 (snapshot gone, bad config, bad or null date), a lane with zero recorded picks, a named viewer with no identity name, "see the run report", and a direct test that recorded inputs reach run_cycle. Dev DB smoke after the fixes: replay identical in 0.4 s.
+Result: PASS. Suite: 578/578. The guard is measured from the slot (`test_catch_up_never_runs_a_slot_the_guard_skipped`, `test_catch_up_runs_when_the_slot_itself_was_clear_of_the_guard`). Slots are computed in wall-clock time under TZ=America/Chicago (tests pin the TZ): `test_slot_stays_10am_local_across_dst_fall_back` and `_spring_forward`, `test_failed_slot_run_in_dst_week_blocks_catch_up`; the tester's fixed-offset DST test is replaced. Also: in live config, dry-run and collect rows don't block; a 'running' row blocks; serve started exactly at the slot runs it. Mutation checks by the main session: measuring the guard from now fails the guard test; computing in a fixed offset fails both DST tests.

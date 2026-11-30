@@ -43,6 +43,9 @@ when a new class of bug gets past the first review.
 - [ ] Windows/cursors move only after success.
 - [ ] Time: `now` injected; America/Chicago wall clock for quiet hours (DST); real clock where the code uses one (cache age).
 - [ ] Event loop: blocking SQLite/HTTP runs in worker threads, never in async handlers.
+- [ ] A new path that skips a wait (catch-up, retry, backfill) evaluates time-relative guards at the logical time it stands in for (the slot), not at now, and a guard's skip that leaves no row can't be mistaken for "missed". Lesson (T15): a catch-up ran a slot the 4-day guard had skipped.
+- [ ] Schedules: compute in local wall-clock time and convert at the end; never add days to a fixed-offset aware datetime (an hour off in the week after a DST change). Tests pin the TZ (`chicago_tz`) so they pass on a UTC host.
+- [ ] A test that patches the clock or a slot still compares real ages (a slot in 2000 makes every guard vacuously true).
 
 ## Libraries
 - [ ] Third-party behaviour is checked in the installed source (`.venv/lib/python3.12/site-packages/...`), not assumed. Lesson: a closed discord.py client can't log in again.

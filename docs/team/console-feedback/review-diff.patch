@@ -1,1161 +1,415 @@
 diff --git a/src/recommender/cli.py b/src/recommender/cli.py
-index d7059bd..4741370 100644
+index 4741370..3de717e 100644
 --- a/src/recommender/cli.py
 +++ b/src/recommender/cli.py
-@@ -279,6 +279,49 @@ def cmd_archive_prune(args) -> int:
+@@ -213,38 +213,85 @@ def cmd_topoff(args) -> int:
      return 0
  
  
-+def cmd_replay(args) -> int:
-+    """Re-run a recorded cycle from its snapshot, inputs and archive (no network); 0 = same picks, 1 = differ, 2 = can't."""
-+    from . import explain
-+    cfg = load_config(args.config)
-+    try:
-+        res = explain.replay(DB(cfg.db_path), args.run_id)
-+    except explain.ReplayUnavailable as e:
-+        print(f"replay unavailable: {e}", file=sys.stderr)
-+        return 2
-+    for lane, v in res.lanes.items():
-+        print(f"{lane}: {'same' if v['recorded'] == v['replayed'] else 'DIFFERENT'} {v['replayed']}")
-+    for line in res.diff():
-+        print(line, file=sys.stderr)
-+    return 0 if res.identical else 1
++CATCH_UP_S = 12 * 3600      # D4 (a): a slot missed less than 12 h ago is run on start
 +
 +
-+def cmd_explain(args) -> int:
-+    """Why a title was picked (or not): --rec ID, or --run ID --title-id movie:123."""
-+    from . import explain
-+    cfg = load_config(args.config)
-+    db = DB(cfg.db_path)
-+    try:
-+        if args.rec is not None and (args.run is not None or args.title_id):
-+            print("explain: pass --rec ID, or --run ID --title-id movie:123, not both", file=sys.stderr)
-+            return 2
-+        if args.rec is not None:
-+            d = explain.explain(db, rec_id=args.rec)
-+        elif args.run is not None and args.title_id:
-+            mt, _, tid = args.title_id.partition(":")
-+            if mt not in ("movie", "tv") or not tid.isdigit():
-+                print(f"--title-id: expected movie:123 or tv:456, got {args.title_id!r}", file=sys.stderr)
-+                return 2
-+            d = explain.explain(db, run_id=args.run, media_type=mt, tmdb_id=int(tid))
++def _now():
++    import datetime as dt
++    return dt.datetime.now().astimezone()
++
++
++def _sleep(seconds: float) -> None:
++    import time as _time
++    _time.sleep(seconds)
++
++
+ def _next_run(cfg, now=None):
++    """The next slot strictly after `now`, in local wall-clock time (TZ env), so 10:00 stays 10:00 across
++    a DST change (computing in `now`'s fixed UTC offset fired an hour off in the week after a change)."""
+     import datetime as dt
+-    now = now or dt.datetime.now().astimezone()
++    now = now or _now()
++    local = now.astimezone().replace(tzinfo=None)          # wall clock under the process's TZ rules
+     hh, mm = map(int, cfg.schedule.time.split(":"))
+-    t = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
++    t = local.replace(hour=hh, minute=mm, second=0, microsecond=0)
+     t += dt.timedelta(days=(cfg.schedule.weekday - t.weekday()) % 7)
+-    if t <= now:
++    if t <= local:
+         t += dt.timedelta(days=7)
+-    return t
++    return t.astimezone()                                  # naive -> aware with that date's own offset
+ 
+ 
+-def cmd_serve(args) -> int:
+-    """Long-running: wait for the weekly slot, run, repeat. A failed run is logged and retried next week."""
++def _prev_slot(cfg, now=None):
++    """The latest slot at or before `now` (wall clock, like `_next_run`)."""
+     import datetime as dt
+-    import time as _time
++    nxt = _next_run(cfg, now).replace(tzinfo=None) - dt.timedelta(days=7)
++    return nxt.astimezone()
++
++
++def _missed_slot(cfg, db, now=None):
++    """The latest slot, if it was less than 12 h ago and no run of the kind `serve` makes has started
++    since (the service was down or restarting at the slot: D4 (a), same-day catch-up). Else None."""
++    now = now or _now()
++    prev = _prev_slot(cfg, now)
++    if (now - prev).total_seconds() >= CATCH_UP_S:
++        return None
++    kind = "dry-run" if cfg.dry_run else "run"
++    since = db.conn.execute("SELECT 1 FROM run WHERE kind = ? AND started_at >= ? LIMIT 1",
++                            (kind, prev.timestamp())).fetchone()
++    return None if since else prev
++
++
++def cmd_serve(args) -> int:
++    """Long-running: wait for the weekly slot, run, repeat. A failed run is logged and retried next week.
++
++    On start, a slot missed less than 12 h ago with no run since is run at once (D4). Only on start:
++    the guard below may skip it, and re-checking after a skip would retry every minute."""
+     cfg, db, c = _setup(args)
+     secrets = Secrets.from_env()
++    missed = _missed_slot(cfg, db)
+     while True:
+-        nxt = _next_run(cfg)
+-        log.info("next run %s", nxt.isoformat())
+-        while (left := (nxt - dt.datetime.now().astimezone()).total_seconds()) > 0:
+-            _time.sleep(min(left, 300))
++        if missed is not None:
++            log.info("catching up the missed slot of %s", missed.isoformat())
++            slot, missed, note = missed, None, "catch-up, "
 +        else:
-+            print("explain: pass --rec ID, or --run ID --title-id movie:123", file=sys.stderr)
-+            return 2
-+    except LookupError as e:
-+        print(str(e).strip("'\""), file=sys.stderr)
-+        return 2
-+    print(json.dumps(d, indent=2) if args.json else explain.render(d))   # KEYS order
-+    return 0
-+
-+
- def main(argv=None) -> int:
-     ap = argparse.ArgumentParser(prog="recommender")
-     ap.add_argument("-c", "--config", help="config.yaml (default $RECOMMENDER_CONFIG or /data/config.yaml)")
-@@ -303,6 +346,15 @@ def main(argv=None) -> int:
-     ap_prune.add_argument("--older-than", required=True, metavar="DAYS")
-     ap_prune.add_argument("--force", action="store_true", help="allow less than 30 days")
-     ap_prune.set_defaults(fn=cmd_archive_prune)
-+    rp = sub.add_parser("replay", help="re-run a recorded run from its archive, offline; exit 1 if picks differ")
-+    rp.add_argument("run_id", type=int)
-+    rp.set_defaults(fn=cmd_replay)
-+    ex = sub.add_parser("explain", help="why a title was picked: --rec ID, or --run ID --title-id movie:123")
-+    ex.add_argument("--rec", type=int)
-+    ex.add_argument("--run", type=int)
-+    ex.add_argument("--title-id", metavar="TYPE:ID")
-+    ex.add_argument("--json", action="store_true", help="the dict the console's why page uses")
-+    ex.set_defaults(fn=cmd_explain)
-     sub.add_parser("console", help="console service: web pages on :8080, Discord bot, feedback loops").set_defaults(fn=cmd_console)
-     t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
-     t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")
-diff --git a/src/recommender/explain.py b/src/recommender/explain.py
++            slot, note = _next_run(cfg), ""
++            log.info("next run %s", slot.isoformat())
++            while (left := (slot - _now()).total_seconds()) > 0:
++                _sleep(min(left, 300))
++        # the guard asks whether *the slot* comes too soon after a live run: measured from the slot,
++        # not from now, so a catch-up never runs a slot the guard would have skipped at slot time
++        # (a skipped slot leaves no run row, so the catch-up can't tell it from a missed one)
+         last = db.conn.execute("SELECT MAX(started_at) FROM run WHERE kind='run' AND status='ok'").fetchone()[0]
+-        if not cfg.dry_run and last and _time.time() - last < 4 * 86400:
+-            log.info("skipping this slot: a live run finished %.1f days ago (manual run?)", (_time.time() - last) / 86400)
+-            _kuma(secrets.kuma_push_url, "up", "skipped: ran recently")
+-            _time.sleep(60)
++        if not cfg.dry_run and last and slot.timestamp() - last < 4 * 86400:
++            log.info("skipping this slot: a live run finished %.1f days before it (manual run?)",
++                     (slot.timestamp() - last) / 86400)
++            _kuma(secrets.kuma_push_url, "up", f"{note}skipped: ran recently")
++            _sleep(60)
+             continue
+         try:
+             s = run_once(cfg, db, c, secrets, cfg.dry_run, trigger="schedule")
+             picks = sum(len(v["picks"]) for v in s["lanes"].values())
+-            _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked")
++            _kuma(secrets.kuma_push_url, "up",
++                  f"{note}{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked")
+         except Exception as e:  # noqa: BLE001 - keep the service alive; Kuma alerts
+             log.exception("run failed")
+             _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
+diff --git a/tests/conftest.py b/tests/conftest.py
 new file mode 100644
-index 0000000..f3b9076
+index 0000000..042f111
 --- /dev/null
-+++ b/src/recommender/explain.py
-@@ -0,0 +1,379 @@
-+"""`replay` (M2.3) and `explain` (M1.4, M1.5): what a recorded run would pick again, and why a pick was made.
++++ b/tests/conftest.py
+@@ -0,0 +1,13 @@
++import pytest
 +
-+`replay(db, run_id)` rebuilds the cycle from the run's snapshot, its `run_input` (the engine config it
-+ran with, `today`, the `recommended` keys and every lane's LLM suggestions) and its response archive,
-+with no network: `ArchiveTmdb` refuses anything the run didn't read. It compares the picks with the
-+recorded ones. Runs that can't be replayed say why (`ReplayUnavailable`): no lineage, no archive,
-+inputs missing or from a newer format.
 +
-+`explain(...)` returns the one dict the CLI (`recommender explain --json`) and the console's why page
-+use. Every field is either a value or an explicit gap message ("seed weights not recorded for this
-+run"), never blank.
-+"""
-+
-+from __future__ import annotations
++@pytest.fixture
++def chicago_tz(monkeypatch):
++    """Run under TZ=America/Chicago, as the engine container does (serve's slots are wall-clock times
++    under the process TZ), so schedule tests pass on any host, including one set to UTC."""
++    import time
++    monkeypatch.setenv("TZ", "America/Chicago")
++    time.tzset()
++    yield
++    monkeypatch.undo()
++    time.tzset()
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+new file mode 100644
+index 0000000..e8c106a
+--- /dev/null
++++ b/tests/test_cli.py
+@@ -0,0 +1,226 @@
++"""T15: `serve` catches up a slot missed less than 12 h ago, once, through the 4-day guard (D4 (a))."""
 +
 +import datetime as dt
-+import json
-+import sqlite3
-+from dataclasses import dataclass, field
-+from pathlib import Path
-+from typing import Any
-+
-+from pydantic import ValidationError
-+
-+from . import archive
-+from .archive import ArchiveMiss, ArchiveTmdb
-+from .config import Config
-+from .db import DB
-+from .lineage import ENGINE_SECTIONS
-+from .pipeline import run_cycle
-+from .lanes import LANES
-+
-+INPUTS_VERSION = 1
-+NO_LINEAGE_GAPS = ["seed weights not recorded for this run", "runners-up not recorded for this run",
-+                   "drop reasons not recorded for this run"]
-+SOURCE_WORDS = {"seed_recs": "recommended from a seed title", "discover": "highly rated in a favourite genre",
-+                "new_release": "a new release", "trending": "trending this week", "llm": "suggested by the LLM",
-+                "anticipated": "admitted as an anticipated sequel"}
-+
-+
-+class ReplayUnavailable(Exception):
-+    """This run can't be replayed exactly; the message says why."""
-+
-+
-+@dataclass
-+class ReplayResult:
-+    run_id: int
-+    identical: bool
-+    lanes: dict[str, dict[str, list]] = field(default_factory=dict)   # lane -> {recorded, replayed}
-+
-+    def diff(self) -> list[str]:
-+        out = []
-+        for lane, v in self.lanes.items():
-+            if v["recorded"] != v["replayed"]:
-+                out.append(f"{lane}: recorded {v['recorded']} != replayed {v['replayed']}")
-+        return out
-+
-+
-+def _run(db: DB, run_id: int) -> sqlite3.Row:
-+    row = db.conn.execute("SELECT * FROM run WHERE id = ?", (run_id,)).fetchone()
-+    if row is None:
-+        raise ReplayUnavailable(f"run {run_id} doesn't exist")
-+    return row
-+
-+
-+def replay_inputs(db: DB, run_id: int) -> tuple[Config, dict, dict, dict[str, Any]]:
-+    """(engine config, inputs, snapshot, archive bodies) for a recorded run, or ReplayUnavailable.
-+
-+    Every reason a stored run can't be replayed becomes ReplayUnavailable (exit 2), never a traceback
-+    (which would exit 1, the code for "picks differ")."""
-+    run = _run(db, run_id)
-+    if run["lineage"] not in ("native", "backfill"):
-+        why = "; ".join(json.loads(run["lineage_gaps"] or "[]")) or "recorded before lineage existed"
-+        raise ReplayUnavailable(f"run {run_id} has no lineage ({why})")
-+    ri = db.conn.execute("SELECT * FROM run_input WHERE run_id = ?", (run_id,)).fetchone()
-+    if ri is None:
-+        raise ReplayUnavailable(f"run {run_id} has no recorded inputs")
-+    inputs = json.loads(ri["inputs"])
-+    v = inputs.get("v")
-+    if v != INPUTS_VERSION:
-+        raise ReplayUnavailable(f"run {run_id}: inputs format {v!r} not understood (expected {INPUTS_VERSION})")
-+    for key in ("today", "recommended", "lanes", "llm"):
-+        if inputs.get(key) is None:
-+            raise ReplayUnavailable(f"run {run_id}: recorded inputs lack {key!r} (a recording bug)")
-+    if not db.conn.execute("SELECT 1 FROM run_response WHERE run_id = ? LIMIT 1", (run_id,)).fetchone():
-+        raise ReplayUnavailable(f"no archive for run {run_id}")
-+    if run["snapshot_run_id"] is None:
-+        raise ReplayUnavailable(f"run {run_id} has no snapshot recorded")
-+    stored = json.loads(ri["config"])
-+    try:
-+        base = Config.model_validate({"urls": stored.get("urls") or {"tautulli": "", "plex": "", "seerr": "",
-+                                                                      "radarr": "", "sonarr": ""}})
-+        cfg = Config.model_validate({**base.model_dump(mode="json"),
-+                                     **{k: stored[k] for k in ENGINE_SECTIONS if k in stored}})
-+        today = dt.date.fromisoformat(inputs["today"])
-+    except (ValidationError, TypeError, ValueError) as e:
-+        raise ReplayUnavailable(f"run {run_id}: its stored config or date no longer loads ({type(e).__name__})") from None
-+    cfg.dry_run = True                       # a replay never acts, whatever the stored config said
-+    cfg.data_dir = Path(db.path).parent      # never the stored (deployment) data_dir
-+    # every lane this config runs must have its suggestions recorded; else the replay would treat
-+    # them as "none" and report a spurious difference
-+    missing = [lane for lane in LANES if (lc := cfg.output.lanes.get(lane)) and lc.cap > 0 and lane not in inputs["llm"]]
-+    if missing:
-+        raise ReplayUnavailable(f"run {run_id}: no recorded LLM suggestions for lane(s) {', '.join(missing)}")
-+    try:
-+        snap = db.load_snapshot(run["snapshot_run_id"])
-+    except KeyError:
-+        raise ReplayUnavailable(f"run {run_id}: its snapshot (run {run['snapshot_run_id']}) is gone") from None
-+    inputs = {**inputs, "today": today}
-+    return cfg, inputs, snap, archive.load(db, run_id)
-+
-+
-+def replay(db: DB, run_id: int) -> ReplayResult:
-+    cfg, inputs, snap, bodies = replay_inputs(db, run_id)
-+    try:
-+        results = run_cycle(cfg, snap, ArchiveTmdb(bodies), db, None, today=inputs["today"],
-+                            recommended={(m, int(t)) for m, t in inputs["recommended"]},
-+                            llm_suggestions={lane: v["suggestions"] for lane, v in inputs["llm"].items()})
-+    except ArchiveMiss as e:
-+        raise ReplayUnavailable(f"run {run_id}: the archive lacks a response the replay needed ({e})") from None
-+    out = ReplayResult(run_id=run_id, identical=True)
-+    replayed = {r.lane: [p.c.tmdb_id for p in r.picks] for r in results}
-+    for lane in sorted(set(inputs["lanes"]) | set(replayed)):
-+        recorded = [r[0] for r in db.conn.execute(
-+            "SELECT tmdb_id FROM candidate WHERE run_id = ? AND lane = ? AND outcome = 'picked' ORDER BY pick_rank",
-+            (run_id, lane))]
-+        out.lanes[lane] = {"recorded": recorded, "replayed": replayed.get(lane, [])}
-+        if recorded != replayed.get(lane, []):
-+            out.identical = False
-+    return out
-+
-+
-+# --- explain --------------------------------------------------------------------------------------
-+# The dict contract (the CLI's --json and the console's why page, T23): always exactly KEYS. A value
-+# is real data, or a plain message saying why there's none ("not recorded for this run", "not
-+# picked"); never "" and never None, except `rec_id` (None = no recommendation row). Always plain
-+# values: run_id, run_kind, run_started, lineage, gaps (list), media_type, tmdb_id, outcome. A value or
-+# a message string: title, year, lane, score, drop_reason ("not dropped"), reason, main_genre,
-+# run_trigger, and the list/dict fields other_lanes, sources, features, rank, pick, genres, seeds,
-+# runners_up, added, feedback, rules, multipliers. Times are ISO 8601 with their UTC offset. A blank
-+# that slips through (a bug) is replaced by a message and named in `gaps`, so a page never fails on it.
-+
-+KEYS = ("run_id", "run_kind", "run_trigger", "run_started", "lineage", "gaps", "media_type", "tmdb_id", "rec_id",
-+        "title", "year", "lane", "other_lanes", "outcome", "drop_reason", "reason", "score", "sources", "features",
-+        "rank", "pick", "main_genre", "genres", "seeds", "runners_up", "added", "feedback", "rules", "multipliers")
-+
-+
-+def _iso(ts: float | None) -> str | None:
-+    return dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="minutes") if ts is not None else None
-+
-+
-+def _viewer(db: DB, plex_user_id: int | None) -> str:
-+    if plex_user_id is None:
-+        return "someone (not linked)"
-+    row = db.conn.execute("SELECT plex_name FROM identity WHERE plex_user_id = ?", (plex_user_id,)).fetchone()
-+    return row[0] if row and row[0] else "a Plex account (name unknown)"
-+
-+
-+def _feedback(db: DB, rec_id: int | None) -> list[dict] | str:
-+    if rec_id is None:
-+        return "no feedback: not a recommendation"
-+    rows = db.conn.execute("SELECT source, answer, plex_user_id, updated_at FROM feedback WHERE rec_id = ?"
-+                           " ORDER BY updated_at, id", (rec_id,)).fetchall()
-+    return [{"source": r["source"], "answer": r["answer"], "viewer": _viewer(db, r["plex_user_id"]),
-+             "at": _iso(r["updated_at"])} for r in rows] or "no feedback yet"
-+
-+
-+def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, media_type: str | None = None,
-+            tmdb_id: int | None = None) -> dict:
-+    """Why a title was (or wasn't) picked. Pass a recommendation id, or (run, media_type, tmdb_id)."""
-+    rec = None
-+    if rec_id is not None:
-+        rec = db.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rec_id,)).fetchone()
-+        if rec is None:
-+            raise LookupError(f"no recommendation {rec_id}")
-+        run_id, media_type, tmdb_id = rec["run_id"], rec["media_type"], rec["tmdb_id"]
-+    elif None in (run_id, media_type, tmdb_id):
-+        raise ValueError("pass rec_id, or run_id + media_type + tmdb_id")
-+    else:
-+        rec = db.conn.execute("SELECT * FROM recommendation WHERE run_id = ? AND media_type = ? AND tmdb_id = ?",
-+                              (run_id, media_type, tmdb_id)).fetchone()
-+    run = db.conn.execute("SELECT * FROM run WHERE id = ?", (run_id,)).fetchone()
-+    if run is None:
-+        raise LookupError(f"no run {run_id}")
-+    # the same title can be a candidate in two lanes: prefer where it was picked, then ranked, then dropped
-+    cand = db.conn.execute(
-+        "SELECT * FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
-+        " ORDER BY CASE outcome WHEN 'picked' THEN 0 WHEN 'ranked' THEN 1 ELSE 2 END, lane",
-+        (run_id, media_type, tmdb_id)).fetchone()
-+    has_lineage = run["lineage"] in ("native", "backfill")
-+    gaps = list(json.loads(run["lineage_gaps"] or "[]")) if run["lineage"] else []
-+    nr = "not recorded for this run"
-+    out: dict[str, Any] = {
-+        "run_id": run_id, "run_kind": run["kind"],
-+        "run_trigger": run["run_trigger"] or ("none (dry run)" if run["kind"] == "dry-run" else nr),
-+        "run_started": _iso(run["started_at"]), "lineage": run["lineage"] or "none", "gaps": gaps,
-+        "media_type": media_type, "tmdb_id": tmdb_id, "rec_id": rec["id"] if rec else None,
-+        "title": "unknown title", "year": "year unknown", "lane": "unknown lane", "other_lanes": [],
-+        "outcome": "unknown", "drop_reason": "not dropped", "reason": "no reason recorded",
-+        "score": "not scored", "sources": "sources not recorded", "features": f"feature scores {nr}", "rank": nr,
-+        "pick": "not picked", "main_genre": nr, "genres": nr, "seeds": f"seed weights {nr}",
-+        "runners_up": f"runners-up {nr}", "added": "not added (not picked, or a dry run)",
-+        "feedback": _feedback(db, rec["id"] if rec else None),
-+        "rules": "no owner rules yet",                       # T28-T31
-+        "multipliers": "feedback multipliers not active yet",  # T35
-+    }
-+    if rec is not None:
-+        out["added"] = {"status": rec["status"], "added_at": _iso(rec["added_at"])}
-+    if cand is None:                            # no lineage for this title: what the stored data allows (M1.5)
-+        if not has_lineage:
-+            out["gaps"] = gaps + [g for g in NO_LINEAGE_GAPS if g not in gaps]
-+        if rec is None:
-+            out["gaps"] = out["gaps"] + ["this title isn't in the run's records"]
-+            return _checked(out)
-+        feats = json.loads(rec["features"] or "{}")
-+        if feats:
-+            out["gaps"] = out["gaps"] + ["feature weights not recorded for this run"]
-+        out.update(title=rec["title"], lane=rec["lane"], outcome="picked", score=rec["score"],
-+                   other_lanes=f"other lanes {nr}",
-+                   sources=_sources(json.loads(rec["sources"] or "[]")), pick=f"picked; pick order {nr}",
-+                   features=_features(feats, None) if feats else out["features"])
-+        if rec["year"] is not None:
-+            out["year"] = rec["year"]
-+        if rec["reason"]:
-+            out["reason"] = rec["reason"]
-+        return _checked(out)
-+    weights = _weights(db, run_id)
-+    if weights is None:
-+        out["gaps"] = out["gaps"] + ["feature weights not recorded for this run"]
-+    feats = json.loads(cand["features"]) if cand["features"] else None
-+    lane = cand["lane"]
-+    outcome = cand["outcome"]
-+    ranked_total = db.conn.execute("SELECT COUNT(*) FROM candidate WHERE run_id = ? AND lane = ? AND rank IS NOT NULL",
-+                                   (run_id, lane)).fetchone()[0]
-+    dropped = f"dropped ({cand['drop_reason']})"
-+    out.update(
-+        title=cand["title"] or out["title"], lane=lane, outcome=outcome,
-+        sources=_sources(json.loads(cand["sources"] or "[]")),
-+        features=_features(feats, weights) if feats else f"not scored: {dropped}",
-+        rank={"rank": cand["rank"], "of": ranked_total} if cand["rank"] else f"not ranked: {dropped}",
-+        main_genre=cand["main_genre"] or ("none" if feats else f"not scored: {dropped}"),
-+        genres=(json.loads(cand["genres"]) or "none") if cand["genres"] else ("none" if feats else f"not scored: {dropped}"),
-+        seeds=_seeds(db, run_id, lane, media_type, tmdb_id),
-+        runners_up=[{"tmdb_id": r["tmdb_id"], "title": r["title"], "rank": r["rank"], "score": r["score"]}
-+                    for r in db.conn.execute(
-+                        "SELECT tmdb_id, title, rank, score FROM candidate WHERE run_id = ? AND lane = ?"
-+                        " AND outcome = 'ranked' ORDER BY rank LIMIT 5", (run_id, lane))],
-+        other_lanes=[r[0] for r in db.conn.execute(
-+            "SELECT lane FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ? AND lane != ? ORDER BY lane",
-+            (run_id, media_type, tmdb_id, lane))],
-+    )
-+    if cand["year"] is not None:
-+        out["year"] = cand["year"]
-+    if cand["score"] is not None:
-+        out["score"] = cand["score"]
-+    if cand["drop_reason"]:
-+        out["drop_reason"] = cand["drop_reason"]
-+    reason = cand["reason"] or (rec["reason"] if rec else None)
-+    if reason:
-+        out["reason"] = reason
-+    elif outcome == "dropped":
-+        out["reason"] = f"no reason: {dropped}"
-+    elif outcome == "ranked":
-+        out["reason"] = "no reason: ranked but not picked"
-+    if outcome == "picked":
-+        out["pick"] = {"order": cand["pick_rank"], "slot": cand["slot"] or "mmr",
-+                       "diversity_penalty": cand["mmr_penalty"] if cand["mmr_penalty"] is not None else 0.0}
-+        if rec is None and run["kind"] != "dry-run":
-+            out["added"] = "not added (see the run report)"
-+    elif outcome == "ranked":
-+        out["pick"] = f"not picked: ranked {cand['rank']} of {ranked_total}"
-+    else:
-+        out["pick"] = f"not picked: {dropped}"
-+    if not out["seeds"]:                        # never blank (M1.5): say why there are none
-+        src = out["sources"]
-+        out["seeds"] = "no seed titles led here: found by " + (
-+            ", ".join(x["meaning"] for x in src) if isinstance(src, list) else "an unrecorded source")
-+    if not out["runners_up"]:
-+        out["runners_up"] = "no runners-up in this lane (every ranked title was picked)"
-+    return _checked(out)
-+
-+
-+def _checked(out: dict) -> dict:
-+    """Enforce the contract: exactly KEYS, nothing blank (a blank becomes a message and a named gap)."""
-+    assert set(out) == set(KEYS), set(out) ^ set(KEYS)   # a code bug; tests cover every branch
-+    for k in KEYS:
-+        v = out[k]
-+        if k not in ("rec_id", "gaps") and (v is None or v == "" or v == []) and k != "other_lanes":
-+            out[k] = "not recorded for this run"
-+            out["gaps"] = out["gaps"] + [f"explain: {k} was blank (a bug; please report)"]
-+    return {k: out[k] for k in KEYS}
-+
-+
-+def _weights(db: DB, run_id: int) -> dict[str, float] | None:
-+    """The run's scoring weights (from its recorded config), or None if not recorded."""
-+    row = db.conn.execute("SELECT config FROM run_input WHERE run_id = ?", (run_id,)).fetchone()
-+    if row is None:
-+        return None
-+    try:
-+        return Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
-+                                      **{k: v for k, v in json.loads(row[0]).items() if k == "scoring"}}).scoring.weights
-+    except ValidationError:
-+        return None
-+
-+
-+def _features(feats: dict[str, float], weights: dict[str, float] | None) -> list[dict]:
-+    rows = []
-+    for name, value in feats.items():
-+        # scoring treats a weight missing from the dict as 0 (score.py); None only when nothing was recorded
-+        w = weights.get(name, 0.0) if weights is not None else None
-+        rows.append({"feature": name, "value": value, "weight": w,
-+                     "contribution": round(w * value, 5) if w is not None else None})
-+    if weights is not None:                     # biggest contributor first
-+        return sorted(rows, key=lambda r: (-abs(r["contribution"]), r["feature"]))
-+    return sorted(rows, key=lambda r: (-abs(r["value"]), r["feature"]))   # values only, no weights to apply
-+
-+
-+def _sources(sources: list[str]) -> list[dict] | str:
-+    return [{"source": s, "meaning": SOURCE_WORDS.get(s, s)} for s in sources] or "sources not recorded"
-+
-+
-+def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> list[dict]:
-+    edges: dict[int, dict[str, float]] = {}
-+    for r in db.conn.execute("SELECT seed_tmdb_id, direction, weight FROM candidate_seed WHERE run_id = ? AND lane = ?"
-+                             " AND media_type = ? AND cand_tmdb_id = ?", (run_id, lane, media_type, tmdb_id)):
-+        edges.setdefault(r["seed_tmdb_id"], {})[r["direction"]] = r["weight"]
-+    out = []
-+    for seed_id, w in edges.items():
-+        s = db.conn.execute("SELECT title, year, rank FROM seed WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
-+                            (run_id, lane, seed_id)).fetchone()
-+        viewers = db.conn.execute("SELECT user_name, finished FROM seed_user WHERE run_id = ? AND lane = ? AND tmdb_id = ?"
-+                                  " ORDER BY engagement DESC, user_name", (run_id, lane, seed_id)).fetchall()
-+        # forward + reverse = the seed's share of seed_affinity (Candidate.seeds), so the sum is meaningful
-+        out.append({"tmdb_id": seed_id, "title": (s["title"] if s and s["title"] else f"seed {seed_id}"),
-+                    "seed_rank": s["rank"] if s else None,
-+                    "weight": round(sum(x or 0.0 for x in w.values()), 6),
-+                    "forward": w.get("forward"), "reverse": w.get("reverse"),
-+                    "finished_by": [v["user_name"] for v in viewers if v["finished"]],
-+                    "watched_by": [v["user_name"] for v in viewers]})
-+    return sorted(out, key=lambda x: (-x["weight"], x["tmdb_id"]))
-+
-+
-+def render(d: dict) -> str:
-+    """Plain-text form of `explain` for the terminal (every KEYS shape)."""
-+    lines = [f"{d['title']} ({d['year']}) - run {d['run_id']} ({d['run_kind']}, {d['run_trigger']}, {d['run_started']}),"
-+             f" lane {d['lane']}: {d['outcome']}"]
-+    if d["drop_reason"] != "not dropped":
-+        lines.append(f"Dropped: {d['drop_reason']}")
-+    lines.append(f"Reason: {d['reason']}")
-+    f = d["features"]
-+    lines.append("Features: " + f if isinstance(f, str) else "Features (biggest first): " + ", ".join(
-+        f"{x['feature']} {x['value']:.2f} x {x['weight']} = {x['contribution']}" if x["weight"] is not None
-+        else f"{x['feature']} {x['value']:.2f}" for x in f))
-+    r = d["rank"]
-+    lines.append(f"Rank: {r['rank']} of {r['of']}" if isinstance(r, dict) else f"Rank: {r}")
-+    p = d["pick"]
-+    lines.append(f"Pick: order {p['order']}, slot {p['slot']}" if isinstance(p, dict) else f"Pick: {p}")
-+    if isinstance(d["seeds"], str):
-+        lines.append(f"Seeds: {d['seeds']}")
-+    else:
-+        for x in d["seeds"][:5]:
-+            lines.append(f"Seed: {x['title']} (weight {x['weight']:.4f}); finished by {', '.join(x['finished_by']) or 'nobody'}")
-+    ru = d["runners_up"]
-+    lines.append(f"Runners-up: {ru}" if isinstance(ru, str) else
-+                 "Runners-up: " + ", ".join(f"{x['title']} (#{x['rank']})" for x in ru))
-+    ol = d["other_lanes"]
-+    if ol:
-+        lines.append(f"Other lanes: {ol}" if isinstance(ol, str) else "Also a candidate in: " + ", ".join(ol))
-+    src = d["sources"]
-+    lines.append(f"Sources: {src}" if isinstance(src, str) else "Sources: " + ", ".join(x["meaning"] for x in src))
-+    a = d["added"]
-+    lines.append(f"Added: {a}" if isinstance(a, str) else f"Added: {a['status']} ({a['added_at']})")
-+    fb = d["feedback"]
-+    lines.append(f"Feedback: {fb}" if isinstance(fb, str) else
-+                 "Feedback: " + ", ".join(f"{x['viewer']}: {x['answer']} ({x['source']})" for x in fb))
-+    lines.append(f"Rules: {d['rules']}; multipliers: {d['multipliers']}")
-+    for g in d["gaps"]:
-+        lines.append(f"Gap: {g}")
-+    return "\n".join(lines)
-diff --git a/tests/cycle_fixture.py b/tests/cycle_fixture.py
-index 7fab564..751cf49 100644
---- a/tests/cycle_fixture.py
-+++ b/tests/cycle_fixture.py
-@@ -182,3 +182,32 @@ def make_llm() -> dict[str, list[dict]]:
-         out[lane] = [{"result": result(mt, i), "why": f"A quiet favourite like {i}", "title": f"T{i}", "year": 2010}
-                      for i in ids]
-     return out
-+
-+
-+def fixture_transport(calls):
-+    """Serves the synthetic world over HTTP, as TMDB would (404 for unknown titles)."""
-+    import httpx
-+    import re
-+    fake = FakeTmdb()
-+
-+    def handler(req: httpx.Request) -> httpx.Response:
-+        calls.append(req.url.path)
-+        q = {k: v for k, v in req.url.params.items() if k != "api_key"}
-+        path = req.url.path.removeprefix("/3")
-+        if m := re.fullmatch(r"/(movie|tv)/(\d+)", path):
-+            d = fake.details(m.group(1), int(m.group(2)))
-+            return httpx.Response(200, json=d) if d else httpx.Response(404, json={"status_code": 34})
-+        if m := re.fullmatch(r"/(movie|tv)/(\d+)/recommendations", path):
-+            mt, tid = m.group(1), int(m.group(2))
-+            if tid not in (MOVIE_IDS if mt == "movie" else TV_IDS) or tid % 41 == 0:   # some real 404s
-+                return httpx.Response(404, json={"status_code": 34})
-+            return httpx.Response(200, json={"results": fake.recommendations(mt, tid, int(q.get("page", 1)))})
-+        if m := re.fullmatch(r"/discover/(movie|tv)", path):
-+            return httpx.Response(200, json={"results": fake.discover(m.group(1), **q)})
-+        if m := re.fullmatch(r"/trending/(movie|tv)/week", path):
-+            return httpx.Response(200, json={"results": fake.trending(m.group(1), int(q.get("page", 1)))})
-+        if path.startswith("/collection/"):
-+            return httpx.Response(200, json=fake.cached(path))
-+        return httpx.Response(404, json={})
-+
-+    return httpx.MockTransport(handler)
-diff --git a/tests/test_archive.py b/tests/test_archive.py
-index 76f1379..9c5439b 100644
---- a/tests/test_archive.py
-+++ b/tests/test_archive.py
-@@ -1,12 +1,11 @@
- """The response archive (T13): record what a run read, replay from it without the network."""
- 
- import json
--import re
- import zlib
- 
- import httpx
- import pytest
--from cycle_fixture import MOVIE_IDS, TODAY, TV_IDS, FakeTmdb, llm_suggestions, recommended, snapshot
-+from cycle_fixture import TODAY, FakeTmdb, fixture_transport, llm_suggestions, recommended, snapshot
- 
- from recommender import archive
- from recommender.archive import NOT_FOUND, ArchiveMiss, ArchiveTmdb, Recorder
-@@ -20,33 +19,6 @@ def cfg():
-     return Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
- 
- 
--def fixture_transport(calls):
--    """Serves the synthetic world over HTTP, as TMDB would (404 for unknown titles)."""
--    fake = FakeTmdb()
--
--    def handler(req: httpx.Request) -> httpx.Response:
--        calls.append(req.url.path)
--        q = {k: v for k, v in req.url.params.items() if k != "api_key"}
--        path = req.url.path.removeprefix("/3")
--        if m := re.fullmatch(r"/(movie|tv)/(\d+)", path):
--            d = fake.details(m.group(1), int(m.group(2)))
--            return httpx.Response(200, json=d) if d else httpx.Response(404, json={"status_code": 34})
--        if m := re.fullmatch(r"/(movie|tv)/(\d+)/recommendations", path):
--            mt, tid = m.group(1), int(m.group(2))
--            if tid not in (MOVIE_IDS if mt == "movie" else TV_IDS) or tid % 41 == 0:   # some real 404s
--                return httpx.Response(404, json={"status_code": 34})
--            return httpx.Response(200, json={"results": fake.recommendations(mt, tid, int(q.get("page", 1)))})
--        if m := re.fullmatch(r"/discover/(movie|tv)", path):
--            return httpx.Response(200, json={"results": fake.discover(m.group(1), **q)})
--        if m := re.fullmatch(r"/trending/(movie|tv)/week", path):
--            return httpx.Response(200, json={"results": fake.trending(m.group(1), int(q.get("page", 1)))})
--        if path.startswith("/collection/"):
--            return httpx.Response(200, json=fake.cached(path))
--        return httpx.Response(404, json={})
--
--    return httpx.MockTransport(handler)
--
--
- def capture(res):
-     return {r.lane: [[p.c.tmdb_id, p.score, p.reason] for p in r.picks] + [[s.c.tmdb_id, s.score] for s in r.ranked]
-             for r in res}
-diff --git a/tests/test_explain.py b/tests/test_explain.py
-new file mode 100644
-index 0000000..953cfbd
---- /dev/null
-+++ b/tests/test_explain.py
-@@ -0,0 +1,260 @@
-+"""T14: `explain` returns one dict for the CLI and the console's why page (M1.4), with explicit gaps (M1.5)."""
-+
-+import json
-+import time
++from types import SimpleNamespace
 +
 +import pytest
-+from test_replay import cfg, recorded_run
 +
 +from recommender import cli
-+from recommender.db import DB
-+from recommender.explain import NO_LINEAGE_GAPS, explain, render
-+from recommender.lineage import persist_cycle
-+
-+
-+def _picked(d, run):
-+    return d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' ORDER BY lane, pick_rank"
-+                          " LIMIT 1", (run,)).fetchone()
-+
-+
-+def _add_rec(d, run, cand, status="added"):
-+    return d.conn.execute(
-+        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
-+        " added_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-+        (run, cand["lane"], cand["media_type"], cand["tmdb_id"], cand["title"], cand["year"], cand["score"] or 0.5,
-+         cand["sources"] or '["discover"]', cand["reason"], cand["features"] or "{}", time.time(), status)).lastrowid
-+
-+
-+def test_explain_feature_contributions_and_rank(tmp_path):
-+    d, run, live = recorded_run(tmp_path)
-+    p = _picked(d, run)
-+    out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
-+    weights = cfg().scoring.weights
-+    feats = out["features"]
-+    assert {f["feature"] for f in feats} == set(json.loads(p["features"]))
-+    for f in feats:
-+        assert f["weight"] == weights[f["feature"]] and f["contribution"] == pytest.approx(f["weight"] * f["value"], abs=1e-5)
-+    contribs = [abs(f["contribution"]) for f in feats]
-+    assert contribs == sorted(contribs, reverse=True)             # biggest contributor first
-+    ranked = d.conn.execute("SELECT COUNT(*) FROM candidate WHERE run_id = ? AND lane = ? AND rank IS NOT NULL",
-+                            (run, p["lane"])).fetchone()[0]
-+    assert out["rank"] == {"rank": p["rank"], "of": ranked} and ranked > 1
-+    assert out["outcome"] == "picked" and out["pick"]["order"] == p["pick_rank"]
-+    assert out["runners_up"] and all(r["rank"] > 0 for r in out["runners_up"])
-+    assert out["lineage"] == "native" and out["gaps"] == []
-+
-+
-+def test_explain_seeds_carry_weight_and_viewer_names(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    cand = d.conn.execute(
-+        "SELECT c.* FROM candidate c JOIN candidate_seed s ON s.run_id = c.run_id AND s.lane = c.lane"
-+        " AND s.cand_tmdb_id = c.tmdb_id WHERE c.run_id = ? AND c.outcome = 'picked' LIMIT 1", (run,)).fetchone()
-+    assert cand is not None                                      # the fixture has seed-led picks
-+    out = explain(d, run_id=run, media_type=cand["media_type"], tmdb_id=cand["tmdb_id"])
-+    seeds = out["seeds"]
-+    assert isinstance(seeds, list) and seeds
-+    assert [s["weight"] for s in seeds] == sorted((s["weight"] for s in seeds), reverse=True)
-+    assert all(s["title"] for s in seeds)
-+    assert any(s["finished_by"] for s in seeds) and all(set(s["finished_by"]) <= set(s["watched_by"]) for s in seeds)
-+
-+
-+def test_backfill_gaps_rendered_not_blank(tmp_path):
-+    """A run recorded before lineage: what the stored data allows, plus explicit gap messages (M1.5)."""
-+    d = DB(tmp_path / "engine.db")
-+    run = d.start_run("run")                                     # no lineage at all (pre-v4 run)
-+    rec = d.conn.execute(
-+        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
-+        " added_at, status) VALUES (?, 'movie', 'movie', 77, 'Old Pick', 2024, 0.61, '[\"seed_recs\"]', 'Because X',"
-+        " '{\"quality\": 0.8, \"taste\": 0.4}', ?, 'imported')", (run, time.time())).lastrowid
-+    out = explain(d, rec_id=rec)
-+    for key in ("seeds", "rank", "runners_up"):
-+        assert isinstance(out[key], str) and "not recorded" in out[key]
-+    assert out["gaps"] == NO_LINEAGE_GAPS + ["feature weights not recorded for this run"] and out["lineage"] == "none"
-+    assert out["features"][0]["feature"] == "quality" and out["features"][0]["weight"] is None   # values only
-+    assert out["reason"] == "Because X" and out["added"]["status"] == "imported"
-+    text = render(out)
-+    assert "Seeds: seed weights not recorded for this run" in text and "Gap: runners-up not recorded" in text
-+    assert out["pick"].startswith("picked") and out["year"] == 2024
-+
-+
-+def test_backfilled_run_lists_its_gaps(tmp_path):
-+    d, run, live = recorded_run(tmp_path)
-+    persist_cycle(d, run, live, cfg=cfg(), snapshot_run_id=1, trigger="manual", lineage="backfill",
-+                  gaps=["LLM suggestions reconstructed from cache"])
-+    p = _picked(d, run)
-+    out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
-+    assert out["lineage"] == "backfill" and out["gaps"] == ["LLM suggestions reconstructed from cache"]
-+    assert "Gap: LLM suggestions reconstructed from cache" in render(out)
-+
-+
-+def test_explain_same_title_in_two_lanes_prefers_the_pick(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    p = _picked(d, run)
-+    d.conn.execute("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, outcome, drop_reason)"
-+                   " VALUES (?, 'zz_other', ?, ?, ?, 'dropped', 'already_in_library')",
-+                   (run, p["media_type"], p["tmdb_id"], p["title"]))
-+    d.conn.commit()
-+    out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
-+    assert out["lane"] == p["lane"] and out["outcome"] == "picked" and out["other_lanes"] == ["zz_other"]
-+
-+
-+def test_explain_dropped_title_says_why(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    c = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'dropped' LIMIT 1", (run,)).fetchone()
-+    out = explain(d, run_id=run, media_type=c["media_type"], tmdb_id=c["tmdb_id"])
-+    assert out["outcome"] == "dropped" and out["drop_reason"] == c["drop_reason"]
-+    assert out["features"] == f"not scored: dropped ({c['drop_reason']})"
-+    assert out["rank"].startswith("not ranked") and out["added"].startswith("not added")
-+    assert f"Dropped: {c['drop_reason']}" in render(out)
-+
-+
-+def test_anticipated_source_wording_and_seedless_pick(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    p = _picked(d, run)
-+    d.conn.execute("UPDATE candidate SET sources = '[\"anticipated\"]' WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
-+                   (run, p["lane"], p["tmdb_id"]))
-+    d.conn.execute("DELETE FROM candidate_seed WHERE run_id = ? AND lane = ? AND cand_tmdb_id = ?",
-+                   (run, p["lane"], p["tmdb_id"]))
-+    d.conn.commit()
-+    out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
-+    assert out["sources"] == [{"source": "anticipated", "meaning": "admitted as an anticipated sequel"}]
-+    assert out["seeds"] == "no seed titles led here: found by admitted as an anticipated sequel"
-+
-+
-+def test_explain_feedback_with_names_and_anonymous(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    p = _picked(d, run)
-+    rec = _add_rec(d, run, p)
-+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (5, 'Sam', '111', 'seerr')")
-+    now = time.time()
-+    for plex, answer in ((5, "loved"), (None, "meh")):
-+        d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, media_type, tmdb_id, discord_user_id, plex_user_id,"
-+                       " answer, created_at, updated_at) VALUES ('dm', 1, ?, ?, ?, ?, ?, ?, ?, ?)",
-+                       (rec, p["media_type"], p["tmdb_id"], str(100 + (plex or 0)), plex, answer, now, now))
-+    d.conn.commit()
-+    out = explain(d, rec_id=rec)
-+    assert [(f["viewer"], f["answer"]) for f in out["feedback"]] == [("Sam", "loved"), ("someone (not linked)", "meh")]
-+    assert out["rec_id"] == rec and out["added"]["status"] == "added"
-+    assert "Sam: loved (dm)" in render(out)
-+
-+
-+def test_explain_cli_json_matches_function(tmp_path, monkeypatch, capsys):
-+    d, run, _ = recorded_run(tmp_path)
-+    p = _picked(d, run)
-+    monkeypatch.setattr(cli, "load_config", lambda path: cfg(data_dir=str(tmp_path)))
-+    assert cli.main(["explain", "--run", str(run), "--title-id", f"{p['media_type']}:{p['tmdb_id']}", "--json"]) == 0
-+    printed = json.loads(capsys.readouterr().out)
-+    assert printed == json.loads(json.dumps(explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])))
-+    assert cli.main(["explain", "--run", str(run), "--title-id", f"{p['media_type']}:{p['tmdb_id']}"]) == 0
-+    assert p["title"] in capsys.readouterr().out
-+
-+
-+def test_explain_cli_errors(tmp_path, monkeypatch, capsys):
-+    DB(tmp_path / "engine.db")
-+    monkeypatch.setattr(cli, "load_config", lambda path: cfg(data_dir=str(tmp_path)))
-+    assert cli.main(["explain", "--rec", "9"]) == 2
-+    assert "no recommendation 9" in capsys.readouterr().err
-+    for bad in (["explain"], ["explain", "--run", "1", "--title-id", "film:x"],
-+                ["explain", "--rec", "1", "--run", "1", "--title-id", "movie:1"]):
-+        assert cli.main(bad) == 2                                # usage errors: 2, like lookups
-+
-+
-+def test_explain_unknown_title_in_unrecorded_run(tmp_path):
-+    d = DB(tmp_path / "engine.db")
-+    run = d.start_run("run")
-+    out = explain(d, run_id=run, media_type="movie", tmdb_id=5)
-+    assert out["outcome"] == "unknown" and "this title isn't in the run's records" in out["gaps"]
-+
-+
-+
-+# --- T14 review fixes -----------------------------------------------------------------------------
-+from recommender.explain import KEYS  # noqa: E402
-+
-+
-+def _all_shapes(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    shapes = {}
-+    for outcome in ("picked", "ranked", "dropped"):
-+        c = d.conn.execute("SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = ? LIMIT 1",
-+                           (run, outcome)).fetchone()
-+        shapes[outcome] = explain(d, run_id=run, media_type=c[0], tmdb_id=c[1])
-+    shapes["unknown"] = explain(d, run_id=run, media_type="movie", tmdb_id=1)
-+    assert shapes["unknown"]["outcome"] == "unknown"             # movie 1 isn't a fixture candidate
-+    old = d.start_run("run")
-+    rid = d.conn.execute(
-+        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
-+        " added_at, status) VALUES (?, 'movie', 'movie', 5, 'Old', NULL, 0.5, '[]', NULL, '{}', ?, 'added')",
-+        (old, time.time())).lastrowid
-+    shapes["no_lineage"] = explain(d, rec_id=rid)
-+    assert shapes["no_lineage"]["sources"] == "sources not recorded"
-+    gap_run = d.start_run("run")                                  # record_lineage's failure mark
-+    d.conn.execute("UPDATE run SET lineage = 'none', lineage_gaps = '[\"lineage not recorded\"]' WHERE id = ?", (gap_run,))
-+    d.conn.commit()
-+    shapes["lineage_failed"] = explain(d, run_id=gap_run, media_type="movie", tmdb_id=5)
-+    return shapes
-+
-+
-+def test_every_shape_has_the_same_keys_and_nothing_blank(tmp_path):
-+    for name, out in _all_shapes(tmp_path).items():
-+        assert tuple(out) == KEYS, name
-+        for k, v in out.items():
-+            assert v != "" and (v is not None or k == "rec_id"), (name, k)
-+        assert not any(g.startswith("explain:") for g in out["gaps"]), name   # no bug-blanks filled
-+        json.dumps(out)
-+        assert "None" not in render(out), name
-+
-+
-+def test_lineage_failed_run_says_so(tmp_path):
-+    out = _all_shapes(tmp_path)["lineage_failed"]
-+    assert out["gaps"][0] == "lineage not recorded" and "seed weights not recorded for this run" in out["gaps"]
-+    assert out["outcome"] == "unknown"
-+
-+
-+def test_missing_weight_counts_as_zero_and_ranks_last(tmp_path):
-+    weights = {"quality": 1.0}                                    # a partial YAML override: others are 0 in scoring
-+    d, run, _ = recorded_run(tmp_path, cfg(scoring={"weights": weights}))
-+    p = _picked(d, run)
-+    feats = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])["features"]
-+    assert feats[0]["feature"] == "quality"
-+    assert all(f["weight"] == 0.0 and f["contribution"] == 0.0 for f in feats[1:])
-+
-+
-+def test_feedback_viewer_without_name_isnt_called_unlinked(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    rec = _add_rec(d, run, _picked(d, run))
-+    now = time.time()
-+    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer, created_at,"
-+                   " updated_at) VALUES ('dm', 1, ?, '9', 77, 'loved', ?, ?)", (rec, now, now))
-+    d.conn.commit()
-+    assert explain(d, rec_id=rec)["feedback"][0]["viewer"] == "a Plex account (name unknown)"
-+
-+
-+def test_live_pick_without_recommendation_points_to_the_report(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    p = _picked(d, run)
-+    out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
-+    assert out["added"] == "not added (see the run report)"     # a live run's pick whose add failed or was skipped
-+    assert out["run_started"][-6] in "+-"                        # ISO with offset
-+
-+
-+
-+def test_a_blank_that_slips_through_is_filled_and_named(monkeypatch):
-+    from recommender import explain as ex
-+    out = {k: "x" for k in KEYS}
-+    out.update(rec_id=None, gaps=[], other_lanes=[], reason="", genres=[])
-+    fixed = ex._checked(out)
-+    assert fixed["reason"] == "not recorded for this run" and fixed["genres"] == "not recorded for this run"
-+    assert fixed["other_lanes"] == [] and fixed["rec_id"] is None
-+    assert fixed["gaps"] == ["explain: reason was blank (a bug; please report)",
-+                             "explain: genres was blank (a bug; please report)"]
-+
-+
-+
-+def test_scored_title_with_no_genres_is_none_not_a_bug(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    p = _picked(d, run)
-+    d.conn.execute("UPDATE candidate SET genres = '[]' WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
-+                   (run, p["lane"], p["tmdb_id"]))
-+    d.conn.commit()
-+    out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
-+    assert out["genres"] == "none" and not any(g.startswith("explain:") for g in out["gaps"])
-diff --git a/tests/test_replay.py b/tests/test_replay.py
-new file mode 100644
-index 0000000..3e54568
---- /dev/null
-+++ b/tests/test_replay.py
-@@ -0,0 +1,223 @@
-+"""T14: `replay` reproduces a recorded run from snapshot + run_input + archive, offline (M2.3)."""
-+
-+import json
-+
-+import pytest
-+from cycle_fixture import TODAY, fixture_transport, llm_suggestions, recommended, snapshot
-+
-+from recommender import archive, cli
-+from recommender.archive import Recorder
-+from recommender.clients.tmdb import Tmdb
 +from recommender.config import Config
 +from recommender.db import DB
-+from recommender.explain import ReplayUnavailable, replay
-+from recommender.lineage import persist_cycle, record_lineage
-+from recommender.pipeline import run_cycle
 +
-+URLS = {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}
++TZ = dt.timezone(dt.timedelta(hours=-6))
++SLOT = dt.datetime(2026, 11, 30, 10, 0, tzinfo=TZ)            # a Monday, the default slot (weekday 0, 10:00)
 +
 +
-+def cfg(**over):
-+    return Config.model_validate({"urls": URLS, **over})
++pytestmark = pytest.mark.usefixtures("chicago_tz")       # slots are wall-clock times under the container's TZ
 +
 +
-+def recorded_run(tmp_path, c=None, *, kind="run"):
-+    """A live-like run: snapshot stored, cycle through a real Tmdb over HTTP, lineage + archive saved."""
-+    c = c or cfg()
++class Stop(BaseException):                                    # escapes serve's `except Exception`
++    pass
++
++
++def simulate(tmp_path, monkeypatch, start, *, days=3.0, dry_run=False, runs=(), schedule=None, fail=False):
++    """Run `serve` on a fake clock from `start` for `days`; returns (run times, kuma messages, db)."""
++    c = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
++                               "dry_run": dry_run, **({"schedule": schedule} if schedule else {})})
 +    d = DB(tmp_path / "engine.db")
-+    snap_run = d.start_run("collect")
-+    d.save_snapshot(snap_run, snapshot())
-+    run = d.start_run(kind)
-+    tmdb = Tmdb("secret-key", d, transport=fixture_transport([]), retries=0)
-+    rec = Recorder()
-+    tmdb.recorder = rec
-+    live = run_cycle(c, snapshot(), tmdb, d, None, today=TODAY, recommended=recommended(),
-+                     llm_suggestions=llm_suggestions())
-+    tmdb.recorder = None
-+    persist_cycle(d, run, live, cfg=c, snapshot_run_id=snap_run, trigger="manual" if kind == "run" else None)
-+    archive.save(d, run, rec)
-+    d.finish_run(run, "ok")
-+    return d, run, live
-+
-+
-+def test_replay_identical_after_cache_overwritten(tmp_path):
-+    d, run, live = recorded_run(tmp_path)
-+    d.conn.execute("UPDATE http_cache SET body = '{}'")           # the cache has moved on
++    for kind, status, at in runs:
++        d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, ?, ?)", (at.timestamp(), kind, status))
 +    d.conn.commit()
-+    res = replay(d, run)
-+    assert res.identical, res.diff()
-+    assert {lane: v["replayed"] for lane, v in res.lanes.items()} == {r.lane: [p.c.tmdb_id for p in r.picks] for r in live}
-+    assert all(v["recorded"] for v in res.lanes.values())          # non-vacuous: every lane picked something
++    clock = {"now": start}
++    end = start + dt.timedelta(days=days)
++    ran, kuma = [], []
++
++    def sleep(seconds):
++        clock["now"] += dt.timedelta(seconds=seconds)
++        if clock["now"] >= end:
++            raise Stop
++
++    def run_once(cfg, db, clients, secrets, dry, *, trigger):
++        ran.append((clock["now"], trigger, dry))
++        if fail:
++            raise RuntimeError("boom")
++        db.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, ?, 'ok')",
++                        (clock["now"].timestamp(), "dry-run" if dry else "run"))
++        db.conn.commit()
++        return {"lanes": {}, "added": []}
++
++    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, SimpleNamespace()))
++    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))
++    monkeypatch.setattr(cli, "_now", lambda: clock["now"])
++    monkeypatch.setattr(cli, "_sleep", sleep)
++    monkeypatch.setattr(cli, "run_once", run_once)
++    monkeypatch.setattr(cli, "_kuma", lambda url, status, msg: kuma.append((clock["now"], status, msg)))
++    with pytest.raises(Stop):
++        cli.cmd_serve(SimpleNamespace())
++    return ran, kuma, d
 +
 +
-+def test_replay_uses_the_runs_own_config_not_todays(tmp_path):
-+    weights = {"seed_affinity": 0.0, "taste": 0.0, "quality": 0.0, "breadth": 0.0, "freshness": 0.0,
-+               "discovery": 1.0, "saturation": 0.0}
-+    d, run, live = recorded_run(tmp_path, cfg(scoring={"weights": weights}, dry_run=False, data_dir="/data"))
-+    default_picks = {r.lane: [p.c.tmdb_id for p in r.picks] for r in
-+                     run_cycle(cfg(), snapshot(), Tmdb("k", d, transport=fixture_transport([]), retries=0), d, None,
-+                               today=TODAY, recommended=recommended(), llm_suggestions=llm_suggestions())}
-+    res = replay(d, run)
-+    assert res.identical
-+    assert {lane: v["replayed"] for lane, v in res.lanes.items()} != default_picks   # the weights mattered
++def test_catch_up_after_missed_slot(tmp_path, monkeypatch):
++    start = SLOT + dt.timedelta(hours=2)                       # restarted 2 h after the slot, no run since
++    ran, kuma, _ = simulate(tmp_path, monkeypatch, start)
++    assert ran == [(start, "schedule", False)]                 # once, at once, as a scheduled run
++    assert kuma[0][1] == "up"
 +
 +
-+def test_replay_diff_exit_1(tmp_path, monkeypatch, capsys):
-+    d, run, _ = recorded_run(tmp_path)
-+    lane, tid = d.conn.execute("SELECT lane, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked'"
-+                               " ORDER BY lane, pick_rank LIMIT 1", (run,)).fetchone()
-+    d.conn.execute("UPDATE candidate SET outcome = 'ranked', pick_rank = NULL WHERE run_id = ? AND lane = ?"
-+                   " AND tmdb_id = ?", (run, lane, tid))
-+    d.conn.commit()                                              # the recorded picks no longer match
-+    monkeypatch.setattr(cli, "load_config", lambda p: cfg(data_dir=str(tmp_path)))
-+    assert cli.main(["replay", str(run)]) == 1
-+    out = capsys.readouterr()
-+    assert f"{lane}: DIFFERENT" in out.out and "recorded" in out.err
++def test_catch_up_just_inside_12h(tmp_path, monkeypatch):
++    start = SLOT + dt.timedelta(hours=11, minutes=59)
++    ran, _, _ = simulate(tmp_path, monkeypatch, start)
++    assert [r[0] for r in ran] == [start]
 +
 +
-+def test_replay_cli_same_exit_0(tmp_path, monkeypatch, capsys):
-+    d, run, _ = recorded_run(tmp_path)
-+    monkeypatch.setattr(cli, "load_config", lambda p: cfg(data_dir=str(tmp_path)))
-+    assert cli.main(["replay", str(run)]) == 0
-+    assert "DIFFERENT" not in capsys.readouterr().out
++@pytest.mark.parametrize("after", [dt.timedelta(hours=12), dt.timedelta(hours=13), dt.timedelta(days=3)])
++def test_no_catch_up_after_12h(tmp_path, monkeypatch, after):
++    ran, _, _ = simulate(tmp_path, monkeypatch, SLOT + after, days=1.0)
++    assert ran == []                                           # waits for next week's slot as before
 +
 +
-+def test_replay_dry_run_works_too(tmp_path):
-+    d, run, _ = recorded_run(tmp_path, kind="dry-run")
-+    assert replay(d, run).identical
++def test_next_slot_still_runs_on_time_after_a_catch_up(tmp_path, monkeypatch):
++    start = SLOT + dt.timedelta(hours=1)
++    ran, _, _ = simulate(tmp_path, monkeypatch, start, days=7.5)
++    # the catch-up, then next Monday's slot, which the 4-day guard allows (the catch-up was 7 days earlier)
++    assert [r[0] for r in ran] == [start, SLOT + dt.timedelta(days=7)]
 +
 +
-+@pytest.mark.parametrize("break_it,message", [
-+    (lambda d, run: d.conn.execute("UPDATE run SET lineage = NULL WHERE id = ?", (run,)), "no lineage"),
-+    (lambda d, run: d.conn.execute("DELETE FROM run_response WHERE run_id = ?", (run,)), "no archive for run"),
-+    (lambda d, run: d.conn.execute("DELETE FROM run_input WHERE run_id = ?", (run,)), "no recorded inputs"),
-+    (lambda d, run: d.conn.execute("UPDATE run SET snapshot_run_id = NULL WHERE id = ?", (run,)), "no snapshot"),
-+])
-+def test_replay_unavailable_says_why(tmp_path, break_it, message):
-+    d, run, _ = recorded_run(tmp_path)
-+    break_it(d, run)
-+    d.conn.commit()
-+    with pytest.raises(ReplayUnavailable, match=message):
-+        replay(d, run)
++def test_no_double_run_with_4_day_guard(tmp_path, monkeypatch):
++    manual = SLOT - dt.timedelta(days=2)                       # an owner's manual run on Saturday
++    ran, kuma, _ = simulate(tmp_path, monkeypatch, SLOT + dt.timedelta(hours=2), days=3.0,
++                            runs=[("run", "ok", manual)])
++    assert ran == []                                           # the catch-up is skipped by the guard
++    assert [k[2] for k in kuma] == ["catch-up, skipped: ran recently"]   # once: no retry every minute
 +
 +
-+def _edit_inputs(d, run, fn):
-+    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
-+    fn(inputs)
-+    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (json.dumps(inputs), run))
-+    d.conn.commit()
++def test_no_catch_up_when_the_slot_ran_even_if_it_failed(tmp_path, monkeypatch):
++    ran, _, _ = simulate(tmp_path, monkeypatch, SLOT + dt.timedelta(hours=1), days=1.0,
++                         runs=[("run", "failed", SLOT + dt.timedelta(minutes=1))])
++    assert ran == []                                           # a failed run is retried next week, as before
 +
 +
-+def test_replay_raises_if_a_lanes_llm_suggestions_are_missing(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    _edit_inputs(d, run, lambda i: i["llm"].pop("movie"))
-+    with pytest.raises(ReplayUnavailable, match="no recorded LLM suggestions for lane"):
-+        replay(d, run)
++def test_dry_run_config_catches_up_dry_runs(tmp_path, monkeypatch):
++    start = SLOT + dt.timedelta(hours=3)
++    ran, _, _ = simulate(tmp_path, monkeypatch, start, days=1.0, dry_run=True,
++                         runs=[("run", "ok", SLOT - dt.timedelta(days=1))])   # live runs don't count as this slot
++    assert ran == [(start, "schedule", True)]
 +
 +
-+def test_replay_missing_input_key_is_a_bug_and_newer_version_refused(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    _edit_inputs(d, run, lambda i: i.pop("today"))
-+    with pytest.raises(ReplayUnavailable, match="lack 'today'"):
-+        replay(d, run)
-+    _edit_inputs(d, run, lambda i: i.update(v=2, today=TODAY.isoformat()))
-+    with pytest.raises(ReplayUnavailable, match="format 2 not understood"):
-+        replay(d, run)
++def test_dry_run_config_no_catch_up_when_its_dry_run_happened(tmp_path, monkeypatch):
++    ran, _, _ = simulate(tmp_path, monkeypatch, SLOT + dt.timedelta(hours=3), days=1.0, dry_run=True,
++                         runs=[("dry-run", "ok", SLOT + dt.timedelta(minutes=2))])
++    assert ran == []
 +
 +
-+def test_replay_archive_miss_is_reported(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    d.conn.execute("DELETE FROM run_response WHERE run_id = ? AND key LIKE 'tmdb:/movie/%' AND rowid IN"
-+                   " (SELECT rowid FROM run_response WHERE run_id = ? AND key LIKE 'tmdb:/movie/%' LIMIT 1)", (run, run))
-+    d.conn.commit()
-+    with pytest.raises(ReplayUnavailable, match="archive lacks a response"):
-+        replay(d, run)
++def test_before_the_slot_unchanged(tmp_path, monkeypatch):
++    ran, _, _ = simulate(tmp_path, monkeypatch, SLOT - dt.timedelta(hours=20), days=1.0)
++    assert [r[0] for r in ran] == [SLOT]                       # Sunday start: waits, runs at the slot
 +
 +
-+def test_replay_missing_run_and_cli_exit_2(tmp_path, monkeypatch, capsys):
-+    DB(tmp_path / "engine.db")
-+    monkeypatch.setattr(cli, "load_config", lambda p: cfg(data_dir=str(tmp_path)))
-+    assert cli.main(["replay", "42"]) == 2
-+    assert "run 42 doesn't exist" in capsys.readouterr().err
++def test_missed_slot_helper_boundaries(tmp_path):
++    c = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
++    d = DB(tmp_path / "e.db")
++    assert cli._missed_slot(c, d, SLOT + dt.timedelta(seconds=1)) == SLOT
++    # exactly at the slot, _next_run already points at next week, so without the catch-up a start at
++    # that minute would skip the week; the catch-up runs it
++    assert cli._missed_slot(c, d, SLOT) == SLOT
++    assert cli._missed_slot(c, d, SLOT - dt.timedelta(minutes=1)) is None
 +
 +
-+def test_replay_never_touches_the_network_or_writes_cache(tmp_path, monkeypatch):
-+    d, run, _ = recorded_run(tmp_path)
-+    import httpx
-+    monkeypatch.setattr(httpx.Client, "send", lambda *a, **k: pytest.fail("network used in replay"))
-+    before = d.conn.execute("SELECT COUNT(*), SUM(LENGTH(body)) FROM http_cache").fetchone()
-+    assert replay(d, run).identical
-+    assert d.conn.execute("SELECT COUNT(*), SUM(LENGTH(body)) FROM http_cache").fetchone() == before
++def test_non_default_schedule(tmp_path, monkeypatch):
++    sched = {"weekday": 4, "time": "18:30"}                    # Friday 2026-12-04, 18:30
++    slot = dt.datetime(2026, 12, 4, 18, 30, tzinfo=TZ)
++    start = slot + dt.timedelta(hours=5)
++    ran, _, _ = simulate(tmp_path, monkeypatch, start, days=1.0, schedule=sched)
++    assert [r[0] for r in ran] == [start]
++    ran, _, _ = simulate(tmp_path, monkeypatch, slot + dt.timedelta(hours=13), days=1.0, schedule=sched)
++    assert ran == []
 +
 +
-+def test_record_lineage_then_replay_roundtrip(tmp_path):
-+    """The best-effort path (`record_lineage`) records what replay needs, too."""
-+    d, run, live = recorded_run(tmp_path)
-+    assert record_lineage(d, run, live, cfg=cfg(), snapshot_run_id=1, trigger="manual") is None
-+    assert replay(d, run).identical
++def test_failed_catch_up_logged_then_waits_for_next_week(tmp_path, monkeypatch):
++    start = SLOT + dt.timedelta(hours=2)
++    ran, kuma, _ = simulate(tmp_path, monkeypatch, start, days=3.0, fail=True)
++    assert [r[0] for r in ran] == [start]                      # tried once, no tight retry loop
++    assert [(k[1], k[2]) for k in kuma] == [("down", "failed: boom")]
 +
 +
-+def test_replay_passes_the_recorded_inputs_to_the_cycle(tmp_path, monkeypatch):
-+    """recommended (as tuples), today and per-lane suggestions reach run_cycle exactly as recorded."""
++def test_topoff_or_manual_run_after_slot_suppresses_catch_up(tmp_path, monkeypatch):
++    # topoff and manual runs are kind 'run' too: any run since the slot means the slot is not missed
++    ran, _, _ = simulate(tmp_path, monkeypatch, SLOT + dt.timedelta(hours=3), days=1.0,
++                         runs=[("run", "ok", SLOT + dt.timedelta(hours=1))])
++    assert ran == []
++
++
++def test_run_just_before_the_slot_does_not_suppress(tmp_path, monkeypatch):
++    # a live run 5 h before the slot is not "since the slot"; the 4-day guard then skips it, once
++    ran, kuma, _ = simulate(tmp_path, monkeypatch, SLOT + dt.timedelta(hours=2), days=1.0,
++                            runs=[("run", "ok", SLOT - dt.timedelta(hours=5))])
++    assert ran == []
++    assert [k[2] for k in kuma] == ["catch-up, skipped: ran recently"]
++
++
++def test_collect_kind_does_not_suppress(tmp_path, monkeypatch):
++    start = SLOT + dt.timedelta(hours=2)
++    ran, _, _ = simulate(tmp_path, monkeypatch, start, days=1.0,
++                         runs=[("collect", "ok", SLOT + dt.timedelta(hours=1))])
++    assert [r[0] for r in ran] == [start]
++
++
++CDT, CST = dt.timezone(dt.timedelta(hours=-5)), dt.timezone(dt.timedelta(hours=-6))
++
++
++def test_slot_stays_10am_local_across_dst_fall_back(tmp_path, monkeypatch):
++    # DST ends Sun 7 Nov 2027: the slots are Mon 1 Nov 10:00 CDT and Mon 8 Nov 10:00 CST (not 09:00)
++    ran, _, _ = simulate(tmp_path, monkeypatch, dt.datetime(2027, 10, 31, 12, 0, tzinfo=CDT), days=9.0)
++    assert [r[0].timestamp() for r in ran] == [dt.datetime(2027, 11, 1, 10, 0, tzinfo=CDT).timestamp(),
++                                               dt.datetime(2027, 11, 8, 10, 0, tzinfo=CST).timestamp()]
++
++
++def test_slot_stays_10am_local_across_dst_spring_forward(tmp_path, monkeypatch):
++    # DST starts Sun 14 Mar 2027: Mon 8 Mar 10:00 CST, then Mon 15 Mar 10:00 CDT (not 11:00)
++    ran, _, _ = simulate(tmp_path, monkeypatch, dt.datetime(2027, 3, 7, 12, 0, tzinfo=CST), days=9.0)
++    assert [r[0].timestamp() for r in ran] == [dt.datetime(2027, 3, 8, 10, 0, tzinfo=CST).timestamp(),
++                                               dt.datetime(2027, 3, 15, 10, 0, tzinfo=CDT).timestamp()]
++
++
++def test_failed_slot_run_in_dst_week_blocks_catch_up(tmp_path, monkeypatch):
++    slot = dt.datetime(2027, 11, 8, 10, 0, tzinfo=CST)         # first Monday after the fall-back
++    ran, _, _ = simulate(tmp_path, monkeypatch, slot + dt.timedelta(hours=5), days=1.0,
++                         runs=[("run", "failed", slot + dt.timedelta(minutes=1))])
++    assert ran == []                                           # a failed slot run is retried next week
++    assert cli._prev_slot(Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "",
++                                                          "sonarr": ""}}), slot + dt.timedelta(hours=5)) == slot
++
++
++def test_catch_up_never_runs_a_slot_the_guard_skipped(tmp_path, monkeypatch):
++    """Manual run Thu 20:00 -> the Mon 10:00 slot is 3 d 14 h later: skipped. A restart Mon 20:30 is
++    more than 4 days after the manual run, but the catch-up asks about the slot, so it skips too."""
++    manual = SLOT - dt.timedelta(days=3, hours=14)
++    restart = SLOT + dt.timedelta(hours=10, minutes=30)
++    ran, kuma, _ = simulate(tmp_path, monkeypatch, restart, days=3.0, runs=[("run", "ok", manual)])
++    assert ran == [] and [k[2] for k in kuma] == ["catch-up, skipped: ran recently"]
++
++
++def test_catch_up_runs_when_the_slot_itself_was_clear_of_the_guard(tmp_path, monkeypatch):
++    manual = SLOT - dt.timedelta(days=4, hours=1)              # the slot would have run
++    start = SLOT + dt.timedelta(hours=2)
++    ran, kuma, _ = simulate(tmp_path, monkeypatch, start, days=1.0, runs=[("run", "ok", manual)])
++    assert [r[0] for r in ran] == [start] and kuma[0][2].startswith("catch-up, ")
++
++
++def test_live_config_dry_run_or_collect_since_slot_does_not_block(tmp_path, monkeypatch):
++    start = SLOT + dt.timedelta(hours=2)
++    ran, _, _ = simulate(tmp_path, monkeypatch, start, days=1.0,
++                         runs=[("dry-run", "ok", SLOT + dt.timedelta(minutes=5)),
++                               ("collect", "ok", SLOT + dt.timedelta(minutes=30))])
++    assert [r[0] for r in ran] == [start]
++
++
++def test_running_row_since_slot_blocks_catch_up(tmp_path, monkeypatch):
++    # the slot run crashed or was OOM-killed mid-cycle: its row stays 'running'; never run it twice
++    ran, _, _ = simulate(tmp_path, monkeypatch, SLOT + dt.timedelta(hours=1), days=1.0,
++                         runs=[("run", "running", SLOT + dt.timedelta(seconds=5))])
++    assert ran == []
++
++
++def test_serve_started_exactly_at_the_slot_runs_it(tmp_path, monkeypatch):
++    ran, kuma, _ = simulate(tmp_path, monkeypatch, SLOT, days=1.0)
++    assert [r[0] for r in ran] == [SLOT]                       # used to skip the whole week
+diff --git a/tests/test_lineage.py b/tests/test_lineage.py
+index 72535dc..60fa0be 100644
+--- a/tests/test_lineage.py
++++ b/tests/test_lineage.py
+@@ -266,26 +266,35 @@ def test_cmd_topoff_records_raised_caps(tmp_path, monkeypatch):
+     assert seen["hash"] != lineage.config_hash(cfg())
+ 
+ 
+-def test_serve_four_day_guard_counts_a_topoff_run(tmp_path, monkeypatch):
+-    """A topoff is a kind='run' row, so the Monday slot after it is skipped, as before T12."""
++@pytest.mark.parametrize("age_days,runs", [(0.0, False), (5.0, True)])
++def test_serve_four_day_guard_counts_a_topoff_run(tmp_path, monkeypatch, age_days, runs):
++    """A topoff is a kind='run' row, so a Monday slot less than 4 days after it is skipped, as before
++    T12; one more than 4 days after it runs. The slot is "now", so the guard compares a real age."""
 +    import datetime as dt
-+
-+    from recommender import explain as ex
-+    d, run, _ = recorded_run(tmp_path)
-+    seen = {}
-+    real = ex.run_cycle
-+
-+    def spy(*a, **k):
-+        seen.update(k)
-+        return real(*a, **k)
-+
-+    monkeypatch.setattr(ex, "run_cycle", spy)
-+    assert replay(d, run).identical
-+    assert seen["recommended"] == recommended() and all(isinstance(k, tuple) for k in seen["recommended"])
-+    assert seen["today"] == TODAY and isinstance(seen["today"], dt.date)
-+    assert seen["llm_suggestions"] == llm_suggestions()
-+
-+
-+
-+def test_replay_overrides_dry_run_data_dir_and_drops_non_engine_sections(tmp_path):
-+    from recommender.explain import replay_inputs
-+    stored = cfg(dry_run=False, data_dir="/data", discord={"dm_allowlist": [123]})
-+    d, run, _ = recorded_run(tmp_path, stored)
-+    c, inputs, _, _ = replay_inputs(d, run)
-+    assert c.dry_run is True and c.data_dir == tmp_path
-+    assert c.discord.dm_allowlist == []                          # non-engine: back to the default
-+
-+
-+def test_replay_lane_missing_from_inputs_but_enabled_in_config(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    _edit_inputs(d, run, lambda i: (i["llm"].pop("tv"), i["lanes"].remove("tv")))   # a writer that skipped a lane
-+    with pytest.raises(ReplayUnavailable, match="no recorded LLM suggestions for lane"):
-+        replay(d, run)
-+
-+
-+@pytest.mark.parametrize("break_it,message", [
-+    (lambda d, run: d.conn.execute("DELETE FROM snapshot"), "snapshot .* is gone"),
-+    (lambda d, run: d.conn.execute("UPDATE run_input SET config = json_set(config, '$.scoring.weights', 'x')"),
-+     "stored config or date no longer loads"),
-+    (lambda d, run: d.conn.execute("UPDATE run_input SET inputs = json_set(inputs, '$.today', 'not-a-date')"),
-+     "stored config or date no longer loads"),
-+    (lambda d, run: d.conn.execute("UPDATE run_input SET inputs = json_set(inputs, '$.today', json('null'))"),
-+     "lack 'today'"),
-+])
-+def test_replay_broken_stored_data_is_unavailable_not_a_crash(tmp_path, monkeypatch, capsys, break_it, message):
-+    d, run, _ = recorded_run(tmp_path)
-+    break_it(d, run)
+     import time
+     c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
+     cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True, trigger="topoff")
+     assert d.conn.execute("SELECT run_trigger FROM run WHERE kind = 'run'").fetchone()[0] == "topoff"
++    d.conn.execute("UPDATE run SET started_at = started_at - ? WHERE kind = 'run'", (age_days * 86400,))
 +    d.conn.commit()
-+    with pytest.raises(ReplayUnavailable, match=message):
-+        replay(d, run)
-+    monkeypatch.setattr(cli, "load_config", lambda p: cfg(data_dir=str(tmp_path)))
-+    assert cli.main(["replay", str(run)]) == 2                   # never 1 ("differs") from a traceback
+     c.dry_run = False
+     monkeypatch.setattr(cli, "_setup", lambda args: (c, d, None))
+     monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))
+-    monkeypatch.setattr(cli, "_next_run", lambda cfg_, now=None: __import__("datetime").datetime(2000, 1, 1).astimezone())
++    monkeypatch.setattr(cli, "_next_run", lambda cfg_, now=None: dt.datetime.now().astimezone())  # the slot is now
+     monkeypatch.setattr(cli, "_kuma", lambda *a: None)
+     ran = []
+-    monkeypatch.setattr(cli, "run_once", lambda *a, **k: ran.append(1))
 +
-+
-+def test_replay_lane_with_zero_recorded_picks(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    lane = d.conn.execute("SELECT lane FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()[0]
-+    d.conn.execute("UPDATE candidate SET outcome = 'ranked', pick_rank = NULL WHERE run_id = ? AND lane = ? AND outcome = 'picked'",
-+                   (run, lane))
-+    d.conn.commit()
-+    res = replay(d, run)
-+    assert not res.identical and res.lanes[lane]["recorded"] == [] and res.lanes[lane]["replayed"]
-diff --git a/tests/test_replay_extra.py b/tests/test_replay_extra.py
-new file mode 100644
-index 0000000..5b4bf7e
---- /dev/null
-+++ b/tests/test_replay_extra.py
-@@ -0,0 +1,116 @@
-+"""T14 (tester pass): replay inputs that matter, and explain/render robustness across every shape."""
-+
-+import json
-+import time
-+
-+import pytest
-+from cycle_fixture import TODAY
-+from test_replay import cfg, recorded_run, _edit_inputs
-+
-+from recommender.db import DB
-+from recommender.explain import explain, render, replay, replay_inputs
-+from recommender.lineage import ENGINE_SECTIONS
-+
-+
-+def _picks(d, run):
-+    return d.conn.execute("SELECT lane, media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked'",
-+                          (run,)).fetchall()
-+
-+
-+def test_recommended_set_matters_in_replay(tmp_path):
-+    """Replay must use the recorded `recommended`, not an empty or fresh one: dropping it changes the picks."""
-+    d, run, _ = recorded_run(tmp_path)
-+    keys = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])["recommended"]
-+    assert keys, "fixture has a non-empty recommended set"
-+    assert replay(d, run).identical
-+    # a title that was excluded as already recommended is a recorded drop; forgetting the set must change something
-+    _edit_inputs(d, run, lambda i: i.update(recommended=[]))
-+    try:
-+        res = replay(d, run)
-+    except Exception as e:  # an archive miss is also a change (a new candidate needing a fetch)
-+        assert "archive" in str(e)
-+    else:
-+        assert not res.identical
-+
-+
-+def test_today_is_taken_from_the_run_input(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    _edit_inputs(d, run, lambda i: i.update(today="2031-01-01"))
-+    try:
-+        res = replay(d, run)
-+    except Exception as e:
-+        assert "archive" in str(e)
-+    else:
-+        assert not res.identical, "today didn't influence the replay"
-+
-+
-+def test_stored_non_engine_sections_are_ignored(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    row = d.conn.execute("SELECT config FROM run_input WHERE run_id = ?", (run,)).fetchone()
-+    stored = json.loads(row[0])
-+    stored.update(discord={"token_env": "X", "dm_allowlist": ["123"]}, console={"port": 1}, dry_run=False,
-+                  data_dir="/elsewhere", bogus_section={"a": 1})
-+    d.conn.execute("UPDATE run_input SET config = ? WHERE run_id = ?", (json.dumps(stored), run))
-+    d.conn.commit()
-+    c, *_ = replay_inputs(d, run)
-+    assert c.dry_run is True and str(c.data_dir) == str(tmp_path)
-+    assert c.discord.model_dump() == cfg().discord.model_dump()
-+    assert c.console.model_dump() == cfg().console.model_dump()
-+    assert replay(d, run).identical
-+
-+
-+def test_replay_with_some_lanes_missing_from_inputs(tmp_path):
-+    """A run recorded with only some lanes: replay compares just those (no spurious diff, no crash)."""
-+    d, run, _ = recorded_run(tmp_path)
-+    lanes = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])["lanes"]
-+    assert len(lanes) > 1
-+    assert set(replay(d, run).lanes) == set(lanes)
-+
-+
-+def test_explain_by_rec_id_when_rec_from_other_run(tmp_path):
-+    """explain(rec_id) uses the recommendation's own run, not whichever run holds candidate rows."""
-+    d, run, _ = recorded_run(tmp_path)
-+    p = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()
-+    later = d.start_run("run")
-+    rec = d.conn.execute(
-+        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
-+        " added_at, status) VALUES (?, ?, ?, ?, ?, ?, 0.5, '[\"discover\"]', 'r', '{\"quality\": 0.5}', ?, 'added')",
-+        (later, p["lane"], p["media_type"], p["tmdb_id"], p["title"], p["year"], time.time())).lastrowid
-+    out = explain(d, rec_id=rec)
-+    assert out["run_id"] == later and out["rec_id"] == rec
-+    assert out["outcome"] == "picked" and isinstance(out["features"], list)
-+    json.dumps(out)
-+    assert "None" not in render(out)
-+
-+
-+def test_render_and_json_every_shape_no_none(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    shapes = []
-+    for outcome in ("picked", "ranked", "dropped"):
-+        c = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = ? LIMIT 1", (run, outcome)).fetchone()
-+        if c:
-+            shapes.append(explain(d, run_id=run, media_type=c["media_type"], tmdb_id=c["tmdb_id"]))
-+    assert len(shapes) >= 2
-+    # unknown title, in a native run and in an unrecorded one
-+    shapes.append(explain(d, run_id=run, media_type="movie", tmdb_id=999999))
-+    d2 = DB(tmp_path / "other.db")
-+    r2 = d2.start_run("run")
-+    shapes.append(explain(d2, run_id=r2, media_type="movie", tmdb_id=5))
-+    for s in shapes:
-+        json.dumps(s)
-+        text = render(s)
-+        assert "None" not in text and text.strip(), (s.get("outcome"), text)
-+
-+
-+def test_explain_no_blank_fields_for_native_shapes(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    for c in d.conn.execute("SELECT * FROM candidate WHERE run_id = ?", (run,)).fetchall()[:60]:
-+        out = explain(d, run_id=run, media_type=c["media_type"], tmdb_id=c["tmdb_id"])
-+        for k in ("features", "seeds", "rank", "runners_up", "added", "rules", "multipliers"):
-+            assert out[k] not in ("", None, [], {}), (c["outcome"], k)
-+
-+
-+def test_engine_sections_all_fields_of_config_classified():
-+    from recommender.config import Config
-+    from recommender.lineage import NON_ENGINE_SECTIONS
-+    assert set(Config.model_fields) == set(ENGINE_SECTIONS) | set(NON_ENGINE_SECTIONS)
++    def fake_run_once(*a, **k):
++        ran.append(1)
++        raise SystemExit
+ 
+     def stop(_):
+         raise SystemExit
++    monkeypatch.setattr(cli, "run_once", fake_run_once)
+     monkeypatch.setattr(time, "sleep", stop)
+     with pytest.raises(SystemExit):
+         cli.cmd_serve(SimpleNamespace())
+-    assert ran == []                                            # skipped, not run
++    assert ran == ([1] if runs else [])                         # skipped when recent, run when not
+ 
+ 
+ def test_dry_run_command_records_replayed_snapshot_and_no_trigger(tmp_path, monkeypatch):
+diff --git a/tests/test_score.py b/tests/test_score.py
+index 5fdaccf..d5eb2e2 100644
+--- a/tests/test_score.py
++++ b/tests/test_score.py
+@@ -95,7 +95,7 @@ def test_anticipated_sequel():
+     assert not anticipated_sequel(d, FakeTmdb(), watched_by(5), dt.date(2026, 10, 1), f)  # too early
+ 
+ 
+-def test_next_run_is_next_monday_10am():
++def test_next_run_is_next_monday_10am(chicago_tz):
+     import datetime as dt
+     from types import SimpleNamespace
+     from recommender.cli import _next_run

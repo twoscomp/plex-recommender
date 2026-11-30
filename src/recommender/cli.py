@@ -213,38 +213,85 @@ def cmd_topoff(args) -> int:
     return 0
 
 
-def _next_run(cfg, now=None):
+CATCH_UP_S = 12 * 3600      # D4 (a): a slot missed less than 12 h ago is run on start
+
+
+def _now():
     import datetime as dt
-    now = now or dt.datetime.now().astimezone()
+    return dt.datetime.now().astimezone()
+
+
+def _sleep(seconds: float) -> None:
+    import time as _time
+    _time.sleep(seconds)
+
+
+def _next_run(cfg, now=None):
+    """The next slot strictly after `now`, in local wall-clock time (TZ env), so 10:00 stays 10:00 across
+    a DST change (computing in `now`'s fixed UTC offset fired an hour off in the week after a change)."""
+    import datetime as dt
+    now = now or _now()
+    local = now.astimezone().replace(tzinfo=None)          # wall clock under the process's TZ rules
     hh, mm = map(int, cfg.schedule.time.split(":"))
-    t = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    t = local.replace(hour=hh, minute=mm, second=0, microsecond=0)
     t += dt.timedelta(days=(cfg.schedule.weekday - t.weekday()) % 7)
-    if t <= now:
+    if t <= local:
         t += dt.timedelta(days=7)
-    return t
+    return t.astimezone()                                  # naive -> aware with that date's own offset
+
+
+def _prev_slot(cfg, now=None):
+    """The latest slot at or before `now` (wall clock, like `_next_run`)."""
+    import datetime as dt
+    nxt = _next_run(cfg, now).replace(tzinfo=None) - dt.timedelta(days=7)
+    return nxt.astimezone()
+
+
+def _missed_slot(cfg, db, now=None):
+    """The latest slot, if it was less than 12 h ago and no run of the kind `serve` makes has started
+    since (the service was down or restarting at the slot: D4 (a), same-day catch-up). Else None."""
+    now = now or _now()
+    prev = _prev_slot(cfg, now)
+    if (now - prev).total_seconds() >= CATCH_UP_S:
+        return None
+    kind = "dry-run" if cfg.dry_run else "run"
+    since = db.conn.execute("SELECT 1 FROM run WHERE kind = ? AND started_at >= ? LIMIT 1",
+                            (kind, prev.timestamp())).fetchone()
+    return None if since else prev
 
 
 def cmd_serve(args) -> int:
-    """Long-running: wait for the weekly slot, run, repeat. A failed run is logged and retried next week."""
-    import datetime as dt
-    import time as _time
+    """Long-running: wait for the weekly slot, run, repeat. A failed run is logged and retried next week.
+
+    On start, a slot missed less than 12 h ago with no run since is run at once (D4). Only on start:
+    the guard below may skip it, and re-checking after a skip would retry every minute."""
     cfg, db, c = _setup(args)
     secrets = Secrets.from_env()
+    missed = _missed_slot(cfg, db)
     while True:
-        nxt = _next_run(cfg)
-        log.info("next run %s", nxt.isoformat())
-        while (left := (nxt - dt.datetime.now().astimezone()).total_seconds()) > 0:
-            _time.sleep(min(left, 300))
+        if missed is not None:
+            log.info("catching up the missed slot of %s", missed.isoformat())
+            slot, missed, note = missed, None, "catch-up, "
+        else:
+            slot, note = _next_run(cfg), ""
+            log.info("next run %s", slot.isoformat())
+            while (left := (slot - _now()).total_seconds()) > 0:
+                _sleep(min(left, 300))
+        # the guard asks whether *the slot* comes too soon after a live run: measured from the slot,
+        # not from now, so a catch-up never runs a slot the guard would have skipped at slot time
+        # (a skipped slot leaves no run row, so the catch-up can't tell it from a missed one)
         last = db.conn.execute("SELECT MAX(started_at) FROM run WHERE kind='run' AND status='ok'").fetchone()[0]
-        if not cfg.dry_run and last and _time.time() - last < 4 * 86400:
-            log.info("skipping this slot: a live run finished %.1f days ago (manual run?)", (_time.time() - last) / 86400)
-            _kuma(secrets.kuma_push_url, "up", "skipped: ran recently")
-            _time.sleep(60)
+        if not cfg.dry_run and last and slot.timestamp() - last < 4 * 86400:
+            log.info("skipping this slot: a live run finished %.1f days before it (manual run?)",
+                     (slot.timestamp() - last) / 86400)
+            _kuma(secrets.kuma_push_url, "up", f"{note}skipped: ran recently")
+            _sleep(60)
             continue
         try:
             s = run_once(cfg, db, c, secrets, cfg.dry_run, trigger="schedule")
             picks = sum(len(v["picks"]) for v in s["lanes"].values())
-            _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked")
+            _kuma(secrets.kuma_push_url, "up",
+                  f"{note}{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked")
         except Exception as e:  # noqa: BLE001 - keep the service alive; Kuma alerts
             log.exception("run failed")
             _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
