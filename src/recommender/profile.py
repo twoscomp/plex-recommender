@@ -83,6 +83,7 @@ class SeedViewer:
     engagement: float            # decayed engagement with this title (before per-user normalization)
     finished: bool
     share: float = 0.0           # this viewer's contribution to the seed's strength (shares sum to it, with the owner's)
+    display_name: str | None = None   # Tautulli's friendly name, for display only (never a key; T24b)
 
 
 @dataclass
@@ -196,13 +197,16 @@ def build_profiles(snap: dict, tmdb: Tmdb, *, half_life_days: float = 240, user_
         by_lane[lane_of_details(mt, det(mt, tid))][user][(mt, tid)] = w
 
     user_ids = {p["user"]: p.get("user_id") for p in snap["plays"]}
+    display = {p["user"]: p["friendly_name"] for p in snap["plays"] if p.get("friendly_name")}
     return {lane: _lane_profile(lane, eng, det, finished, user_cap, seeds_per_lane.get(lane, 15), snap["collected_at"],
-                                user_ids)
+                                user_ids, display)
             for lane, eng in by_lane.items()}
 
 
-def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, user_ids=None) -> TasteProfile:
+def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, user_ids=None,
+                  display=None) -> TasteProfile:
     user_ids = user_ids or {}
+    display = display or {}
     shares = _cap_shares({u: math.sqrt(sum(t.values())) for u, t in eng.items()}, user_cap)
     genres, langs, decades, media = defaultdict(float), defaultdict(float), defaultdict(float), defaultdict(float)
     title_strength: dict[tuple[str, int], float] = defaultdict(float)
@@ -239,7 +243,8 @@ def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, use
             strength=round(title_strength[k], 5), finishers=len(finished.get(k, ())), engagers=engagers[k],
             rank_score=round(rank[k], 5),
             genres=[GENRE_NAMES.get(g, str(g)) for g in genres_of(d)], language=lang_bucket(d),
-            viewers=sorted((SeedViewer(user_name=u, plex_user_id=user_ids.get(u), engagement=round(t[k], 5),
+            viewers=sorted((SeedViewer(user_name=u, plex_user_id=user_ids.get(u), display_name=display.get(u),
+                                       engagement=round(t[k], 5),
                                        finished=u in finished.get(k, ()),
                                        share=round(shares[u] * t[k] / sum(t.values()), 6))
                             for u, t in eng.items() if k in t and u != "__owner_rating__"),

@@ -285,7 +285,8 @@ def test_profile_to_dict_with_viewers_is_plain_and_prompt_is_unchanged():
         json.dumps(d)                                           # plain data, serialisable
         assert all(isinstance(s["viewers"], list) for s in d["seeds"])
         assert any(s["viewers"] for s in d["seeds"])
-        assert set(d["seeds"][0]["viewers"][0]) == {"user_name", "plex_user_id", "engagement", "finished", "share"}
+        assert set(d["seeds"][0]["viewers"][0]) == {"user_name", "plex_user_id", "engagement", "finished", "share",
+                                                    "display_name"}
         stripped = dataclasses.replace(
             r.profile, seeds=[dataclasses.replace(s, viewers=[]) for s in r.profile.seeds])
         prompt = build_prompt(r.lane, r.profile, 10)

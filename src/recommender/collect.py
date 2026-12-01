@@ -135,6 +135,7 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
             stats[f"via:{res.source}"] += 1
             plays.append({
                 "user_id": p["user_id"], "user": p["user"], "role": role,
+                "friendly_name": p.get("friendly_name") or None,     # Tautulli's display name (T24b)
                 "tmdb_id": res.tmdb_id, "media_type": res.media_type,
                 "date": p["date"], "percent_complete": p["percent_complete"],
                 "watched_status": p.get("watched_status"),

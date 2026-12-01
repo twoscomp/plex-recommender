@@ -30,8 +30,8 @@ def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
             for s in range(25):
                 sid = 900000 + s
                 seeds.append((run, lane, mt, sid, f"Seed {s}", 2000, s + 1, 0.1, 0.1, 2, 3, "[]", None))
-                for u in ("alex", "jo", "kai"):
-                    seed_users.append((run, lane, mt, sid, 1, u, 0.5, 1, 0.3))
+                for ui, u in enumerate(("alex", "jo", "kai")):
+                    seed_users.append((run, lane, mt, sid, ui + 1, u, 0.5, 1, 0.3, u.title()))
             for i in range(candidates_per_lane):
                 tid = week * 100000 + li * 10000 + i
                 outcome = "picked" if i < cap else "ranked" if i < 300 else "dropped"
@@ -45,7 +45,7 @@ def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
                         edges.append((run, lane, mt, tid, 900000 + s, "forward", 0.01))
         c.executemany("INSERT INTO seed VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", seeds)
         c.executemany("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name, engagement,"
-                      " finished, share) VALUES (?,?,?,?,?,?,?,?,?)", seed_users)
+                      " finished, share, display_name) VALUES (?,?,?,?,?,?,?,?,?,?)", seed_users)
         c.executemany("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, year, sources, outcome,"
                       " drop_reason, score, base_score, rank, features, multipliers, mmr_penalty, new_release, reason,"
                       " pick_rank, slot, main_genre, genres) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", cand)
@@ -58,8 +58,9 @@ def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
                     " features, added_at, imported_at, status) VALUES (?, ?, ?, ?, ?, 2020, 0.5, '[]', 'Because', '{}',"
                     " ?, ?, 'imported')", (run, lane, mt, tid, f"Title {tid}", started, started + 86400)).lastrowid
                 for u in range(5):
-                    c.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, answer, created_at,"
-                              " updated_at) VALUES ('digest', ?, ?, ?, 'want', ?, ?)", (week, rec_id, str(u), started, started))
+                    c.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer,"
+                              " created_at, updated_at) VALUES ('digest', ?, ?, ?, ?, 'want', ?, ?)",
+                              (week, rec_id, str(u), (u % 3) + 1 if u < 3 else None, started, started))
     for i in range(20):                                             # dry runs and previews: full candidate sets
         kind = "dry-run" if i % 2 else "preview"
         started = t0 + i * 3 * 86400 + 3600

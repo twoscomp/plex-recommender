@@ -27,6 +27,7 @@ from fastapi import HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from ..db import DB
+from ..lineage import display_names
 from ..feedback.schedule import TZ
 from .views_picks import MAX_ID
 
@@ -68,15 +69,9 @@ class _G:
         return self._viewer_ids[key]
 
     def _label(self, plex_user_id: int) -> str:
+        """The same name everywhere (T24b): `display_names`' precedence, else unknown."""
         if self._labels is None:
-            self._labels = {}
-            for r in self.db.conn.execute("SELECT plex_user_id, plex_name FROM identity WHERE plex_name IS NOT NULL"):
-                self._labels[r[0]] = r[1]
-            # the latest name a viewer's plays were recorded under wins (the name reasons use)
-            for r in self.db.conn.execute(
-                    "SELECT plex_user_id, user_name FROM seed_user WHERE plex_user_id IS NOT NULL"
-                    " ORDER BY run_id, user_name"):
-                self._labels[r[0]] = r[1]
+            self._labels = display_names(self.db)          # the one precedence (T24b)
         return self._labels.get(plex_user_id, UNKNOWN)
 
     def out(self, **meta: Any) -> dict[str, Any]:

@@ -1,986 +1,601 @@
+diff --git a/src/recommender/collect.py b/src/recommender/collect.py
+index ac5234c..de84da0 100644
+--- a/src/recommender/collect.py
++++ b/src/recommender/collect.py
+@@ -135,6 +135,7 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
+             stats[f"via:{res.source}"] += 1
+             plays.append({
+                 "user_id": p["user_id"], "user": p["user"], "role": role,
++                "friendly_name": p.get("friendly_name") or None,     # Tautulli's display name (T24b)
+                 "tmdb_id": res.tmdb_id, "media_type": res.media_type,
+                 "date": p["date"], "percent_complete": p["percent_complete"],
+                 "watched_status": p.get("watched_status"),
 diff --git a/src/recommender/console/graph.py b/src/recommender/console/graph.py
-new file mode 100644
-index 0000000..876c5c9
---- /dev/null
+index 876c5c9..08f4d57 100644
+--- a/src/recommender/console/graph.py
 +++ b/src/recommender/console/graph.py
-@@ -0,0 +1,257 @@
-+"""The lineage graph (M1.6, M2.5) as Cytoscape.js elements: `{"nodes": [...], "edges": [...], ...}`.
-+
-+Nodes: viewers, seed titles, picks, outcomes. Edges: viewer → seed ("finished"), seed → pick ("led to",
-+weighted), viewer → pick ("finished", from the console's watch events; "answered", every DM and digest
-+answer of that viewer on that pick, aggregated in its label), pick → outcome (its lifecycle status), and
-+pick → later pick ("feeds") when a pick later became a seed of another pick. A seed title that was an
-+earlier pick links back to it (`href`).
-+
-+Viewers are one node per person: keyed by Plex account (seed finishers, watchers and linked responders
-+all carry one), labelled once (the latest seed name, then the identity map's name, then "a Plex account
-+(name unknown)"); node ids are opaque per response, so the JSON carries no Plex ids. Unlinked responders
-+share one "someone (not linked)" node.
-+
-+Views: a pick (its top MAX_SEEDS seeds) or a week (every live run whose start falls in the same Mon–Sun
-+America/Chicago week; each pick's top WEEK_SEEDS seeds). At most MAX_FEEDS fed picks per pick (newest
-+first; `more_feeds` counts the rest). Past MAX_NODES the lowest-weight seeds go first, then fed picks;
-+the view's own picks are never removed (`truncated`). The response carries each run's lineage and gaps.
-+"""
-+
-+from __future__ import annotations
-+
-+import datetime as dt
-+import json
-+from typing import Any, Literal
-+
-+from fastapi import HTTPException, Query, Request
-+from fastapi.responses import JSONResponse
-+
-+from ..db import DB
-+from ..feedback.schedule import TZ
-+from .views_picks import MAX_ID
-+
-+MAX_SEEDS = 8               # a pick's own view
-+WEEK_SEEDS = 3              # per pick, in a week's view
-+MAX_FEEDS = 5               # later picks a pick fed, per pick
-+MAX_NODES = 150
-+ANON = "someone (not linked)"
-+UNKNOWN = "a Plex account (name unknown)"
-+
-+
-+class _G:
-+    def __init__(self, db: DB) -> None:
-+        self.db = db
-+        self.nodes: dict[str, dict[str, Any]] = {}
-+        self.edges: dict[str, dict[str, Any]] = {}
-+        self._viewer_ids: dict[Any, str] = {}
-+        self._labels: dict[int, str] | None = None
-+        self.answers: dict[tuple[str, str], list[str]] = {}
-+        self.more_feeds = 0
-+
-+    def node(self, nid: str, label: str, kind: str, **data: Any) -> str:
-+        self.nodes.setdefault(nid, {"data": {"id": nid, "label": label, "kind": kind, **data}})
-+        return nid
-+
-+    def edge(self, src: str, dst: str, kind: str, **data: Any) -> None:
-+        assert not {"id", "source", "target", "kind"} & set(data), "reserved edge keys"
-+        eid = f"{kind}:{src}>{dst}"
-+        self.edges.setdefault(eid, {"data": {"id": eid, "source": src, "target": dst, "kind": kind, **data}})
-+
-+    def viewer(self, plex_user_id: int | None, name: str | None = None) -> str:
-+        """One node per person: by Plex account when known, else by name; ids opaque."""
-+        key: Any = ("id", plex_user_id) if plex_user_id is not None else ("name", name or ANON)
-+        if key not in self._viewer_ids:
-+            vid = f"v:{len(self._viewer_ids) + 1}"
-+            self._viewer_ids[key] = vid
-+            label = self._label(plex_user_id) if plex_user_id is not None else (name or ANON)
-+            self.node(vid, label, "viewer")
-+        return self._viewer_ids[key]
-+
-+    def _label(self, plex_user_id: int) -> str:
-+        if self._labels is None:
-+            self._labels = {}
-+            for r in self.db.conn.execute("SELECT plex_user_id, plex_name FROM identity WHERE plex_name IS NOT NULL"):
-+                self._labels[r[0]] = r[1]
-+            # the latest name a viewer's plays were recorded under wins (the name reasons use)
-+            for r in self.db.conn.execute(
-+                    "SELECT plex_user_id, user_name FROM seed_user WHERE plex_user_id IS NOT NULL"
-+                    " ORDER BY run_id, user_name"):
-+                self._labels[r[0]] = r[1]
-+        return self._labels.get(plex_user_id, UNKNOWN)
-+
-+    def out(self, **meta: Any) -> dict[str, Any]:
-+        for (vid, pid), answers in self.answers.items():
-+            counts: dict[str, int] = {}
-+            for a in answers:
-+                counts[a] = counts.get(a, 0) + 1
-+            label = ", ".join(f"{a.replace('_', ' ')} ×{n}" if n > 1 else a.replace("_", " ") for a, n in counts.items())
-+            self.edge(vid, pid, "answered", answer=label, count=len(answers))
-+        return {"nodes": list(self.nodes.values()), "edges": list(self.edges.values()),
-+                "more_feeds": self.more_feeds, **meta}
-+
-+
-+def _pick_node(g: _G, rec: dict[str, Any], **data: Any) -> str:
-+    label = f"{rec['title']} ({rec['year']})" if rec.get("year") else rec["title"]
-+    return g.node(f"p:{rec['id']}", label, "pick", href=f"/picks/{rec['id']}", lane=rec["lane"], **data)
-+
-+
-+def _add_pick(g: _G, rec: dict[str, Any], seeds_cap: int) -> None:
-+    """One pick with its seeds (and who finished them), outcome, finishers, answers and feeds."""
-+    db = g.db
-+    pid = _pick_node(g, rec)
-+    g.nodes[pid]["data"].pop("fed", None)          # one of the view's own picks: never trimmed
-+    seeds = db.conn.execute(
-+        "SELECT cs.seed_tmdb_id, SUM(cs.weight) AS w, MIN(s.rank) AS rank, MIN(s.title) AS title FROM candidate_seed cs"
-+        " LEFT JOIN seed s ON s.run_id = cs.run_id AND s.lane = cs.lane AND s.tmdb_id = cs.seed_tmdb_id"
-+        " WHERE cs.run_id = ? AND cs.lane = ? AND cs.media_type = ? AND cs.cand_tmdb_id = ?"
-+        " GROUP BY cs.seed_tmdb_id ORDER BY w DESC, rank, cs.seed_tmdb_id LIMIT ?",
-+        (rec["run_id"], rec["lane"], rec["media_type"], rec["tmdb_id"], seeds_cap)).fetchall()
-+    for s in seeds:
-+        earlier = db.conn.execute(
-+            "SELECT id FROM recommendation WHERE media_type = ? AND tmdb_id = ? AND run_id < ? ORDER BY run_id LIMIT 1",
-+            (rec["media_type"], s["seed_tmdb_id"], rec["run_id"])).fetchone()
-+        sid = g.node(f"s:{rec['lane']}:{s['seed_tmdb_id']}", s["title"] or f"seed {s['seed_tmdb_id']}", "seed",
-+                     **({"href": f"/picks/{earlier[0]}", "was_pick": True} if earlier else {}))
-+        g.edge(sid, pid, "led_to", weight=round(s["w"] or 0, 5))
-+        for v in db.conn.execute("SELECT plex_user_id, user_name FROM seed_user WHERE run_id = ? AND lane = ?"
-+                                 " AND tmdb_id = ? AND finished = 1 ORDER BY user_name",
-+                                 (rec["run_id"], rec["lane"], s["seed_tmdb_id"])):
-+            g.edge(g.viewer(v["plex_user_id"], v["user_name"]), sid, "finished")
-+    oid = g.node(f"o:{rec['id']}", rec["status"].replace("_", " "), "outcome")
-+    g.edge(pid, oid, "outcome")
-+    for w in db.conn.execute("SELECT DISTINCT plex_user_id FROM watch_event WHERE rec_id = ? ORDER BY plex_user_id",
-+                             (rec["id"],)):
-+        g.edge(g.viewer(w[0]), pid, "finished")
-+    for f in db.conn.execute("SELECT plex_user_id, answer FROM feedback WHERE rec_id = ? ORDER BY updated_at, id",
-+                             (rec["id"],)):
-+        g.answers.setdefault((g.viewer(f["plex_user_id"]), pid), []).append(f["answer"])
-+    # M2.5: this pick, once watched, became a seed in a later run and led to later picks (newest first)
-+    fed = db.conn.execute(
-+        "SELECT DISTINCT rec2.id, rec2.title, rec2.year, rec2.lane, rec2.run_id FROM seed s"
-+        " JOIN candidate_seed cs ON cs.run_id = s.run_id AND cs.lane = s.lane AND cs.media_type = s.media_type"
-+        " AND cs.seed_tmdb_id = s.tmdb_id JOIN recommendation rec2 ON rec2.run_id = cs.run_id"
-+        " AND rec2.lane = cs.lane AND rec2.media_type = cs.media_type AND rec2.tmdb_id = cs.cand_tmdb_id"
-+        " WHERE s.media_type = ? AND s.tmdb_id = ? AND s.run_id > ? ORDER BY rec2.run_id DESC, rec2.id DESC",
-+        (rec["media_type"], rec["tmdb_id"], rec["run_id"])).fetchall()
-+    for later in fed[:MAX_FEEDS]:
-+        lid = f"p:{later['id']}"
-+        own = lid in g.nodes and not g.nodes[lid]["data"].get("fed")
-+        g.edge(pid, _pick_node(g, dict(later), **({} if own else {"fed": True, "run_id": later["run_id"]})), "feeds")
-+    g.more_feeds += max(0, len(fed) - MAX_FEEDS)
+@@ -27,6 +27,7 @@ from fastapi import HTTPException, Query, Request
+ from fastapi.responses import JSONResponse
+ 
+ from ..db import DB
++from ..lineage import display_names
+ from ..feedback.schedule import TZ
+ from .views_picks import MAX_ID
+ 
+@@ -68,15 +69,9 @@ class _G:
+         return self._viewer_ids[key]
+ 
+     def _label(self, plex_user_id: int) -> str:
++        """The same name everywhere (T24b): `display_names`' precedence, else unknown."""
+         if self._labels is None:
+-            self._labels = {}
+-            for r in self.db.conn.execute("SELECT plex_user_id, plex_name FROM identity WHERE plex_name IS NOT NULL"):
+-                self._labels[r[0]] = r[1]
+-            # the latest name a viewer's plays were recorded under wins (the name reasons use)
+-            for r in self.db.conn.execute(
+-                    "SELECT plex_user_id, user_name FROM seed_user WHERE plex_user_id IS NOT NULL"
+-                    " ORDER BY run_id, user_name"):
+-                self._labels[r[0]] = r[1]
++            self._labels = display_names(self.db)          # the one precedence (T24b)
+         return self._labels.get(plex_user_id, UNKNOWN)
+ 
+     def out(self, **meta: Any) -> dict[str, Any]:
+diff --git a/src/recommender/db.py b/src/recommender/db.py
+index 87607c5..ddc90d8 100644
+--- a/src/recommender/db.py
++++ b/src/recommender/db.py
+@@ -290,6 +290,7 @@ SCHEMA = [
+     ALTER TABLE digest ADD COLUMN edit_failed_at REAL;     -- first failure of the owed edit since the last success (T20)
+     ALTER TABLE digest_pick ADD COLUMN reason TEXT;        -- the display reason, fixed at post time (T19)
+     ALTER TABLE digest_pick ADD COLUMN missing_since REAL; -- a playable title's key first missing from Plex (T21)
++    ALTER TABLE seed_user ADD COLUMN display_name TEXT;    -- Tautulli's friendly name, for display only (T24b)
+     """,
+ ]
+ 
+diff --git a/src/recommender/explain.py b/src/recommender/explain.py
+index 1173f35..e9d0db7 100644
+--- a/src/recommender/explain.py
++++ b/src/recommender/explain.py
+@@ -26,7 +26,7 @@ from . import archive
+ from .archive import ArchiveMiss, ArchiveTmdb
+ from .config import Config
+ from .db import DB
+-from .lineage import ENGINE_SECTIONS, recorded_picks
++from .lineage import ENGINE_SECTIONS, display_names, recorded_picks, viewer_name
+ from .pipeline import run_cycle
+ from .lanes import LANES
+ 
+@@ -156,11 +156,11 @@ def _iso(ts: float | None) -> str | None:
+     return dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="minutes") if ts is not None else None
+ 
+ 
+-def _viewer(db: DB, plex_user_id: int | None) -> str:
++def _viewer(names: dict[int, str], plex_user_id: int | None) -> str:
++    """A responder's name (T24b precedence via `display_names`), else unknown."""
+     if plex_user_id is None:
+         return "someone (not linked)"
+-    row = db.conn.execute("SELECT plex_name FROM identity WHERE plex_user_id = ?", (plex_user_id,)).fetchone()
+-    return row[0] if row and row[0] else "a Plex account (name unknown)"
++    return names.get(plex_user_id, "a Plex account (name unknown)")
+ 
+ 
+ def _feedback(db: DB, rec_id: int | None) -> list[dict] | str:
+@@ -168,7 +168,8 @@ def _feedback(db: DB, rec_id: int | None) -> list[dict] | str:
+         return "no feedback: not a recommendation"
+     rows = db.conn.execute("SELECT source, answer, plex_user_id, updated_at FROM feedback WHERE rec_id = ?"
+                            " ORDER BY updated_at, id", (rec_id,)).fetchall()
+-    return [{"source": r["source"], "answer": r["answer"], "viewer": _viewer(db, r["plex_user_id"]),
++    names = display_names(db) if any(r["plex_user_id"] is not None for r in rows) else {}   # once per page
++    return [{"source": r["source"], "answer": r["answer"], "viewer": _viewer(names, r["plex_user_id"]),
+              "at": _iso(r["updated_at"])} for r in rows] or "no feedback yet"
+ 
+ 
+@@ -335,6 +336,7 @@ def _sources(sources: list[str]) -> list[dict] | str:
+ 
+ 
+ def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> list[dict]:
++    names = display_names(db)
+     edges: dict[int, dict[str, float]] = {}
+     for r in db.conn.execute("SELECT seed_tmdb_id, direction, weight FROM candidate_seed WHERE run_id = ? AND lane = ?"
+                              " AND media_type = ? AND cand_tmdb_id = ?", (run_id, lane, media_type, tmdb_id)):
+@@ -345,6 +347,13 @@ def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> lis
+                             (run_id, lane, seed_id)).fetchone()
+         viewers = db.conn.execute("SELECT user_name, finished, plex_user_id FROM seed_user WHERE run_id = ? AND lane = ?"
+                                   " AND tmdb_id = ? ORDER BY engagement DESC, user_name", (run_id, lane, seed_id)).fetchall()
++        # one person once, by Plex id (a renamed Plex user has two usernames with one id); finished if any
++        # of their rows for this title is (still proven for this title: the T18 rule)
++        people: dict[Any, dict[str, Any]] = {}
++        for v in viewers:
++            key = ("id", v["plex_user_id"]) if v["plex_user_id"] is not None else ("name", v["user_name"])
++            p = people.setdefault(key, {"name": viewer_name(names, v["plex_user_id"], v["user_name"]), "finished": False})
++            p["finished"] = p["finished"] or bool(v["finished"])
+         # `finished` only ever comes from plays. Other viewers engaged by a partial watch *or a Seerr
+         # request* (seed_user doesn't say which), so they're "engaged", never "watched"
+         # forward + reverse = the seed's share of seed_affinity (Candidate.seeds), so the sum is meaningful
+@@ -352,8 +361,8 @@ def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> lis
+                     "seed_rank": s["rank"] if s else None,
+                     "weight": round(sum(x or 0.0 for x in w.values()), 6),
+                     "forward": w.get("forward"), "reverse": w.get("reverse"),
+-                    "finished_by": [v["user_name"] for v in viewers if v["finished"]],
+-                    "engaged_by": [v["user_name"] for v in viewers if not v["finished"]]})
++                    "finished_by": [p["name"] for p in people.values() if p["finished"]],
++                    "engaged_by": [p["name"] for p in people.values() if not p["finished"]]})
+     return sorted(out, key=lambda x: (-x["weight"], x["tmdb_id"]))
+ 
+ 
+diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
+index 66e5d7c..5c4db39 100644
+--- a/src/recommender/lineage.py
++++ b/src/recommender/lineage.py
+@@ -96,9 +96,9 @@ def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snaps
+                 n["seed"] += 1
+                 for v in s.viewers:
+                     c.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name,"
+-                              " engagement, finished, share) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
++                              " engagement, finished, share, display_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               (run_id, r.lane, s.media_type, s.tmdb_id, v.plex_user_id, v.user_name,
+-                               v.engagement, int(v.finished), v.share))
++                               v.engagement, int(v.finished), v.share, v.display_name))
+                     n["seed_user"] += 1
+             for cand, outcome, sc in r.outcomes():
+                 c.execute(
+@@ -176,3 +176,30 @@ def recorded_titles(db, run_id: int) -> dict[tuple[str, int], str]:
+             if p.get("title"):
+                 out[(lane, int(p["tmdb_id"]))] = p["title"]
+     return out
 +
 +
-+def _rec(db: DB, rec_id: int) -> dict[str, Any] | None:
-+    r = db.conn.execute("SELECT id, run_id, lane, media_type, tmdb_id, title, year, status FROM recommendation"
-+                        " WHERE id = ?", (rec_id,)).fetchone()
-+    return dict(r) if r else None
-+
-+
-+def _runs_meta(db: DB, run_ids: list[int]) -> list[dict[str, Any]]:
-+    out = []
-+    for rid in run_ids:
-+        r = db.conn.execute("SELECT id, kind, lineage, lineage_gaps FROM run WHERE id = ?", (rid,)).fetchone()
-+        try:
-+            gaps = json.loads(r["lineage_gaps"] or "[]")
-+        except ValueError:
-+            gaps = ["lineage gaps unreadable"]
-+        out.append({"run_id": r["id"], "kind": r["kind"], "lineage": r["lineage"] or "none", "gaps": gaps})
++def display_names(db) -> dict[int, str]:
++    """Plex user id -> the name to show (owner decision 2026-12-01). One precedence everywhere:
++    Tautulli's friendly name, else the username the viewer's plays were recorded under, else the
++    identity map's (Seerr) name, which only people without plays (responders, watchers) reach.
++    "Latest" follows the data's age (the snapshot a run used), not the run id: a dry run over an old
++    snapshot can't bring back an old name. Older runs and backfills get later names this way."""
++    out: dict[int, str] = {}
++    for r in db.conn.execute("SELECT plex_user_id, plex_name FROM identity WHERE plex_name IS NOT NULL"):
++        out[r[0]] = r[1]
++    # one ordered pass per column (oldest data first, so the latest overwrites): linear, no subqueries
++    for col in ("user_name", "display_name"):               # usernames over Seerr, friendly names over both
++        for r in db.conn.execute(
++                f"SELECT DISTINCT su.plex_user_id, su.{col}, COALESCE(r.snapshot_run_id, r.id) AS age, r.id"
++                f" FROM seed_user su JOIN run r ON r.id = su.run_id"
++                f" WHERE su.plex_user_id IS NOT NULL AND su.{col} IS NOT NULL ORDER BY age, r.id, su.{col}"):
++            out[r[0]] = r[1]
 +    return out
 +
 +
-+def pick_graph(db: DB, rec_id: int) -> dict[str, Any] | None:
-+    rec = _rec(db, rec_id)
-+    if rec is None:
-+        return None
-+    g = _G(db)
-+    _add_pick(g, rec, MAX_SEEDS)
-+    return _trim(g, view="pick", focus=f"p:{rec_id}", runs=_runs_meta(db, [rec["run_id"]]))
-+
-+
-+def week_runs(db: DB, run_id: int) -> list[int] | None:
-+    """The live runs in the same Mon–Sun week (America/Chicago) as this run; a dry run or preview alone."""
-+    r = db.conn.execute("SELECT id, kind, started_at FROM run WHERE id = ?", (run_id,)).fetchone()
-+    if r is None:
-+        return None
-+    if r["kind"] != "run":
-+        return [run_id]
-+    day = dt.datetime.fromtimestamp(r["started_at"], TZ).date()
-+    monday = dt.datetime.combine(day - dt.timedelta(days=day.weekday()), dt.time(), TZ)
-+    start, end = monday.timestamp(), (monday + dt.timedelta(days=7)).timestamp()
-+    return [x[0] for x in db.conn.execute("SELECT id FROM run WHERE kind = 'run' AND started_at >= ? AND started_at < ?"
-+                                          " ORDER BY id", (start, end))]
-+
-+
-+def week_graph(db: DB, run_id: int, focus: str | None = None) -> dict[str, Any] | None:
-+    runs = week_runs(db, run_id)
-+    if runs is None:
-+        return None
-+    g = _G(db)
-+    for rid in runs:
-+        for r in db.conn.execute("SELECT id, run_id, lane, media_type, tmdb_id, title, year, status FROM recommendation"
-+                                 " WHERE run_id = ? ORDER BY lane, score DESC, id", (rid,)):
-+            _add_pick(g, dict(r), WEEK_SEEDS)
-+    return _trim(g, view="week", focus=focus, runs=_runs_meta(db, runs))
-+
-+
-+def _drop(g: _G, nid: str) -> None:
-+    g.nodes.pop(nid, None)
-+    g.edges = {k: e for k, e in g.edges.items() if nid not in (e["data"]["source"], e["data"]["target"])}
-+    g.answers = {k: v for k, v in g.answers.items() if nid not in k}
-+
-+
-+def _trim(g: _G, *, view: str, focus: str | None, runs: list[dict[str, Any]]) -> dict[str, Any]:
-+    """Past MAX_NODES: drop the lowest-weight seeds, then fed picks (oldest first), then orphaned
-+    viewers. The view's own picks always stay."""
-+    truncated = False
-+    if len(g.nodes) > MAX_NODES:
-+        truncated = True
-+        weight: dict[str, float] = {}
-+        for e in g.edges.values():
-+            d = e["data"]
-+            if d["kind"] == "led_to":
-+                weight[d["source"]] = max(weight.get(d["source"], 0), d.get("weight", 0))
-+        order = [sid for sid, _ in sorted(weight.items(), key=lambda kv: (kv[1], kv[0]))]
-+        fed = [v["data"] for v in g.nodes.values() if v["data"].get("fed")]
-+        order += [d["id"] for d in sorted(fed, key=lambda d: (d["run_id"], int(d["id"][2:])))]   # oldest first
-+        for nid in order:
-+            if len(g.nodes) <= MAX_NODES:
-+                break
-+            if g.nodes.get(nid, {}).get("data", {}).get("fed"):
-+                g.more_feeds += 1                 # hidden later picks are counted, so the page says so
-+            _drop(g, nid)
-+            linked = {x for e in g.edges.values() for x in (e["data"]["source"], e["data"]["target"])} | \
-+                     {x for k in g.answers for x in k}
-+            for k in [k for k, n in g.nodes.items() if n["data"]["kind"] == "viewer" and k not in linked]:
-+                g.nodes.pop(k)
-+    return g.out(view=view, focus=focus, runs=runs, truncated=truncated)
-+
-+
-+def register(app, templates, db: DB) -> None:
-+    """GET only. `/api/graph?rec=<id>[&widen=week]` or `?run=<id>`; `/graph` draws it (vendored JS)."""
-+
-+    def _resolve(rec: int | None, run: int | None, widen: str) -> dict[str, Any]:
-+        if rec is not None:
-+            r = _rec(db, rec)
-+            if r is None:
-+                raise HTTPException(404, "no such pick")
-+            return week_graph(db, r["run_id"], focus=f"p:{rec}") if widen == "week" else pick_graph(db, rec)
-+        if run is not None:
-+            out = week_graph(db, run)
-+            if out is None:
-+                raise HTTPException(404, "no such run")
-+            return out
-+        raise HTTPException(400, "pass rec or run")
-+
-+    @app.get("/api/graph")
-+    def api_graph(rec: int | None = Query(None, ge=1, le=MAX_ID), run: int | None = Query(None, ge=1, le=MAX_ID),
-+                  widen: Literal["", "week"] = "") -> JSONResponse:
-+        return JSONResponse(_resolve(rec, run, widen))
-+
-+    @app.get("/graph")
-+    def graph_page(request: Request, rec: int | None = Query(None, ge=1, le=MAX_ID),
-+                   run: int | None = Query(None, ge=1, le=MAX_ID), widen: Literal["", "week"] = "") -> Any:
-+        if rec is None and run is None:
-+            raise HTTPException(400, "pass rec or run")
-+        if (rec is not None and _rec(db, rec) is None) or (run is not None and week_runs(db, run) is None):
-+            raise HTTPException(404, "not found")
-+        return templates.TemplateResponse(request, "graph.html", {"rec": rec, "run": run, "widen": widen})
-diff --git a/src/recommender/console/static/graph.css b/src/recommender/console/static/graph.css
-new file mode 100644
-index 0000000..108c249
---- /dev/null
-+++ b/src/recommender/console/static/graph.css
-@@ -0,0 +1,4 @@
-+/* The graph page. Cytoscape would inject an inline <style> (blocked by the CSP: default-src 'self');
-+   this sheet carries the same rule and has the id Cytoscape checks, so it doesn't try. */
-+.__________cytoscape_container { position: relative; }
-+#graph { position: relative; width: 100%; height: 70vh; min-height: 360px; border: 1px solid var(--line); border-radius: 6px; }
-diff --git a/src/recommender/console/static/graph.js b/src/recommender/console/static/graph.js
-new file mode 100644
-index 0000000..88e9d5b
---- /dev/null
-+++ b/src/recommender/console/static/graph.js
-@@ -0,0 +1,43 @@
-+// Draws /api/graph with Cytoscape + dagre (vendored; nothing from a CDN). Picks, and seeds that were
-+// earlier picks, link to their why page. Text goes in with textContent only.
-+(function () {
-+  const box = document.getElementById("graph");
-+  const note = document.getElementById("graph-note");
-+  const say = (t) => { if (note) note.textContent = t; };
-+  if (!box || typeof cytoscape === "undefined") { say("The graph library didn't load."); return; }
-+  const css = getComputedStyle(document.documentElement);
-+  const fg = css.getPropertyValue("--fg").trim() || "#1d1d1f";
-+  const accent = css.getPropertyValue("--accent").trim() || "#b4561e";
-+  const muted = css.getPropertyValue("--muted").trim() || "#6e6e73";
-+  fetch(box.dataset.src, { headers: { "Accept": "application/json" } })
-+    .then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
-+    .then((g) => {
-+      const notes = [];
-+      if (!g.nodes.length) notes.push("Nothing to show: this run added no picks.");
-+      if (g.truncated) notes.push("Trimmed to stay readable: the least important seeds (and older later picks) are hidden.");
-+      if (g.more_feeds) notes.push(g.more_feeds + " more later picks fed by these aren't shown.");
-+      (g.runs || []).forEach((r) => (r.gaps || []).forEach((x) => notes.push("Run " + r.run_id + ": " + x)));
-+      say(notes.join(" "));
-+      if (!g.nodes.length) return;
-+      const cy = cytoscape({
-+        container: box,
-+        elements: { nodes: g.nodes, edges: g.edges },
-+        layout: { name: typeof cytoscapeDagre !== "undefined" ? "dagre" : "breadthfirst", rankDir: "LR", nodeSep: 12, rankSep: 60 },
-+        style: [
-+          { selector: "node", style: { "label": "data(label)", "font-size": 11, "color": fg, "text-valign": "center",
-+              "text-halign": "right", "text-margin-x": 4, "width": 12, "height": 12, "background-color": muted } },
-+          { selector: 'node[kind = "pick"]', style: { "background-color": accent, "width": 16, "height": 16, "font-weight": "bold" } },
-+          { selector: 'node[kind = "viewer"]', style: { "shape": "round-rectangle" } },
-+          { selector: 'node[kind = "outcome"]', style: { "shape": "diamond" } },
-+          { selector: "node[?was_pick]", style: { "border-width": 2, "border-color": accent } },
-+          { selector: "edge", style: { "width": 1, "line-color": muted, "target-arrow-shape": "triangle",
-+              "target-arrow-color": muted, "curve-style": "bezier", "opacity": 0.7 } },
-+          { selector: 'edge[kind = "feeds"]', style: { "line-color": accent, "target-arrow-color": accent, "width": 2, "line-style": "dashed" } },
-+          { selector: 'edge[kind = "answered"]', style: { "label": "data(answer)", "font-size": 9, "color": muted } },
-+        ],
-+      });
-+      if (g.focus) { const f = cy.getElementById(g.focus); f.style({ "border-width": 3, "border-color": fg }); cy.center(f); }
-+      cy.on("tap", "node[href]", (e) => { window.location.href = e.target.data("href"); });
-+    })
-+    .catch((err) => say("The graph couldn't be loaded (" + err.message + ")."));
-+})();
-diff --git a/src/recommender/console/static/vendor/LICENSE.cytoscape b/src/recommender/console/static/vendor/LICENSE.cytoscape
-new file mode 100644
-index 0000000..22fcccd
---- /dev/null
-+++ b/src/recommender/console/static/vendor/LICENSE.cytoscape
-@@ -0,0 +1,19 @@
-+Copyright (c) 2016-2024, The Cytoscape Consortium.
-+
-+Permission is hereby granted, free of charge, to any person obtaining a copy of
-+this software and associated documentation files (the “Software”), to deal in
-+the Software without restriction, including without limitation the rights to
-+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
-+of the Software, and to permit persons to whom the Software is furnished to do
-+so, subject to the following conditions:
-+
-+The above copyright notice and this permission notice shall be included in all
-+copies or substantial portions of the Software.
-+
-+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-+SOFTWARE.
-\ No newline at end of file
-diff --git a/src/recommender/console/static/vendor/LICENSE.cytoscape-dagre b/src/recommender/console/static/vendor/LICENSE.cytoscape-dagre
-new file mode 100644
-index 0000000..2b81900
---- /dev/null
-+++ b/src/recommender/console/static/vendor/LICENSE.cytoscape-dagre
-@@ -0,0 +1,21 @@
-+
-+
-+Copyright (c) 2016-2018, 2020, 2022, The Cytoscape Consortium.
-+
-+Permission is hereby granted, free of charge, to any person obtaining a copy of
-+this software and associated documentation files (the “Software”), to deal in
-+the Software without restriction, including without limitation the rights to
-+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
-+of the Software, and to permit persons to whom the Software is furnished to do
-+so, subject to the following conditions:
-+
-+The above copyright notice and this permission notice shall be included in all
-+copies or substantial portions of the Software.
-+
-+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-+SOFTWARE.
-\ No newline at end of file
-diff --git a/src/recommender/console/static/vendor/LICENSE.dagre b/src/recommender/console/static/vendor/LICENSE.dagre
-new file mode 100644
-index 0000000..7d7dd94
---- /dev/null
-+++ b/src/recommender/console/static/vendor/LICENSE.dagre
-@@ -0,0 +1,19 @@
-+Copyright (c) 2012-2014 Chris Pettitt
-+
-+Permission is hereby granted, free of charge, to any person obtaining a copy
-+of this software and associated documentation files (the "Software"), to deal
-+in the Software without restriction, including without limitation the rights
-+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-+copies of the Software, and to permit persons to whom the Software is
-+furnished to do so, subject to the following conditions:
-+
-+The above copyright notice and this permission notice shall be included in
-+all copies or substantial portions of the Software.
-+
-+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-+THE SOFTWARE.
-diff --git a/src/recommender/console/static/vendor/LICENSE.htmx b/src/recommender/console/static/vendor/LICENSE.htmx
-new file mode 100644
-index 0000000..d3061a3
---- /dev/null
-+++ b/src/recommender/console/static/vendor/LICENSE.htmx
-@@ -0,0 +1,13 @@
-+Zero-Clause BSD
-+=============
-+
-+Permission to use, copy, modify, and/or distribute this software for
-+any purpose with or without fee is hereby granted.
-+
-+THE SOFTWARE IS PROVIDED “AS IS” AND THE AUTHOR DISCLAIMS ALL
-+WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES
-+OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE
-+FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY
-+DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
-+AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
-+OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-diff --git a/src/recommender/console/static/vendor/VERSIONS b/src/recommender/console/static/vendor/VERSIONS
-new file mode 100644
-index 0000000..2bd0672
---- /dev/null
-+++ b/src/recommender/console/static/vendor/VERSIONS
-@@ -0,0 +1,11 @@
-+# Vendored browser libraries (served from /static/vendor; nothing loads from a CDN).
-+# Each was fetched from the npm registry and its tarball checked against the registry's sha512 integrity.
-+cytoscape@3.30.4 sha512-OxtlZwQl1WbwMmLiyPSEBuzeTIQnwZhJYYWFzZ2PhEHVFwpeaqNIkUzSiso00D98qk60l8Gwon2RP304d3BJ1A==
-+dagre@0.8.5 sha512-/aTqmnRta7x7MCCpExk7HQL2O4owCT2h8NT//9I1OQ9vt29Pa0BzSAkR5lwFUcQ7491yVi/3CXU9jQ5o0Mn2Sw==
-+cytoscape-dagre@2.5.0 sha512-VG2Knemmshop4kh5fpLO27rYcyUaaDkRw+6PiX4bstpB+QFt0p2oauMrsjVbUamGWQ6YNavh7x2em2uZlzV44g==
-+htmx.org@2.0.4 sha512-HLxMCdfXDOJirs3vBZl/ZLoY+c7PfM4Ahr2Ad4YXh6d22T5ltbTXFFkpx9Tgb2vvmWFMbIc3LqN2ToNkZJvyYQ==
-+# File sha256:
-+1bb5340e549511e111b31e5684872c949ad33d40ea5dba0ad8e7d90c62c7b3b9  cytoscape.min.js
-+62eb9787ccfdbdf4148d4d99d31dbf9ee4770eafee81e637d759b52aac22cd51  dagre.min.js
-+bf70fe402991dcbff33e05a7e4a5271c78020bb75e85d1c80ab7538e4157112e  cytoscape-dagre.js
-+e209dda5c8235479f3166defc7750e1dbcd5a5c1808b7792fc2e6733768fb447  htmx.min.js
-diff --git a/src/recommender/console/templates/graph.html b/src/recommender/console/templates/graph.html
-new file mode 100644
-index 0000000..6ecb47f
---- /dev/null
-+++ b/src/recommender/console/templates/graph.html
-@@ -0,0 +1,15 @@
-+{% extends "base.html" %}
-+{% block title %}Lineage · Recommender console{% endblock %}
-+{% block content %}
-+<link id="__________cytoscape_stylesheet" rel="stylesheet" href="/static/graph.css">
-+<h1>Lineage</h1>
-+<p class="muted">Viewers → seed titles → picks → outcomes. A pick that later became a seed links to the picks it fed.
-+  {% if rec and widen != "week" %}<a href="/graph?rec={{ rec }}&widen=week">Widen to its week</a>{% endif %}
-+  {% if rec and widen == "week" %}<a href="/graph?rec={{ rec }}">Back to this pick</a>{% endif %}</p>
-+<p id="graph-note" class="muted"></p>
-+<div id="graph" data-src="/api/graph?{% if rec %}rec={{ rec }}{% else %}run={{ run }}{% endif %}{% if widen %}&widen={{ widen }}{% endif %}"></div>
-+<script src="/static/vendor/cytoscape.min.js"></script>
-+<script src="/static/vendor/dagre.min.js"></script>
-+<script src="/static/vendor/cytoscape-dagre.js"></script>
-+<script src="/static/graph.js"></script>
-+{% endblock %}
-diff --git a/src/recommender/console/templates/picks_why.html b/src/recommender/console/templates/picks_why.html
-index 182cdc5..a3a5104 100644
---- a/src/recommender/console/templates/picks_why.html
-+++ b/src/recommender/console/templates/picks_why.html
-@@ -6,6 +6,7 @@
- {% if not_live %}<p class="notlive">Not live: this is from a {{ x.run_kind }}. Nothing was added.</p>{% endif %}
- <p class="muted">{{ library }} · <a href="/runs/{{ x.run_id }}">run {{ x.run_id }}</a> ({{ x.run_kind }}, {{ x.run_trigger }}, {{ x.run_started }}) · lineage {{ x.lineage }} · {{ x.outcome }}{% if x.drop_reason != "not dropped" %}: {{ x.drop_reason }}{% endif %}</p>
- <p class="reason">{{ x.reason }}</p>
-+{% if x.rec_id %}<p><a href="/graph?rec={{ x.rec_id }}">Lineage graph</a></p>{% endif %}
++def viewer_name(names: dict[int, str], plex_user_id: int | None, recorded: str | None) -> str:
++    """How a seed viewer is shown: `display_names`' answer for that Plex id (friendly name, else the
++    latest username, else Seerr's), else the name recorded with this play."""
++    if plex_user_id is not None and plex_user_id in names:
++        return names[plex_user_id]
++    return recorded or "a Plex account (name unknown)"
+diff --git a/src/recommender/profile.py b/src/recommender/profile.py
+index 8f2bdea..f22167d 100644
+--- a/src/recommender/profile.py
++++ b/src/recommender/profile.py
+@@ -83,6 +83,7 @@ class SeedViewer:
+     engagement: float            # decayed engagement with this title (before per-user normalization)
+     finished: bool
+     share: float = 0.0           # this viewer's contribution to the seed's strength (shares sum to it, with the owner's)
++    display_name: str | None = None   # Tautulli's friendly name, for display only (never a key; T24b)
  
- <h2>Score</h2>
- <p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·
-diff --git a/src/recommender/console/templates/run.html b/src/recommender/console/templates/run.html
-index c99f6a4..b49f59c 100644
---- a/src/recommender/console/templates/run.html
-+++ b/src/recommender/console/templates/run.html
-@@ -13,6 +13,7 @@
- </dl>
- {% if run.gaps %}<h2>What isn't recorded</h2><ul class="gaps">{% for g in run.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
- <h2>Picks</h2>
-+<p><a href="/graph?run={{ run.id }}">Lineage graph for this week</a></p>
- {% if picks %}
- <div class="scroll"><table>
-   <thead><tr><th>Library</th><th>Title</th><th>Score</th><th>Added</th></tr></thead>
-diff --git a/src/recommender/console/web.py b/src/recommender/console/web.py
-index 00ff69d..7beded4 100644
---- a/src/recommender/console/web.py
-+++ b/src/recommender/console/web.py
-@@ -207,6 +207,8 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None =
  
-     from .views_picks import register as register_picks
-     register_picks(app, templates, db, time.time)
-+    from .graph import register as register_graph
-+    register_graph(app, templates, db)
+ @dataclass
+@@ -196,13 +197,16 @@ def build_profiles(snap: dict, tmdb: Tmdb, *, half_life_days: float = 240, user_
+         by_lane[lane_of_details(mt, det(mt, tid))][user][(mt, tid)] = w
  
-     # Starlette: the last middleware added runs first. Host check, then headers, then CSRF.
-     app.add_middleware(CsrfMiddleware, tokens=tokens)
-diff --git a/tests/test_graph.py b/tests/test_graph.py
+     user_ids = {p["user"]: p.get("user_id") for p in snap["plays"]}
++    display = {p["user"]: p["friendly_name"] for p in snap["plays"] if p.get("friendly_name")}
+     return {lane: _lane_profile(lane, eng, det, finished, user_cap, seeds_per_lane.get(lane, 15), snap["collected_at"],
+-                                user_ids)
++                                user_ids, display)
+             for lane, eng in by_lane.items()}
+ 
+ 
+-def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, user_ids=None) -> TasteProfile:
++def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, user_ids=None,
++                  display=None) -> TasteProfile:
+     user_ids = user_ids or {}
++    display = display or {}
+     shares = _cap_shares({u: math.sqrt(sum(t.values())) for u, t in eng.items()}, user_cap)
+     genres, langs, decades, media = defaultdict(float), defaultdict(float), defaultdict(float), defaultdict(float)
+     title_strength: dict[tuple[str, int], float] = defaultdict(float)
+@@ -239,7 +243,8 @@ def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, use
+             strength=round(title_strength[k], 5), finishers=len(finished.get(k, ())), engagers=engagers[k],
+             rank_score=round(rank[k], 5),
+             genres=[GENRE_NAMES.get(g, str(g)) for g in genres_of(d)], language=lang_bucket(d),
+-            viewers=sorted((SeedViewer(user_name=u, plex_user_id=user_ids.get(u), engagement=round(t[k], 5),
++            viewers=sorted((SeedViewer(user_name=u, plex_user_id=user_ids.get(u), display_name=display.get(u),
++                                       engagement=round(t[k], 5),
+                                        finished=u in finished.get(k, ()),
+                                        share=round(shares[u] * t[k] / sum(t.values()), 6))
+                             for u, t in eng.items() if k in t and u != "__owner_rating__"),
+diff --git a/tests/test_db.py b/tests/test_db.py
+index c7dcce8..360c786 100644
+--- a/tests/test_db.py
++++ b/tests/test_db.py
+@@ -473,7 +473,7 @@ V4_COLUMNS = {
+     "seed": ["run_id", "lane", "media_type", "tmdb_id", "title", "year", "rank", "strength", "rank_score",
+              "finishers", "engagers", "genres", "excluded_by"],
+     "seed_user": ["run_id", "lane", "media_type", "tmdb_id", "plex_user_id", "user_name", "engagement", "finished",
+-                  "share"],
++                  "share", "display_name"],
+     "candidate": ["run_id", "lane", "media_type", "tmdb_id", "title", "year", "sources", "outcome", "drop_reason",
+                   "score", "base_score", "rank", "features", "multipliers", "mmr_penalty", "new_release", "reason",
+                   "pick_rank", "slot", "main_genre", "genres"],
+diff --git a/tests/test_friendly_names.py b/tests/test_friendly_names.py
 new file mode 100644
-index 0000000..c8baed2
+index 0000000..4a2c603
 --- /dev/null
-+++ b/tests/test_graph.py
-@@ -0,0 +1,471 @@
-+"""T24: the lineage graph (M1.6, M2.5) as Cytoscape JSON, and its page (vendored JS, no CDN)."""
++++ b/tests/test_friendly_names.py
+@@ -0,0 +1,319 @@
++"""T24b: viewers are shown by their Tautulli friendly names (owner decision 2026-12-01); picks unchanged."""
 +
-+import re
 +import time
++from types import SimpleNamespace
 +
-+from fastapi.testclient import TestClient
-+from test_replay import recorded_run
-+from test_web import BASE, _cfg, _secrets
++from cycle_fixture import TODAY, fixture_transport, llm_suggestions, recommended, snapshot
++from test_replay import cfg
 +
-+from recommender.console import graph as gr
-+from recommender.console.main import build
++from recommender import collect as collect_mod
++from recommender.clients.tmdb import Tmdb
 +from recommender.db import DB
++from recommender.explain import explain
++from recommender.lineage import display_names, persist_cycle, viewer_name
++from recommender.pipeline import run_cycle
++from recommender.reasons import display_reason
++
++FRIENDLY = {u: ("Priya" if u == "priya" else f"{u.title()} F") for u in {p["user"] for p in snapshot()["plays"]}}
 +
 +
-+def with_recs(d, run):
-+    """Record every picked candidate of the run as added (as act.add_picks would)."""
-+    ids = []
-+    for c in d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' ORDER BY lane, pick_rank",
-+                            (run,)).fetchall():
-+        ids.append(d.conn.execute(
-+            "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason,"
-+            " features, added_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '', '{}', ?, 'imported')",
-+            (run, c["lane"], c["media_type"], c["tmdb_id"], c["title"], c["year"], c["score"] or 0.5, time.time())).lastrowid)
-+    d.conn.commit()
-+    return ids
++def friendly_snapshot():
++    snap = snapshot()
++    for p in snap["plays"]:
++        p["friendly_name"] = FRIENDLY.get(p["user"])
++    return snap
 +
 +
-+def kinds(g, what):
-+    return [x["data"] for x in g[what]]
++def record(tmp_path, snap, d=None):
++    d = d or DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    d.save_snapshot(run, snap)
++    res = run_cycle(cfg(), snap, Tmdb("k", d, transport=fixture_transport([]), retries=0), d, None, today=TODAY,
++                    recommended=recommended(), llm_suggestions=llm_suggestions())
++    persist_cycle(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
++    return d, run, res
 +
 +
-+def client(tmp_path, d):
-+    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
-+    return TestClient(app, base_url=BASE)
++def picks(res):
++    return {r.lane: [(p.c.tmdb_id, p.score) for p in r.picks] for r in res}
 +
 +
-+def test_pick_ego_graph_nodes_edges(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    recs = with_recs(d, run)
-+    rid = next(r for r in recs if d.conn.execute(
-+        "SELECT 1 FROM candidate_seed cs JOIN recommendation rec ON rec.tmdb_id = cs.cand_tmdb_id AND rec.lane = cs.lane"
-+        " WHERE rec.id = ? AND cs.run_id = ?", (r, run)).fetchone())
-+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (5, 'Sam', '111', 'seerr')")
-+    now = time.time()
-+    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, rec_id, state)"
-+                   " SELECT 5, media_type, tmdb_id, 0, ?, id, 'new' FROM recommendation WHERE id = ?", (now, rid))
-+    for did, plex, ans in (("111", 5, "loved"), ("222", None, "want")):
-+        d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer, created_at,"
-+                       " updated_at) VALUES ('dm', 1, ?, ?, ?, ?, ?, ?)", (rid, did, plex, ans, now, now))
-+    d.conn.commit()
-+    g = gr.pick_graph(d, rid)
-+    nodes = {n["id"]: n for n in kinds(g, "nodes")}
-+    edges = kinds(g, "edges")
-+    pick = f"p:{rid}"
-+    assert nodes[pick]["kind"] == "pick" and nodes[pick]["href"] == f"/picks/{rid}"
-+    seeds = [e for e in edges if e["kind"] == "led_to" and e["target"] == pick]
-+    assert 1 <= len(seeds) <= gr.MAX_SEEDS and all(nodes[e["source"]]["kind"] == "seed" for e in seeds)
-+    assert any(e["kind"] == "finished" and nodes[e["source"]]["kind"] == "viewer" and e["target"] == seeds[0]["source"]
-+               for e in edges)                                       # viewers who finished the top seed
-+    assert any(e["kind"] == "outcome" and nodes[e["target"]]["label"] == "imported" for e in edges)
-+    label = {n["id"]: n["label"] for n in nodes.values()}
-+    watchers = [label[e["source"]] for e in edges if e["kind"] == "finished" and e["target"] == pick]
-+    assert watchers == ["Sam"]                                       # Sam (plex 5) finished the pick
-+    answered = {(label[e["source"]], e["answer"]) for e in edges if e["kind"] == "answered"}
-+    assert answered == {("Sam", "loved"), (gr.ANON, "want")}
-+    assert all(not v["id"][2:].isdigit() or int(v["id"][2:]) < 100 for v in nodes.values() if v["kind"] == "viewer")
-+    assert g["view"] == "pick" and g["focus"] == pick and not g["truncated"]
++def test_picks_are_unchanged_by_friendly_names(tmp_path):
++    _, _, plain = record(tmp_path, snapshot())
++    _, _, named = record(tmp_path / "b", friendly_snapshot(), DB((tmp_path / "b").mkdir() or tmp_path / "b" / "e.db"))
++    assert picks(plain) == picks(named) and any(picks(plain).values())
 +
 +
-+def test_feeds_edge_pick_to_later_seed(tmp_path):
-+    """M2.5: a pick that later became a seed links to the later picks it led to."""
-+    d, run, _ = recorded_run(tmp_path)
-+    rid = with_recs(d, run)[0]
-+    rec = d.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rid,)).fetchone()
-+    run2 = d.start_run("run")
-+    d.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, ?, ?, ?, ?, 1)",
-+                   (run2, rec["lane"], rec["media_type"], rec["tmdb_id"], rec["title"]))
-+    d.conn.execute("INSERT INTO candidate_seed VALUES (?, ?, ?, 777001, ?, 'forward', 0.2)",
-+                   (run2, rec["lane"], rec["media_type"], rec["tmdb_id"]))
-+    later = d.conn.execute(
-+        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
-+        " added_at, status) VALUES (?, ?, ?, 777001, 'The Later Pick', 2025, 0.6, '[]', '', '{}', ?, 'added')",
-+        (run2, rec["lane"], rec["media_type"], time.time())).lastrowid
-+    d.conn.commit()
-+    g = gr.pick_graph(d, rid)
-+    feeds = [e for e in kinds(g, "edges") if e["kind"] == "feeds"]
-+    assert [(e["source"], e["target"]) for e in feeds] == [(f"p:{rid}", f"p:{later}")]
-+    assert any(n["id"] == f"p:{later}" and n["label"].startswith("The Later Pick") for n in kinds(g, "nodes"))
-+    assert not [e for e in kinds(gr.pick_graph(d, later), "edges") if e["kind"] == "feeds"]   # no feeds backwards
++def test_seed_viewers_recorded_and_shown_by_friendly_name(tmp_path):
++    d, run, _ = record(tmp_path, friendly_snapshot())
++    rows = d.conn.execute("SELECT DISTINCT user_name, display_name FROM seed_user WHERE run_id = ?", (run,)).fetchall()
++    assert rows and all(r["display_name"] == FRIENDLY[r["user_name"]] for r in rows)
++    c = d.conn.execute("SELECT c.media_type, c.tmdb_id FROM candidate c JOIN candidate_seed s ON s.run_id = c.run_id"
++                       " AND s.lane = c.lane AND s.cand_tmdb_id = c.tmdb_id WHERE c.run_id = ? AND c.outcome = 'picked'"
++                       " LIMIT 1", (run,)).fetchone()
++    seeds = explain(d, run_id=run, media_type=c[0], tmdb_id=c[1])["seeds"]
++    shown = {n for s in seeds for n in s["finished_by"] + s["engaged_by"]}
++    assert shown and shown <= set(FRIENDLY.values())                  # never the usernames
++    top = max(seeds, key=lambda s: s["weight"])
++    if top["finished_by"]:                                           # the reason names the top seed's finishers
++        reason = display_reason(seeds, "stored", max_len=200)
++        assert any(n in reason for n in FRIENDLY.values()) and not any(u in reason.split() for u in FRIENDLY)
 +
 +
-+def test_default_view_size_cap(tmp_path):
-+    """Today's scale (7 picks, top 3 seeds each) is readable untrimmed; a huge graph is trimmed to MAX_NODES."""
-+    d, run, _ = recorded_run(tmp_path)
-+    with_recs(d, run)
-+    week = gr.week_graph(d, run)
-+    picks = [n for n in kinds(week, "nodes") if n["kind"] == "pick"]
-+    per_pick = {}
-+    for e in kinds(week, "edges"):
-+        if e["kind"] == "led_to":
-+            per_pick[e["target"]] = per_pick.get(e["target"], 0) + 1
-+    assert len(picks) == 7 and max(per_pick.values()) <= gr.WEEK_SEEDS and not week["truncated"]
-+    assert len(week["nodes"]) <= gr.MAX_NODES
-+    big = DB(tmp_path / "big.db")                                   # 40 picks × 3 seeds × 4 viewers each: too many
-+    r = big.start_run("run")
-+    for p in range(40):
-+        big.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                         " added_at, status) VALUES (?, 'movie', 'movie', ?, ?, 0.5, '[]', '{}', 0, 'added')", (r, 1000 + p, f"P{p}"))
-+        for s in range(3):
-+            sid = 5000 + p * 10 + s
-+            big.conn.execute("INSERT INTO candidate_seed VALUES (?, 'movie', 'movie', ?, ?, 'forward', ?)",
-+                             (r, 1000 + p, sid, 0.01 * (s + 1)))
-+            big.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, 'movie', 'movie', ?, ?, 1)",
-+                             (r, sid, f"S{sid}"))
-+            for v in range(4):
-+                big.conn.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, user_name, finished)"
-+                                 " VALUES (?, 'movie', 'movie', ?, ?, 1)", (r, sid, f"viewer{p}-{s}-{v}"))
-+    big.conn.commit()
-+    g = gr.week_graph(big, r)
-+    assert g["truncated"] and len(g["nodes"]) <= gr.MAX_NODES
-+    assert len([n for n in kinds(g, "nodes") if n["kind"] == "pick"]) == 40          # picks are never trimmed
-+    linked = {x for e in kinds(g, "edges") for x in (e["source"], e["target"])}
-+    assert all(n["id"] in linked for n in kinds(g, "nodes") if n["kind"] == "viewer")   # no orphan viewers
++def test_older_runs_get_friendly_names_from_later_data(tmp_path):
++    """A run recorded before friendly names (or a backfill) shows them once any later run has them."""
++    d, old, _ = record(tmp_path, snapshot())
++    assert d.conn.execute("SELECT COUNT(*) FROM seed_user WHERE run_id = ? AND display_name IS NOT NULL", (old,)).fetchone()[0] == 0
++    record(tmp_path, friendly_snapshot(), d)                         # the next run carries friendly names
++    c = d.conn.execute("SELECT c.media_type, c.tmdb_id FROM candidate c JOIN candidate_seed s ON s.run_id = c.run_id"
++                       " AND s.lane = c.lane AND s.cand_tmdb_id = c.tmdb_id WHERE c.run_id = ? AND c.outcome = 'picked'"
++                       " LIMIT 1", (old,)).fetchone()
++    seeds = explain(d, run_id=old, media_type=c[0], tmdb_id=c[1])["seeds"]
++    names = {n for s in seeds for n in s["finished_by"]}
++    assert names and names <= set(FRIENDLY.values())
 +
 +
-+def test_widen_to_week(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    recs = with_recs(d, run)
-+    c = client(tmp_path, d)
-+    one = c.get(f"/api/graph?rec={recs[0]}").json()
-+    week = c.get(f"/api/graph?rec={recs[0]}&widen=week").json()
-+    assert one["view"] == "pick" and len([n for n in one["nodes"] if n["data"]["kind"] == "pick"]) >= 1
-+    assert week["view"] == "week" and [r["run_id"] for r in week["runs"]] == [run] and week["focus"] == f"p:{recs[0]}"
-+    assert {f"p:{r}" for r in recs} <= {n["data"]["id"] for n in week["nodes"]}
-+    assert c.get(f"/api/graph?run={run}").json()["view"] == "week"
-+    page = c.get(f"/graph?rec={recs[0]}").text
-+    assert f"/graph?rec={recs[0]}&amp;widen=week" in page or f"/graph?rec={recs[0]}&widen=week" in page
++def test_viewer_name_uses_the_lookup_then_the_recorded_name():
++    names = {7: "Priya"}
++    assert viewer_name(names, 7, "priya_r93") == "Priya"
++    assert viewer_name(names, 8, "kai_l") == "kai_l"                 # no friendly name known: the username
++    assert viewer_name(names, None, None) == "a Plex account (name unknown)"
 +
 +
-+def test_graph_errors(tmp_path):
-+    d = DB(tmp_path / "engine.db")
-+    c = client(tmp_path, d)
-+    assert c.get("/api/graph").status_code == 400
-+    assert c.get("/api/graph?rec=99").status_code == 404 and c.get("/api/graph?run=99").status_code == 404
-+    assert c.get("/graph?rec=99").status_code == 404
-+    assert c.get("/api/graph?rec=99999999999999999999").status_code == 422
-+
-+
-+def test_nothing_loads_from_a_cdn(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    recs = with_recs(d, run)
-+    c = client(tmp_path, d)
-+    page = c.get(f"/graph?rec={recs[0]}").text
-+    srcs = re.findall(r'<script[^>]+src="([^"]+)"', page)
-+    assert srcs and all(s.startswith("/static/") for s in srcs), srcs
-+    assert "//" not in "".join(srcs) and "cdn" not in page.lower()
-+    for f in ("vendor/cytoscape.min.js", "vendor/dagre.min.js", "vendor/cytoscape-dagre.js", "vendor/htmx.min.js",
-+              "graph.js", "vendor/LICENSE.cytoscape", "vendor/LICENSE.htmx", "vendor/VERSIONS"):
-+        assert c.get(f"/static/{f}").status_code == 200, f
-+    js = c.get("/static/graph.js").text
-+    assert "http" not in js                                          # no remote fetches from the graph script
-+
-+
-+
-+def test_graph_page_works_under_the_csp(tmp_path):
-+    """The CSP (default-src 'self') blocks inline styles; Cytoscape skips its own when this id exists."""
-+    d, run, _ = recorded_run(tmp_path)
-+    recs = with_recs(d, run)
-+    c = client(tmp_path, d)
-+    r = c.get(f"/graph?rec={recs[0]}")
-+    assert "default-src 'self'" in r.headers["content-security-policy"]
-+    assert 'id="__________cytoscape_stylesheet" rel="stylesheet" href="/static/graph.css"' in r.text
-+    assert "<style" not in r.text and " style=" not in r.text                 # nothing inline
-+    assert ".__________cytoscape_container { position: relative; }" in c.get("/static/graph.css").text
-+    vendor = (gr.__file__.rsplit("/", 1)[0]) + "/static/vendor/cytoscape.min.js"
-+    assert '"__________cytoscape_stylesheet"' in open(vendor).read()            # the id the library checks
-+
-+
-+def _closed(g):
-+    ids = {n["data"]["id"] for n in g["nodes"]}
-+    assert len(ids) == len(g["nodes"])
-+    eids = [e["data"]["id"] for e in g["edges"]]
-+    assert len(eids) == len(set(eids))                                   # stable ids, no duplicate edges
-+    for e in g["edges"]:
-+        assert e["data"]["source"] in ids and e["data"]["target"] in ids, e
-+
-+
-+def test_pick_without_lineage_is_valid(tmp_path):
-+    d = DB(tmp_path / "engine.db")
-+    r = d.start_run("run")
++def test_responders_shown_by_friendly_name(tmp_path):
++    d, run, _ = record(tmp_path, friendly_snapshot())
++    uid = d.conn.execute("SELECT plex_user_id FROM seed_user WHERE run_id = ? AND user_name = 'priya'", (run,)).fetchone()[0]
++    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (?, 'priya_seerr', '9', 'seerr')", (uid,))
++    assert display_names(d)[uid] == "Priya"                          # the friendly name beats Seerr's
++    c = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()
 +    rid = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                         " added_at, status) VALUES (?, 'movie', 'movie', 9, 'Lone', 0.5, '[]', '{}', 0, 'added')", (r,)).lastrowid
++                         " added_at, status) VALUES (?, ?, ?, ?, ?, 0.5, '[]', '{}', ?, 'added')",
++                         (run, c["lane"], c["media_type"], c["tmdb_id"], c["title"], time.time())).lastrowid
++    now = time.time()
++    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer, created_at, updated_at)"
++                   " VALUES ('dm', 1, ?, '9', ?, 'loved', ?, ?)", (rid, uid, now, now))
 +    d.conn.commit()
-+    g = gr.pick_graph(d, rid)
-+    assert {n["data"]["kind"] for n in g["nodes"]} == {"pick", "outcome"} and len(g["edges"]) == 1
-+    _closed(g)
++    assert explain(d, rec_id=rid)["feedback"][0]["viewer"] == "Priya"
++    from recommender.console.graph import pick_graph
++    labels = {n["data"]["label"] for n in pick_graph(d, rid)["nodes"] if n["data"]["kind"] == "viewer"}
++    assert "Priya" in labels and "priya" not in labels and "priya_seerr" not in labels
 +
 +
-+def test_edges_closed_and_no_duplicates(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    with_recs(d, run)
-+    _closed(gr.week_graph(d, run))
++def test_collect_keeps_the_friendly_name(tmp_path, monkeypatch):
++    """The snapshot's plays carry Tautulli's friendly_name next to the username."""
++    row = {"user_id": 7, "user": "priya_r93", "friendly_name": "Priya", "date": 1, "percent_complete": 100,
++           "watched_status": 1, "rating_key": 5, "media_type": "movie", "title": "T", "grandparent_title": "",
++           "play_duration": 6000, "duration": 6000, "parent_media_index": None, "media_index": None}
++    empty = SimpleNamespace(tags=lambda: {}, movies=lambda: [], series=lambda: [], exclusions=lambda: [])
++    clients = SimpleNamespace(plex=SimpleNamespace(section_items=lambda sid: []), radarr=empty, sonarr=empty,
++                              seerr=SimpleNamespace(requests=lambda: []), provider=None, tmdb=None,
++                              tautulli=SimpleNamespace(history=lambda sid, after: [dict(row)]))
++    monkeypatch.setattr(collect_mod.Resolver, "resolve_play",
++                        lambda self, p: SimpleNamespace(tmdb_id=99, media_type="movie", source="test"))
++    c = cfg()
++    c.plex_sections = {"1": "movies"}
++    snap = collect_mod.collect(c, clients, DB(tmp_path / "e.db"))
++    assert [(p["user"], p["friendly_name"]) for p in snap["plays"]] == [("priya_r93", "Priya")]
 +
 +
-+def test_week_with_zero_recommendations_and_unknown_widen(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)                                  # a run, but no recommendation rows
-+    assert gr.week_graph(d, run)["nodes"] == []
-+    recs = with_recs(d, run)
-+    c = client(tmp_path, d)
-+    assert c.get(f"/api/graph?rec={recs[0]}&widen=bogus").status_code == 422
-+    assert c.get("/api/graph?rec=0").status_code == 422
++# ---- first-pass additions by the test engineer ----
++
++import pytest
++
++from recommender import archive
++from recommender.archive import Recorder
++from recommender.explain import replay
++from recommender.feedback.digest_render import safe
++from recommender.llm import build_prompt
++from recommender.profile import build_profiles
 +
 +
-+def test_html_in_viewer_names_stays_data(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    rid = with_recs(d, run)[0]
-+    evil = "<script>alert(1)</script>"
-+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (7, ?, '9', 'seerr')", (evil,))
-+    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, rec_id, state)"
-+                   " SELECT 7, media_type, tmdb_id, 0, 1, id, 'new' FROM recommendation WHERE id = ?", (rid,))
++def _picked(d, run):
++    return d.conn.execute("SELECT c.media_type, c.tmdb_id FROM candidate c WHERE c.run_id = ? AND c.outcome = 'picked'"
++                          " AND EXISTS (SELECT 1 FROM candidate_seed s WHERE s.run_id = c.run_id AND s.lane = c.lane"
++                          " AND s.cand_tmdb_id = c.tmdb_id)", (run,)).fetchall()
++
++
++def test_replay_identical_with_friendly_names(tmp_path):
++    """A recorded run whose snapshot carries friendly names replays to the same picks."""
++    snap = friendly_snapshot()
++    d = DB(tmp_path / "engine.db")
++    snap_run = d.start_run("collect")
++    d.save_snapshot(snap_run, snap)
++    run = d.start_run("run")
++    tmdb = Tmdb("k", d, transport=fixture_transport([]), retries=0)
++    rec = Recorder()
++    tmdb.recorder = rec
++    live = run_cycle(cfg(), snap, tmdb, d, None, today=TODAY, recommended=recommended(), llm_suggestions=llm_suggestions())
++    tmdb.recorder = None
++    persist_cycle(d, run, live, cfg=cfg(), snapshot_run_id=snap_run, trigger="manual")
++    archive.save(d, run, rec)
++    d.finish_run(run, "ok")
++    res = replay(d, run)
++    assert res.identical, res.diff()
++    assert all(v["recorded"] for v in res.lanes.values())
++
++
++def test_old_snapshot_without_friendly_name_key(tmp_path):
++    """Snapshots from before T24b have no friendly_name key: no crash, display_name NULL, usernames shown."""
++    assert all("friendly_name" not in p for p in snapshot()["plays"])
++    d, run, _ = record(tmp_path, snapshot())
++    assert d.conn.execute("SELECT COUNT(*) FROM seed_user WHERE run_id = ?", (run,)).fetchone()[0] > 0
++    assert d.conn.execute("SELECT COUNT(*) FROM seed_user WHERE display_name IS NOT NULL").fetchone()[0] == 0
++    c = _picked(d, run)[0]
++    seeds = explain(d, run_id=run, media_type=c[0], tmdb_id=c[1])["seeds"]
++    shown = {n for s in seeds for n in s["finished_by"] + s["engaged_by"]}
++    assert shown and shown <= set(FRIENDLY)                           # the recorded usernames
++
++
++def test_llm_prompt_never_contains_friendly_names(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    snap = friendly_snapshot()
++    for p in snap["plays"]:
++        p["friendly_name"] = "ZZQ-" + p["user"]
++    profiles = build_profiles(snap, Tmdb("k", d, transport=fixture_transport([]), retries=0))
++    assert profiles
++    assert any(v.display_name for pr in profiles.values() for s in pr.seeds for v in s.viewers)   # non-vacuous
++    for lane, pr in profiles.items():
++        prompt = build_prompt(lane, pr, 5)
++        assert "ZZQ" not in prompt
++        assert not any(u in prompt for u in FRIENDLY if len(u) > 3 and f"{u} " in prompt)
++
++
++def test_hostile_friendly_name_is_escaped_in_the_digest_text(tmp_path):
++    d, run, _ = record(tmp_path, friendly_snapshot())
++    hostile = "**Bo** @everyone"
++    d.conn.execute("UPDATE seed_user SET display_name = ?", (hostile,))
 +    d.conn.commit()
-+    c = client(tmp_path, d)
-+    r = c.get(f"/api/graph?rec={rid}")
-+    assert r.headers["content-type"].startswith("application/json")
-+    assert any(n["data"]["label"] == evil for n in r.json()["nodes"])
-+    assert evil not in c.get(f"/graph?rec={rid}").text
-+    js = c.get("/static/graph.js").text
-+    assert "innerHTML" not in js and "document.write" not in js
++    for c in _picked(d, run):
++        seeds = explain(d, run_id=run, media_type=c[0], tmdb_id=c[1])["seeds"]
++        raw = display_reason(seeds, "stored", max_len=500)
++        if hostile in raw or "Bo" in raw:
++            out = safe(raw)
++            assert "@everyone" not in out and "**Bo**" not in out
++            return
++    pytest.fail("no pick reason named a viewer")
 +
 +
-+def test_feeds_across_several_later_runs(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    rid = with_recs(d, run)[0]
-+    rec = d.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rid,)).fetchone()
-+    laters = []
-+    for i in range(3):
-+        r2 = d.start_run("run")
-+        d.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, ?, ?, ?, 'x', 1)",
-+                       (r2, rec["lane"], rec["media_type"], rec["tmdb_id"]))
-+        d.conn.execute("INSERT INTO candidate_seed VALUES (?, ?, ?, ?, ?, 'forward', 0.2)",
-+                       (r2, rec["lane"], rec["media_type"], 888000 + i, rec["tmdb_id"]))
-+        laters.append(d.conn.execute(
-+            "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features, added_at, status)"
-+            " VALUES (?, ?, ?, ?, 'L', 0.6, '[]', '{}', 0, 'added')", (r2, rec["lane"], rec["media_type"], 888000 + i)).lastrowid)
++def test_shared_friendly_name_is_still_two_graph_nodes(tmp_path):
++    from recommender.console.graph import pick_graph
++    d, run, _ = record(tmp_path, friendly_snapshot())
++    d.conn.execute("UPDATE seed_user SET display_name = 'Sam'")
 +    d.conn.commit()
-+    g = gr.pick_graph(d, rid)
-+    assert sorted(e["data"]["target"] for e in g["edges"] if e["data"]["kind"] == "feeds") == sorted(f"p:{x}" for x in laters)
-+    _closed(g)
++    ids = {r[0] for r in d.conn.execute("SELECT plex_user_id FROM seed_user WHERE run_id = ?", (run,))}
++    assert len(ids) >= 2
++    c = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked'", (run,)).fetchall()
++    best = 0
++    for cand in c:
++        rid = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                             " added_at, status) VALUES (?, ?, ?, ?, ?, 0.5, '[]', '{}', ?, 'added')",
++                             (run, cand["lane"], cand["media_type"], cand["tmdb_id"], cand["title"], time.time())).lastrowid
++        viewers = [n["data"] for n in pick_graph(d, rid)["nodes"] if n["data"]["kind"] == "viewer"]
++        if len(viewers) >= 2:
++            assert all(v["label"] == "Sam" for v in viewers)
++            assert len({v["id"] for v in viewers}) == len(viewers)
++            best = len(viewers)
++            break
++    assert best >= 2, "no pick had two viewers to compare"
 +
 +
-+def test_trimmed_graph_edges_closed(tmp_path):
-+    """After trimming, no edge references a dropped seed or viewer (and orphan viewers are gone)."""
-+    big = DB(tmp_path / "big.db")
-+    r = big.start_run("run")
-+    for p in range(40):
-+        big.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                         " added_at, status) VALUES (?, 'movie', 'movie', ?, ?, 0.5, '[]', '{}', 0, 'added')", (r, 1000 + p, f"P{p}"))
-+        for s in range(3):
-+            sid = 5000 + p * 10 + s
-+            big.conn.execute("INSERT INTO candidate_seed VALUES (?, 'movie', 'movie', ?, ?, 'forward', ?)", (r, 1000 + p, sid, 0.01 * (s + 1)))
-+            big.conn.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, user_name, finished)"
-+                             " VALUES (?, 'movie', 'movie', ?, ?, 1)", (r, sid, f"u{sid}"))
-+    big.conn.commit()
-+    g = gr.week_graph(big, r)
-+    assert g["truncated"]
-+    _closed(g)
-+    linked = {x for e in g["edges"] for x in (e["data"]["source"], e["data"]["target"])}
-+    assert all(n["data"]["id"] in linked for n in g["nodes"] if n["data"]["kind"] == "viewer")
++def test_latest_friendly_name_wins_when_it_changes(tmp_path):
++    d, first, _ = record(tmp_path, friendly_snapshot())
++    snap = snapshot()
++    for p in snap["plays"]:
++        p["friendly_name"] = "Priya Renamed" if p["user"] == "priya" else FRIENDLY.get(p["user"])
++    record(tmp_path, snap, d)
++    uid = d.conn.execute("SELECT plex_user_id FROM seed_user WHERE user_name = 'priya' LIMIT 1").fetchone()[0]
++    assert display_names(d)[uid] == "Priya Renamed"
++    c = _picked(d, first)[0]                                         # the older run shows the newer name
++    seeds = explain(d, run_id=first, media_type=c[0], tmdb_id=c[1])["seeds"]
++    shown = {n for s in seeds for n in s["finished_by"] + s["engaged_by"]}
++    assert "Priya" not in shown
 +
 +
-+def test_vendor_hashes_match_versions(tmp_path):
-+    import hashlib
++@pytest.mark.parametrize("value", ["", None])
++def test_empty_friendly_name_is_none(tmp_path, monkeypatch, value):
++    row = {"user_id": 7, "user": "priya_r93", "friendly_name": value, "date": 1, "percent_complete": 100,
++           "watched_status": 1, "rating_key": 5, "media_type": "movie", "title": "T", "grandparent_title": "",
++           "play_duration": 6000, "duration": 6000, "parent_media_index": None, "media_index": None}
++    empty = SimpleNamespace(tags=lambda: {}, movies=lambda: [], series=lambda: [], exclusions=lambda: [])
++    clients = SimpleNamespace(plex=SimpleNamespace(section_items=lambda sid: []), radarr=empty, sonarr=empty,
++                              seerr=SimpleNamespace(requests=lambda: []), provider=None, tmdb=None,
++                              tautulli=SimpleNamespace(history=lambda sid, after: [dict(row)]))
++    monkeypatch.setattr(collect_mod.Resolver, "resolve_play",
++                        lambda self, p: SimpleNamespace(tmdb_id=99, media_type="movie", source="test"))
++    c = cfg()
++    c.plex_sections = {"1": "movies"}
++    snap = collect_mod.collect(c, clients, DB(tmp_path / "e.db"))
++    assert snap["plays"][0]["friendly_name"] is None
++
++
++def test_profile_empty_friendly_name_ignored():
++    """build_profiles treats a falsy friendly_name as absent (display_name stays None)."""
++    snap = snapshot()
++    for p in snap["plays"]:
++        p["friendly_name"] = ""
++    from tempfile import TemporaryDirectory
 +    from pathlib import Path
-+    vdir = Path(gr.__file__).parent / "static" / "vendor"
-+    listed = dict(reversed(l.split()) for l in (vdir / "VERSIONS").read_text().splitlines()
-+                  if re.match(r"^[0-9a-f]{64}\s", l))
-+    assert set(listed) == {"cytoscape.min.js", "dagre.min.js", "cytoscape-dagre.js", "htmx.min.js"}
-+    for name, h in listed.items():
-+        assert hashlib.sha256((vdir / name).read_bytes()).hexdigest() == h, name
++    with TemporaryDirectory() as t:
++        d = DB(Path(t) / "e.db")
++        profiles = build_profiles(snap, Tmdb("k", d, transport=fixture_transport([]), retries=0))
++        assert all(v.display_name is None for pr in profiles.values() for s in pr.seeds for v in s.viewers)
 +
 +
 +
-+# --- T24 review fixes -----------------------------------------------------------------------------
-+def _seeded_pick(d, run):
-+    """A pick with a seed finished by Plex account 5, recorded under Tautulli's name "Sam"."""
-+    rid = with_recs(d, run)[0]
-+    rec = d.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rid,)).fetchone()
-+    d.conn.execute("DELETE FROM candidate_seed WHERE run_id = ? AND lane = ? AND cand_tmdb_id = ?", (run, rec["lane"], rec["tmdb_id"]))
-+    d.conn.execute("INSERT INTO candidate_seed VALUES (?, ?, ?, ?, 880001, 'forward', 0.3)",
-+                   (run, rec["lane"], rec["media_type"], rec["tmdb_id"]))
-+    d.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, ?, ?, 880001, 'Seed S', 1)",
-+                   (run, rec["lane"], rec["media_type"]))
-+    d.conn.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name, finished)"
-+                   " VALUES (?, ?, ?, 880001, 5, 'Sam', 1)", (run, rec["lane"], rec["media_type"]))
++def test_precedence_without_friendly_names_uses_the_username_not_seerr(tmp_path):
++    """No friendly name recorded yet: the play's username, never Seerr's string (it can be an email)."""
++    d, run, _ = record(tmp_path, snapshot())
++    uid = d.conn.execute("SELECT plex_user_id FROM seed_user WHERE run_id = ? AND user_name = 'priya'", (run,)).fetchone()[0]
++    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (?, 'priya@example.com', '9', 'seerr')", (uid,))
++    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (999, 'NoPlays', '8', 'seerr')")
 +    d.conn.commit()
-+    return rid, rec
++    names = display_names(d)
++    assert names[uid] == "priya" and names[999] == "NoPlays"           # Seerr only for people without plays
 +
 +
-+def test_one_person_one_node_and_two_people_never_merged(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    rid, rec = _seeded_pick(d, run)
-+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (5, 'samk', '1', 'seerr')")
-+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (6, 'Sam', '2', 'seerr')")
-+    now = time.time()
-+    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, rec_id, state)"
-+                   " VALUES (5, ?, ?, 0, ?, ?, 'new')", (rec["media_type"], rec["tmdb_id"], now, rid))
-+    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer, created_at,"
-+                   " updated_at) VALUES ('dm', 1, ?, '2', 6, 'meh', ?, ?)", (rid, now, now))
++def test_one_person_named_once_after_a_username_change(tmp_path):
++    d, run, _ = record(tmp_path, friendly_snapshot())
++    row = d.conn.execute("SELECT * FROM seed_user WHERE run_id = ? AND finished = 1 LIMIT 1", (run,)).fetchone()
++    d.conn.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name, engagement, finished,"
++                   " share, display_name) VALUES (?, ?, ?, ?, ?, 'old_handle', 0.1, 0, 0.0, ?)",
++                   (run, row["lane"], row["media_type"], row["tmdb_id"], row["plex_user_id"], row["display_name"]))
 +    d.conn.commit()
-+    g = gr.pick_graph(d, rid)
-+    viewers = [n["data"] for n in g["nodes"] if n["data"]["kind"] == "viewer"]
-+    pid = f"p:{rid}"
-+    finished_seed = next(e["data"]["source"] for e in g["edges"] if e["data"]["kind"] == "finished"
-+                         and e["data"]["target"].startswith("s:"))
-+    finished_pick = next(e["data"]["source"] for e in g["edges"] if e["data"]["kind"] == "finished"
-+                         and e["data"]["target"] == pid)
-+    assert finished_seed == finished_pick                            # Sam (Tautulli) and samk (Seerr): one person
-+    answerer = next(e["data"]["source"] for e in g["edges"] if e["data"]["kind"] == "answered")
-+    assert answerer != finished_pick and len(viewers) == 2           # Plex account 6 is someone else
-+    assert "Plex account" not in json_text(g)
-+    assert all(re.fullmatch(r"v:\d+", v["id"]) for v in viewers) and "plex_user_id" not in json_text(g)
++    c = d.conn.execute("SELECT c.media_type, c.tmdb_id FROM candidate c JOIN candidate_seed s ON s.run_id = c.run_id"
++                       " AND s.lane = c.lane AND s.cand_tmdb_id = c.tmdb_id AND s.seed_tmdb_id = ? WHERE c.run_id = ?"
++                       " AND c.lane = ? LIMIT 1", (row["tmdb_id"], run, row["lane"])).fetchone()
++    seed = next(s for s in explain(d, run_id=run, media_type=c[0], tmdb_id=c[1])["seeds"] if s["tmdb_id"] == row["tmdb_id"])
++    everyone = seed["finished_by"] + seed["engaged_by"]
++    assert everyone.count(row["display_name"]) == 1 and row["display_name"] in seed["finished_by"]
 +
 +
-+def json_text(g):
-+    import json
-+    return json.dumps(g)
-+
-+
-+def test_every_answer_is_kept(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    rid = with_recs(d, run)[0]
-+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (5, 'Sam', '1', 'seerr')")
-+    now = time.time()
-+    rows = [("digest", "10", None, "want"), ("digest", "11", None, "want"), ("digest", "12", None, "loved"),
-+            ("dm", "1", 5, "loved"), ("digest", "1", 5, "seen")]
-+    for i, (src, did, plex, ans) in enumerate(rows):
-+        d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer, created_at,"
-+                       " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (src, 100 + i, rid, did, plex, ans, now + i, now + i))
++def test_latest_name_follows_the_data_not_the_run_id(tmp_path):
++    """A dry run over an old snapshot (a higher run id, older data) doesn't bring back an old name."""
++    d, newer, _ = record(tmp_path, friendly_snapshot())
++    uid = d.conn.execute("SELECT plex_user_id FROM seed_user WHERE run_id = ? AND user_name = 'priya'", (newer,)).fetchone()[0]
++    old_snap_run = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (1, 'collect', 'ok')").lastrowid
++    d.conn.execute("UPDATE run SET id = 0 WHERE id = ?", (old_snap_run,))            # an older snapshot
++    dry = d.conn.execute("INSERT INTO run (started_at, kind, status, snapshot_run_id) VALUES (2, 'dry-run', 'ok', 0)").lastrowid
++    d.conn.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name, finished, display_name)"
++                   " VALUES (?, 'movie', 'movie', 1, ?, 'priya', 1, 'Old Priya')", (dry, uid))
 +    d.conn.commit()
-+    g = gr.pick_graph(d, rid)
-+    label = {n["data"]["id"]: n["data"]["label"] for n in g["nodes"]}
-+    answered = {label[e["data"]["source"]]: (e["data"]["answer"], e["data"]["count"])
-+                for e in g["edges"] if e["data"]["kind"] == "answered"}
-+    assert answered == {gr.ANON: ("want ×2, loved", 3), "Sam": ("loved, seen", 2)}
++    assert dry > newer and display_names(d)[uid] == "Priya"
 +
 +
-+def test_feeds_capped_and_never_over_the_node_limit(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    rid = with_recs(d, run)[0]
-+    rec = d.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rid,)).fetchone()
-+    for k in range(gr.MAX_FEEDS + 4):                               # a pick that stays a seed for months
-+        r2 = d.start_run("run")
-+        d.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, ?, ?, ?, 'x', 1)",
-+                       (r2, rec["lane"], rec["media_type"], rec["tmdb_id"]))
-+        d.conn.execute("INSERT INTO candidate_seed VALUES (?, ?, ?, ?, ?, 'forward', 0.1)",
-+                       (r2, rec["lane"], rec["media_type"], 990000 + k, rec["tmdb_id"]))
-+        d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                       " added_at, status) VALUES (?, ?, ?, ?, ?, 0.5, '[]', '{}', 0, 'added')",
-+                       (r2, rec["lane"], rec["media_type"], 990000 + k, f"Later {k}"))
-+    d.conn.commit()
-+    g = gr.pick_graph(d, rid)
-+    feeds = [e for e in g["edges"] if e["data"]["kind"] == "feeds"]
-+    assert len(feeds) == gr.MAX_FEEDS and g["more_feeds"] == 4
-+    labels = {n["data"]["label"] for n in g["nodes"]}
-+    assert "Later 8" in labels and "Later 0" not in labels         # the newest ones are kept
-+
-+
-+def test_feeds_never_cross_media_types(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    rid = with_recs(d, run)[0]
-+    rec = d.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rid,)).fetchone()
-+    other = "tv" if rec["media_type"] == "movie" else "movie"
-+    lane = "tv" if other == "tv" else "movie"
-+    r2 = d.start_run("run")
-+    d.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, ?, ?, ?, 'same id', 1)",
-+                   (r2, lane, other, rec["tmdb_id"]))
-+    d.conn.execute("INSERT INTO candidate_seed VALUES (?, ?, ?, 991000, ?, 'forward', 0.1)", (r2, lane, other, rec["tmdb_id"]))
-+    d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                   " added_at, status) VALUES (?, ?, ?, 991000, 'Other type', 0.5, '[]', '{}', 0, 'added')", (r2, lane, other))
-+    d.conn.commit()
-+    assert not [e for e in gr.pick_graph(d, rid)["edges"] if e["data"]["kind"] == "feeds"]
-+
-+
-+def test_week_means_the_calendar_week(tmp_path):
-+    """A topoff the day after the Monday run is in the same week; the next week's run isn't."""
-+    d = DB(tmp_path / "engine.db")
-+    mon = __import__("datetime").datetime(2026, 11, 30, 10, 0, tzinfo=gr.TZ).timestamp()
-+    ids = []
-+    for when, title in ((mon, "Monday pick"), (mon + 86400, "Topoff pick"), (mon + 7 * 86400, "Next week")):
-+        r = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, 'run', 'ok')", (when,)).lastrowid
-+        d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                       " added_at, status) VALUES (?, 'movie', 'movie', ?, ?, 0.5, '[]', '{}', 0, 'added')", (r, r, title))
-+        ids.append(r)
-+    d.conn.commit()
-+    labels = {n["data"]["label"] for n in gr.week_graph(d, ids[1])["nodes"] if n["data"]["kind"] == "pick"}
-+    assert labels == {"Monday pick", "Topoff pick"}
-+
-+
-+def test_seed_that_was_an_earlier_pick_links_back(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    rid, rec = _seeded_pick(d, run)
-+    early = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (1, 'run', 'ok')").lastrowid
-+    d.conn.execute("UPDATE run SET id = 0 WHERE id = ?", (early,))
-+    old = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                         " added_at, status) VALUES (0, ?, ?, 880001, 'Seed S', 0.5, '[]', '{}', 0, 'converted')",
-+                         (rec["lane"], rec["media_type"])).lastrowid
-+    d.conn.commit()
-+    seed = next(n["data"] for n in gr.pick_graph(d, rid)["nodes"] if n["data"]["kind"] == "seed")
-+    assert seed["href"] == f"/picks/{old}" and seed["was_pick"]
-+
-+
-+def test_runs_meta_carries_lineage_gaps(tmp_path):
-+    d = DB(tmp_path / "engine.db")
-+    r = d.conn.execute("INSERT INTO run (started_at, kind, status, lineage, lineage_gaps) VALUES (1, 'run', 'ok',"
-+                       " 'backfill', '[\"seed weights not recorded for this run\"]')").lastrowid
-+    rid = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                         " added_at, status) VALUES (?, 'movie', 'movie', 1, 'T', 0.5, '[]', '{}', 0, 'added')", (r,)).lastrowid
-+    d.conn.commit()
-+    assert gr.pick_graph(d, rid)["runs"] == [{"run_id": r, "kind": "run", "lineage": "backfill",
-+                                              "gaps": ["seed weights not recorded for this run"]}]
-+
-+
-+def test_graph_is_linked_from_the_why_and_run_pages(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    rid = with_recs(d, run)[0]
-+    c = client(tmp_path, d)
-+    assert f'href="/graph?rec={rid}"' in c.get(f"/picks/{rid}").text
-+    assert f'href="/graph?run={run}"' in c.get(f"/runs/{run}").text
-+
-+
-+def test_graph_js_handles_errors_and_empty_graphs():
-+    js = open(gr.__file__.rsplit("/", 1)[0] + "/static/graph.js").read()
-+    assert "r.ok" in js and ".catch(" in js and "Nothing to show" in js and "innerHTML" not in js
-+    assert "wheelSensitivity" not in js
-+
-+
-+
-+def test_trimming_drops_fed_picks_oldest_first_and_keeps_own_picks(tmp_path, monkeypatch):
-+    """Past the node limit, fed picks go after seeds, oldest run first (ids crossing a digit
-+    boundary sort numerically), the view's own picks all stay, the graph stays closed, and the
-+    hidden ones are counted."""
-+    d = DB(tmp_path / "engine.db")
-+    base = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (1000, 'run', 'ok')").lastrowid
-+    own = [d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                          " added_at, status) VALUES (?, 'movie', 'movie', ?, ?, 0.5, '[]', '{}', 0, 'added')",
-+                          (base, 100 + i, f"Own {i}")).lastrowid for i in range(3)]
-+    d.conn.execute("UPDATE sqlite_sequence SET seq = 995 WHERE name = 'recommendation'")   # later ids cross 999 → 1000
-+    fed_ids = []
-+    for k in range(5):                                               # each own pick feeds a later run's pick
-+        r2 = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, 'run', 'ok')",
-+                            (1000 + (k + 1) * 7 * 86400,)).lastrowid           # later weeks: not the view's own
-+        for i in range(3):
-+            d.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, 'movie', 'movie', ?, 'x', 1)",
-+                           (r2, 100 + i))
-+            d.conn.execute("INSERT INTO candidate_seed VALUES (?, 'movie', 'movie', ?, ?, 'forward', 0.1)", (r2, 5000 + k * 10 + i, 100 + i))
-+            fed_ids.append(d.conn.execute(
-+                "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features, added_at,"
-+                " status) VALUES (?, 'movie', 'movie', ?, ?, 0.5, '[]', '{}', 0, 'added')", (r2, 5000 + k * 10 + i, f"Fed {k}.{i}")).lastrowid)
-+    d.conn.commit()
-+    assert min(fed_ids) < 1000 <= max(fed_ids)
-+    monkeypatch.setattr(gr, "MAX_NODES", 12)                         # 3 own + 3 outcomes + 15 fed: too many
-+    g = gr.week_graph(d, base)
-+    ids = {n["data"]["id"] for n in g["nodes"]}
-+    assert {f"p:{i}" for i in own} <= ids and len(g["nodes"]) <= 12 and g["truncated"]
-+    kept = [n["data"] for n in g["nodes"] if n["data"].get("fed")]
-+    dropped_runs = {d.conn.execute("SELECT run_id FROM recommendation WHERE id = ?", (f,)).fetchone()[0]
-+                    for f in fed_ids if f"p:{f}" not in ids}
-+    assert kept and dropped_runs and max(dropped_runs) <= min(k["run_id"] for k in kept)   # oldest runs went first
-+    linked = {x for e in g["edges"] for x in (e["data"]["source"], e["data"]["target"])}
-+    assert linked <= ids                                            # closed: no edge to a dropped node
-+    assert g["more_feeds"] >= 15 - len(kept)
++def test_collect_maps_a_missing_or_empty_friendly_name_to_none(tmp_path, monkeypatch):
++    for value in (None, ""):
++        row = {"user_id": 7, "user": "u", "date": 1, "percent_complete": 100, "watched_status": 1, "rating_key": 5,
++               "media_type": "movie", "title": "T", "grandparent_title": "", "play_duration": 1, "duration": 1,
++               "parent_media_index": None, "media_index": None}
++        if value is not None:
++            row["friendly_name"] = value
++        empty = SimpleNamespace(tags=lambda: {}, movies=lambda: [], series=lambda: [], exclusions=lambda: [])
++        clients = SimpleNamespace(plex=SimpleNamespace(section_items=lambda sid: []), radarr=empty, sonarr=empty,
++                                  seerr=SimpleNamespace(requests=lambda: []), provider=None, tmdb=None,
++                                  tautulli=SimpleNamespace(history=lambda sid, after, r=row: [dict(r)]))
++        monkeypatch.setattr(collect_mod.Resolver, "resolve_play",
++                            lambda self, p: SimpleNamespace(tmdb_id=99, media_type="movie", source="test"))
++        c = cfg()
++        c.plex_sections = {"1": "movies"}
++        assert collect_mod.collect(c, clients, DB(tmp_path / f"e{value!r}.db"))["plays"][0]["friendly_name"] is None
+diff --git a/tests/test_pipeline_golden.py b/tests/test_pipeline_golden.py
+index 0e37c5b..5adfee0 100644
+--- a/tests/test_pipeline_golden.py
++++ b/tests/test_pipeline_golden.py
+@@ -285,7 +285,8 @@ def test_profile_to_dict_with_viewers_is_plain_and_prompt_is_unchanged():
+         json.dumps(d)                                           # plain data, serialisable
+         assert all(isinstance(s["viewers"], list) for s in d["seeds"])
+         assert any(s["viewers"] for s in d["seeds"])
+-        assert set(d["seeds"][0]["viewers"][0]) == {"user_name", "plex_user_id", "engagement", "finished", "share"}
++        assert set(d["seeds"][0]["viewers"][0]) == {"user_name", "plex_user_id", "engagement", "finished", "share",
++                                                    "display_name"}
+         stripped = dataclasses.replace(
+             r.profile, seeds=[dataclasses.replace(s, viewers=[]) for s in r.profile.seeds])
+         prompt = build_prompt(r.lane, r.profile, 10)
 diff --git a/tests/test_web_perf.py b/tests/test_web_perf.py
-index 7dd52dd..09dbf3f 100644
+index 09dbf3f..bf333d3 100644
 --- a/tests/test_web_perf.py
 +++ b/tests/test_web_perf.py
-@@ -88,7 +88,8 @@ def test_pages_under_2s_synthetic_year(tmp_path):
-     assert "Preview title" in client.get("/picks?live=0").text      # the not-live list is really exercised
-     for path in ("/", "/picks", "/picks?lane=tv&status=imported", "/picks?live=0", "/picks?live=0&lane=tv",
-                  f"/picks/{rec_id}",
--                 f"/runs/{run}", f"/runs/{run}/why/movie/{tid}"):
-+                 f"/runs/{run}", f"/runs/{run}/why/movie/{tid}", f"/api/graph?rec={rec_id}",
-+                 f"/api/graph?rec={rec_id}&widen=week", f"/api/graph?run={run}", f"/graph?rec={rec_id}"):
-         t = time.perf_counter()
-         r = client.get(path)
-         took = time.perf_counter() - t
+@@ -30,8 +30,8 @@ def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
+             for s in range(25):
+                 sid = 900000 + s
+                 seeds.append((run, lane, mt, sid, f"Seed {s}", 2000, s + 1, 0.1, 0.1, 2, 3, "[]", None))
+-                for u in ("alex", "jo", "kai"):
+-                    seed_users.append((run, lane, mt, sid, 1, u, 0.5, 1, 0.3))
++                for ui, u in enumerate(("alex", "jo", "kai")):
++                    seed_users.append((run, lane, mt, sid, ui + 1, u, 0.5, 1, 0.3, u.title()))
+             for i in range(candidates_per_lane):
+                 tid = week * 100000 + li * 10000 + i
+                 outcome = "picked" if i < cap else "ranked" if i < 300 else "dropped"
+@@ -45,7 +45,7 @@ def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
+                         edges.append((run, lane, mt, tid, 900000 + s, "forward", 0.01))
+         c.executemany("INSERT INTO seed VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", seeds)
+         c.executemany("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name, engagement,"
+-                      " finished, share) VALUES (?,?,?,?,?,?,?,?,?)", seed_users)
++                      " finished, share, display_name) VALUES (?,?,?,?,?,?,?,?,?,?)", seed_users)
+         c.executemany("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, year, sources, outcome,"
+                       " drop_reason, score, base_score, rank, features, multipliers, mmr_penalty, new_release, reason,"
+                       " pick_rank, slot, main_genre, genres) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", cand)
+@@ -58,8 +58,9 @@ def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
+                     " features, added_at, imported_at, status) VALUES (?, ?, ?, ?, ?, 2020, 0.5, '[]', 'Because', '{}',"
+                     " ?, ?, 'imported')", (run, lane, mt, tid, f"Title {tid}", started, started + 86400)).lastrowid
+                 for u in range(5):
+-                    c.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, answer, created_at,"
+-                              " updated_at) VALUES ('digest', ?, ?, ?, 'want', ?, ?)", (week, rec_id, str(u), started, started))
++                    c.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer,"
++                              " created_at, updated_at) VALUES ('digest', ?, ?, ?, ?, 'want', ?, ?)",
++                              (week, rec_id, str(u), (u % 3) + 1 if u < 3 else None, started, started))
+     for i in range(20):                                             # dry runs and previews: full candidate sets
+         kind = "dry-run" if i % 2 else "preview"
+         started = t0 + i * 3 * 86400 + 3600

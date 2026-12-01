@@ -26,7 +26,7 @@ from . import archive
 from .archive import ArchiveMiss, ArchiveTmdb
 from .config import Config
 from .db import DB
-from .lineage import ENGINE_SECTIONS, recorded_picks
+from .lineage import ENGINE_SECTIONS, display_names, recorded_picks, viewer_name
 from .pipeline import run_cycle
 from .lanes import LANES
 
@@ -156,11 +156,11 @@ def _iso(ts: float | None) -> str | None:
     return dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="minutes") if ts is not None else None
 
 
-def _viewer(db: DB, plex_user_id: int | None) -> str:
+def _viewer(names: dict[int, str], plex_user_id: int | None) -> str:
+    """A responder's name (T24b precedence via `display_names`), else unknown."""
     if plex_user_id is None:
         return "someone (not linked)"
-    row = db.conn.execute("SELECT plex_name FROM identity WHERE plex_user_id = ?", (plex_user_id,)).fetchone()
-    return row[0] if row and row[0] else "a Plex account (name unknown)"
+    return names.get(plex_user_id, "a Plex account (name unknown)")
 
 
 def _feedback(db: DB, rec_id: int | None) -> list[dict] | str:
@@ -168,7 +168,8 @@ def _feedback(db: DB, rec_id: int | None) -> list[dict] | str:
         return "no feedback: not a recommendation"
     rows = db.conn.execute("SELECT source, answer, plex_user_id, updated_at FROM feedback WHERE rec_id = ?"
                            " ORDER BY updated_at, id", (rec_id,)).fetchall()
-    return [{"source": r["source"], "answer": r["answer"], "viewer": _viewer(db, r["plex_user_id"]),
+    names = display_names(db) if any(r["plex_user_id"] is not None for r in rows) else {}   # once per page
+    return [{"source": r["source"], "answer": r["answer"], "viewer": _viewer(names, r["plex_user_id"]),
              "at": _iso(r["updated_at"])} for r in rows] or "no feedback yet"
 
 
@@ -335,6 +336,7 @@ def _sources(sources: list[str]) -> list[dict] | str:
 
 
 def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> list[dict]:
+    names = display_names(db)
     edges: dict[int, dict[str, float]] = {}
     for r in db.conn.execute("SELECT seed_tmdb_id, direction, weight FROM candidate_seed WHERE run_id = ? AND lane = ?"
                              " AND media_type = ? AND cand_tmdb_id = ?", (run_id, lane, media_type, tmdb_id)):
@@ -345,6 +347,13 @@ def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> lis
                             (run_id, lane, seed_id)).fetchone()
         viewers = db.conn.execute("SELECT user_name, finished, plex_user_id FROM seed_user WHERE run_id = ? AND lane = ?"
                                   " AND tmdb_id = ? ORDER BY engagement DESC, user_name", (run_id, lane, seed_id)).fetchall()
+        # one person once, by Plex id (a renamed Plex user has two usernames with one id); finished if any
+        # of their rows for this title is (still proven for this title: the T18 rule)
+        people: dict[Any, dict[str, Any]] = {}
+        for v in viewers:
+            key = ("id", v["plex_user_id"]) if v["plex_user_id"] is not None else ("name", v["user_name"])
+            p = people.setdefault(key, {"name": viewer_name(names, v["plex_user_id"], v["user_name"]), "finished": False})
+            p["finished"] = p["finished"] or bool(v["finished"])
         # `finished` only ever comes from plays. Other viewers engaged by a partial watch *or a Seerr
         # request* (seed_user doesn't say which), so they're "engaged", never "watched"
         # forward + reverse = the seed's share of seed_affinity (Candidate.seeds), so the sum is meaningful
@@ -352,8 +361,8 @@ def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> lis
                     "seed_rank": s["rank"] if s else None,
                     "weight": round(sum(x or 0.0 for x in w.values()), 6),
                     "forward": w.get("forward"), "reverse": w.get("reverse"),
-                    "finished_by": [v["user_name"] for v in viewers if v["finished"]],
-                    "engaged_by": [v["user_name"] for v in viewers if not v["finished"]]})
+                    "finished_by": [p["name"] for p in people.values() if p["finished"]],
+                    "engaged_by": [p["name"] for p in people.values() if not p["finished"]]})
     return sorted(out, key=lambda x: (-x["weight"], x["tmdb_id"]))
 
 

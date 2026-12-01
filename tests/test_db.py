@@ -473,7 +473,7 @@ V4_COLUMNS = {
     "seed": ["run_id", "lane", "media_type", "tmdb_id", "title", "year", "rank", "strength", "rank_score",
              "finishers", "engagers", "genres", "excluded_by"],
     "seed_user": ["run_id", "lane", "media_type", "tmdb_id", "plex_user_id", "user_name", "engagement", "finished",
-                  "share"],
+                  "share", "display_name"],
     "candidate": ["run_id", "lane", "media_type", "tmdb_id", "title", "year", "sources", "outcome", "drop_reason",
                   "score", "base_score", "rank", "features", "multipliers", "mmr_penalty", "new_release", "reason",
                   "pick_rank", "slot", "main_genre", "genres"],

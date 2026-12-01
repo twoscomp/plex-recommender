@@ -1,17 +1,17 @@
-# Review: T24 lineage graph
+# Review: T24b viewer display names = Tautulli friendly names
 
-**Final verdict: PASS** (same reviewer, two re-checks; suite 868/868)
+**Final verdict: PASS** (one re-check; suite 887/887). Owner decision 2026-12-01: option (b), Tautulli's friendly names.
 
-## First review: CHANGES REQUESTED (all fixed)
-1. [major] Viewers were keyed by display name from two sources (Tautulli history `user`, Seerr `plexUsername`): one person could be two nodes and two people one. **Fixed:** keyed by Plex user id, with opaque per-response ids and one label each; no Plex ids in the JSON. (The review's premise that `user` is the friendly name was wrong: it's the Plex username; the owner's decision to use friendly names is T24b.)
-2. [major] Only the first answer per (viewer, pick) survived. **Fixed:** every answer aggregated into the edge label ("want ×2, loved").
-Minors fixed: feeds capped at 5 (newest) with `more_feeds`; "week" is the Mon–Sun Chicago calendar week; no Plex ids in labels; a stable seed order when weights weren't recorded, with each run's lineage and gaps in the response; deterministic ordering; `widen` validated (422); graph.js handles errors and empty graphs, highlights the focus pick; a seed that was an earlier pick links back; the why and run pages link to the graph. Feeds deliberately don't require `converted` (conversion is decided at the window's end).
+## First review: PASS with five minors (all fixed)
+1. Seerr's `plex_name` (possibly an email or an id) outranked the play's username for runs without friendly names. **Fixed:** one precedence everywhere: friendly name, then the play's username, then Seerr (only for people without plays).
+2. A renamed Plex user could be named twice ("Priya and Priya"). **Fixed:** viewers de-duplicated by Plex id; finished if any of their rows for that title is.
+3. "Latest" was the highest run id (a dry run over an old snapshot could revert a name). **Fixed:** ordered by the data's age; a linear query (a first correlated-subquery version took 20 s on the perf year and was replaced).
+4. The name lookup ran per responder. **Fixed:** once per page; the perf year now exercises it.
+5. The T17 note lacked `seed_user.display_name`. **Fixed.**
+Notes applied: the DM identity check deliberately keeps the Plex name (T26 note); digests posted before the deploy keep their frozen usernames (T22 note).
 
-## Re-check: PASS (three minors fixed)
-Fed picks are trimmed oldest first by run (not by id as text); hidden ones are counted in `more_feeds`; MAX_ID is shared.
+## Re-check: PASS.
 
-## Second re-check: PASS, no findings.
+Safety: `display_name` never reaches scoring, the LLM prompt, `config_hash` or `run_inputs`; the golden picks are unchanged (and a test runs one week with and without friendly names: identical); old snapshots and backfills fall back cleanly. The engine part (collect, profile, lineage) ships with T17.
 
-Supply chain: cytoscape 3.30.4, dagre 0.8.5, cytoscape-dagre 2.5.0 and htmx 2.0.4, fetched from the npm registry and checked against its sha512; licences and VERSIONS (with file sha256, checked by a test) included. The CSP stays `default-src 'self'`: Cytoscape's one inline style is pre-empted by `static/graph.css` under the id the library checks. Carried: T27 (check the graph in a real browser: no CSP violations). Checklist: one new line (people keyed by stable ids; aggregations keep every row).
-
-The tester's first pass: PASS (858) with a mutation check on the trimming.
+The tester's first pass: PASS (883).

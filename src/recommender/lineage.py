@@ -96,9 +96,9 @@ def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snaps
                 n["seed"] += 1
                 for v in s.viewers:
                     c.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name,"
-                              " engagement, finished, share) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                              " engagement, finished, share, display_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                               (run_id, r.lane, s.media_type, s.tmdb_id, v.plex_user_id, v.user_name,
-                               v.engagement, int(v.finished), v.share))
+                               v.engagement, int(v.finished), v.share, v.display_name))
                     n["seed_user"] += 1
             for cand, outcome, sc in r.outcomes():
                 c.execute(
@@ -176,3 +176,30 @@ def recorded_titles(db, run_id: int) -> dict[tuple[str, int], str]:
             if p.get("title"):
                 out[(lane, int(p["tmdb_id"]))] = p["title"]
     return out
+
+
+def display_names(db) -> dict[int, str]:
+    """Plex user id -> the name to show (owner decision 2026-12-01). One precedence everywhere:
+    Tautulli's friendly name, else the username the viewer's plays were recorded under, else the
+    identity map's (Seerr) name, which only people without plays (responders, watchers) reach.
+    "Latest" follows the data's age (the snapshot a run used), not the run id: a dry run over an old
+    snapshot can't bring back an old name. Older runs and backfills get later names this way."""
+    out: dict[int, str] = {}
+    for r in db.conn.execute("SELECT plex_user_id, plex_name FROM identity WHERE plex_name IS NOT NULL"):
+        out[r[0]] = r[1]
+    # one ordered pass per column (oldest data first, so the latest overwrites): linear, no subqueries
+    for col in ("user_name", "display_name"):               # usernames over Seerr, friendly names over both
+        for r in db.conn.execute(
+                f"SELECT DISTINCT su.plex_user_id, su.{col}, COALESCE(r.snapshot_run_id, r.id) AS age, r.id"
+                f" FROM seed_user su JOIN run r ON r.id = su.run_id"
+                f" WHERE su.plex_user_id IS NOT NULL AND su.{col} IS NOT NULL ORDER BY age, r.id, su.{col}"):
+            out[r[0]] = r[1]
+    return out
+
+
+def viewer_name(names: dict[int, str], plex_user_id: int | None, recorded: str | None) -> str:
+    """How a seed viewer is shown: `display_names`' answer for that Plex id (friendly name, else the
+    latest username, else Seerr's), else the name recorded with this play."""
+    if plex_user_id is not None and plex_user_id in names:
+        return names[plex_user_id]
+    return recorded or "a Plex account (name unknown)"
