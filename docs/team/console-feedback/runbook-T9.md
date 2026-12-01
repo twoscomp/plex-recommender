@@ -513,3 +513,15 @@ This repo: `README.md` already builds the `<sha>` tag only and warns not to tag 
 | T10 | `smarthomeserver` is attachable (for `docker run --network smarthomeserver`) | nuc8-1: `docker network inspect smarthomeserver --format '{{.Attachable}}'` |
 | T11 | O3's bot permissions are exactly the 3 channel overrides, with no server-wide role permission | owner, in the Discord UI (Server Settings → Roles → the bot's role; each channel → Permissions) |
 | T12 | The owner's reading of the freeze: scaling the console to 0 is allowed during 5–7 Dec | owner decision |
+
+### Results of the read-only checks (2026-12-01, owner OK)
+- T1: nuc8-1's checkout is on `main`; `media.yaml` has the `plex-recommender` service. After `git fetch` it's 13 commits behind origin, all docs plus `tools/plex_hub_layout.py` (nothing touches `media.yaml`), so the pull before step 5 is safe. The last `media.yaml` commit is `3b99cd0` (the 29 Nov deploy) (P13).
+- T2/P12: the spec image is `plex-recommender:latest`, and the running container's image ID equals `:latest`'s (started 2026-11-29 19:50 UTC).
+- T3: 14 `KUMA_MONITORS` entries, each with 2 fields.
+- P4: `RECOMMENDER_DISCORD_BOT_TOKEN` is present and non-empty in nuc8-1 `.env` (counted with grep; the value was not printed).
+- T4: no `console`/`discord`/`summaries`/`feedback` blocks yet. T5: `config.yaml` is `dlin:docker 664`.
+- T6: `engine.db` is readable by dlin; `sqlite3` is installed. `engine.db-wal` is 6.1 MB from 29 Nov.
+- T7: `~/plex-recommender` on nuc8-2 is **not a git clone**, so step 1 uses the rsync path (verify HEAD with `git rev-parse` locally, not on nuc8-2).
+- T8: `DB(path: str | Path)`. T9: other services keep `@sha256:` pins. T10: the overlay is attachable.
+- T11: the owner reports the channel overrides set; still worth confirming that the bot's role has no server-wide permissions.
+- T12: moot; the freeze is only Sun 18:00–Mon 14:00 (2026-12-01 decision), and the console stays up through it.

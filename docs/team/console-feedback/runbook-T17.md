@@ -198,7 +198,7 @@ REC3=$(sqlite3 $T/main/engine.db "SELECT MIN(id) FROM recommendation WHERE run_i
 rh $T/main $SHA explain --rec $REC1
 rh $T/main $SHA explain --rec $REC3 --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d), sorted(k for k, v in d.items() if v in (None, "", [], {})))'
 ```
-**Expected:** both `exit=0`. The text shows the run's trigger, lineage `backfill`, seeds and seed viewers (names: screen only), feature contributions and rank, and any gap as an explicit message, never a blank. The `--json` line prints the key count and `[]`.
+**Expected:** both `exit=0`. The text shows the run's trigger, lineage `backfill`, seeds and seed viewers (names: screen only), feature contributions and rank, and any gap as an explicit message, never a blank. The `--json` line prints the key count and at most `['gaps', 'other_lanes']` (empty lists are valid there: no gaps, no other lanes; any other empty key is a FAIL).
 
 ### 2.9 The dry run: old vs new image on snapshot `<S>` give the same picks
 
@@ -653,6 +653,10 @@ Path B: use the earlier entry's shape: "7 Dec run on the untouched engine + O1b;
 | R22 | **The 7 Dec digest posts by surprise** (the `<SHA>` console has the digest code) | 2.5/D7 require `digest=False`; 3.4 check 5; §6 digest check; R-B or `digest_enabled: false` + console restart (outside the freeze) |
 
 ---
+
+## Local pre-rehearsal (2026-12-01, workstation; done)
+
+Offline (`unshare -rn`, no secrets) on a copy of the off-node backup, with prod's `config.yaml` (`data_dir` pointed at the copy; not in the config hash), at `main` after T25: §2.6 `exit=0`, both runs `matched_all: true`, `written: true`, every lane `same_order`, recorded 3/2/1/1 and 7/8/5/5, `gaps: []`, stale/late/missing 0, archive 2533/2518 keys (7.5 MB); the rows check gives `1|manual|backfill|1|0`, `3|topoff|backfill|3|0`, `1|7|7`, `3|25|25`, `seed_user` 243 per run, all `display_name` NULL. §2.7 replay 1 and 3: every lane `same`, exit 0. §2.8 explain: exit 0, 29 keys, only `gaps`/`other_lanes` empty. §2.10.2–4: `('CST', 'CDT') 2026-12-07T10:00:00-06:00`, `2026-11-30T10:00:00-06:00 None`, last ok run 2026-11-29 19:54 UTC. Peak RSS 100 MB (backfill), 145 MB (replay). Not covered locally (nuc8-2 only): the image itself (tzdata, user), 2.10.1 (`:latest` on v4), 2.9 (old vs new image), and the prod copy (it may have rows after the backup). C5: answered, see HANDOFF.
 
 ## To confirm
 

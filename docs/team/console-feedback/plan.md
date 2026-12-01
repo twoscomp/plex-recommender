@@ -13,6 +13,7 @@ tasks: tasks.md (40 tasks, T1-T40)
 - **Two services from one image.** The weekly engine (`media_plex-recommender`) stays a lean `serve` loop. A new service (`media_plex-recommender-console`) holds everything new: the web console, the Discord bot, the Tautulli poller, the digest and the Plex summaries. They share `engine.db` (SQLite WAL on nuc8-2's local disk). The run never imports Discord code and never waits on the other process. This differs from tech-options §2a, which proposed one process. Decided: D1 (a).
 - **Order (owner decision P-1): DMs before lineage.** T1 (DB hardening) comes first, because two processes will share `engine.db`. Next comes the whole DM collection path (T2–T9), then the engine lineage work (T10–T17), then the digest (T18–T22), the console pages, owner rules, feedback into scoring and Plex summaries. Reason: lineage can be backfilled from backups, but a week without feedback collection can't be recovered. The DM path depends on nothing from lineage (§2.10). The digest does, so it stays after lineage.
 - **Digest:** inline per-pick select menus using Discord's layout components (Components V2), **without posters**. That's 26 components (limit 40) and about 3,400 characters worst case (limit 4,000), 2 taps to answer. Posters plus inline controls would need 42 components, which doesn't fit. Posters stay in the DMs. Arithmetic in §2.6.
+- **Revised 2026-12-01 (see "Decisions for the owner"):** the engine may deploy Thu 3 or Fri 4 Dec after a PASSED rehearsal; the freeze is only Sun 18:00–Mon 14:00. The paragraph below is the fallback (runbook-T17 path B).
 - **7 Dec (owner decision P-2): the engine deploy is held.** The 7 Dec run uses today's engine image, unchanged. The owner takes `engine-backup-20261207-postrun.db` as soon as the run finishes (the afternoon at the latest), and the 7 Dec picks are backfilled together with runs 1 and 3 (§2.3, T17). The engine service isn't touched before then. The deploy freeze runs from Sat 5 Dec 00:00 to Mon 7 Dec 14:00.
 - **DMs before the freeze (a target, not a commitment):** the console service can go live on its own by Fri 4 Dec 18:00 without touching the engine service. It's deployed under a separate image tag (`:latest` isn't retagged), and its migration only adds tables (§2.10). If T2–T9 aren't PASS and staged by then, DMs go live after Mon 7 Dec 14:00.
 
@@ -455,7 +456,7 @@ Test files are new unless marked (existing). Tests named here are the minimum. T
 | **Monitoring** | Keep "Plex recommender (weekly)". New Kuma push monitor "Plex recommender console", fed by heartbeat-pusher checking `http://media_plex-recommender-console:8080/healthz`, notifying twosclub Admins only, with no resend. Kuma alerts on state change, which gives one alert per outage (G3). The run report and `run_followup` record digest and summary failures |
 | **Backups** | `engine.db` is covered by the nightly `VACUUM INTO` dump + rsync + ZFS snapshots (media.md, tech-options §3). New irreplaceable data (feedback, identity, rules) can tolerate 24 h of loss. In code: `engine.db.pre-v{N}` before each migration. Keep `engine-backup-20261130-prelineage.db` until T17's backfill is verified, and copy it off nuc8-2 now (owner action O1) |
 | **Deploy procedure** | As in README/media.md, except the build tags only `plex-recommender:<sha>` (README's command also tags `:latest`; skip that until T17): rsync the repo to nuc8-2, `docker build -t plex-recommender:<sha> .`, set the tag in `media.yaml`, then `docker-compose -f media.yaml config \| docker stack deploy -c - media` on nuc8-1 (or `docker service update --image …` for one service). Log in smarthomeserver `ops-log.md`; update `services.md`, `media.md` and `monitoring.md` in the same commit |
-| **Freeze** | No deploy or restart of either service, no config flag change, and no Kometa or NPM change, from **Sun 18:00 to Mon 14:00** Chicago in any week. This week it starts **Sat 5 Dec 00:00**. **No refactored-engine deploy before the 7 Dec run** (P-2): the engine service isn't touched until T17. Every engine deploy needs a PASSED rehearsal (T17-style) on a prod copy. The console may deploy outside the freeze, because it can't affect the run (D1, §2.10) |
+| **Freeze** | No deploy or restart of either service, no config flag change, and no Kometa or NPM change, from **Sun 18:00 to Mon 14:00** Chicago in any week. ~~This week it starts Sat 5 Dec 00:00.~~ (dropped 2026-12-01) The engine deploys only after a PASSED T17 rehearsal: Thu 3 or Fri 4 Dec if it passes, else after the 7 Dec run (P-2 revised). Every engine deploy needs a PASSED rehearsal (T17-style) on a prod copy. The console may deploy outside the freeze, because it can't affect the run (D1, §2.10) |
 | **Kill switch** | `docker service scale media_plex-recommender-console=0` stops all new behaviour, and the weekly run is unaffected. Config flags `dm_enabled`, `digest_enabled` and `summaries.enabled` turn features off without a deploy (console restart) |
 
 **Timeline (targets, not commitments):**
@@ -465,17 +466,18 @@ Test files are new unless marked (existing). Tests named here are the minimum. T
 | Mon 30 Nov | Owner approves the revised plan. O1 (off-node copy of the 29 Nov backup). Start O2–O4 now (Discord app, token, invite, test channel): T9 needs them by Thu 3 Dec |
 | Tue 1 – Thu 3 Dec | T1–T8 (DB hardening, then the DM path) |
 | Fri 4 Dec, by 18:00 | **Target:** T9, the console service live on its own (engine untouched). The owner tests DMs to themselves, then, with the owner's OK, all linked viewers. If T2–T8 aren't PASS or staging isn't clean by 18:00, DMs go live after Mon 7 Dec 14:00 |
-| Sat 5 – Mon 7 Dec 14:00 | Freeze (both services) |
+| Tue 1 – Fri 4 Dec | **Revised 2026-12-01:** T17 rehearsal on a prod copy; engine deploy Thu 3 or Fri 4 Dec 09:00–15:00 if it passes, then the prod backfill of runs 1 and 3 |
+| Sun 6 Dec 18:00 – Mon 7 Dec 14:00 | Freeze (both services; the Sat 5 Dec start is dropped) |
 | Mon 7 Dec 10:00 | Run on today's engine image. **Owner takes `engine-backup-20261207-postrun.db` as soon as the run finishes** (afternoon at the latest) |
 | Week of 7 Dec | T9 if it slipped; T10–T16 (lineage) |
-| Around Fri 11 Dec | T17: rehearsal on a prod copy (runs 1, 3 and 7 Dec must replay exactly), engine deploy outside the freeze with owner OK, prod backfill of runs 1, 3 and 7 Dec |
+| Around Fri 11 Dec | (Path B only) T17: rehearsal on a prod copy (runs 1, 3 and 7 Dec must replay exactly), engine deploy outside the freeze with owner OK, prod backfill of runs 1, 3 and 7 Dec |
 | Week of 14 Dec | T18–T22 (digest). First digest: 21 Dec run; 14 Dec only if T17 and T22 both land by Fri 11 Dec |
 | Afterwards | Console pages (T23–T27), rules (T28–T34), feedback influence (T35–T37), summaries (T38–T39) |
 
 **Owner actions (flagged; nothing here is done by an agent without the owner's OK):**
 
 - **O1** Copy `nuc8-2:~/backups/engine-backup-20261130-prelineage.db` off nuc8-2 (for example to nuc8-1 `~/backups/`). Don't delete either copy until T17 has verified the backfill.
-- **O1b** Mon 7 Dec, as soon as the run finishes: `sqlite3 /servarrData/plex-recommender/engine.db ".backup ~/backups/engine-backup-20261207-postrun.db"` on nuc8-2, plus an off-node copy. Before any other run, dry run or collect.
+- **O1b** (optional on path A, mandatory on path B) Mon 7 Dec, as soon as the run finishes: `sqlite3 /servarrData/plex-recommender/engine.db ".backup ~/backups/engine-backup-20261207-postrun.db"` on nuc8-2, plus an off-node copy. Before any other run, dry run or collect.
 - **O2** Create the Discord application "twosclub" in the developer portal. Bot user, Public Bot off, no privileged intents. Put the token in nuc8-1 `.env` as `RECOMMENDER_DISCORD_BOT_TOKEN` (and in `.env.orig` and 1Password).
 - **O3** Invite the bot to the twosclub server with scope `bot` only. Permissions: View Channel, Send Messages, Read Message History. Grant them through channel overrides on the Activity Feed channel and a private test channel only. DMs need no permission. Read Message History exists only for the duplicate check in M6.3.
 - **O4** Put the guild ID, test-channel ID (staging) and later the Activity Feed channel ID in nuc8-2's `/servarrData/plex-recommender/config.yaml`.
@@ -515,7 +517,7 @@ The binding record is "Decisions on the plan" in owner-answers.md.
 | # | Question | Decided | What it means for the plan |
 |---|---|---|---|
 | P-1 | Build order | **DMs before lineage** | T1, then the DM path (T2–T9), then lineage (T10–T17), then the digest (T18–T22) and the rest. Dependency check in §2.10 |
-| P-2 | Engine deploy before 7 Dec | **Hold** | The engine service isn't touched before the 7 Dec run. Owner backup after the run (O1b); the 7 Dec picks are backfilled with runs 1 and 3 in T17 |
+| P-2 | Engine deploy before 7 Dec | **Hold** (revised 2026-12-01: allowed after a passed rehearsal, see below) | The engine service isn't touched before the 7 Dec run. Owner backup after the run (O1b); the 7 Dec picks are backfilled with runs 1 and 3 in T17 |
 | P-3 | Reviewer agent's stale rule | **Fixed** | R14 resolved |
 | D1 | Process model | **(a) Two Swarm services from one image** (engine + console) | §1, §2.1, §5 |
 | D2 | What feeds the feedback multipliers | **(a) Design §4.7:** 60-day conversions (weight 1) plus feedback answers (weight 0.5). Digest Want = success, Not for me = failure, Seen it excluded; DM Loved 1 / OK 0.5 / Not for me 0; DMs on non-pick titles feed genre buckets only | §2.5, T35 |
