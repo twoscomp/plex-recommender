@@ -5,7 +5,7 @@ Plan: `plan.md` (revised 2026-11-30 after the owner's decisions P-1, P-2, D1–D
 Order (P-1): DB hardening, then the DM collection path, then lineage, then the digest, which needs lineage (plan §2.10), then the rest. Lineage can be backfilled from backups; lost feedback weeks can't.
 
 Deploy rules (plan §5):
-- No deploy, restart or config-flag change of either service from Sun 18:00 to Mon 14:00 Chicago (revised 2026-12-01: no extra Sat 5 Dec start).
+- **Revised 2026-12-01 (owner: start-up-style ops):** no freeze window; just don't restart the engine during a run (Monday ~10:00). One go-ahead per deploy; short checklist; backup before migrations.
 - **The engine deploys only after a PASSED T17 rehearsal** (P-2 revised 2026-12-01: before 7 Dec, Thu 3 or Fri 4 Dec, if the rehearsal passes; otherwise after the 7 Dec run, as before). The engine and console deploys never run at the same time.
 - Until T17 nobody retags `plex-recommender:latest`; the console uses `<sha>` tags.
 - Engine deploys need a rehearsal on a prod copy. Migrations are frozen once deployed.

@@ -1,1637 +1,529 @@
 diff --git a/src/recommender/cli.py b/src/recommender/cli.py
-index 877efff..d93f54b 100644
+index d93f54b..a13a723 100644
 --- a/src/recommender/cli.py
 +++ b/src/recommender/cli.py
-@@ -11,7 +11,7 @@ from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
+@@ -11,7 +11,8 @@ from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
  from .db import DB
  from . import archive
  from .lineage import record_baseline, record_lineage
--from .rules import load_seed_exclusions
-+from .rules import load_pick_rules, load_seed_exclusions
+-from .rules import load_pick_rules, load_seed_exclusions
++from .rules import (all_rules, compute_effects, consume_pins, load_pick_rules, load_seed_exclusions,
++                    owner_rules_text, record_effects)
  from .llm import LlmSource
  from .pipeline import run_cycle
  from .profile import build_profiles, render
-@@ -106,7 +106,12 @@ def cmd_dry_run(args) -> int:
-         llm = None if args.no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
-         c.tmdb.recorder = rec
-         excl = load_seed_exclusions(db.conn, snap)
--        results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl)
+@@ -119,8 +120,10 @@ def cmd_dry_run(args) -> int:
+         c.tmdb.recorder = None
+     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_snap, trigger=None)
+     lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
++    rules_text, _, _, rules_err = _owner_rules_after(cfg, snap, db, run_id, results, excl, pick, use_up_pins=False)
++    lineage_err = "; ".join(e for e in (lineage_err, rules_err) if e) or None
+     when = snap["collected_at"][:10]
+-    text = render_cycle(cfg, results, when, dry_run=True) + _rule_notes_text(excl)
++    text = render_cycle(cfg, results, when, dry_run=True) + rules_text
+     if lineage_err:
+         text += f"\n**{lineage_err}**\n"
+     out = cfg.data_dir / "reports" / f"dry-run-{when}-run{run_id}.md"
+@@ -137,6 +140,33 @@ def cmd_dry_run(args) -> int:
+     return 0
+ 
+ 
++def _owner_rules_after(cfg, snap, db, run_id, results, excl, pick, *, use_up_pins: bool):
++    """After the picks are added and the lineage saved: use up the run's pins (live schedule/manual runs,
++    M3.2), record what each rule did (`run_rule`, M2.2) and build the report's "Owner rules" section.
++    Best effort: returns (text, effects, pins used up, error note or None)."""
++    from .feedback.store import FeedbackStore
++    store, errs, used, effects = FeedbackStore(db), [], 0, {}
++    if use_up_pins and pick is not None and pick.pins:
 +        try:
-+            pick = load_pick_rules(db.conn)
-+        except Exception as e:  # noqa: BLE001 - a dry run shows the cycle without them, and says so
-+            pick = None
-+            excl.notes.append(f"owner rules NOT applied: blocks and pins couldn't be loaded ({type(e).__name__})")
-+        results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl, pick_rules=pick)
-     except Exception:
-         db.finish_run(run_id, "failed")
-         raise
-@@ -142,7 +147,7 @@ def _rule_notes_text(excl) -> str:
- 
- def _rules_suffix(s: dict) -> str:
-     """For the Kuma message: owner rules or the kids rule NOT applied."""
--    bad = [n.split(":")[0] for n in s.get("rule_notes", []) if "NOT applied" in n]
-+    bad = list(dict.fromkeys(n.split(":")[0] for n in s.get("rule_notes", []) if "NOT applied" in n))
-     return f"; {', '.join(bad)}" if bad else ""
- 
- 
-@@ -170,11 +175,17 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
-         llm = None if no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
-         c.tmdb.recorder = rec
-         excl = load_seed_exclusions(db.conn, snap)   # fail-open per part: notes say what wasn't applied (G1)
-+        try:                                  # blocks fail closed: unknown blocks -> nothing is added
-+            pick = load_pick_rules(db.conn, with_pins=trigger != "topoff")   # topoff ignores pins
-+        except Exception as e:  # noqa: BLE001 - reported; the cycle still runs (report, lineage)
-+            pick = None
-+            excl.notes.append(f"owner rules NOT applied: blocks couldn't be loaded ({type(e).__name__}), "
-+                              f"so nothing was added")
-         try:
--            results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl)
-+            results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl, pick_rules=pick)
-         finally:
-             c.tmdb.recorder = None
--        added = [] if dry_run else act.add_picks(cfg, results, c.radarr, c.sonarr, db, run_id, pre)
-+        added = [] if dry_run or pick is None else act.add_picks(cfg, results, c.radarr, c.sonarr, db, run_id, pre)
-     except Exception as e:
-         db.finish_run(run_id, "failed", {"error": str(e)})
-         raise
-@@ -195,7 +206,9 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
++            used = store.write_now(lambda c: consume_pins(c, run_id, [p[0] for p in pick.pins]))
++        except Exception as e:  # noqa: BLE001 - reported; the pins apply again next run
++            errs.append(f"pins not used up ({type(e).__name__}): they'll apply again next run")
++    ids = set(pick.blocks.values()) | {p[0] for p in pick.pins} if pick is not None else set()
++    ids |= set(excl.rules or []) if excl is not None else set()
++    try:
++        rules_by_id = {r.id: r for r in all_rules(db.conn) if r.id in ids}
++    except Exception:  # noqa: BLE001 - names only
++        rules_by_id = {}
++    try:
++        effects = compute_effects(cfg, snap, db, results, exclusions=excl, pick=pick, bodies=archive.load(db, run_id))
++        store.write_now(lambda c: record_effects(c, run_id, effects))
++    except Exception as e:  # noqa: BLE001 - best effort: never costs the run
++        errs.append(f"rule effects not recorded ({type(e).__name__})")
++    titles = {c.key: c.title for r in results for c in r.all_candidates}
++    text = owner_rules_text(excl, pick, rules_by_id, effects, titles, pins_used_up=used)
++    return text, effects, used, "; ".join(errs) or None
++
++
+ def _rule_notes_text(excl) -> str:
+     """The report's line about seed exclusions; failures to apply them are said loudly (G1)."""
+     kids = f"{len(excl.kids)} labelled titles" if excl.kids is not None else "NOT applied"
+@@ -195,8 +225,11 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
+     if not dry_run:                           # the scoreboard's weekly baseline (best effort, M1.7), after the archive
+         lineage_err = "; ".join(e for e in (lineage_err, record_baseline(
+             db, snap, c.radarr, window_days=cfg.lifecycle.conversion_window_days)) if e) or None
++    rules_text, effects, used, rules_err = _owner_rules_after(
++        cfg, snap, db, run_id, results, excl, pick, use_up_pins=not dry_run and trigger in ("schedule", "manual"))
++    lineage_err = "; ".join(e for e in (lineage_err, rules_err) if e) or None
+     when = snap["collected_at"][:10]
+-    text = render_cycle(cfg, results, when, dry_run=dry_run) + _rule_notes_text(excl)
++    text = render_cycle(cfg, results, when, dry_run=dry_run) + rules_text
+     if lineage_err:
+         text += f"\n**{lineage_err}**\n"
+     text += "\n## This run\n\n" + f"Lifecycle: {json.dumps(life)}\n\n" + (
+@@ -206,7 +239,8 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
      out.parent.mkdir(exist_ok=True)
      out.write_text(text)
      summary = {"added": added, "lifecycle": life, "report": str(out), "lineage": lineage_err or "recorded",
--               "rule_notes": list(excl.notes),
-+               "rule_notes": list(excl.notes), "blocks_unknown": pick is None,
-+               "pins": [{"lane": r.lane, **{k: (list(v) if isinstance(v, tuple) else v) for k, v in p.items()}}
-+                        for r in results for p in r.pins],
+-               "rule_notes": list(excl.notes), "blocks_unknown": pick is None,
++               "rule_notes": list(excl.notes), "blocks_unknown": pick is None, "pins_used_up": used,
++               "rule_effects": {str(k): v[0] for k, v in sorted(effects.items())},
+                "pins": [{"lane": r.lane, **{k: (list(v) if isinstance(v, tuple) else v) for k, v in p.items()}}
+                         for r in results for p in r.pins],
                 "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,
-                                               "sources": sorted(p.c.sources), "features": p.features,
-                                               "reason": p.reason} for p in r.picks],
-@@ -215,7 +228,8 @@ def cmd_run(args) -> int:
-         _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
-         raise
-     picks = sum(len(v["picks"]) for v in s["lanes"].values())
--    _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if dry else ''}{len(s['added'])} added, {picks} picked{_rules_suffix(s)}")
-+    _kuma(secrets.kuma_push_url, "down" if s.get("blocks_unknown") and not dry else "up",
-+          f"{'dry run, ' if dry else ''}{len(s['added'])} added, {picks} picked{_rules_suffix(s)}")
-     return 0
- 
- 
-@@ -231,7 +245,8 @@ def cmd_topoff(args) -> int:
-         log.info("topoff %s: have %d, target %d -> %d more", lane, have, want, l.cap)
-     dry = cfg.dry_run or args.dry_run            # like `run`: config dry_run wins
-     s = run_once(cfg, db, c, secrets, dry, trigger="topoff")
--    _kuma(secrets.kuma_push_url, "up", f"topoff{' (dry run)' if dry else ''}: {len(s['added'])} added")
-+    _kuma(secrets.kuma_push_url, "down" if s.get("blocks_unknown") and not dry else "up",
-+          f"topoff{' (dry run)' if dry else ''}: {len(s['added'])} added{_rules_suffix(s)}")
-     return 0
- 
- 
-@@ -312,7 +327,7 @@ def cmd_serve(args) -> int:
-         try:
-             s = run_once(cfg, db, c, secrets, cfg.dry_run, trigger="schedule")
-             picks = sum(len(v["picks"]) for v in s["lanes"].values())
--            _kuma(secrets.kuma_push_url, "up",
-+            _kuma(secrets.kuma_push_url, "down" if s.get("blocks_unknown") and not cfg.dry_run else "up",
-                   f"{note}{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked{_rules_suffix(s)}")
-         except Exception as e:  # noqa: BLE001 - keep the service alive; Kuma alerts
-             log.exception("run failed")
-diff --git a/src/recommender/console/views_picks.py b/src/recommender/console/views_picks.py
-index 6b97401..0083176 100644
---- a/src/recommender/console/views_picks.py
-+++ b/src/recommender/console/views_picks.py
-@@ -66,7 +66,7 @@ def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True
-     else:
-         sql = ("SELECT c.run_id, c.lane, c.media_type, c.tmdb_id, c.title, c.year, c.score, c.sources, c.reason,"
-                " r.kind, r.started_at FROM candidate c JOIN run r ON r.id = c.run_id"
--               f" WHERE c.outcome = 'picked' AND r.kind IN ({','.join('?' * len(NOT_LIVE_KINDS))})")
-+               f" WHERE c.outcome IN ('picked', 'pinned') AND r.kind IN ({','.join('?' * len(NOT_LIVE_KINDS))})")
-         args = list(NOT_LIVE_KINDS)
-         if lane:
-             sql += " AND c.lane = ?"
-@@ -103,7 +103,7 @@ def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
-             "SELECT c.lane, c.media_type, c.tmdb_id, c.title, c.year, c.score, c.pick_rank, rec.id AS rec_id,"
-             " rec.status AS rec_status FROM candidate c LEFT JOIN recommendation rec ON rec.run_id = c.run_id"
-             " AND rec.lane = c.lane AND rec.media_type = c.media_type AND rec.tmdb_id = c.tmdb_id"
--            " WHERE c.run_id = ? AND c.outcome = 'picked' ORDER BY c.lane, c.pick_rank", (run_id,)):
-+            " WHERE c.run_id = ? AND c.outcome IN ('picked', 'pinned') ORDER BY c.lane, c.pick_rank", (run_id,)):
-         picks.append({"library": LIBRARIES.get(c["lane"], c["lane"]), "title": c["title"], "year": c["year"],
-                       "score": c["score"],
-                       "added": c["rec_status"].replace("_", " ") if c["rec_status"] else
 diff --git a/src/recommender/explain.py b/src/recommender/explain.py
-index ae130f3..75602f8 100644
+index 75602f8..a25bc94 100644
 --- a/src/recommender/explain.py
 +++ b/src/recommender/explain.py
-@@ -27,16 +27,16 @@ from .archive import ArchiveMiss, ArchiveTmdb
- from .config import Config
- from .db import DB
- from .lineage import ENGINE_SECTIONS, display_names, recorded_picks, viewer_name
--from .rules import SeedExclusions
-+from .rules import PickRules, SeedExclusions
- from .pipeline import run_cycle
- from .lanes import LANES
- 
--INPUTS_VERSIONS = (1, 2)    # 2 adds the seed exclusions (T29)
-+INPUTS_VERSIONS = (1, 2, 3)    # 2 adds the seed exclusions (T29), 3 blocks and pins (T30)
- NO_LINEAGE_GAPS = ["seed weights not recorded for this run", "runners-up not recorded for this run",
-                    "drop reasons not recorded for this run"]
- SOURCE_WORDS = {"seed_recs": "recommended from a seed title", "discover": "highly rated in a favourite genre",
-                 "new_release": "a new release", "trending": "trending this week", "llm": "suggested by the LLM",
--                "anticipated": "admitted as an anticipated sequel"}
-+                "anticipated": "admitted as an anticipated sequel", "pin": "pinned by the owner"}
- 
- 
- class ReplayUnavailable(Exception):
-@@ -82,6 +82,8 @@ def replay_inputs(db: DB, run_id: int) -> tuple[Config, dict, dict, dict[str, An
-         raise ReplayUnavailable(f"run {run_id}: inputs format {v!r} not understood (expected one of {INPUTS_VERSIONS})")
-     if v == 2 and not isinstance(inputs.get("seed_exclusions"), dict):
-         raise ReplayUnavailable(f"run {run_id}: inputs format 2 without its seed exclusions")
-+    if v == 3 and not isinstance(inputs.get("owner_rules"), dict):
-+        raise ReplayUnavailable(f"run {run_id}: inputs format 3 without its owner rules")
-     for key in ("today", "recommended", "lanes", "llm"):
-         if inputs.get(key) is None:
-             raise ReplayUnavailable(f"run {run_id}: recorded inputs lack {key!r} (a recording bug)")
-@@ -111,9 +113,11 @@ def replay_inputs(db: DB, run_id: int) -> tuple[Config, dict, dict, dict[str, An
-         raise ReplayUnavailable(f"run {run_id}: its snapshot (run {run['snapshot_run_id']}) is gone") from None
-     try:                                      # v2: the seed exclusions the run applied (T29)
-         excl = SeedExclusions.from_inputs(inputs) if "seed_exclusions" in inputs else None
-+        pick = PickRules.from_inputs(inputs) if "owner_rules" in inputs else None
-     except (TypeError, ValueError, KeyError) as e:
--        raise ReplayUnavailable(f"run {run_id}: its recorded seed exclusions don't load ({type(e).__name__})") from None
--    inputs = {**inputs, "today": today, "_exclusions": excl}
-+        raise ReplayUnavailable(f"run {run_id}: its recorded seed exclusions or owner rules don't load "
-+                                f"({type(e).__name__})") from None
-+    inputs = {**inputs, "today": today, "_exclusions": excl, "_pick_rules": pick}
-     return cfg, inputs, snap, archive.load(db, run_id)
- 
- 
-@@ -123,7 +127,7 @@ def replay(db: DB, run_id: int) -> ReplayResult:
-         results = run_cycle(cfg, snap, ArchiveTmdb(bodies), db, None, today=inputs["today"],
-                             recommended={(m, int(t)) for m, t in inputs["recommended"]},
-                             llm_suggestions={lane: v["suggestions"] for lane, v in inputs["llm"].items()},
--                            exclusions=inputs["_exclusions"])
-+                            exclusions=inputs["_exclusions"], pick_rules=inputs["_pick_rules"])
-     except ArchiveMiss as e:
-         raise ReplayUnavailable(f"run {run_id}: the archive lacks a response the replay needed ({e})") from None
-     out = ReplayResult(run_id=run_id, identical=True)
-@@ -137,7 +141,8 @@ def replay(db: DB, run_id: int) -> ReplayResult:
-             recorded = original.get(lane, [])
-         else:
-             recorded = [r[0] for r in db.conn.execute(
--                "SELECT tmdb_id FROM candidate WHERE run_id = ? AND lane = ? AND outcome = 'picked' ORDER BY pick_rank",
-+                "SELECT tmdb_id FROM candidate WHERE run_id = ? AND lane = ? AND outcome IN ('picked', 'pinned')"
-+                " ORDER BY pick_rank",
-                 (run_id, lane))]
-         out.lanes[lane] = {"recorded": recorded, "replayed": replayed.get(lane, [])}
-         if recorded != replayed.get(lane, []):
-@@ -206,7 +211,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
-     else:
-         cand = db.conn.execute(
-             "SELECT * FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
--            " ORDER BY CASE outcome WHEN 'picked' THEN 0 WHEN 'ranked' THEN 1 ELSE 2 END, lane",
-+            " ORDER BY CASE outcome WHEN 'picked' THEN 0 WHEN 'pinned' THEN 0 WHEN 'ranked' THEN 1 ELSE 2 END, lane",
-             (run_id, media_type, tmdb_id)).fetchone()
-     has_lineage = run["lineage"] in ("native", "backfill")
-     gaps = list(json.loads(run["lineage_gaps"] or "[]")) if run["lineage"] else []
-@@ -261,7 +266,9 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
-         title=cand["title"] or out["title"], lane=lane, outcome=outcome,
-         sources=_sources(json.loads(cand["sources"] or "[]")),
-         features=_features(feats, weights) if feats else f"not scored: {dropped}",
--        rank={"rank": cand["rank"], "of": ranked_total} if cand["rank"] else f"not ranked: {dropped}",
-+        rank={"rank": cand["rank"], "of": ranked_total} if cand["rank"] else (
-+            "not ranked: pinned by an owner rule (it wasn't among the scored titles)" if outcome == "pinned"
-+            else f"not ranked: {dropped}"),
-         main_genre=cand["main_genre"] or ("none" if feats else f"not scored: {dropped}"),
-         genres=(json.loads(cand["genres"]) or "none") if cand["genres"] else ("none" if feats else f"not scored: {dropped}"),
-         seeds=_seeds(db, run_id, lane, media_type, tmdb_id),
-@@ -286,7 +293,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
-         out["reason"] = f"no reason: {dropped}"
-     elif outcome == "ranked":
-         out["reason"] = "no reason: ranked but not picked"
--    if outcome == "picked":
-+    if outcome in ("picked", "pinned"):
+@@ -296,7 +296,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
+     if outcome in ("picked", "pinned"):
          out["pick"] = {"order": cand["pick_rank"], "slot": cand["slot"] or "mmr",
                         "diversity_penalty": cand["mmr_penalty"] if cand["mmr_penalty"] is not None else 0.0}
-         if rec is None and run["kind"] != "dry-run":
+-        if rec is None and run["kind"] != "dry-run":
++        if rec is None and run["kind"] not in ("dry-run", "preview"):   # previews are "not live" too
+             out["added"] = "not added (see the run report)"
+     elif outcome == "ranked":
+         out["pick"] = f"not picked: ranked {cand['rank']} of {ranked_total}"
 diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
-index 3c2877e..69ed903 100644
+index 69ed903..8bb0284 100644
 --- a/src/recommender/lineage.py
 +++ b/src/recommender/lineage.py
-@@ -65,6 +65,9 @@ def run_inputs(results: list[Any]) -> dict:
-         for k in ("seed_exclusions", "kids", "rules", "rule_notes"):
-             if k in shared:
-                 out[k] = shared[k]
-+    if "owner_rules" in shared:               # v3: blocks and pins (rules.PickRules.to_inputs(), T30)
-+        out["v"] = 3
-+        out["owner_rules"] = shared["owner_rules"]
-     return out
- 
- 
-diff --git a/src/recommender/pipeline.py b/src/recommender/pipeline.py
-index 16ceb86..22f5dd1 100644
---- a/src/recommender/pipeline.py
-+++ b/src/recommender/pipeline.py
-@@ -13,7 +13,7 @@ from .discover import Candidate, discover_lane
- from .lanes import LANES
- from .llm import LlmSource
- from .profile import TasteProfile, build_profiles
--from .score import Scored, build_exclusions, score_lane, select
-+from .score import Scored, apply_pins, build_exclusions, score_lane, score_pins, select
- 
+@@ -29,7 +29,8 @@ from .feedback.store import FeedbackStore
  log = logging.getLogger(__name__)
  
-@@ -34,26 +34,34 @@ class LaneResult:
-     # the cycle-wide inputs actually used (shared by the cycle's lanes): persist these, don't re-read
-     # them after the run (by then this run's own picks are in `recommendation`)
-     inputs: dict = field(default_factory=dict)
-+    # owner pins of this lane and what each did (T30; T31 records the effects): rule_id, key, effect, ...
-+    pins: list[dict] = field(default_factory=list)
  
-     def outcomes(self) -> list[tuple[Candidate, str, Scored | None]]:
--        """(candidate, picked | ranked | dropped, its Scored if it survived the filters)."""
-+        """(candidate, picked | pinned | ranked | dropped, its Scored if it survived the filters or was pinned)."""
-         scored = {s.c.key: s for s in self.ranked}
--        picked = {s.c.key for s in self.picks}
-+        picks = {s.c.key: s for s in self.picks}
-+        pinned = {p["key"] for p in self.pins if p.get("effect") == "pinned"}
-         out = []
-         for c in self.all_candidates:
--            s = scored.get(c.key)
--            out.append((c, "picked" if c.key in picked else "ranked" if s else "dropped", s))
-+            if c.key in picks:
-+                out.append((c, "pinned" if c.key in pinned else "picked", picks[c.key]))
-+            else:
-+                s = scored.get(c.key)
-+                out.append((c, "ranked" if s else "dropped", s))
-         return out
+-LINEAGE_TABLES = ("profile", "seed", "seed_user", "candidate", "candidate_seed")
++# run_rule (T31) too: re-recording a run clears its rule effects, which are written after the lineage
++LINEAGE_TABLES = ("profile", "seed", "seed_user", "candidate", "candidate_seed", "run_rule")
  
  
- def run_cycle(cfg: Config, snap: dict, tmdb: Tmdb, db: DB, llm: LlmSource | None,
-               today: dt.date | None = None, *, recommended: set[tuple[str, int]] | None = None,
--              llm_suggestions: dict[str, list[dict]] | None = None, exclusions=None) -> list[LaneResult]:
-+              llm_suggestions: dict[str, list[dict]] | None = None, exclusions=None,
-+              pick_rules=None) -> list[LaneResult]:
-     """One cycle over a snapshot. Inputs that would otherwise come from live state can be passed
-     explicitly, so a replay of an old run uses that run's inputs: `recommended` (keys picked before;
-     default: the DB's) and `llm_suggestions` (resolved suggestions per lane; default: ask `llm`).
-     `exclusions` (rules.SeedExclusions): seeds left out (kids rule, owner seed rules); None = none, as
--    for runs recorded before T29. Live runs pass `rules.load_seed_exclusions`, a replay the recorded ones."""
-+    for runs recorded before T29. Live runs pass `rules.load_seed_exclusions`, a replay the recorded ones.
-+    `pick_rules` (rules.PickRules): blocks dropped in scoring, pins applied after `select` (T30); None = none."""
-     today = today or dt.date.fromisoformat(snap["collected_at"][:10])
-     h = cfg.history
-     profiles = build_profiles(snap, tmdb, half_life_days=h.half_life_days, user_cap=h.user_cap,
-@@ -63,6 +71,10 @@ def run_cycle(cfg: Config, snap: dict, tmdb: Tmdb, db: DB, llm: LlmSource | None
-     inputs = {"today": today.isoformat(), "recommended": sorted(recommended)}
-     if exclusions is not None:
-         inputs.update(exclusions.to_inputs())
-+    if pick_rules is not None:
-+        inputs.update(pick_rules.to_inputs())
-+    blocked = frozenset(pick_rules.blocks) if pick_rules is not None else frozenset()
-+    kids = set(exclusions.kids) if exclusions is not None and exclusions.kids is not None else None
-     results = []
-     for lane in LANES:
-         lane_cfg = cfg.output.lanes.get(lane)
-@@ -77,13 +89,32 @@ def run_cycle(cfg: Config, snap: dict, tmdb: Tmdb, db: DB, llm: LlmSource | None
-             sugg, llm_stats = llm.suggestions(lane, profile) if llm else ([], {"error": "disabled"})
-         overflow: list[Candidate] = []
-         cands = discover_lane(lane, profile, tmdb, cfg, sugg, today, overflow=overflow)
--        ranked, drops = score_lane(lane, cands, profile, tmdb, ex, cfg, today)
-+        norms: dict = {}
-+        ranked, drops = score_lane(lane, cands, profile, tmdb, ex, cfg, today, blocked=blocked, out_norms=norms)
-         picks = select(ranked, lane_cfg.cap, cfg.scoring.diversity_lambda, lane_cfg.new_release_slots)
-+        pins: list[dict] = []
-+        if pick_rules is not None and pick_rules.pins_for(lane):
-+            pins = score_pins(lane, pick_rules.pins_for(lane), ranked, cands + overflow, profile, tmdb, ex, cfg, today,
-+                              norms, blocked=blocked, kids=kids)
-+            picks = apply_pins(picks, pins, lane_cfg.cap)
-+            overflow += [p["scored"].c for p in pins if p.get("new") and p.get("effect") == "pinned"]
-+            for p in pins:                    # a soft-dropped title that was pinned is no longer a drop
-+                if p.get("effect") == "pinned" and p.get("was_dropped"):
-+                    drops[p["was_dropped"]] -= 1
-+                    if drops[p["was_dropped"]] <= 0:
-+                        del drops[p["was_dropped"]]
-         llm_stats["survived_filters"] = sum("llm" in s.c.sources for s in ranked)
-         llm_stats["picked"] = sum("llm" in s.c.sources for s in picks)
-         log.info("lane %s: %d candidates -> %d after filters -> %d picks", lane, len(cands), len(ranked), len(picks))
-         results.append(LaneResult(lane, profile, picks, ranked, dict(drops), len(cands), llm_stats,
--                                  all_candidates=cands + overflow, suggestions=sugg, inputs=inputs))
-+                                  all_candidates=cands + overflow, suggestions=sugg, inputs=inputs,
-+                                  pins=[{k: v for k, v in p.items() if k not in ("scored", "orig")} for p in pins]))
-+    if pick_rules is not None and results:  # pins of a lane this config doesn't run: reported, never silent
-+        ran = {r.lane for r in results}
-+        for rid, pin_lane, key in sorted(pick_rules.pins):
-+            if pin_lane not in ran:
-+                results[0].pins.append({"rule_id": rid, "key": key, "lane": pin_lane, "skip": "lane_not_configured",
-+                                        "effect": "skipped:lane_not_configured", "new": False})
-     return results
- 
- 
-diff --git a/src/recommender/report.py b/src/recommender/report.py
-index adb9781..3ea66d6 100644
---- a/src/recommender/report.py
-+++ b/src/recommender/report.py
-@@ -6,7 +6,8 @@ from .config import Config
- from .pipeline import LaneResult, quality_profile
- 
- LANE_TITLES = {"movie": "Movies", "tv": "TV", "anime_movie": "Anime Movies", "anime_tv": "Anime"}
--SRC = {"seed_recs": "recs", "discover": "disc", "new_release": "new", "trending": "trend", "llm": "llm", "anticipated": "soon"}
-+SRC = {"seed_recs": "recs", "discover": "disc", "new_release": "new", "trending": "trend", "llm": "llm", "anticipated": "soon",
-+       "pin": "pin"}
- 
- 
- def render_cycle(cfg: Config, results: list[LaneResult], when: str, dry_run: bool, top_n: int = 20) -> str:
-@@ -31,7 +32,7 @@ def render_cycle(cfg: Config, results: list[LaneResult], when: str, dry_run: boo
-             f = s.features
-             t = f"**{s.c.title}**" if s.c.key in pick_ids else s.c.title
-             t += " (new)" if s.new_release else ""
--            src = ", ".join(SRC[x] for x in sorted(s.c.sources))
-+            src = ", ".join(SRC.get(x, x) for x in sorted(s.c.sources))   # an unknown source never breaks the report
-             feats = " / ".join(f"{f[k]:.2f}" for k in ("seed_affinity", "taste", "quality", "breadth", "freshness", "discovery", "saturation"))
-             tm = f"[{t}](https://www.themoviedb.org/{s.c.media_type}/{s.c.tmdb_id})"
-             out.append(f"| {i} | {tm} | {s.c.year or ''} | {s.score:.3f} | {src} | {', '.join(s.genres[:3])} | "
+ def config_json(cfg: Config) -> str:
 diff --git a/src/recommender/rules.py b/src/recommender/rules.py
-index a628068..bfd5343 100644
+index bfd5343..5e449cc 100644
 --- a/src/recommender/rules.py
 +++ b/src/recommender/rules.py
-@@ -88,15 +88,20 @@ class Context:
-     kids: frozenset[tuple[str, int]] = frozenset()
-     caps: dict[str, int] = field(default_factory=dict)
-     kids_known: bool = True
-+    today: Any = None                   # dt.date for the release check (None in unit tests: not checked)
-+    grace_days: int = 0
- 
- 
- def context_from(db, cfg) -> Context:
+@@ -414,3 +414,182 @@ def load_pick_rules(conn: sqlite3.Connection, *, with_pins: bool = True) -> Pick
+         elif r.kind == "pin" and with_pins and r.lane:
+             out.pins.append((r.id, r.lane, r.key))
+     return out
++
++
++# --- rule effects and pin expiry (T31: M2.2, M3.2, M3.5) ---------------------------------------------
++
++EFFECT_BUDGET_S = 60.0
++
++
++def _without(rule_id: int, exclusions: SeedExclusions | None, pick: PickRules | None):
++    """The run's exclusions and pick rules minus one owner rule (the kids rule isn't a rule row)."""
++    tag = f"owner rule {rule_id} ("
++    ex2 = None if exclusions is None else SeedExclusions(
++        titles={k: v for k, v in exclusions.titles.items() if not v.startswith(tag)},
++        genres={g: v for g, v in exclusions.genres.items() if not v.startswith(tag)},
++        kids=exclusions.kids, rules=[r for r in exclusions.rules or [] if r != rule_id] if exclusions.rules is not None else None,
++        notes=list(exclusions.notes))
++    pick2 = None if pick is None else PickRules(blocks={k: r for k, r in pick.blocks.items() if r != rule_id},
++                                                pins=[p for p in pick.pins if p[0] != rule_id])
++    return ex2, pick2
++
++
++def compute_effects(cfg, snap: dict, db, results: list, *, exclusions: SeedExclusions | None,
++                    pick: PickRules | None, bodies: dict[str, Any], budget_s: float = EFFECT_BUDGET_S,
++                    clock=None) -> dict[int, tuple[str, str | None]]:
++    """What each owner rule in force did this run (M2.2): rule id -> (effect, detail JSON or None).
++    Effects: changed_outcome | applied_no_change | skipped:<code> | not_computed.
++    Pins come straight from the pin step. A block or seed rule that touched nothing (no candidate blocked,
++    no seed left out with its reason) is applied_no_change without more work. Otherwise one counterfactual
++    cycle without that rule, offline: this run's archived responses first, then the cache (any age), never
++    the network, LLM suggestions held as recorded. A response neither has, or the budget spent (60 s in
++    all), gives not_computed. Runs after the picks are added, so it can't change or delay them."""
 +    import datetime as dt
++    import json
++    import time
 +
-     from .score import build_exclusions
-     caps = {name: lane.cap for name, lane in cfg.output.lanes.items()}
-     recommended = db.recommended_keys()
-     row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
-     if row is None:
--        return Context(recommended=recommended, caps=caps, kids_known=False)
-+        return Context(recommended=recommended, caps=caps, kids_known=False, today=dt.date.today(),
-+                       grace_days=cfg.filters.theatrical_grace_days)
-     snap = db.load_snapshot(row["run_id"])
-     kids_keys = _kids_keys(snap)
-     ex = build_exclusions(snap, recommended, cfg.filters.watched_pct)
-@@ -105,7 +110,8 @@ def context_from(db, cfg) -> Context:
-     excluded_tvdb = set(lists.get("tv_tvdb", []))
-     return Context(have=set(ex.have) - excluded, have_tvdb=set(ex.have_tvdb) - excluded_tvdb, excluded=excluded,
-                    excluded_tvdb=excluded_tvdb, recommended=recommended, kids=frozenset(kids_keys or ()), caps=caps,
--                   kids_known=kids_keys is not None)
-+                   kids_known=kids_keys is not None, today=dt.date.today(),
-+                   grace_days=cfg.filters.theatrical_grace_days)
- 
- 
- def _kids_keys(snap: dict) -> list[tuple[str, int]] | None:
-@@ -217,24 +223,65 @@ def validate(new: dict[str, Any], rules: list[Rule], ctx: Context, details: dict
-     if len(pins) >= ctx.caps[lane]:
-         raise RuleRefused(f"{LANE_WORDS[lane]} already has {len(pins)} pin(s), its weekly count: a pin takes a slot, "
-                           f"never adds one")
--    tvdb = (details.get("external_ids") or {}).get("tvdb_id") if r["media_type"] == "tv" else None
-+    code = pin_refusal(key, lane, details, have=ctx.have, have_tvdb=ctx.have_tvdb, recommended=ctx.recommended,
-+                       kids=ctx.kids if ctx.kids_known else None, excluded=ctx.excluded,
-+                       excluded_tvdb=ctx.excluded_tvdb, today=ctx.today, grace_days=ctx.grace_days)
-+    if code:
-+        raise RuleRefused(PIN_REFUSALS[code])
-+    return r
-+
-+
-+PIN_REFUSALS = {
-+    "tmdb_missing": "TMDB doesn't know this title",
-+    "adult": "TMDB marks this title adult: it's never picked",
-+    "lane_mismatch": "the title no longer belongs in this lane",
-+    "owner_block": "an owner rule blocks this title",
-+    "excluded": "on the Radarr/Sonarr exclusion list: remove it there first",
-+    "already_have": "already on the server, or requested in Seerr",
-+    "recommended_before": "already recommended before",
-+    "kids": "labelled maintainerr_keep_kids: kids titles are never picked",
-+    "kids_unknown": "the kids labels are unknown in the latest snapshot, so a kids title can't be ruled out: "
-+                    "try again after the next collect",
-+    "no_tvdb_id": "TMDB has no TVDB id for this show, so Sonarr can't add it",
-+    "not_released": "not released yet: Radarr/Sonarr couldn't get it, and it would show as a failed pick",
-+}
-+
-+
-+def pin_refusal(key: tuple[str, int], lane: str, details: dict | None, *, have, have_tvdb, recommended,
-+                kids, blocked=frozenset(), excluded=frozenset(), excluded_tvdb=frozenset(),
-+                today=None, grace_days: int = 0) -> str | None:
-+    """The engine's hard rules for a pin, shared by save time (`validate`) and run time (`score.score_pins`):
-+    the first one it fails (a PIN_REFUSALS key), or None. `kids` None = the labels are unknown (refused).
-+    Soft filters (votes, ratings, genres, runtime, watched, franchise) don't apply to a pin; release does
-+    (a movie must be released, a show's season 1 must have aired), when `today` is given."""
-+    from .score import movie_released, season1_aired
-+    mt = key[0]
-+    if not details:
-+        return "tmdb_missing"
-+    tvdb = (details.get("external_ids") or {}).get("tvdb_id") if mt == "tv" else None
-     tvdb = tvdb if isinstance(tvdb, int) and not isinstance(tvdb, bool) and tvdb > 0 else None
-     if details.get("adult"):
--        raise RuleRefused("TMDB marks this title adult: it's never picked")
--    if key in ctx.excluded or (tvdb is not None and tvdb in ctx.excluded_tvdb):
--        raise RuleRefused("on the Radarr/Sonarr exclusion list: remove it there first")
--    if key in ctx.have or (tvdb is not None and tvdb in ctx.have_tvdb):
--        raise RuleRefused("already on the server, or requested in Seerr")
--    if key in ctx.recommended:
--        raise RuleRefused("already recommended before")
--    if key in ctx.kids:
--        raise RuleRefused("labelled maintainerr_keep_kids: kids titles are never picked")
--    if not ctx.kids_known:
--        raise RuleRefused("the kids labels are unknown in the latest snapshot, so a kids title can't be ruled out: "
--                          "try again after the next collect")
--    if r["media_type"] == "tv" and tvdb is None:
--        raise RuleRefused("TMDB has no TVDB id for this show, so Sonarr can't add it")
--    return r
-+        return "adult"
-+    if lane_of_details(mt, details) != lane:
-+        return "lane_mismatch"
-+    if key in blocked:
-+        return "owner_block"
-+    if key in excluded or (tvdb is not None and tvdb in excluded_tvdb):
-+        return "excluded"
-+    if key in have or (tvdb is not None and tvdb in have_tvdb):
-+        return "already_have"
-+    if key in recommended:
-+        return "recommended_before"
-+    if kids is None:
-+        return "kids_unknown"
-+    if key in kids:
-+        return "kids"
-+    if mt == "tv" and tvdb is None:
-+        return "no_tvdb_id"
-+    if today is not None and not (movie_released(details, today, grace_days) if mt == "movie"
-+                                  else season1_aired(details)):
-+        return "not_released"
-+    return None
- 
- 
- def add_rule(conn: sqlite3.Connection, new: dict[str, Any], ctx: Context, now: float,
-@@ -332,3 +379,38 @@ def load_seed_exclusions(conn: sqlite3.Connection, snap: dict) -> SeedExclusions
-         elif r.genre_id is not None:
-             ex.genres.setdefault(r.genre_id, f"owner rule {r.id} (genre exclusion: {r.genre or r.genre_id})")
-     return ex
-+
-+
-+# --- blocks and pins for a run (T30) -------------------------------------------------------------------
-+
-+@dataclass
-+class PickRules:
-+    """The run's blocks and pins. Loaded strictly: if the rules can't be read the caller adds nothing
-+    (a blocked title could otherwise be added: blocks fail closed, unlike seed exclusions)."""
-+    blocks: dict[tuple[str, int], int] = field(default_factory=dict)        # key -> rule id
-+    pins: list[tuple[int, str, tuple[str, int]]] = field(default_factory=list)   # (rule id, lane, key)
-+
-+    def pins_for(self, lane: str) -> list[tuple[int, tuple[str, int]]]:
-+        return [(rid, key) for rid, l, key in sorted(self.pins) if l == lane]
-+
-+    def to_inputs(self) -> dict[str, Any]:
-+        return {"owner_rules": {"blocks": sorted([m, t, rid] for (m, t), rid in self.blocks.items()),
-+                                "pins": sorted([rid, lane, m, t] for rid, lane, (m, t) in self.pins)}}
-+
-+    @classmethod
-+    def from_inputs(cls, inputs: dict[str, Any]) -> "PickRules":
-+        o = inputs["owner_rules"]
-+        return cls(blocks={(m, int(t)): int(rid) for m, t, rid in o["blocks"]},
-+                   pins=[(int(rid), lane, (m, int(t))) for rid, lane, m, t in o["pins"]])
-+
-+
-+def load_pick_rules(conn: sqlite3.Connection, *, with_pins: bool = True) -> PickRules:
-+    """The active blocks and (unless `with_pins` is False: topoff ignores pins) the active pins. Raises if
-+    the rules can't be read."""
-+    out = PickRules()
-+    for r in active_rules(conn):
-+        if r.kind == "block":
-+            out.blocks[r.key] = r.id
-+        elif r.kind == "pin" and with_pins and r.lane:
-+            out.pins.append((r.id, r.lane, r.key))
-+    return out
-diff --git a/src/recommender/score.py b/src/recommender/score.py
-index fa48927..666923e 100644
---- a/src/recommender/score.py
-+++ b/src/recommender/score.py
-@@ -9,7 +9,7 @@ import datetime as dt
- import logging
- import math
- from collections import Counter
--from dataclasses import dataclass, field
-+from dataclasses import dataclass, field, replace
- 
- from .clients.tmdb import Tmdb
- from .config import Config
-@@ -34,7 +34,7 @@ class Scored:
-     rank: int | None = None              # 1-based position by score among the lane's survivors
-     pick_rank: int | None = None         # 1-based pick order, if picked
-     mmr_penalty: float | None = None     # diversity penalty when picked (0 for reserved slots); None if not picked
--    slot: str | None = None              # how it was picked: new_release | mmr
-+    slot: str | None = None              # how it was picked: new_release | mmr | pin
- 
- 
- # --- exclusion sets from the snapshot ------------------------------------------------
-@@ -167,7 +167,10 @@ def reason_for(s_feats: dict, c: Candidate, seed_titles: dict[int, tuple[str, in
- 
- 
- def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: Tmdb, ex: Exclusions,
--               cfg: Config, today: dt.date) -> tuple[list[Scored], Counter]:
-+               cfg: Config, today: dt.date, *, blocked: set[tuple[str, int]] | frozenset = frozenset(),
-+               out_norms: dict | None = None) -> tuple[list[Scored], Counter]:
-+    """Filter and score a lane's candidates. `blocked`: titles an owner rule blocks (dropped `owner_block`,
-+    first, M3.1a). `out_norms`, if given, receives the lane's normalization constants (for `score_pins`)."""
-     f, sc = cfg.filters, cfg.scoring
-     drops: Counter = Counter()
-     survivors: list[tuple[Candidate, dict]] = []
-@@ -178,6 +181,8 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
- 
-     for c in cands:
-         # cheap checks first (no TMDB call)
-+        if c.key in blocked:
-+            drop(c, "owner_block"); continue
-         if c.adult:
-             drop(c, "adult"); continue
-         if c.key in ex.have:
-@@ -222,78 +227,94 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
-                 drop(c, "not_released"); continue
-         survivors.append((c, d))
- 
--    # Reverse affinity: does the candidate's own TMDB recommendation list contain the server's
--    # favourites? Gives titles found by discover/trending/LLM the same footing as seed_recs ones.
-     seed_rank = {(s.media_type, s.tmdb_id): s.rank_score for s in profile.seeds}
-     for c, _ in survivors:
--        recs = tmdb.recommendations(c.media_type, c.tmdb_id, 1)
--        hits = [(pos, r["id"]) for pos, r in enumerate(recs) if (c.media_type, r["id"]) in seed_rank]
--        if not recs or not hits:
--            continue
--        norm = sum(1 / (1 + pos / 20) for pos in range(len(recs)))
--        for pos, sid in hits:
--            share = seed_rank[(c.media_type, sid)] * (1 / (1 + pos / 20)) / norm
--            c.seed_affinity += share
--            c.seeds[sid] = c.seeds.get(sid, 0) + share
--            c.seeds_rev[sid] = c.seeds_rev.get(sid, 0) + share
--
--    seed_titles = {s.tmdb_id: (s.title, s.engagers) for s in profile.seeds}
--    seed_engagers = {s.tmdb_id: s.engagers for s in profile.seeds}
--    # sqrt compresses the gap between the strongest favourite's recommendations and the rest
--    top_aff = max((math.sqrt(c.seed_affinity) for c, _ in survivors), default=0) or 1
--    votes = sorted((d.get("vote_count") or c.vote_count) for c, d in survivors)
--    m = sc.bayes_m or max(50.0, float(votes[len(votes) // 2]) if votes else 50.0)
--    top_votes = max((math.log1p(v) for v in votes), default=0) or 1
--    breadth_raw = {c.key: math.log1p(sum(seed_engagers.get(k, 0) for k in c.seeds)) for c, _ in survivors}
--    top_breadth = max(breadth_raw.values(), default=0) or 1
--    top_genre = next(iter(profile.genres), None)
--
--    lo, hi = sc.saturation_votes.get(lane, [3000, 20000])
--    a0, a1 = sc.saturation_age_years
--
--    def released_on(c: Candidate, d: dict) -> dt.date | None:
--        if c.media_type == "movie":
--            days = [dt.date.fromisoformat(rd["release_date"][:10])
--                    for ctry in (d.get("release_dates") or {}).get("results", [])
--                    for rd in ctry.get("release_dates", []) if rd.get("type") in (4, 5)]
--            if days:
--                return min(days)
--        date = d.get("release_date") or d.get("first_air_date")
--        return dt.date.fromisoformat(date) if date else None
--
--    out = []
--    for c, d in survivors:
--        g = genres_of(d)
--        y = year_of(d) or today.year
--        nvotes = d.get("vote_count") or c.vote_count
--        q = bayes(d.get("vote_average") or c.vote_average, nvotes, m, sc.bayes_c)
--        feats = {
--            "seed_affinity": math.sqrt(c.seed_affinity) / top_aff,
--            "taste": taste_match(g, lang_bucket(d), profile),
--            "quality": min(1.0, max(0.0, (q - 5) / 4)),
--            "breadth": breadth_raw[c.key] / top_breadth,
--            "freshness": 0.5 ** (max(0, today.year - y) / 4),
--            # hidden gem: fewer votes (less likely seen elsewhere), but only as much as the quality earns
--            "discovery": (1 - math.log1p(nvotes) / top_votes) * min(1.0, max(0.0, (q - 5) / 4)),
--        }
--        rel = released_on(c, d)
--        age = (today - rel).days / 365.25 if rel else 99
--        vote_ramp = min(1.0, max(0.0, math.log(max(nvotes, 1) / lo) / math.log(hi / lo)))
--        feats["saturation"] = vote_ramp * min(1.0, max(0.0, (age - a0) / (a1 - a0)))
--        window = cfg.discover.new_release_days_movie if c.media_type == "movie" else cfg.discover.new_release_days_tv
--        is_new = (rel is not None and 0 <= (today - rel).days <= window) or "anticipated" in c.sources
--        score = sum(sc.weights.get(k, 0) * v for k, v in feats.items())
--        main_genre = next((GENRE_NAMES[x] for x in g if GENRE_NAMES.get(x) in profile.genres), top_genre)
--        out.append(Scored(c=c, details=d, features={k: round(v, 4) for k, v in feats.items()},
--                          score=round(score, 5), reason=reason_for(feats, c, seed_titles, main_genre),
--                          genres=[GENRE_NAMES.get(x, str(x)) for x in g], new_release=is_new,
--                          main_genre=main_genre))
-+        _reverse_affinity(c, tmdb, seed_rank)
-+    norms = _norms(survivors, profile, sc, lane)
-+    out = [_score(c, d, norms, profile, cfg, today) for c, d in survivors]
-     out.sort(key=lambda s: (-s.score, s.c.tmdb_id))
-     for i, s in enumerate(out, 1):
-         s.rank = i
-+    if out_norms is not None:
-+        out_norms.update(norms)
-     return out, drops
- 
- 
-+def _reverse_affinity(c: Candidate, tmdb: Tmdb, seed_rank: dict[tuple[str, int], float]) -> None:
-+    """Does the candidate's own TMDB recommendation list contain the server's favourites? Gives titles
-+    found by discover/trending/LLM the same footing as seed_recs ones."""
-+    recs = tmdb.recommendations(c.media_type, c.tmdb_id, 1)
-+    hits = [(pos, r["id"]) for pos, r in enumerate(recs) if (c.media_type, r["id"]) in seed_rank]
-+    if not recs or not hits:
-+        return
-+    norm = sum(1 / (1 + pos / 20) for pos in range(len(recs)))
-+    for pos, sid in hits:
-+        share = seed_rank[(c.media_type, sid)] * (1 / (1 + pos / 20)) / norm
-+        c.seed_affinity += share
-+        c.seeds[sid] = c.seeds.get(sid, 0) + share
-+        c.seeds_rev[sid] = c.seeds_rev.get(sid, 0) + share
-+
-+
-+def _norms(survivors: list[tuple[Candidate, dict]], profile: TasteProfile, sc, lane: str) -> dict:
-+    """The lane-wide constants every feature is normalized by, from the regular survivors only (a pin
-+    scored afterwards uses these, so it never moves another title's score)."""
-+    seed_engagers = {s.tmdb_id: s.engagers for s in profile.seeds}
-+    votes = sorted((d.get("vote_count") or c.vote_count) for c, d in survivors)
-+    breadth_raw = [math.log1p(sum(seed_engagers.get(k, 0) for k in c.seeds)) for c, _ in survivors]
-+    return {
-+        "seed_titles": {s.tmdb_id: (s.title, s.engagers) for s in profile.seeds},
-+        "seed_engagers": seed_engagers,
-+        # sqrt compresses the gap between the strongest favourite's recommendations and the rest
-+        "top_aff": max((math.sqrt(c.seed_affinity) for c, _ in survivors), default=0) or 1,
-+        "m": sc.bayes_m or max(50.0, float(votes[len(votes) // 2]) if votes else 50.0),
-+        "top_votes": max((math.log1p(v) for v in votes), default=0) or 1,
-+        "top_breadth": max(breadth_raw, default=0) or 1,
-+        "top_genre": next(iter(profile.genres), None),
-+        "sat": sc.saturation_votes.get(lane, [3000, 20000]),
-+    }
-+
-+
-+def _released_on(c: Candidate, d: dict) -> dt.date | None:
-+    if c.media_type == "movie":
-+        days = [dt.date.fromisoformat(rd["release_date"][:10])
-+                for ctry in (d.get("release_dates") or {}).get("results", [])
-+                for rd in ctry.get("release_dates", []) if rd.get("type") in (4, 5)]
-+        if days:
-+            return min(days)
-+    date = d.get("release_date") or d.get("first_air_date")
-+    return dt.date.fromisoformat(date) if date else None
-+
-+
-+def _score(c: Candidate, d: dict, n: dict, profile: TasteProfile, cfg: Config, today: dt.date) -> Scored:
-+    sc = cfg.scoring
-+    g = genres_of(d)
-+    y = year_of(d) or today.year
-+    nvotes = d.get("vote_count") or c.vote_count
-+    q = bayes(d.get("vote_average") or c.vote_average, nvotes, n["m"], sc.bayes_c)
-+    feats = {
-+        "seed_affinity": math.sqrt(c.seed_affinity) / n["top_aff"],
-+        "taste": taste_match(g, lang_bucket(d), profile),
-+        "quality": min(1.0, max(0.0, (q - 5) / 4)),
-+        "breadth": math.log1p(sum(n["seed_engagers"].get(k, 0) for k in c.seeds)) / n["top_breadth"],
-+        "freshness": 0.5 ** (max(0, today.year - y) / 4),
-+        # hidden gem: fewer votes (less likely seen elsewhere), but only as much as the quality earns
-+        "discovery": (1 - math.log1p(nvotes) / n["top_votes"]) * min(1.0, max(0.0, (q - 5) / 4)),
-+    }
-+    lo, hi = n["sat"]
-+    a0, a1 = sc.saturation_age_years
-+    rel = _released_on(c, d)
-+    age = (today - rel).days / 365.25 if rel else 99
-+    vote_ramp = min(1.0, max(0.0, math.log(max(nvotes, 1) / lo) / math.log(hi / lo)))
-+    feats["saturation"] = vote_ramp * min(1.0, max(0.0, (age - a0) / (a1 - a0)))
-+    window = cfg.discover.new_release_days_movie if c.media_type == "movie" else cfg.discover.new_release_days_tv
-+    is_new = (rel is not None and 0 <= (today - rel).days <= window) or "anticipated" in c.sources
-+    score = sum(sc.weights.get(k, 0) * v for k, v in feats.items())
-+    main_genre = next((GENRE_NAMES[x] for x in g if GENRE_NAMES.get(x) in profile.genres), n["top_genre"])
-+    return Scored(c=c, details=d, features={k: round(v, 4) for k, v in feats.items()},
-+                  score=round(score, 5), reason=reason_for(feats, c, n["seed_titles"], main_genre),
-+                  genres=[GENRE_NAMES.get(x, str(x)) for x in g], new_release=is_new, main_genre=main_genre)
-+
-+
- def _similarity(a: Scored, b: Scored) -> float:
-     """Half genre overlap, half shared top seeds (so picks don't all come from one favourite)."""
-     top = lambda s: set(sorted(s.c.seeds, key=lambda k: (-s.c.seeds[k], k))[:3])
-@@ -326,3 +347,98 @@ def select(scored: list[Scored], cap: int, diversity_lambda: float, new_release_
- def _jaccard(a: list[str], b: list[str]) -> float:
-     sa, sb = set(a), set(b)
-     return len(sa & sb) / len(sa | sb) if sa | sb else 0.0
-+
-+
-+# --- pins (T30, M3.1b, M3.2) ------------------------------------------------------------------------
-+
-+def pin_candidate(lane: str, media_type: str, tmdb_id: int, d: dict) -> Candidate:
-+    """A pinned title outside the candidate pool, built from its TMDB details."""
-+    return Candidate(tmdb_id=tmdb_id, media_type=media_type, lane=lane,
-+                     title=d.get("title") or d.get("name") or "?", year=year_of(d), genre_ids=genres_of(d),
-+                     language=d.get("original_language") or "", vote_average=d.get("vote_average") or 0.0,
-+                     vote_count=d.get("vote_count") or 0, popularity=d.get("popularity") or 0.0,
-+                     adult=bool(d.get("adult")), sources={"pin"})
-+
-+
-+def score_pins(lane: str, pins: list[tuple[int, tuple[str, int]]], ranked: list[Scored], cands: list[Candidate],
-+               profile: TasteProfile, tmdb: Tmdb, ex: Exclusions, cfg: Config, today: dt.date, norms: dict, *,
-+               blocked: set | frozenset = frozenset(), kids: set | None = None) -> list[dict]:
-+    """Each pin of this lane, scored, or skipped with the hard rule it fails at run time
-+    (`rules.pin_refusal`, the same function as at save time). A pin that survived the filters keeps its own
-+    Scored; one a soft filter dropped, or one outside the pool, is scored with the lane's own constants
-+    (`norms`), so no other title's score moves. Nothing is changed on a pool candidate here: `apply_pins`
-+    does that, only for a pin it actually applies. `kids` None = the labels are unknown."""
-+    from .rules import pin_refusal
-+    by_key = {s.c.key: s for s in ranked}
-+    pool = {c.key: c for c in cands}
-+    seed_rank = {(s.media_type, s.tmdb_id): s.rank_score for s in profile.seeds}
-+    out = []
-+    for rule_id, key in pins:
-+        res = {"rule_id": rule_id, "key": key, "scored": None, "skip": None, "new": False}
-+        out.append(res)
-+        if key in by_key:                     # survived the filters: only the kids rule is left to check
-+            if kids is None or key in kids:
-+                res["skip"] = "kids_unknown" if kids is None else "kids"
++    from .archive import ArchiveMiss, ArchiveTmdb
++    from .pipeline import run_cycle
++    clock = clock or time.monotonic
++    effects: dict[int, tuple[str, str | None]] = {}
++    if not results:
++        return effects
++    actual = {r.lane: [list(p.c.key) for p in r.picks] for r in results}
++    for r in results:
++        for p in r.pins:
++            eff, key = p.get("effect") or f"skipped:{p.get('skip')}", list(p["key"])
++            if eff == "pinned":
++                effects[p["rule_id"]] = ("changed_outcome", json.dumps(
++                    {"lane": r.lane, "pinned": key, "displaced": list(p["displaced"]) if p.get("displaced") else None}))
++            elif eff == "already_pick":
++                effects[p["rule_id"]] = ("applied_no_change", None)
 +            else:
-+                res["scored"] = by_key[key]
++                still = any(key in v for v in actual.values())
++                effects[p["rule_id"]] = (eff, json.dumps({"still_picked": True}) if still else None)
++    touched_blocks = {c.key for r in results for c in r.all_candidates if c.drop_reason == "owner_block"}
++    left_out = [e["excluded_by"] for r in results for e in getattr(r.profile, "excluded", [])]
++    todo: list[int] = []
++    for key, rid in sorted((pick.blocks if pick else {}).items(), key=lambda kv: kv[1]):
++        (todo.append(rid) if key in touched_blocks else effects.__setitem__(rid, ("applied_no_change", None)))
++    for rid in sorted((exclusions.rules or []) if exclusions else []):
++        hit = any(w.startswith(f"owner rule {rid} (") for w in left_out)
++        (todo.append(rid) if hit else effects.__setitem__(rid, ("applied_no_change", None)))
++    inputs = results[0].inputs
++    tmdb = _CacheThenArchive(bodies, db, ArchiveTmdb, ArchiveMiss)
++    start = clock()
++    for rid in todo:
++        if clock() - start > budget_s:
++            effects[rid] = ("not_computed", json.dumps({"why": "time budget spent"}))
 +            continue
-+        mt, tid = key
-+        d = tmdb.details(mt, tid)
-+        why = pin_refusal(key, lane, d, have=ex.have, have_tvdb=ex.have_tvdb, recommended=ex.recommended, kids=kids,
-+                          blocked=blocked, today=today, grace_days=cfg.filters.theatrical_grace_days)
-+        if why:
-+            res["skip"] = why
++        ex2, pick2 = _without(rid, exclusions, pick)
++        try:
++            cf = run_cycle(cfg, snap, tmdb, db, None, today=dt.date.fromisoformat(inputs["today"]),
++                           recommended={tuple(k) for k in inputs["recommended"]},
++                           llm_suggestions={r.lane: list(r.suggestions) for r in results},
++                           exclusions=ex2, pick_rules=pick2)
++        except ArchiveMiss:                   # offline by design: no fetch just to explain a rule
++            effects[rid] = ("not_computed", json.dumps({"why": "a TMDB answer it needs isn't cached"}))
 +            continue
-+        orig = pool.get(key)
-+        if orig is None:
-+            c = pin_candidate(lane, mt, tid, d)
-+            res["new"] = True
-+        else:                                 # a working copy: the original keeps its drop until applied
-+            c = replace(orig, sources=set(orig.sources), seeds=dict(orig.seeds), seeds_fwd=dict(orig.seeds_fwd),
-+                        seeds_rev=dict(orig.seeds_rev), drop_reason=None)
-+            res["orig"], res["was_dropped"] = orig, orig.drop_reason
-+        _reverse_affinity(c, tmdb, seed_rank)
-+        res["scored"] = _score(c, d, norms, profile, cfg, today)
-+    return out
++        except Exception as e:  # noqa: BLE001 - anything else: reported, never fatal
++            effects[rid] = ("not_computed", json.dumps({"why": type(e).__name__}))
++            continue
++        without = {r.lane: [list(p.c.key) for p in r.picks] for r in cf}
++        diff = {lane: {"with": actual.get(lane, []), "without": without.get(lane, [])}
++                for lane in sorted(set(actual) | set(without)) if actual.get(lane) != without.get(lane)}
++        effects[rid] = ("changed_outcome", json.dumps(diff)) if diff else ("applied_no_change", None)
++    return effects
 +
 +
-+def apply_pins(picks: list[Scored], pinned: list[dict], cap: int) -> list[Scored]:
-+    """Each scored pin that isn't already a pick takes the lowest-scored non-pin pick's slot (that pick is
-+    `displaced_by_pin`), or a free slot while the lane is under its cap: the count never exceeds the cap
-+    (M3.2). Sets each result's `effect`: pinned | already_pick | skipped:<rule>."""
-+    picks = list(picks)
-+    pin_keys = {res["key"] for res in pinned if res["scored"] is not None}
-+    for res in pinned:
-+        s = res["scored"]
-+        if s is None:
-+            res["effect"] = f"skipped:{res['skip']}"
-+            continue
-+        if any(p.c.key == s.c.key for p in picks):
-+            res["effect"] = "already_pick"
-+            continue
-+        victims = [p for p in picks if p.c.key not in pin_keys]   # never another pin, applied or already a pick
-+        if len(picks) >= cap:
-+            if not victims:
-+                res["effect"] = "skipped:lane_full_of_pins"
-+                continue
-+            victim = min(victims, key=lambda p: (p.score, -p.c.tmdb_id))
-+            i = picks.index(victim)
-+            victim.slot = victim.pick_rank = victim.mmr_penalty = None
-+            victim.c.drop_reason = "displaced_by_pin"
-+            res["displaced"] = victim.c.key
-+            picks[i] = s
++def _CacheThenArchive(bodies, db, ArchiveTmdb, ArchiveMiss):
++    """A TMDB client for counterfactuals: the run's archive first, then the cache at any age; never fetches."""
++
++    class CacheThenArchive(ArchiveTmdb):
++        def cached(self, path, max_age_s=None, **params):
++            key = self.cache_key(path, **params)
++            if key not in self.bodies:
++                hit = db.cache_get(key, None)
++                if hit is None:
++                    raise ArchiveMiss(key)
++                return hit
++            return super().cached(path, max_age_s, **params)
++
++    return CacheThenArchive(bodies)
++
++
++def record_effects(conn: sqlite3.Connection, run_id: int, effects: dict[int, tuple[str, str | None]]) -> None:
++    """`run_rule` rows for one run (inside the caller's write transaction); re-recording replaces them."""
++    conn.execute("DELETE FROM run_rule WHERE run_id = ?", (run_id,))
++    for rid, (effect, detail) in sorted(effects.items()):
++        conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, ?, ?, ?)",
++                     (run_id, rid, effect, detail))
++
++
++def consume_pins(conn: sqlite3.Connection, run_id: int, pin_ids: list[int]) -> int:
++    """A live schedule/manual run uses up the pins it loaded at its start, used or not (M3.2). A pin removed,
++    or already used up, meanwhile is left alone."""
++    n = 0
++    for rid in pin_ids:
++        n += conn.execute("UPDATE owner_rule SET consumed_run_id = ? WHERE id = ? AND kind = 'pin'"
++                          " AND removed_at IS NULL AND consumed_run_id IS NULL", (run_id, rid)).rowcount
++    return n
++
++
++def affected_runs(conn: sqlite3.Connection, rule_id: int) -> list[dict[str, Any]]:
++    """The runs a rule changed the outcome of, newest first (the console's "has it affected a run", M3.5)."""
++    return [dict(r) for r in conn.execute(
++        "SELECT rr.run_id, r.kind, r.started_at, rr.detail FROM run_rule rr JOIN run r ON r.id = rr.run_id"
++        " WHERE rr.rule_id = ? AND rr.effect = 'changed_outcome' ORDER BY rr.run_id DESC", (rule_id,))]
++
++
++EFFECT_WORDS = {"changed_outcome": "changed the picks", "applied_no_change": "applied, no change to the picks",
++                "not_computed": "effect not computed"}
++
++
++def owner_rules_text(exclusions: SeedExclusions | None, pick: PickRules | None, rules_by_id: dict[int, Rule],
++                     effects: dict[int, tuple[str, str | None]], titles: dict[tuple[str, int], str], *,
++                     pins_used_up: int | None = None) -> str:
++    """The run report's "Owner rules" section (M3.2, M2.2): the kids rule, every rule in force with what it
++    did, and anything that wasn't applied."""
++    import json
++    out = ["", "## Owner rules", ""]
++    if exclusions is not None and exclusions.kids is not None:
++        out.append(f"- Standing kids rule: {len(exclusions.kids)} labelled titles left out of seeds.")
++    else:
++        out.append("- Standing kids rule: **NOT applied** this run.")
++    if pick is None and (exclusions is None or exclusions.rules is None):
++        out.append("- Owner rules: **NOT applied** this run.")
++    ids = sorted(set(effects) | set(rules_by_id))
++    if not ids:
++        out.append("- No owner rules in force.")
++
++    def name(key) -> str:
++        key = tuple(key)
++        return titles.get(key) or f"{key[0]} {key[1]}"
++
++    for rid in ids:
++        rule = rules_by_id.get(rid)
++        what = (f"{KIND_WORDS[rule.kind]} of {rule.genre if rule.kind == 'seed_genre' else rule.title}"
++                if rule else "a rule")
++        effect, detail = effects.get(rid, ("not_computed", None))
++        d = json.loads(detail) if detail else {}
++        if effect.startswith("skipped:"):
++            code = effect.split(":", 1)[1]
++            words = f"skipped: {PIN_REFUSALS.get(code, code.replace('_', ' '))}"
++            if d.get("still_picked"):
++                words += " (it was picked anyway, as an ordinary pick)"
 +        else:
-+            picks.append(s)
-+        if res.get("orig") is not None:       # a pool candidate: the copy's lineage goes onto the recorded one
-+            orig = res["orig"]
-+            orig.seed_affinity, orig.seeds, orig.seeds_rev = s.c.seed_affinity, s.c.seeds, s.c.seeds_rev
-+            orig.drop_reason = None
-+            s.c = orig
-+        s.c.sources.add("pin")
-+        if not s.reason:                      # no seed edge to explain it: never an empty reason for viewers
-+            s.reason = "Picked by the owner"
-+        s.slot, s.mmr_penalty = "pin", 0.0
-+        res["effect"] = "pinned"
-+    for i, p in enumerate(picks, 1):
-+        p.pick_rank = i
-+    return picks
-diff --git a/tests/test_cli.py b/tests/test_cli.py
-index e8c106a..ff84020 100644
---- a/tests/test_cli.py
-+++ b/tests/test_cli.py
-@@ -20,7 +20,8 @@ class Stop(BaseException):                                    # escapes serve's
-     pass
- 
- 
--def simulate(tmp_path, monkeypatch, start, *, days=3.0, dry_run=False, runs=(), schedule=None, fail=False):
-+def simulate(tmp_path, monkeypatch, start, *, days=3.0, dry_run=False, runs=(), schedule=None, fail=False,
-+             summary=None):
-     """Run `serve` on a fake clock from `start` for `days`; returns (run times, kuma messages, db)."""
-     c = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
-                                "dry_run": dry_run, **({"schedule": schedule} if schedule else {})})
-@@ -44,7 +45,7 @@ def simulate(tmp_path, monkeypatch, start, *, days=3.0, dry_run=False, runs=(),
-         db.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, ?, 'ok')",
-                         (clock["now"].timestamp(), "dry-run" if dry else "run"))
-         db.conn.commit()
--        return {"lanes": {}, "added": []}
-+        return dict(summary) if summary else {"lanes": {}, "added": []}
- 
-     monkeypatch.setattr(cli, "_setup", lambda args: (c, d, SimpleNamespace()))
-     monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))
++            words = EFFECT_WORDS.get(effect, effect)
++            if effect == "changed_outcome" and "pinned" in d:
++                words += f": pinned in {d['lane']}" + (f", replacing {name(d['displaced'])}" if d.get("displaced") else "")
++            elif effect == "changed_outcome":
++                words += ": " + "; ".join(
++                    f"{lane} without it: " + ", ".join(name(k) for k in v["without"] if k not in v["with"])
++                    for lane, v in d.items())
++            elif effect == "not_computed" and d.get("why"):
++                words += f" ({d['why']})"
++        out.append(f"- Rule {rid}, {what}: {words}.")
++    if pins_used_up:
++        out.append(f"- {pins_used_up} pin(s) used up by this run, used or not.")
++    for n in (exclusions.notes if exclusions else []):
++        out.append(f"\n**{n}**")
++    return "\n".join(out) + "\n"
 diff --git a/tests/test_exclusions.py b/tests/test_exclusions.py
-index 41b6920..98621dd 100644
+index 98621dd..7fb3035 100644
 --- a/tests/test_exclusions.py
 +++ b/tests/test_exclusions.py
-@@ -262,7 +262,8 @@ def test_dry_run_applies_and_reports_exclusions(tmp_path, monkeypatch):
+@@ -260,7 +260,7 @@ def test_dry_run_applies_and_reports_exclusions(tmp_path, monkeypatch):
+     s["kids"] = {"keys": [[played["media_type"], played["tmdb_id"]]], "unresolved": 0}
+     d, run, seen, report = _dry(tmp_path, monkeypatch, s)
      assert isinstance(seen["exclusions"], SeedExclusions) and seen["exclusions"].kids
-     assert "## Seeds left out" in report and "kids rule NOT applied" not in report
+-    assert "## Seeds left out" in report and "kids rule NOT applied" not in report
++    assert "## Owner rules" in report and "kids rule NOT applied" not in report
      inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
--    assert inputs["v"] == 2 and inputs["kids"] == [[played["media_type"], played["tmdb_id"]]]
-+    assert inputs["v"] == 3 and inputs["owner_rules"] == {"blocks": [], "pins": []}   # T30: format 3
-+    assert inputs["kids"] == [[played["media_type"], played["tmdb_id"]]]
-     why = d.conn.execute("SELECT DISTINCT excluded_by FROM seed WHERE run_id = ? AND excluded_by IS NOT NULL",
-                          (run,)).fetchall()
-     assert [r[0] for r in why] == [KIDS_REASON]
-diff --git a/tests/test_replay.py b/tests/test_replay.py
-index d0a3fd9..65249bd 100644
---- a/tests/test_replay.py
-+++ b/tests/test_replay.py
-@@ -120,8 +120,11 @@ def test_replay_missing_input_key_is_a_bug_and_newer_version_refused(tmp_path):
-     _edit_inputs(d, run, lambda i: i.pop("today"))
-     with pytest.raises(ReplayUnavailable, match="lack 'today'"):
-         replay(d, run)
--    _edit_inputs(d, run, lambda i: i.update(v=3, today=TODAY.isoformat()))
--    with pytest.raises(ReplayUnavailable, match="format 3 not understood"):
-+    _edit_inputs(d, run, lambda i: i.update(v=4, today=TODAY.isoformat()))
-+    with pytest.raises(ReplayUnavailable, match="format 4 not understood"):
-+        replay(d, run)
-+    _edit_inputs(d, run, lambda i: i.update(v=3))                  # v3 must carry its owner rules
-+    with pytest.raises(ReplayUnavailable, match="without its owner rules"):
-         replay(d, run)
-     _edit_inputs(d, run, lambda i: i.update(v=2))                  # v2 must carry its seed exclusions
-     with pytest.raises(ReplayUnavailable, match="without its seed exclusions"):
-diff --git a/tests/test_rules.py b/tests/test_rules.py
-index 651928e..715c91a 100644
---- a/tests/test_rules.py
-+++ b/tests/test_rules.py
-@@ -26,6 +26,9 @@ def det(tid, mt="movie", *, anime=False, tvdb=None, adult=False, title=None):
-     d["title" if mt == "movie" else "name"] = title or f"T{tid}"
-     if mt == "tv":
-         d["external_ids"] = {"tvdb_id": 10_000 + tid if tvdb is None else tvdb}
-+        d.update(status="Ended", last_episode_to_air={"season_number": 1, "episode_number": 8})   # season 1 aired
-+    else:
-+        d["release_date"] = "2000-01-01"                                                        # long released
-     return d
- 
- 
-@@ -813,7 +816,7 @@ def test_replay_really_uses_the_recorded_exclusions(tmp_path):
-     d.finish_run(run, "ok")
-     assert replay(d, run).identical
-     _edit_inputs(d, run, lambda i: i.update(seed_exclusions={"titles": [["movie", "x", "y"]]}))
--    with pytest.raises(ReplayUnavailable, match="seed exclusions don't load"):
-+    with pytest.raises(ReplayUnavailable, match="seed exclusions or owner rules don't load"):
-         replay(d, run)                                           # malformed: exit 2, never a traceback
-     _edit_inputs(d, run, lambda i: (i.update(v=1), i.pop("seed_exclusions"), i.pop("kids"), i.pop("rules")))
-     try:
-@@ -830,3 +833,21 @@ def test_items_without_their_play_key_never_share_an_id_map_entry(tmp_path):
-     assert r.resolve_item({"ratingKey": 2, "title": "Second", "year": 2002}, "movie") is None   # not 111
-     assert r.resolve_item({"title": "Show"}, "tv") is None
-     assert d.conn.execute("SELECT COUNT(*) FROM id_map").fetchone()[0] == 0     # nothing cached under ''
-+
-+
-+
-+def test_unreleased_pin_refused_at_save_when_context_has_a_date(d):
-+    """T30 review: an unreleased pin would be added, never download, and count as a failed pick."""
-+    import datetime as dt
-+    c = ctx(today=dt.date(2026, 12, 1), grace_days=30)
-+    soon = det(1)
-+    soon.update(release_date="2027-05-01")
-+    with pytest.raises(RuleRefused, match="not released yet"):
-+        save(d, pin(1), c, details=soon)
-+    airing = det(2, "tv")
-+    airing.update(status="Returning Series", last_episode_to_air={"season_number": 1, "episode_number": 2},
-+                  seasons=[{"season_number": 1, "episode_count": 10}])
-+    with pytest.raises(RuleRefused, match="not released yet"):
-+        save(d, pin(2, lane="tv"), c, details=airing)
-+    save(d, block(1), c, details=soon)                           # only pins
-+    save(d, pin(3), c)                                           # released long ago
-diff --git a/tests/test_pins.py b/tests/test_pins.py
+     assert inputs["v"] == 3 and inputs["owner_rules"] == {"blocks": [], "pins": []}   # T30: format 3
+     assert inputs["kids"] == [[played["media_type"], played["tmdb_id"]]]
+diff --git a/tests/test_effects.py b/tests/test_effects.py
 new file mode 100644
-index 0000000..c987aac
+index 0000000..0c5822a
 --- /dev/null
-+++ b/tests/test_pins.py
-@@ -0,0 +1,723 @@
-+"""T30: owner blocks and pins in score/select (M3.1 a, b; M3.2). Synthetic titles (cycle fixture) only."""
++++ b/tests/test_effects.py
+@@ -0,0 +1,213 @@
++"""T31: rule effects (M2.2), pin expiry (M3.2), the report's Owner rules section, affected runs (M3.5)."""
 +
 +import json
-+import sqlite3
 +
 +import pytest
-+from cycle_fixture import MOVIE_IDS, TODAY, FakeTmdb, fixture_transport, llm_suggestions, recommended, snapshot
++from cycle_fixture import TODAY, fixture_transport, llm_suggestions, recommended, snapshot
++from test_pins import lane, picks
 +from test_replay import cfg as rcfg
 +
++from recommender import archive
++from recommender.archive import Recorder
++from recommender.clients.tmdb import Tmdb
 +from recommender.db import DB
-+from recommender.lanes import lane_of_details
++from recommender.feedback.store import FeedbackStore
++from recommender.lineage import persist_cycle
 +from recommender.pipeline import run_cycle
-+from recommender.rules import PickRules, SeedExclusions, load_pick_rules
++from recommender.rules import (PickRules, Rule, SeedExclusions, affected_runs, compute_effects, consume_pins,
++                               owner_rules_text, record_effects)
++
++NOW = 1_800_000_000.0
 +
 +
-+EXTRA = 5000                                    # a movie TMDB knows that no source ever nominates
-+
-+
-+class PinTmdb(FakeTmdb):
-+    """The fixture's TMDB plus one movie outside every candidate source."""
-+
-+    def details(self, media_type, tmdb_id):
-+        if (media_type, tmdb_id) == ("movie", EXTRA):
-+            for tid in sorted(MOVIE_IDS):
-+                d = super().details("movie", tid)
-+                if d and not d.get("adult") and lane_of_details("movie", d) == "movie":
-+                    return {**d, "id": EXTRA, "title": f"Film {EXTRA}"}
-+        return super().details(media_type, tmdb_id)
-+
-+
-+def cycle(tmp_path, pick=None, kids=(), exclusions="default", name="e.db", also_recommended=()):
-+    d = DB(tmp_path / name)
-+    ex = SeedExclusions(kids=list(kids)) if exclusions == "default" else exclusions
-+    return run_cycle(rcfg(), snapshot(), PinTmdb(), d, None, today=TODAY,
-+                     recommended=recommended() | set(also_recommended),
-+                     llm_suggestions=llm_suggestions(), exclusions=ex, pick_rules=pick)
-+
-+
-+def lane(results, name="movie"):
-+    return next(r for r in results if r.lane == name)
-+
-+
-+def picks(r):
-+    return [p.c.key for p in r.picks]
-+
-+
-+def out_of_pool_movie(results):
-+    assert ("movie", EXTRA) not in {c.key for r in results for c in r.all_candidates}
-+    return EXTRA
-+
-+
-+def soft_dropped_movie(results):
-+    """A movie-lane candidate a soft filter dropped (votes, rating): a pin overrides those."""
-+    r = lane(results)
-+    return next(c.tmdb_id for c in r.all_candidates if c.drop_reason in ("too_few_votes", "low_rating"))
-+
-+
-+@pytest.fixture
-+def plain(tmp_path):
-+    return cycle(tmp_path, name="plain.db")
-+
-+
-+def test_block_drops(tmp_path, plain):
-+    top = lane(plain).picks[0].c.key
-+    r = lane(cycle(tmp_path, PickRules(blocks={top: 1})))
-+    assert top not in picks(r)
-+    c = next(c for c in r.all_candidates if c.key == top)
-+    assert c.drop_reason == "owner_block" and r.drops["owner_block"] == 1
-+    assert len(r.picks) == len(lane(plain).picks)
-+
-+
-+def test_pin_replaces_lowest(tmp_path, plain):
-+    base = lane(plain)
-+    runner = next(s for s in base.ranked if s.c.key not in picks(base))     # ranked, not picked
-+    lowest = min(base.picks, key=lambda p: (p.score, -p.c.tmdb_id)).c.key
-+    r = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", runner.c.key)])))
-+    assert runner.c.key in picks(r) and lowest not in picks(r)
-+    assert len(r.picks) == len(base.picks)                                  # the count never grows
-+    assert set(picks(r)) - {runner.c.key} == set(picks(base)) - {lowest}    # the others are untouched
-+    pinned = next(p for p in r.picks if p.c.key == runner.c.key)
-+    assert pinned.slot == "pin" and [p.pick_rank for p in r.picks] == list(range(1, len(r.picks) + 1))
-+    assert next(c for c in r.all_candidates if c.key == lowest).drop_reason == "displaced_by_pin"
-+    (eff,) = r.pins
-+    assert (eff["rule_id"], eff["effect"], eff["displaced"]) == (5, "pinned", lowest)
-+    outcome = {c.key: o for c, o, _ in r.outcomes()}
-+    assert outcome[runner.c.key] == "pinned" and outcome[lowest] == "ranked"
-+
-+
-+def test_pin_already_pick_no_change(tmp_path, plain):
-+    base = lane(plain)
-+    r = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", base.picks[-1].c.key)])))
-+    assert picks(r) == picks(base) and r.pins[0]["effect"] == "already_pick"
-+    assert all(o != "pinned" for _, o, _ in r.outcomes())
-+
-+
-+def test_pin_out_of_pool_scored_without_moving_other_scores(tmp_path, plain):
-+    tid = out_of_pool_movie(plain)
-+    res = cycle(tmp_path, PickRules(pins=[(5, "movie", ("movie", tid))]))
-+    r = lane(res)
-+    assert ("movie", tid) in picks(r)
-+    c = next(c for c in r.all_candidates if c.key == ("movie", tid))
-+    assert c.sources == {"pin"} and r.pins[0]["new"]
-+    pin = next(p for p in r.picks if p.c.key == ("movie", tid))
-+    assert pin.features and pin.score is not None
-+    before = {s.c.key: s.score for s in lane(plain).ranked}
-+    after = {s.c.key: s.score for s in r.ranked}
-+    assert after == before                                                  # nobody else's score moved
-+    for other in ("tv", "anime_movie", "anime_tv"):
-+        assert picks(lane(res, other)) == picks(lane(plain, other))
-+
-+
-+@pytest.mark.parametrize("case", ["recommended", "kids", "kids_unknown", "lane_mismatch", "blocked", "unknown"])
-+def test_pin_runtime_hard_rule_skip(tmp_path, plain, case):
-+    tid = out_of_pool_movie(plain)
-+    key = ("movie", tid)
-+    kw = {}
-+    if case == "recommended":
-+        kw["also_recommended"] = [key]                                  # picked in an earlier run
-+        want = "recommended_before"
-+    elif case == "kids":
-+        kw["kids"], want = [key], "kids"
-+    elif case == "kids_unknown":
-+        kw["exclusions"], want = None, "kids_unknown"
-+    elif case == "lane_mismatch":
-+        want = "lane_mismatch"
-+    elif case == "blocked":
-+        want = "owner_block"
-+    else:
-+        key, want = ("movie", 99_999_999), "tmdb_missing"
-+    pin_lane = "anime_movie" if case == "lane_mismatch" else "movie"
-+    pick = PickRules(pins=[(5, pin_lane, key)], blocks={key: 6} if case == "blocked" else {})
-+    r = lane(cycle(tmp_path, pick, **kw), pin_lane)
-+    assert r.pins[0]["effect"] == f"skipped:{want}"
-+    assert key not in picks(r)
-+    if case not in ("blocked",):
-+        assert picks(r) == picks(lane(plain, pin_lane))                      # a skipped pin changes nothing
-+
-+
-+def test_lane_count_never_grows(tmp_path, plain):
-+    base = lane(plain, "anime_movie")
-+    assert len(base.picks) == 1                                             # cap 1
-+    runners = [s.c.key for s in base.ranked if s.c.key not in picks(base)][:2]
-+    r = lane(cycle(tmp_path, PickRules(pins=[(5, "anime_movie", runners[0]), (6, "anime_movie", runners[1])])),
-+             "anime_movie")
-+    assert picks(r) == [runners[0]]
-+    assert [p["effect"] for p in r.pins] == ["pinned", "skipped:lane_full_of_pins"]
-+
-+
-+def test_load_pick_rules_and_topoff_ignores_pins(tmp_path):
-+    from test_rules import CAPS, auto, block, pin  # noqa: F401
-+    from recommender.rules import Context, add_rule
-+    d = DB(tmp_path / "e.db")
-+    for new in (block(1), pin(2, lane="movie")):
-+        add_rule(d.conn, new, Context(caps=dict(CAPS)), 1.0, auto(new))
-+    d.conn.commit()
-+    full = load_pick_rules(d.conn)
-+    assert full.blocks == {("movie", 1): 1} and full.pins == [(2, "movie", ("movie", 2))]
-+    top = load_pick_rules(d.conn, with_pins=False)
-+    assert top.blocks == full.blocks and top.pins == []
-+
-+
-+def test_topoff_runs_without_pins(tmp_path, monkeypatch):
-+    from recommender import cli
-+    from recommender import rules as rmod
-+    from test_lineage import _fake_run_once_env
-+    c, db, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
-+    seen = []
-+    monkeypatch.setattr(rmod, "active_rules", lambda conn: [])
-+    real = cli.load_pick_rules
-+    monkeypatch.setattr(cli, "load_pick_rules", lambda conn, **k: seen.append(k) or real(conn, **k))
-+    cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger="topoff")
-+    cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger="schedule")
-+    assert seen == [{"with_pins": False}, {"with_pins": True}]
-+
-+
-+def test_blocks_fail_closed_nothing_added_and_kuma_down(tmp_path, monkeypatch):
-+    from recommender import act, cli
-+    from test_lineage import _fake_run_once_env
-+    c, db, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
-+    calls = []
-+    monkeypatch.setattr(act, "add_picks", lambda *a: calls.append(1) or [])
-+    monkeypatch.setattr(cli, "load_pick_rules",
-+                        lambda conn, **k: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
-+    s = cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True)
-+    assert calls == [] and s["added"] == [] and s["blocks_unknown"]
-+    assert any("blocks couldn't be loaded" in n and "nothing was added" in n for n in s["rule_notes"])
-+    sent = []
-+    monkeypatch.setattr(cli, "_kuma", lambda url, status, msg: sent.append((status, msg)))
-+    monkeypatch.setattr(cli, "_setup", lambda args: (c, db, clients))
-+    secrets.kuma_push_url = "http://kuma.invalid/push"
-+    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: secrets))
-+    c.dry_run = False
-+
-+    class A:
-+        dry_run, no_llm = False, True
-+    cli.cmd_run(A())
-+    assert sent[-1][0] == "down" and "owner rules NOT applied" in sent[-1][1]
-+
-+
-+def test_inputs_roundtrip():
-+    p = PickRules(blocks={("movie", 1): 3, ("tv", 2): 4}, pins=[(5, "movie", ("movie", 9)), (6, "tv", ("tv", 8))])
-+    assert PickRules.from_inputs(json.loads(json.dumps(p.to_inputs()))) == p
-+
-+
-+def test_soft_dropped_pin_is_scored_and_picked(tmp_path, plain):
-+    tid = soft_dropped_movie(plain)
-+    r = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", ("movie", tid))])))
-+    assert ("movie", tid) in picks(r) and not r.pins[0]["new"]
-+    c = next(c for c in r.all_candidates if c.key == ("movie", tid))
-+    assert c.drop_reason is None and "pin" in c.sources
-+    assert {s.c.key: s.score for s in r.ranked} == {s.c.key: s.score for s in lane(plain).ranked}
-+
-+
-+def test_recorded_run_with_a_pin_replays_and_explains(tmp_path):
-+    from recommender import archive
-+    from recommender.archive import Recorder
-+    from recommender.clients.tmdb import Tmdb
-+    from recommender.console.views_picks import run_context
-+    from recommender.explain import explain, replay
-+    from recommender.lineage import persist_cycle
-+    plain = cycle(tmp_path, name="plain.db")
-+    tid = soft_dropped_movie(plain)                                  # the HTTP fixture knows only its own ids
++def recorded(tmp_path, pick=None, ex=None, name="engine.db"):
++    """A run through the HTTP fixture with its archive saved: what compute_effects reads offline."""
 +    c = rcfg()
-+    d = DB(tmp_path / "engine.db")
++    d = DB(tmp_path / name)
 +    snap_run = d.start_run("collect")
 +    d.save_snapshot(snap_run, snapshot())
 +    tmdb = Tmdb("secret-key", d, transport=fixture_transport([]), retries=0)
 +    run = d.start_run("run")
 +    rec = Recorder()
 +    tmdb.recorder = rec
-+    live = run_cycle(c, snapshot(), tmdb, d, None, today=TODAY, recommended=recommended(),
-+                     llm_suggestions=llm_suggestions(), exclusions=SeedExclusions(kids=[], rules=[]),
-+                     pick_rules=PickRules(pins=[(5, "movie", ("movie", tid))]))
++    res = run_cycle(c, snapshot(), tmdb, d, None, today=TODAY, recommended=recommended(),
++                    llm_suggestions=llm_suggestions(), exclusions=ex if ex is not None else SeedExclusions(kids=[], rules=[]),
++                    pick_rules=pick if pick is not None else PickRules())
 +    tmdb.recorder = None
-+    assert ("movie", tid) in picks(lane(live))
-+    persist_cycle(d, run, live, cfg=c, snapshot_run_id=snap_run, trigger="manual")
++    persist_cycle(d, run, res, cfg=c, snapshot_run_id=snap_run, trigger="manual")
 +    archive.save(d, run, rec)
-+    d.finish_run(run, "ok")
-+    row = d.conn.execute("SELECT outcome, slot, sources FROM candidate WHERE run_id = ? AND lane = 'movie' AND tmdb_id = ?",
-+                         (run, tid)).fetchone()
-+    assert (row["outcome"], row["slot"]) == ("pinned", "pin") and "pin" in json.loads(row["sources"])
-+    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
-+    assert inputs["v"] == 3 and inputs["owner_rules"]["pins"] == [[5, "movie", "movie", tid]]
-+    res = replay(d, run)
-+    assert res.identical, res.diff()
-+    x = explain(d, run_id=run, media_type="movie", tmdb_id=tid)
-+    assert x["outcome"] == "pinned" and x["pick"]["slot"] == "pin"
-+    assert any(p["title"] == f"Film {tid}" for p in run_context(d, run)["picks"])   # the run page lists it
++    return c, d, run, res
 +
 +
-+# --- T30 first-pass additions (tester) ---------------------------------------------------------------------
-+
-+def runners(base, n=None):
-+    """Ranked-but-not-picked keys of a lane result, best score first."""
-+    out = [s for s in base.ranked if s.c.key not in picks(base)]
-+    return out[:n] if n else out
-+
-+
-+def test_two_pins_in_a_cap_3_lane_displace_the_two_lowest_and_never_a_pin(tmp_path, plain):
-+    base = lane(plain)
-+    assert len(base.picks) == 3
-+    ordered = sorted(base.picks, key=lambda p: (p.score, -p.c.tmdb_id))        # lowest first
-+    rs = runners(base)
-+    low_pin = rs[-1]                                                          # the pin that itself scores lowest
-+    assert low_pin.score < ordered[0].score
-+    r = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", low_pin.c.key), (6, "movie", rs[0].c.key)])))
-+    assert len(r.picks) == 3
-+    assert set(picks(r)) == {low_pin.c.key, rs[0].c.key, ordered[2].c.key}    # only the best original pick survives
-+    assert [p["displaced"] for p in r.pins] == [ordered[0].c.key, ordered[1].c.key]
-+    dropped = {c.key: c.drop_reason for c in r.all_candidates}
-+    assert dropped[ordered[0].c.key] == dropped[ordered[1].c.key] == "displaced_by_pin"
-+    assert dropped[low_pin.c.key] is None                                      # the first pin was never displaced
++def prime(d):
++    """An earlier run without the rules: it cached everything a counterfactual needs (in production, the
++    weeks before the rule was saved, or the preview the owner looked at, do the same)."""
++    t = Tmdb("secret-key", d, transport=fixture_transport([]), retries=0)
++    run_cycle(rcfg(), snapshot(), t, d, None, today=TODAY, recommended=recommended(), llm_suggestions=llm_suggestions())
 +
 +
-+def test_three_pins_fill_the_lane_and_a_fourth_is_skipped(tmp_path, plain):
-+    rs = [s.c.key for s in runners(lane(plain))][:4]
-+    pins = [(10 + i, "movie", k) for i, k in enumerate(rs)]
-+    r = lane(cycle(tmp_path, PickRules(pins=pins)))
-+    assert set(picks(r)) == set(rs[:3]) and len(r.picks) == 3
-+    assert [p["effect"] for p in r.pins] == ["pinned"] * 3 + ["skipped:lane_full_of_pins"]
++def effects_of(tmp_path, pick=None, ex=None, **kw):
++    c, d, run, res = recorded(tmp_path, pick, ex)
++    prime(d)
++    eff = compute_effects(c, snapshot(), d, res, exclusions=ex if ex is not None else SeedExclusions(kids=[], rules=[]),
++                          pick=pick if pick is not None else PickRules(), bodies=archive.load(d, run), **kw)
++    return c, d, run, res, eff
 +
 +
-+def test_pin_fills_a_free_slot_when_the_lane_is_under_its_cap(plain):
-+    from recommender.score import apply_pins
-+    base = lane(plain)
-+    under = list(base.picks[:2])                                              # 2 picks, cap 3
-+    runner = runners(base)[0]
-+    res = {"rule_id": 5, "key": runner.c.key, "scored": runner, "skip": None, "new": False}
-+    out = apply_pins(under, [res], 3)
-+    assert [p.c.key for p in out][:2] == [p.c.key for p in base.picks[:2]] and out[-1] is runner
-+    assert len(out) == 3 and res["effect"] == "pinned" and "displaced" not in res
-+    assert all(p.c.drop_reason != "displaced_by_pin" for p in out)
-+    assert [p.pick_rank for p in out] == [1, 2, 3]
-+    res2 = {"rule_id": 5, "key": runner.c.key, "scored": runner, "skip": None, "new": False}
-+    full = apply_pins(list(base.picks), [res2], 3)                              # the same pin on a full lane displaces
-+    assert len(full) == 3 and res2["effect"] == "pinned" and "displaced" in res2
-+
-+
-+@pytest.mark.parametrize("reason", ["too_few_votes", "low_rating", "watched", "excluded_keyword", "short"])
-+def test_pin_overrides_each_soft_filter_drop(tmp_path, plain, reason):
-+    r0 = lane(plain)
-+    cands = [c.tmdb_id for c in r0.all_candidates if c.drop_reason == reason]
-+    assert cands, f"fixture has no {reason} drop in the movie lane"
-+    res = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", ("movie", t)) for t in cands[:1]])))
-+    (eff,) = res.pins
-+    assert eff["effect"] == "pinned", eff                                     # not skipped by a soft filter
-+    assert ("movie", cands[0]) in picks(res)
-+    outcome = {c.key: o for c, o, _ in res.outcomes()}
-+    assert outcome[("movie", cands[0])] == "pinned"
-+
-+
-+def test_pin_of_a_hard_dropped_pool_candidate_is_skipped(tmp_path, plain):
-+    r0 = lane(plain)
-+    tid = next(c.tmdb_id for c in r0.all_candidates if c.drop_reason == "already_have")
-+    res = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", ("movie", tid))])))
-+    assert res.pins[0]["effect"] == "skipped:already_have" and ("movie", tid) not in picks(res)
-+    assert picks(res) == picks(r0)
-+
-+
-+def test_pin_of_a_surviving_unpicked_title_keeps_its_score(tmp_path, plain):
-+    base = lane(plain)
-+    runner = runners(base)[0]
-+    r = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", runner.c.key)])))
-+    assert not r.pins[0]["new"]
-+    assert next(p for p in r.picks if p.c.key == runner.c.key).score == runner.score
-+
-+
-+def test_pin_vs_the_new_release_slot(tmp_path, plain):
-+    base = lane(plain, "tv")
-+    nr = next(p for p in base.picks if p.slot == "new_release")
-+    mmr = next(p for p in base.picks if p.slot == "mmr")
-+    assert nr.score > mmr.score
-+    runner = runners(base)[0]
-+    r = lane(cycle(tmp_path, PickRules(pins=[(5, "tv", runner.c.key)])), "tv")
-+    assert len(r.picks) == 2
-+    assert nr.c.key in picks(r) and mmr.c.key not in picks(r)                  # the lowest score goes, the slot stays
-+    assert next(p for p in r.picks if p.c.key == nr.c.key).slot == "new_release"
-+    assert next(p for p in r.picks if p.c.key == runner.c.key).slot == "pin"
-+    # pinning the new-release candidate itself: it is already a pick, nothing moves
-+    r2 = lane(cycle(tmp_path, PickRules(pins=[(5, "tv", nr.c.key)]), name="n.db"), "tv")
-+    assert r2.pins[0]["effect"] == "already_pick" and picks(r2) == picks(base)
-+
-+
-+def test_a_pinned_new_release_title_is_a_pin_not_a_slot_pick(tmp_path, plain):
-+    base = lane(plain, "anime_tv")                                            # cap 1, its pick is a new release
-+    other = [s for s in base.ranked if s.c.key not in picks(base)]
-+    assert other
-+    r = lane(cycle(tmp_path, PickRules(pins=[(5, "anime_tv", other[0].c.key)])), "anime_tv")
-+    assert picks(r) == [other[0].c.key] and r.picks[0].slot == "pin" and len(r.picks) == 1
-+
-+
-+@pytest.mark.parametrize("name", ["movie", "tv", "anime_movie", "anime_tv"])
-+def test_block_in_every_lane_drops_and_refills(tmp_path, plain, name):
-+    base = lane(plain, name)
-+    top = base.picks[0].c.key
-+    r = lane(cycle(tmp_path, PickRules(blocks={top: 9}), name=f"b_{name}.db"), name)
-+    assert top not in picks(r) and len(r.picks) == min(len(base.picks), len(r.ranked))
-+    c = next(c for c in r.all_candidates if c.key == top)
-+    assert c.drop_reason == "owner_block"
-+    assert {o for k_, o in [(c.key, o) for c, o, _ in r.outcomes()] if k_ == top} == {"dropped"}
-+    assert r.drops["owner_block"] == 1
-+
-+
-+def test_block_beats_a_pin_of_a_pool_title(tmp_path, plain):
-+    runner = runners(lane(plain))[0].c.key
-+    r = lane(cycle(tmp_path, PickRules(blocks={runner: 6}, pins=[(5, "movie", runner)])))
-+    assert r.pins[0]["effect"] == "skipped:owner_block" and runner not in picks(r)
-+    assert picks(r) == picks(lane(plain))
-+    assert next(c for c in r.all_candidates if c.key == runner).drop_reason == "owner_block"
-+
-+
-+def test_block_of_a_current_pick_while_another_title_is_pinned(tmp_path, plain):
-+    base = lane(plain)
-+    top, runner = base.picks[0].c.key, runners(base)[0].c.key
-+    r = lane(cycle(tmp_path, PickRules(blocks={top: 9}, pins=[(5, "movie", runner)])))
-+    assert top not in picks(r) and runner in picks(r) and len(r.picks) == 3
-+
-+
-+def test_a_blocked_title_is_never_a_displacement_victim_or_pin_in_other_lanes(tmp_path, plain):
-+    blocked = {lane(plain, n).picks[0].c.key: i for i, n in enumerate(["movie", "tv", "anime_movie", "anime_tv"], 1)}
-+    res = cycle(tmp_path, PickRules(blocks=blocked))
-+    assert all(set(picks(r)).isdisjoint(blocked) for r in res)
-+
-+
-+# --- persistence, console, explain, replay -----------------------------------------------------------------
-+
-+def recorded(tmp_path, pick, kind="run", name="engine.db"):
-+    from recommender import archive
-+    from recommender.archive import Recorder
-+    from recommender.clients.tmdb import Tmdb
-+    from recommender.lineage import persist_cycle
-+    c = rcfg()
-+    d = DB(tmp_path / name)
-+    snap_run = d.start_run("collect")
-+    d.save_snapshot(snap_run, snapshot())
-+    tmdb = Tmdb("secret-key", d, transport=fixture_transport([]), retries=0)
-+    run = d.start_run(kind)
-+    rec = Recorder()
-+    tmdb.recorder = rec
-+    live = run_cycle(c, snapshot(), tmdb, d, None, today=TODAY, recommended=recommended(),
-+                     llm_suggestions=llm_suggestions(), exclusions=SeedExclusions(kids=[], rules=[]), pick_rules=pick)
-+    tmdb.recorder = None
-+    persist_cycle(d, run, live, cfg=c, snapshot_run_id=snap_run, trigger="manual" if kind == "run" else None)
-+    archive.save(d, run, rec)
-+    d.finish_run(run, "ok")
-+    return d, run, live
-+
-+
-+def test_explain_a_displaced_pick_says_displaced_by_pin(tmp_path, plain):
-+    from recommender.explain import explain
-+    base = lane(plain)
-+    lowest = min(base.picks, key=lambda p: (p.score, -p.c.tmdb_id)).c
-+    runner = runners(base)[0].c
-+    d, run, _ = recorded(tmp_path, PickRules(pins=[(5, "movie", runner.key)]))
-+    x = explain(d, run_id=run, media_type="movie", tmdb_id=lowest.tmdb_id)
-+    assert x["outcome"] == "ranked" and x["drop_reason"] == "displaced_by_pin"
-+    y = explain(d, run_id=run, media_type="movie", tmdb_id=runner.tmdb_id)
-+    assert y["outcome"] == "pinned" and y["pick"]["slot"] == "pin" and y["pick"]["order"] >= 1
-+    assert "drop_reason" not in y or y["drop_reason"] in (None, "not dropped")
-+
-+
-+def test_block_recorded_and_explained_as_owner_block(tmp_path, plain):
-+    from recommender.explain import explain, replay
++def test_effect_changed_outcome(tmp_path):
++    c, d, run, plain = recorded(tmp_path, name="plain.db")
 +    top = lane(plain).picks[0].c.key
-+    d, run, _ = recorded(tmp_path, PickRules(blocks={top: 9}))
-+    x = explain(d, run_id=run, media_type="movie", tmdb_id=top[1])
-+    assert x["outcome"] == "dropped" and x["drop_reason"] == "owner_block"
-+    assert replay(d, run).identical
++    _, d2, run2, res, eff = effects_of(tmp_path, PickRules(blocks={top: 7}))
++    effect, detail = eff[7]
++    assert effect == "changed_outcome"
++    diff = json.loads(detail)
++    assert list(top) in diff["movie"]["without"] and list(top) not in diff["movie"]["with"]
 +
 +
-+def test_not_live_list_and_run_page_include_pinned(tmp_path, plain):
-+    import time
-+    from fastapi.testclient import TestClient
-+    from test_web import BASE, _cfg, _secrets
-+    from recommender.console.main import build
-+    from recommender.console.views_picks import picks_context, run_context
-+    runner = runners(lane(plain))[0].c
-+    d, run, _ = recorded(tmp_path, PickRules(pins=[(5, "movie", runner.key)]), kind="dry-run")
-+    ctx = picks_context(d, live=False, now=time.time())
-+    assert runner.title in {r["title"] for r in ctx["rows"]}
-+    assert runner.title in {p["title"] for p in run_context(d, run)["picks"]}
-+    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
-+    client = TestClient(app, base_url=BASE)
-+    assert runner.title in client.get("/picks?live=0").text
-+    page = client.get(f"/runs/{run}").text
-+    assert runner.title in page and "Not live" in page
++def test_block_that_touched_nothing_is_no_change_without_a_counterfactual(tmp_path, monkeypatch):
++    import recommender.pipeline as pmod
++    cycles = []
++    real = pmod.run_cycle
++    c, d, run, res = recorded(tmp_path, PickRules(blocks={("movie", 99_999_999): 7}))
++    monkeypatch.setattr(pmod, "run_cycle", lambda *a, **k: cycles.append(1) or real(*a, **k))
++    eff = compute_effects(c, snapshot(), d, res, exclusions=SeedExclusions(kids=[], rules=[]),
++                          pick=PickRules(blocks={("movie", 99_999_999): 7}), bodies=archive.load(d, run))
++    assert eff[7] == ("applied_no_change", None) and cycles == []
 +
 +
-+def test_dry_run_applies_pins_and_blocks(tmp_path, monkeypatch, plain):
-+    from test_exclusions import _dry
++def test_seed_rule_effect_and_no_change(tmp_path):
++    _, _, _, plain = recorded(tmp_path, name="plain.db")
++    seeds = {(s.media_type, s.tmdb_id) for r in plain for s in r.profile.seeds}
++    ex = SeedExclusions(titles={k: "owner rule 3 (seed exclusion)" for k in seeds}, kids=[], rules=[3, 4])
++    _, d, run, res, eff = effects_of(tmp_path, ex=ex)
++    assert eff[3][0] in ("changed_outcome", "not_computed")       # all seeds out: picks move (or an input isn't cached)
++    assert eff[4] == ("applied_no_change", None)                   # rule 4 left nothing out
++
++
++def test_pin_effects_come_from_the_pin_step(tmp_path):
++    _, _, _, plain = recorded(tmp_path, name="plain.db")
 +    base = lane(plain)
-+    top, runner = base.picks[0].c.key, runners(base)[0].c.key
-+    pick = PickRules(blocks={top: 9}, pins=[(5, "movie", runner)])
-+    monkeypatch.setattr(cli_module(), "load_pick_rules", lambda conn, **k: pick)
-+    d, run, seen, report = _dry(tmp_path, monkeypatch, {**snapshot(), "kids": {"keys": [], "unresolved": 0}})
-+    assert seen["pick_rules"] is pick
-+    rows = {(r["tmdb_id"]): (r["outcome"], r["drop_reason"]) for r in d.conn.execute(
-+        "SELECT tmdb_id, outcome, drop_reason FROM candidate WHERE run_id = ? AND lane = 'movie'", (run,))}
-+    assert rows[top[1]] == ("dropped", "owner_block") and rows[runner[1]][0] == "pinned"
-+    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
-+    assert inputs["owner_rules"]["blocks"] == [["movie", top[1], 9]]
-+
-+
-+def test_dry_run_with_unloadable_rules_runs_and_says_so(tmp_path, monkeypatch):
-+    from test_exclusions import _dry
-+    monkeypatch.setattr(cli_module(), "load_pick_rules",
-+                        lambda conn, **k: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
-+    d, run, seen, report = _dry(tmp_path, monkeypatch, snapshot())
-+    assert seen["pick_rules"] is None and "owner rules NOT applied" in report
-+    assert "locked" not in report                                              # the error text isn't echoed
-+
-+
-+def cli_module():
-+    from recommender import cli
-+    return cli
-+
-+
-+def _kuma_run(tmp_path, monkeypatch, *, dry, fail_load, cmd="run"):
-+    from recommender import act, cli
-+    from test_lineage import _fake_run_once_env
-+    c, db, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
-+    added = []
-+    monkeypatch.setattr(act, "add_picks", lambda *a: added.append(1) or [])
-+    if fail_load:
-+        monkeypatch.setattr(cli, "load_pick_rules",
-+                            lambda conn, **k: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
-+    sent = []
-+    monkeypatch.setattr(cli, "_kuma", lambda url, status, msg: sent.append((status, msg)))
-+    monkeypatch.setattr(cli, "_setup", lambda args: (c, db, clients))
-+    secrets.kuma_push_url = "http://kuma.invalid/push"
-+    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: secrets))
-+    c.dry_run = False
-+
-+    class A:
-+        dry_run, no_llm, to = dry, True, []
-+    (cli.cmd_run if cmd == "run" else cli.cmd_topoff)(A())
-+    return sent, added
-+
-+
-+@pytest.mark.parametrize("dry,fail_load,status,adds", [(False, True, "down", 0), (True, True, "up", 0),
-+                                                        (False, False, "up", 1)])
-+def test_kuma_down_only_for_live_runs_with_unknown_blocks(tmp_path, monkeypatch, dry, fail_load, status, adds):
-+    sent, added = _kuma_run(tmp_path, monkeypatch, dry=dry, fail_load=fail_load)
-+    assert sent[-1][0] == status, sent
-+    assert len(added) == adds
-+
-+
-+def test_kuma_down_for_topoff_with_unknown_blocks(tmp_path, monkeypatch):
-+    sent, added = _kuma_run(tmp_path, monkeypatch, dry=False, fail_load=True, cmd="topoff")
-+    assert added == [] and sent[-1][0] == "down"
-+
-+
-+def test_topoff_applies_blocks_but_not_pins(tmp_path, monkeypatch):
-+    from recommender import cli, rules as rmod
-+    from test_lineage import _fake_run_once_env
-+    c, db, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
-+    seen = []
-+    full = PickRules(blocks={("movie", 1): 3}, pins=[(5, "movie", ("movie", 2))])
-+
-+    def fake(conn, with_pins=True):
-+        return PickRules(blocks=dict(full.blocks), pins=list(full.pins) if with_pins else [])
-+    monkeypatch.setattr(cli, "load_pick_rules", fake)
-+    monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: seen.append(k["pick_rules"]) or [])
-+    monkeypatch.setattr(cli, "record_lineage", lambda *a, **k: None)
-+    monkeypatch.setattr(cli.archive, "record_run", lambda *a, **k: None)
-+    monkeypatch.setattr(cli, "record_baseline", lambda *a, **k: None)
-+    cli.run_once(c, db, clients, secrets, dry_run=True, no_llm=True, trigger="topoff")
-+    assert seen[0].blocks == full.blocks and seen[0].pins == []
-+
-+
-+def test_replay_of_a_v3_run_with_blocks_and_pins_is_identical_even_after_the_live_rules_change(tmp_path, plain):
-+    from recommender.explain import replay
-+    base = lane(plain)
-+    top, runner = base.picks[0].c.key, runners(base)[0].c.key
-+    d, run, live = recorded(tmp_path, PickRules(blocks={top: 9}, pins=[(5, "movie", runner)]))
-+    res = replay(d, run)
-+    assert res.identical, res.diff()
-+    assert res.lanes["movie"]["replayed"] == [p.c.tmdb_id for p in lane(live).picks]
-+    assert runner[1] in res.lanes["movie"]["replayed"] and top[1] not in res.lanes["movie"]["replayed"]
-+
-+
-+def test_replay_really_uses_the_recorded_owner_rules(tmp_path, plain):
-+    from recommender.explain import ReplayUnavailable, replay
-+    from test_replay import _edit_inputs
-+    base = lane(plain)
-+    top, runner = base.picks[0].c.key, runners(base)[0].c.key
-+    d, run, _ = recorded(tmp_path, PickRules(blocks={top: 9}, pins=[(5, "movie", runner)]))
-+    assert replay(d, run).identical
-+    _edit_inputs(d, run, lambda i: i.update(owner_rules={"blocks": i["owner_rules"]["blocks"], "pins": []}))
-+    res = replay(d, run)                                                                  # strip only the pin
-+    assert not res.identical and any("movie" in x for x in res.diff())
-+    _edit_inputs(d, run, lambda i: i.update(owner_rules={"blocks": [], "pins": []}))     # strip both
-+    try:
-+        assert not replay(d, run).identical        # the blocked title is back, whose details were never archived,
-+    except ReplayUnavailable:                      # so ReplayUnavailable is the honest alternative
-+        pass
-+    _edit_inputs(d, run, lambda i: i.pop("owner_rules"))                                  # v3 without them
-+    with pytest.raises(ReplayUnavailable, match="owner rules"):
-+        replay(d, run)
-+    _edit_inputs(d, run, lambda i: i.update(owner_rules={"blocks": [["movie", "x", 1]], "pins": []}))
-+    with pytest.raises(ReplayUnavailable):                                                # malformed: no traceback
-+        replay(d, run)
-+
-+
-+def test_replay_of_a_v2_run_without_owner_rules_still_works(tmp_path, plain):
-+    from recommender.explain import replay
-+    from test_replay import _edit_inputs
-+    d, run, _ = recorded(tmp_path, None)                                                  # no rules: v2 shape
-+    _edit_inputs(d, run, lambda i: (i.update(v=2), i.pop("owner_rules", None)))
-+    assert replay(d, run).identical
-+
-+
-+
-+# --- T30 review fixes --------------------------------------------------------------------------------
-+def test_a_pin_that_is_already_a_pick_is_never_displaced_by_a_later_pin(tmp_path, plain):
-+    base = lane(plain)
-+    lowest = min(base.picks, key=lambda p: (p.score, -p.c.tmdb_id)).c.key
-+    runner = next(s for s in base.ranked if s.c.key not in picks(base)).c.key
-+    r = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", lowest), (6, "movie", runner)])))
-+    assert lowest in picks(r) and runner in picks(r) and len(r.picks) == len(base.picks)
-+    assert [p["effect"] for p in r.pins] == ["already_pick", "pinned"]
-+    reverse = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", runner), (6, "movie", lowest)]), name="rev.db"))
-+    assert set(picks(reverse)) == set(picks(r))                         # rule order doesn't matter
-+
-+
-+def test_skipped_pin_leaves_the_candidate_and_drop_counts_as_they_were(tmp_path, plain):
-+    base = lane(plain, "anime_movie")
-+    dropped = next(c for c in base.all_candidates if c.drop_reason in ("too_few_votes", "low_rating"))
 +    runner = next(s.c.key for s in base.ranked if s.c.key not in picks(base))
-+    r = lane(cycle(tmp_path, PickRules(pins=[(5, "anime_movie", runner), (6, "anime_movie", dropped.key)])),
-+             "anime_movie")
-+    assert [p["effect"] for p in r.pins] == ["pinned", "skipped:lane_full_of_pins"]
-+    c = next(c for c in r.all_candidates if c.key == dropped.key)
-+    assert c.drop_reason == dropped.drop_reason and "pin" not in c.sources
-+    assert r.drops == base.drops
++    pick = PickRules(pins=[(5, "movie", runner), (6, "movie", base.picks[0].c.key), (8, "movie", ("movie", 99_999_999))])
++    _, d, run, res, eff = effects_of(tmp_path, pick)
++    assert eff[5][0] == "changed_outcome" and json.loads(eff[5][1])["pinned"] == list(runner)
++    assert eff[6] == ("applied_no_change", None) and eff[8][0] == "skipped:tmdb_missing"
 +
 +
-+def test_pinned_soft_drop_leaves_the_drop_counts(tmp_path, plain):
-+    base = lane(plain)
-+    dropped = next(c for c in base.all_candidates if c.drop_reason in ("too_few_votes", "low_rating"))
-+    r = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", dropped.key)])))
-+    assert r.drops.get(dropped.drop_reason, 0) == base.drops[dropped.drop_reason] - 1
++def test_counterfactual_budget_not_computed(tmp_path):
++    _, _, _, plain = recorded(tmp_path, name="plain.db")
++    tops = [r.picks[0].c.key for r in plain if r.picks][:2]
++    ticks = iter([0.0, 0.0, 61.0, 61.0, 61.0])
++    _, d, run, res, eff = effects_of(tmp_path, PickRules(blocks={tops[0]: 7, tops[1]: 8}), clock=lambda: next(ticks))
++    assert eff[7][0] == "changed_outcome"
++    assert eff[8][0] == "not_computed" and "budget" in eff[8][1]
 +
 +
-+def test_every_pin_records_the_pin_source_and_a_reason(tmp_path, plain):
-+    base = lane(plain)
-+    runner = next(s for s in base.ranked if s.c.key not in picks(base)).c.key
-+    for key, name in ((runner, "a.db"), (("movie", EXTRA), "b.db")):
-+        r = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", key)]), name=name))
-+        p = next(p for p in r.picks if p.c.key == key)
-+        assert "pin" in p.c.sources and p.reason
++def test_counterfactual_never_fetches(tmp_path):
++    """An input neither archived nor cached: not_computed, and no request leaves the process."""
++    c, d, run, plain = recorded(tmp_path, name="plain.db")
++    top = lane(plain).picks[0].c.key
++    _, d2, run2, res, _ = effects_of(tmp_path, PickRules(blocks={top: 7}))
++    d2.conn.execute("DELETE FROM http_cache")                          # nothing cached, nothing archived
++    d2.conn.commit()
++    eff = compute_effects(c, snapshot(), d2, res, exclusions=SeedExclusions(kids=[], rules=[]),
++                          pick=PickRules(blocks={top: 7}), bodies={})
++    assert eff[7] == ("not_computed", json.dumps({"why": "a TMDB answer it needs isn't cached"}))
 +
 +
-+@pytest.mark.parametrize("case, want", [("have", "already_have"), ("have_tvdb", "already_have"), ("adult", "adult"),
-+                                        ("no_tvdb", "no_tvdb_id"), ("unreleased", "not_released")])
-+def test_more_runtime_skips(tmp_path, monkeypatch, case, want):
-+    from recommender.score import Exclusions, score_pins
-+    from recommender.profile import TasteProfile
-+    d = {"id": 7, "genres": [{"id": 18}], "original_language": "en", "release_date": "2000-01-01",
-+         "vote_average": 7.0, "vote_count": 100}
-+    mt, pin_lane = ("tv", "tv") if case in ("have_tvdb", "no_tvdb") else ("movie", "movie")
-+    if mt == "tv":
-+        d = {**d, "name": "S", "status": "Ended", "last_episode_to_air": {"season_number": 1, "episode_number": 5},
-+             "external_ids": {"tvdb_id": None if case == "no_tvdb" else 77}}
-+    if case == "adult":
-+        d["adult"] = True
-+    if case == "unreleased":
-+        d["release_date"] = "2099-01-01"
-+
-+    class T:
-+        def details(self, m, t):
-+            return d
-+
-+        def recommendations(self, *a):
-+            return []
-+    ex = Exclusions(have={(mt, 7)} if case == "have" else set(), have_tvdb={77} if case == "have_tvdb" else set(),
-+                    watched=set(), recommended=set())
-+    prof = TasteProfile(lane=pin_lane, generated_at="", users_counted=0, genres={}, languages={}, decades={},
-+                        asian_affinity=0.0, media_mix={}, user_shares=[])
-+    (res,) = score_pins(pin_lane, [(5, (mt, 7))], [], [], prof, T(), ex, rcfg(), TODAY, {}, kids=set())
-+    assert res["skip"] == want
++def test_record_effects_replaces_and_affected_runs(tmp_path):
++    d = DB(tmp_path / "e.db")
++    r1, r2 = d.start_run("run"), d.start_run("run")
++    store = FeedbackStore(d)
++    store.write_now(lambda c: record_effects(c, r1, {7: ("changed_outcome", '{"movie": {}}'), 8: ("applied_no_change", None)}))
++    store.write_now(lambda c: record_effects(c, r1, {7: ("changed_outcome", "{}")}))         # re-recorded: replaced
++    store.write_now(lambda c: record_effects(c, r2, {7: ("applied_no_change", None)}))
++    assert d.conn.execute("SELECT COUNT(*) FROM run_rule WHERE run_id = ?", (r1,)).fetchone()[0] == 1
++    assert [r["run_id"] for r in affected_runs(d.conn, 7)] == [r1] and affected_runs(d.conn, 8) == []
 +
 +
-+def test_pin_for_a_lane_this_config_doesnt_run_is_reported(tmp_path, plain):
-+    c = rcfg()
-+    c.output.lanes["anime_tv"].cap = 0
-+    d = DB(tmp_path / "x.db")
-+    res = run_cycle(c, snapshot(), PinTmdb(), d, None, today=TODAY, recommended=recommended(),
-+                    llm_suggestions=llm_suggestions(), exclusions=SeedExclusions(kids=[]),
-+                    pick_rules=PickRules(pins=[(9, "anime_tv", ("tv", 2001))]))
-+    found = [p for r in res for p in r.pins if p["rule_id"] == 9]
-+    assert found and found[0]["effect"] == "skipped:lane_not_configured" and found[0]["lane"] == "anime_tv"
-+
-+
-+def test_out_of_pool_pin_replays_from_the_archive(tmp_path, monkeypatch):
-+    import cycle_fixture
-+
-+    from recommender import archive
-+    from recommender.archive import Recorder
-+    from recommender.clients.tmdb import Tmdb
-+    from recommender.explain import replay
-+    from recommender.lineage import persist_cycle
-+    monkeypatch.setattr(cycle_fixture, "FakeTmdb", PinTmdb)          # the HTTP fixture serves the extra movie too
-+    c = rcfg()
-+    d = DB(tmp_path / "engine.db")
-+    snap_run = d.start_run("collect")
-+    d.save_snapshot(snap_run, snapshot())
-+    tmdb = Tmdb("secret-key", d, transport=fixture_transport([]), retries=0)
-+    run = d.start_run("run")
-+    rec = Recorder()
-+    tmdb.recorder = rec
-+    live = run_cycle(c, snapshot(), tmdb, d, None, today=TODAY, recommended=recommended(),
-+                     llm_suggestions=llm_suggestions(), exclusions=SeedExclusions(kids=[], rules=[]),
-+                     pick_rules=PickRules(pins=[(5, "movie", ("movie", EXTRA))]))
-+    tmdb.recorder = None
-+    assert ("movie", EXTRA) in picks(lane(live))
-+    persist_cycle(d, run, live, cfg=c, snapshot_run_id=snap_run, trigger="manual")
-+    archive.save(d, run, rec)
-+    d.finish_run(run, "ok")
-+    d.conn.execute("UPDATE http_cache SET body = '{}'")                # replay must use the archive
-+    d.conn.commit()
-+    res = replay(d, run)
-+    assert res.identical, res.diff()
-+
-+
-+def test_serve_pushes_down_when_blocks_are_unknown(tmp_path, monkeypatch):
-+    import datetime as dt
-+
-+    from test_cli import simulate
-+
-+    from recommender.feedback.schedule import TZ
-+    start = dt.datetime(2026, 12, 7, 9, 59, tzinfo=TZ)
-+    _, kuma, _ = simulate(tmp_path, monkeypatch, start, days=0.1,
-+                          summary={"lanes": {}, "added": [], "blocks_unknown": True,
-+                                   "rule_notes": ["owner rules NOT applied: blocks couldn't be loaded (X), so nothing was added"]})
-+    assert kuma and kuma[-1][1] == "down" and "owner rules NOT applied" in kuma[-1][2]
-+
-+
-+def test_topoff_with_an_active_pin_in_the_db_passes_no_pins(tmp_path, monkeypatch):
++def test_pin_expires_after_next_live_run(tmp_path, monkeypatch):
 +    from test_lineage import _fake_run_once_env
 +    from test_rules import CAPS, auto, pin
 +
 +    from recommender import cli
-+    from recommender.rules import Context, add_rule
++    from recommender.rules import Context, active_rules, add_rule, remove_rule
 +    c, db, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
-+    add_rule(db.conn, pin(2, lane="movie"), Context(caps=dict(CAPS)), 1.0, auto(pin(2, lane="movie")))
++    for t in (2, 3):
++        add_rule(db.conn, pin(t, lane="movie"), Context(caps=dict(CAPS)), 1.0, auto(pin(t, lane="movie")))
 +    db.conn.commit()
-+    seen = []
-+    real = cli.run_cycle
-+    monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: seen.append(k.get("pick_rules")) or real(*a, **k))
-+    cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger="topoff")
-+    cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger="manual")
-+    assert seen[0].pins == [] and seen[1].pins == [(1, "movie", ("movie", 2))]
++    s = cli.run_once(c, db, clients, secrets, dry_run=True, no_llm=True, trigger="manual")
++    assert s["pins_used_up"] == 0 and len(active_rules(db.conn)) == 2        # a dry run uses nothing up
++    s = cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger="topoff")
++    assert s["pins_used_up"] == 0 and len(active_rules(db.conn)) == 2        # topoff ignores pins
++    s = cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger="schedule")
++    assert s["pins_used_up"] == 2 and active_rules(db.conn) == []            # used or not
++    rows = db.conn.execute("SELECT consumed_run_id FROM owner_rule").fetchall()
++    assert {r[0] for r in rows} == {db.conn.execute("SELECT MAX(id) FROM run").fetchone()[0]}
++    assert "2 pin(s) used up by this run" in open(s["report"]).read()
 +
 +
++def test_consume_leaves_removed_or_used_pins_alone(tmp_path):
++    from test_rules import CAPS, auto, pin
 +
-+def test_kids_rule_applies_to_a_pin_that_survived_the_filters(tmp_path, plain):
-+    base = lane(plain)
-+    runner = next(s for s in base.ranked if s.c.key not in picks(base)).c.key
-+    unknown = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", runner)]), exclusions=None, name="u.db"))
-+    assert unknown.pins[0]["effect"] == "skipped:kids_unknown" and runner not in picks(unknown)
-+    kid = lane(cycle(tmp_path, PickRules(pins=[(5, "movie", runner)]), kids=[runner], name="k.db"))
-+    assert kid.pins[0]["effect"] == "skipped:kids"
++    from recommender.rules import Context, add_rule, remove_rule
++    d = DB(tmp_path / "e.db")
++    ids = [add_rule(d.conn, pin(t, lane="movie"), Context(caps=dict(CAPS)), 1.0, auto(pin(t, lane="movie"))) for t in (2, 3, 4)]
++    remove_rule(d.conn, ids[0], 2.0)
++    d.conn.execute("UPDATE owner_rule SET consumed_run_id = 1 WHERE id = ?", (ids[1],))
++    assert consume_pins(d.conn, 9, ids) == 1
++    got = {r[0]: (r[1], r[2]) for r in d.conn.execute("SELECT id, consumed_run_id, removed_at FROM owner_rule")}
++    assert got[ids[0]] == (None, 2.0) and got[ids[1]][0] == 1 and got[ids[2]][0] == 9
++
++
++def test_report_lists_rule_effects():
++    rules = {7: Rule(7, "block", "movie", 11, None, None, "Blocked Film", None, NOW),
++             5: Rule(5, "pin", "movie", 12, None, "movie", "Pinned Film", None, NOW),
++             6: Rule(6, "pin", "tv", 13, None, "tv", "Kids Show", None, NOW),
++             3: Rule(3, "seed_genre", None, None, 27, None, None, None, NOW),
++             4: Rule(4, "seed_title", "movie", 14, None, None, "Seed Film", None, NOW)}
++    eff = {7: ("changed_outcome", json.dumps({"movie": {"with": [["movie", 20]], "without": [["movie", 11]]}})),
++           5: ("changed_outcome", json.dumps({"lane": "movie", "pinned": ["movie", 12], "displaced": ["movie", 21]})),
++           6: ("skipped:kids_unknown", json.dumps({"still_picked": True})),
++           3: ("applied_no_change", None), 4: ("not_computed", json.dumps({"why": "time budget spent"}))}
++    titles = {("movie", 11): "Blocked Film", ("movie", 21): "Dropped Film", ("movie", 20): "Other"}
++    t = owner_rules_text(SeedExclusions(kids=[("movie", 1)], rules=[3, 4]), PickRules(), rules, eff, titles, pins_used_up=2)
++    assert "## Owner rules" in t and "Standing kids rule: 1 labelled titles" in t
++    assert "Rule 7, block of Blocked Film: changed the picks: movie without it: Blocked Film." in t
++    assert "Rule 5, pin of Pinned Film: changed the picks: pinned in movie, replacing Dropped Film." in t
++    assert "Rule 6, pin of Kids Show: skipped: the kids labels are unknown" in t and "picked anyway" in t
++    assert "Rule 3, genre exclusion of Horror: applied, no change to the picks." in t
++    assert "Rule 4, seed exclusion of Seed Film: effect not computed (time budget spent)." in t
++    assert "2 pin(s) used up by this run" in t
++    bare = owner_rules_text(None, None, {}, {}, {})
++    assert "Standing kids rule: **NOT applied**" in bare and "Owner rules: **NOT applied**" in bare
++
++
++def test_run_records_effects_and_report_section(tmp_path, monkeypatch):
++    from test_lineage import _fake_run_once_env
++
++    from recommender import cli
++    c, db, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    s = cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True)
++    assert s["rule_effects"] == {} and "## Owner rules" in open(s["report"]).read()
++
++
++def test_effects_failure_never_costs_the_run(tmp_path, monkeypatch):
++    from test_lineage import _fake_run_once_env
++
++    from recommender import cli
++    c, db, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    monkeypatch.setattr(cli, "compute_effects", lambda *a, **k: 1 / 0)
++    s = cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True)
++    assert "rule effects not recorded (ZeroDivisionError)" in s["lineage"]
++
++
++def test_preview_pick_not_labelled_not_added(tmp_path):
++    """T23 note: a preview's picked candidate isn't "not added (see the run report)"; it's not live."""
++    from recommender.explain import explain
++    c, d, run, res = recorded(tmp_path)
++    d.conn.execute("UPDATE run SET kind = 'preview' WHERE id = ?", (run,))
++    d.conn.commit()
++    p = lane(res).picks[0]
++    x = explain(d, run_id=run, media_type=p.c.media_type, tmdb_id=p.c.tmdb_id)
++    assert "added" not in x or x["added"] != "not added (see the run report)"
