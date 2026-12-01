@@ -1,741 +1,1195 @@
-diff --git a/src/recommender/explain.py b/src/recommender/explain.py
-index ee93659..1173f35 100644
---- a/src/recommender/explain.py
-+++ b/src/recommender/explain.py
-@@ -343,15 +343,17 @@ def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> lis
-     for seed_id, w in edges.items():
-         s = db.conn.execute("SELECT title, year, rank FROM seed WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
-                             (run_id, lane, seed_id)).fetchone()
--        viewers = db.conn.execute("SELECT user_name, finished FROM seed_user WHERE run_id = ? AND lane = ? AND tmdb_id = ?"
--                                  " ORDER BY engagement DESC, user_name", (run_id, lane, seed_id)).fetchall()
-+        viewers = db.conn.execute("SELECT user_name, finished, plex_user_id FROM seed_user WHERE run_id = ? AND lane = ?"
-+                                  " AND tmdb_id = ? ORDER BY engagement DESC, user_name", (run_id, lane, seed_id)).fetchall()
-+        # `finished` only ever comes from plays. Other viewers engaged by a partial watch *or a Seerr
-+        # request* (seed_user doesn't say which), so they're "engaged", never "watched"
-         # forward + reverse = the seed's share of seed_affinity (Candidate.seeds), so the sum is meaningful
-         out.append({"tmdb_id": seed_id, "title": (s["title"] if s and s["title"] else f"seed {seed_id}"),
-                     "seed_rank": s["rank"] if s else None,
-                     "weight": round(sum(x or 0.0 for x in w.values()), 6),
-                     "forward": w.get("forward"), "reverse": w.get("reverse"),
-                     "finished_by": [v["user_name"] for v in viewers if v["finished"]],
--                    "watched_by": [v["user_name"] for v in viewers]})
-+                    "engaged_by": [v["user_name"] for v in viewers if not v["finished"]]})
-     return sorted(out, key=lambda x: (-x["weight"], x["tmdb_id"]))
+diff --git a/src/recommender/console/health.py b/src/recommender/console/health.py
+index 806fc5a..1366b37 100644
+--- a/src/recommender/console/health.py
++++ b/src/recommender/console/health.py
+@@ -7,7 +7,8 @@ for the length of an outage and clears by itself when it's over (G3: one alert p
+ - the Discord gateway has been down for more than 15 minutes, or the bot can't log in;
+ - the Tautulli poller (T6) hasn't completed a pass for 30 minutes, or the kids list hasn't
+   reloaded for 13 hours, or the DM sender has failed for 30 minutes;
+-- a digest post failed (sticky in kv until the next successful post, T19);
++- the digest isn't posted when due, is stuck on a refusal, or the latest one failed (a kv sticky the
++  digest loop recomputes every pass, T19);
+ - the identity sync hasn't succeeded for 3 hours, holds links for users missing from Seerr, or
+   can't read some users' Seerr settings;
+ - feedback writes are stuck or were lost (`FeedbackStore.problems`).
+@@ -32,7 +33,8 @@ IDENTITY_STALE_S = 3 * 3600
+ DIGEST_FAILED_KEY = "health_digest_failed"
+ LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a problem
+                 "kids_refresh": 13 * 3600,   # two 6-hourly refreshes missed: the kids list is going stale
+-                "dm_send": 30 * 60}          # DMs stuck (only when the bot token is set)
++                "dm_send": 30 * 60,          # DMs stuck (only when the bot token is set)
++                "digest_post": 30 * 60}      # a digest pass failing every time (only with the bot token)
  
  
-diff --git a/src/recommender/feedback/digest_render.py b/src/recommender/feedback/digest_render.py
+ def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:
+@@ -97,8 +99,8 @@ class Health:
+             problems.append(f"db: {type(e).__name__}")
+         if self.bot is not None:
+             problems += self.bot.problems()
+-        if self._kv(DIGEST_FAILED_KEY):
+-            problems.append("digest: the last post failed (see the run report)")
++        if self._kv(DIGEST_FAILED_KEY):                    # details stay in run_followup and the report:
++            problems.append("digest: not posted or failed (see the run report)")   # /healthz carries no ids
+         problems += self._loop_problems()
+         problems += self._identity_problems()
+         if self.store is not None:
+diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
+index c0203fb..40a4ddc 100644
+--- a/src/recommender/console/main.py
++++ b/src/recommender/console/main.py
+@@ -2,7 +2,7 @@
+ 
+ The Discord client runs on this loop too (off without a token). Background loops:
+ feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
+-dm_expire (T8, with a bot token); later the digest follow-up.
++dm_expire (T8) and digest_post (T19), with a bot token.
+ Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
+ """
+ 
+@@ -23,6 +23,7 @@ from ..clients.tautulli import Tautulli
+ from ..clients.tmdb import ConsoleCacheView, Tmdb
+ from ..feedback.identity import sync_from_seerr
+ from ..feedback.store import FeedbackStore
++from ..feedback.digest import DigestService
+ from ..feedback.dm import DmService
+ from ..feedback.watch import WatchPoller
+ from .bot import BotHolder, BotState, run_bot
+@@ -70,6 +71,10 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
+         supervisor.every("dm_send", 60, dms.send_pass, initial_delay=90)
+         supervisor.every("dm_expire", 3600, dms.expire_pass, initial_delay=300)
+         app.state.dms = dms
++        # digest_enabled and digest_channel_id gate every post (a no-op pass otherwise)
++        digests = DigestService(db=db, store=store, cfg=cfg, holder=holder)
++        supervisor.every("digest_post", 60, digests.post_pass, initial_delay=120)
++        app.state.digests = digests
+     return app, supervisor, health
+ 
+ 
+diff --git a/src/recommender/db.py b/src/recommender/db.py
+index 11a1de7..14c0ded 100644
+--- a/src/recommender/db.py
++++ b/src/recommender/db.py
+@@ -283,6 +283,11 @@ SCHEMA = [
+     );
+     -- one row per run and kind, its latest status (upserted); the daily summaries drift check logs in kv
+     CREATE UNIQUE INDEX run_followup_one ON run_followup (run_id, kind);
++    -- digest (console tables from v3; v3 is frozen once T9 deploys, so additions go here)
++    ALTER TABLE digest ADD COLUMN attempted_at REAL;       -- start of the current send epoch (T19)
++    ALTER TABLE digest ADD COLUMN claimed_at REAL;         -- when the digest row was claimed (T19)
++    ALTER TABLE digest ADD COLUMN retry_after REAL;        -- a refusal or unreadable history: not before (T19)
++    ALTER TABLE digest_pick ADD COLUMN reason TEXT;        -- the display reason, fixed at post time (T19)
+     """,
+ ]
+ 
+diff --git a/src/recommender/feedback/digest.py b/src/recommender/feedback/digest.py
 new file mode 100644
-index 0000000..154cc98
+index 0000000..3a4dbb4
 --- /dev/null
-+++ b/src/recommender/feedback/digest_render.py
-@@ -0,0 +1,181 @@
-+"""The weekly digest post, layout A (plan §2.6; M6.4–M6.6, M6.8, M6.11, M6.12): pure rendering.
++++ b/src/recommender/feedback/digest.py
+@@ -0,0 +1,382 @@
++"""The weekly digest: exactly one post per qualifying run (M6.1, M6.3, G1, G3; plan §2.6). T19: posting.
 +
-+One Components V2 message: a header line; per pick (at most 8, highest score first within a fixed
-+library order) one Text Display of at most 3 lines (title (year), the reason, the status and counts)
-+followed by its "Your take…" select; a "+N more" line when the run added more than 8; a footer of
-+at most 2 lines. The library heading sits inside the first pick's Text Display of its group, so the
-+worst case is 1 + 8 × 3 + 1 + 1 = 27 components (limit 40) and about 3,300 characters (limit 4,000).
-+No posters (the plan's decision: they're what gives way). The closed variant has no controls.
++Qualifying run: `kind='run'`, `status='ok'`, `run_trigger IN ('schedule','manual')` (never
++`!= 'topoff'`: a run whose lineage failed twice has NULL), at least one pick added, finished after
++the digest launch (kv `digest_launch_at`, set on the first enabled pass: no retroactive digests).
++The `digest_post` loop runs every 60 s, so a post lands within the hour.
 +
-+All text from titles and reasons is escaped (markdown and mentions); the client and every send also
-+use `allowed_mentions=none`. Counts never carry names (M6.11).
++Exactly one post (M6.3). Each digest row moves through "epochs" of sends that share its nonce:
++- The row is claimed first, in one transaction (`run_id` is UNIQUE), with each pick's display reason
++  fixed then (`digest_pick.reason`); `claimed_at` and `attempted_at` (the start of this epoch: the
++  earliest send that may have created a message) are set to now, and the channel id is stored.
++- The post carries the nonce `dg<run_id>`; discord.py sends `enforce_nonce`, so a send with the same
++  nonce within Discord's window (measured from when *that message* was created) returns it instead of
++  making a second one. So the same nonce is re-sent only within NONCE_WINDOW_S of `attempted_at`,
++  which a retry never moves (a moving window was the T19 review's blocker).
++- Past the window, the stored channel's history since `attempted_at` (all of it: the channel may be
++  busy) is searched for the bot's message carrying this digest's id (its selects are
++  `dg:<digest>:<rec>`), and that message is adopted. Only if there's none does a new epoch start
++  (`attempted_at` = now) with a fresh send. If the history can't be read, nothing is sent: it's read
++  again later (`retry_after`), never a blind send.
++- Outcomes of a send: unknown (timeout, connection, 5xx, a closed session) → checked next pass; a
++  refusal that a fix can cure (401/403, an unknown or forbidden channel, discord.py's 429 = a
++  Cloudflare ban) → retried hourly; a malformed post (other 4xx) → `failed`; NotFound on a send
++  that repeats an earlier attempt (not Unknown Channel) → the message was deleted: `deleted`, never
++  reposted. A digest still `posting` 24 h after its claim → `failed`.
++- Accepted residual: an unknown outcome, then a deletion of that message before the window passes,
++  then a retry past it finds nothing and posts once more (a deleted digest coming back once).
++Visibility (G3): every outcome is upserted into `run_followup` (kind 'digest'); a failure or deletion
++is appended to the run report. The `/healthz` sticky is recomputed after each pass: it's set while the
++latest digest outcome is `failed`, or a digest has been `posting` for more than an hour after its run
++finished (M6.1) or has a refusal pending, and cleared otherwise. The bot sends nothing else there.
 +"""
 +
 +from __future__ import annotations
 +
++import asyncio
 +import datetime as dt
-+import re
-+from dataclasses import dataclass, field
++import json
++import logging
++import sqlite3
++import time
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Callable
 +
++import aiohttp
 +import discord
 +
-+from ..console.bot import DigestSelect
++from ..config import Config
++from ..console.bot import BotHolder
++from ..console.health import DIGEST_FAILED_KEY, clear_digest_failed, mark_digest_failed
++from ..db import DB
++from ..reasons import display_reason, pick_reason
++from .digest_render import DigestContent, DigestPick, build_digest, escaped_len
++from .schedule import TZ
++from .store import FeedbackStore, kv_get, kv_set
 +
-+MAX_PICKS = 8
-+MAX_TEXT = 4000
-+TITLE_MAX = 90
-+REASON_MAX = 80
-+GROUPS = (("movie", "Movies"), ("tv", "TV"), ("anime_tv", "Anime"), ("anime_movie", "Anime Movies"))
-+ANSWERS = (("seen", "Seen it", "seen"), ("want", "Want it", "want"), ("not_for_me", "Not for me", "not for me"))
-+STATUS_TEXT = {"on_its_way": "On its way", "not_coming": "Not coming after all"}
-+_MACHINE = re.compile(r"[0-9a-f]{40}\Z")
-+_RATING_KEY = re.compile(r"[0-9]{1,12}\Z")
++log = logging.getLogger(__name__)
++
++LAUNCH_KEY = "digest_launch_at"
++NONCE_WINDOW_S = 120          # well inside Discord's "past few minutes" for enforce_nonce
++HISTORY_MARGIN_S = 120        # history is read from a little before the epoch's first send
++REFUSAL_RETRY_S = 3600        # a fixable refusal (permission, channel, ban) is retried hourly
++OVERDUE_S = 3600              # M6.1: posted within the hour of the run finishing
++GIVE_UP_S = 24 * 3600         # a digest still `posting` a day after its claim is `failed`
++UNKNOWN_CHANNEL = 10003
++STATUS_FROM_REC = {"failed_download": "not_coming"}
 +
 +
 +@dataclass
-+class DigestPick:
-+    rec_id: int
-+    lane: str
-+    title: str
-+    year: int | None
-+    score: float
-+    reason: str                                   # the display reason (reasons.py), plain text
-+    status: str = "on_its_way"                    # on_its_way | playable | not_coming
-+    plex: tuple[str, str] | None = None           # (machineIdentifier, ratingKey) once playable
-+    counts: dict[str, int] = field(default_factory=dict)
++class PostReport:
++    qualifying: int = 0
++    posted: int = 0
++    adopted: int = 0
++    retried: int = 0
++    failed: int = 0
++    deleted: int = 0
++    waiting: int = 0
++
++    def __str__(self) -> str:
++        return (f"{self.qualifying} qualifying, {self.posted} posted, {self.adopted} adopted, {self.retried} "
++                f"retried, {self.failed} failed, {self.deleted} deleted, {self.waiting} waiting")
 +
 +
-+@dataclass
-+class DigestContent:
-+    digest_id: int
-+    run_date: dt.date
-+    scheduled: bool                               # "week of Mon 7 Dec"; a manual run uses its own date
-+    picks: list[DigestPick]                       # every pick the run added
-+    closes_on: dt.date
-+    closed: bool = False
++def _classify(e: BaseException, *, repeat: bool) -> str:
++    """'deleted' | 'refused' (fixable: retry hourly) | 'malformed' (terminal) | 'unknown' (may have posted).
++    `repeat`: this send repeats an earlier attempt with the same nonce."""
++    if isinstance(e, discord.NotFound):
++        if repeat and getattr(e, "code", None) != UNKNOWN_CHANNEL:
++            return "deleted"                      # "the same nonce as a message explicitly deleted"
++        return "refused"                          # a first send can't hit a deleted message: the channel
++    if isinstance(e, discord.Forbidden) or (isinstance(e, discord.HTTPException) and e.status in (401, 403, 429)):
++        return "refused"                          # nothing was created; a fix (or the ban ending) cures it
++    if isinstance(e, discord.HTTPException) and 400 <= e.status < 500:
++        return "malformed"
++    if isinstance(e, ValueError):                 # the renderer refused (over the text limit)
++        return "malformed"
++    return "unknown"                              # timeouts, connection errors, 5xx, a closed session, ...
 +
 +
-+def one_line(text: str) -> str:
-+    """Collapse every run of whitespace (newlines included) to one space: a pick keeps its 3 lines."""
-+    return " ".join(str(text).split())
++def _custom_ids(components) -> list[str]:
++    """Every custom_id in a received message's components, at any depth."""
++    out = []
++    for c in components or []:
++        cid = getattr(c, "custom_id", None)
++        if cid:
++            out.append(cid)
++        out += _custom_ids(getattr(c, "children", None) or getattr(c, "components", None))
++    return out
 +
 +
-+def safe(text: str) -> str:
-+    return discord.utils.escape_mentions(discord.utils.escape_markdown(text))
++class DigestService:
++    def __init__(self, *, db: DB, store: FeedbackStore, cfg: Config, holder: BotHolder,
++                 clock: Callable[[], float] = time.time):
++        self.db, self.store, self.cfg, self.holder, self.clock = db, store, cfg, holder, clock
 +
++    # --- reads (worker threads) -------------------------------------------------------------------
++    def _launch(self, now: float) -> float:
++        raw = kv_get(self.db.conn, LAUNCH_KEY)
++        if raw is not None:
++            return float(raw)
++        self.store.write_now(lambda c: kv_get(c, LAUNCH_KEY) or kv_set(c, LAUNCH_KEY, str(now)))
++        return float(kv_get(self.db.conn, LAUNCH_KEY))
 +
-+def escaped_len(text: str) -> int:
-+    """The length `text` will have on the post (reasons are budgeted with this, so they're cut once)."""
-+    return len(safe(one_line(text)))
++    def qualifying_runs(self, launch: float) -> list[sqlite3.Row]:
++        """Runs that should have a digest and don't have a finished one yet (none, or `posting`)."""
++        return self.db.conn.execute(
++            "SELECT r.*, d.id AS digest_id, d.state AS digest_state, d.attempted_at, d.claimed_at, d.retry_after,"
++            " d.nonce, d.channel_id AS digest_channel, d.error AS digest_error"
++            " FROM run r LEFT JOIN digest d ON d.run_id = r.id"
++            " WHERE r.kind = 'run' AND r.status = 'ok' AND r.run_trigger IN ('schedule', 'manual')"
++            " AND r.finished_at >= ? AND EXISTS (SELECT 1 FROM recommendation WHERE run_id = r.id)"
++            " AND (d.id IS NULL OR d.state = 'posting') ORDER BY r.id", (launch,)).fetchall()
 +
++    def content(self, digest_id: int) -> DigestContent:
++        """The digest as it should look now (posting and, from T20, every edit)."""
++        d = self.db.conn.execute("SELECT d.*, r.started_at, r.run_trigger FROM digest d JOIN run r ON r.id = d.run_id"
++                                 " WHERE d.id = ?", (digest_id,)).fetchone()
++        picks = []
++        for p in self.db.conn.execute(
++                "SELECT dp.*, rec.lane, rec.title, rec.year, rec.score, rec.status AS rec_status"
++                " FROM digest_pick dp JOIN recommendation rec ON rec.id = dp.rec_id WHERE dp.digest_id = ?"
++                " ORDER BY dp.position", (digest_id,)):
++            counts = {r[0]: r[1] for r in self.db.conn.execute(
++                "SELECT answer, COUNT(*) FROM feedback WHERE source = 'digest' AND ref_id = ? AND rec_id = ?"
++                " GROUP BY answer", (digest_id, p["rec_id"]))}
++            status = {"coming": "on_its_way", "playable": "playable", "not_coming": "not_coming"}.get(p["status"], "on_its_way")
++            picks.append(DigestPick(rec_id=p["rec_id"], lane=p["lane"], title=p["title"] or "?", year=p["year"],
++                                    score=p["score"], reason=p["reason"] or "", status=status, counts=counts))
++        return DigestContent(digest_id=digest_id,
++                             run_date=dt.datetime.fromtimestamp(d["started_at"], TZ).date(),
++                             scheduled=d["run_trigger"] == "schedule", picks=picks,
++                             closes_on=dt.datetime.fromtimestamp(d["closes_at"], TZ).date(),
++                             closed=d["state"] == "closed")
 +
-+def safe_cut(text: str, n: int) -> str:
-+    """`text` on one line, escaped, and at most `n` characters *after* escaping (escapes can double
-+    markdown-heavy text). The raw text is cut before escaping, so an escape is never split."""
-+    t = one_line(text)
-+    if len(safe(t)) <= n:
-+        return safe(t)
-+    lo, hi = 0, len(t)                            # the longest raw prefix whose escaped form + "…" fits
-+    while lo < hi:
-+        mid = (lo + hi + 1) // 2
-+        if len(safe(t[:mid].rstrip()) + "…") <= n:
-+            lo = mid
-+        else:
-+            hi = mid - 1
-+    return safe(t[:lo].rstrip()) + "…"
++    def _reason(self, rec: sqlite3.Row) -> str:
++        """The display reason, fixed at the claim; a pick whose lineage can't be read uses its stored reason."""
++        try:
++            return pick_reason(self.db, rec["id"], measure=escaped_len)
++        except Exception:  # noqa: BLE001 - one bad row must not block this digest or later ones
++            log.warning("digest: reason for rec %s from its stored text (lineage unreadable)", rec["id"], exc_info=True)
++            return display_reason(None, rec["reason"], measure=escaped_len)
 +
++    # --- writes (worker threads) ------------------------------------------------------------------
++    def _claim(self, run: sqlite3.Row, now: float) -> int | None:
++        """Insert the digest and its picks in one transaction; None if another poster got there first."""
++        recs = self.db.conn.execute("SELECT id, status, reason FROM recommendation WHERE run_id = ?"
++                                    " ORDER BY score DESC, id", (run["id"],)).fetchall()
++        reasons = {r["id"]: self._reason(r) for r in recs}
++        closes = now + self.cfg.discord.digest_close_days * 86400
 +
-+def _no_list(line: str) -> str:
-+    """escape_markdown leaves "1. " at a line start, which Discord renders as a list: escape the dot."""
-+    return re.sub(r"\A(\d+)\.(?=\s)", r"\1\\.", line)
++        def write(c: sqlite3.Connection) -> int | None:
++            cur = c.execute("INSERT INTO digest (run_id, channel_id, nonce, state, closes_at, attempted_at, claimed_at)"
++                            " VALUES (?, ?, ?, 'posting', ?, ?, ?) ON CONFLICT (run_id) DO NOTHING",
++                            (run["id"], self.cfg.discord.digest_channel_id, f"dg{run['id']}", closes, now, now))
++            if cur.rowcount == 0:
++                return None
++            did = cur.lastrowid
++            for pos, r in enumerate(recs):
++                c.execute("INSERT INTO digest_pick (digest_id, rec_id, position, status, reason) VALUES (?, ?, ?, ?, ?)",
++                          (did, r["id"], pos, STATUS_FROM_REC.get(r["status"], "coming"), reasons[r["id"]]))
++            return did
++        return self.store.write_now(write)
 +
++    def _update(self, digest_id: int, **cols) -> None:
++        """Change columns of a digest that's still `posting` (never resurrects a finished one)."""
++        sets = ", ".join(f"{k} = ?" for k in cols)
++        self.store.write_now(lambda c: c.execute(f"UPDATE digest SET {sets} WHERE id = ? AND state = 'posting'",
++                                                 (*cols.values(), digest_id)))
 +
-+def _day(d: dt.date) -> str:
-+    return f"{d:%a} {d.day} {d:%b}"
++    def _finish(self, digest_id: int, run_id: int, state: str, now: float, *, message_id: str | None = None,
++                error: str | None = None) -> None:
++        def write(c: sqlite3.Connection) -> bool:
++            if state == "posted":
++                cur = c.execute("UPDATE digest SET state = 'posted', message_id = ?, posted_at = ?, error = NULL,"
++                                " retry_after = NULL WHERE id = ? AND state = 'posting'", (message_id, now, digest_id))
++            else:
++                cur = c.execute("UPDATE digest SET state = ?, error = ? WHERE id = ? AND state = 'posting'",
++                                (state, error, digest_id))
++            if cur.rowcount == 0:
++                return False                      # already finished elsewhere: leave it
++            c.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'digest', ?, ?, ?)"
++                      " ON CONFLICT (run_id, kind) DO UPDATE SET status = excluded.status, detail = excluded.detail,"
++                      " at = excluded.at", (run_id, state, error or (f"message {message_id}" if message_id else None), now))
++            return True
++        if self.store.write_now(write) and state in ("failed", "deleted"):
++            self._append_report(run_id, f"Digest {state}: {error}")
 +
++    def _append_report(self, run_id: int, line: str) -> None:
++        """Best effort: add a line to the run's markdown report (inside data_dir/reports only)."""
++        try:
++            row = self.db.conn.execute("SELECT summary FROM run WHERE id = ?", (run_id,)).fetchone()
++            path = (json.loads(row["summary"]) if row and row["summary"] else {}).get("report")
++            if not path:
++                return
++            p, reports = Path(path).resolve(), (Path(self.cfg.data_dir) / "reports").resolve()
++            if reports not in p.parents or not p.is_file():
++                log.warning("digest: run %s report %s isn't a file under %s; not appended", run_id, path, reports)
++                return
++            with p.open("a", encoding="utf-8") as f:
++                f.write(f"\n- {line}\n")
++        except Exception:  # noqa: BLE001 - the followup row and /healthz already carry it
++            log.warning("couldn't append to the report of run %s", run_id, exc_info=True)
 +
-+def plex_url(plex: tuple[str, str] | None) -> str | None:
-+    """The Watch on Plex link, or None when the IDs aren't well formed (never a broken link)."""
-+    if not plex:
++    def _clear_sticky(self) -> None:
++        if kv_get(self.db.conn, DIGEST_FAILED_KEY) is not None:
++            self.store.write_now(clear_digest_failed)
++
++    def health_detail(self, now: float) -> str | None:
++        """Why the digest needs attention now, or None (read-only; see the module doc)."""
++        c = self.db.conn
++        pending = c.execute(
++            "SELECT d.run_id, d.error FROM digest d JOIN run r ON r.id = d.run_id"
++            " WHERE d.state = 'posting' AND (r.finished_at < ? OR d.retry_after IS NOT NULL) ORDER BY d.run_id",
++            (now - OVERDUE_S,)).fetchone()
++        if pending:
++            return f"run {pending[0]}: not posted yet ({pending[1] or 'still trying'})"
++        unclaimed = c.execute(
++            "SELECT r.id FROM run r LEFT JOIN digest d ON d.run_id = r.id WHERE d.id IS NULL AND r.kind = 'run'"
++            " AND r.status = 'ok' AND r.run_trigger IN ('schedule', 'manual') AND r.finished_at < ?"
++            " AND r.finished_at >= COALESCE((SELECT CAST(value AS REAL) FROM kv WHERE key = ?), 1e18)"
++            " AND EXISTS (SELECT 1 FROM recommendation WHERE run_id = r.id) LIMIT 1",
++            (now - OVERDUE_S, LAUNCH_KEY)).fetchone()
++        if unclaimed:
++            return f"run {unclaimed[0]}: not posted within the hour"
++        # `deleted` isn't an outcome here: a posted-then-deleted digest neither raises nor clears the alert
++        latest = c.execute("SELECT state, run_id, error FROM digest WHERE state IN ('posted', 'failed', 'closed')"
++                           " ORDER BY run_id DESC LIMIT 1").fetchone()
++        if latest and latest[0] == "failed":
++            return f"run {latest[1]}: {latest[2]}"
 +        return None
-+    machine, key = plex
-+    if not (isinstance(machine, str) and _MACHINE.match(machine) and isinstance(key, str) and _RATING_KEY.match(key)):
++
++    def refresh_health(self, now: float) -> None:
++        """Recompute the /healthz digest sticky; a write only when it changes (not every minute)."""
++        detail = self.health_detail(now)
++        raw = kv_get(self.db.conn, DIGEST_FAILED_KEY)
++        try:
++            current = json.loads(raw).get("detail") if raw else None
++        except (ValueError, AttributeError):
++            current = raw                         # unreadable: rewrite it
++        if detail is None and raw is not None:
++            self.store.write_now(clear_digest_failed)
++        elif detail is not None and current != detail[:200]:
++            self.store.write_now(lambda c: mark_digest_failed(c, detail, now))
++
++    # --- the pass ---------------------------------------------------------------------------------
++    async def post_pass(self) -> PostReport:
++        rep = PostReport()
++        dc = self.cfg.discord
++        if not (dc.digest_enabled and dc.digest_channel_id):
++            # switched off (e.g. to stop a bad test post): nothing is expected, so no alert stays up
++            await asyncio.to_thread(self._clear_sticky)
++            return rep
++        now = self.clock()
++        if self.holder.ready_client() is not None:
++            launch = await asyncio.to_thread(self._launch, now)
++            runs = await asyncio.to_thread(self.qualifying_runs, launch)
++            rep.qualifying = len(runs)
++            for run in runs:
++                await self._post_one(run, rep)
++            if runs:
++                log.info("digest: %s", rep)
++        await asyncio.to_thread(self.refresh_health, self.clock())   # also while the bot is down: overdue counts
++        return rep
++
++    async def _channel(self, channel_id: str):
++        client = self.holder.ready_client()       # taken again before each use: it may have been replaced
++        if client is None:
++            raise ConnectionError("the Discord client isn't ready")
++        cid = int(channel_id)
++        return client, (client.get_channel(cid) or await client.fetch_channel(cid))
++
++    async def _post_one(self, run: sqlite3.Row, rep: PostReport) -> None:
++        now = self.clock()
++        digest_id = run["digest_id"]
++        channel_id = run["digest_channel"] or self.cfg.discord.digest_channel_id
++        if digest_id is None:
++            digest_id = await asyncio.to_thread(self._claim, run, now)
++            if digest_id is None:
++                return                                   # another poster claimed it
++            channel_id = self.cfg.discord.digest_channel_id
++            await self._send(digest_id, run, channel_id, rep, repeat=False)
++            return
++        if run["retry_after"] and now < run["retry_after"]:
++            rep.waiting += 1
++            return
++        if now - (run["claimed_at"] or now) > GIVE_UP_S:
++            # a last look first: after a long outage the post may well be there, with live selects
++            found = await self._find_posted(digest_id, run, channel_id, rep, give_up=True)
++            if found:
++                await asyncio.to_thread(self._finish, digest_id, run["id"], "posted", now, message_id=str(found.id))
++                rep.adopted += 1
++                return
++            await asyncio.to_thread(self._finish, digest_id, run["id"], "failed", now,
++                                    error=f"not posted after 24 h ({run['digest_error'] or 'outcome unknown'})")
++            rep.failed += 1
++            return
++        if now - run["attempted_at"] < NONCE_WINDOW_S:
++            rep.retried += 1                             # same epoch, inside the window: the nonce dedups
++            await self._send(digest_id, run, channel_id, rep, repeat=True)
++            return
++        found = await self._find_posted(digest_id, run, channel_id, rep)
++        if found is False:
++            return                                       # history unreadable: read again later, never send blind
++        if found is not None:
++            await asyncio.to_thread(self._finish, digest_id, run["id"], "posted", now, message_id=str(found.id))
++            rep.adopted += 1
++            return
++        rep.retried += 1                                 # nothing was posted: a new epoch starts with this send
++        await asyncio.to_thread(self._update, digest_id, attempted_at=now)
++        await self._send(digest_id, run, channel_id, rep, repeat=True)
++
++    async def _find_posted(self, digest_id: int, run: sqlite3.Row, channel_id: str, rep: PostReport,
++                           give_up: bool = False):
++        """The bot's message for this digest, None if there is none, False if history can't be read
++        (`give_up`: the caller fails the digest anyway, so nothing is scheduled)."""
++        marker = f"dg:{digest_id}:"
++        after = dt.datetime.fromtimestamp(run["attempted_at"] - HISTORY_MARGIN_S, dt.timezone.utc)
++        try:
++            client, channel = await self._channel(channel_id)
++            async for m in channel.history(limit=None, after=after):    # all of it: the channel may be busy
++                if m.author.id == client.user.id and any(c.startswith(marker) for c in _custom_ids(m.components)):
++                    return m
++        except Exception as e:  # noqa: BLE001 - can't tell whether it posted: read again later, never send blind
++            if give_up:
++                return False
++            await asyncio.to_thread(self._update, digest_id, retry_after=self.clock() + REFUSAL_RETRY_S,
++                                    error=f"outcome unknown and channel history unreadable ({type(e).__name__});"
++                                          " read again hourly")
++            rep.waiting += 1
++            return False
 +        return None
-+    return f"https://app.plex.tv/desktop/#!/server/{machine}/details?key=%2Flibrary%2Fmetadata%2F{key}"
 +
-+
-+def counts_text(counts: dict[str, int]) -> str:
-+    """'seen 2 · want 3 · not for me 1', zeros omitted; '' when nobody answered. Never names."""
-+    return " · ".join(f"{label} {counts[k]}" for k, _, label in ANSWERS if counts.get(k, 0) > 0)
-+
-+
-+def status_line(p: DigestPick) -> str:
-+    url = plex_url(p.plex) if p.status == "playable" else None
-+    status = f"[Watch on Plex]({url})" if url else STATUS_TEXT["not_coming" if p.status == "not_coming" else "on_its_way"]
-+    c = counts_text(p.counts)
-+    return f"{status} · {c}" if c else status
-+
-+
-+def shown_picks(picks: list[DigestPick]) -> tuple[list[tuple[str, DigestPick]], int]:
-+    """([(group heading or '', pick)], hidden count): the top 8 by score, grouped in library order,
-+    highest score first within a group; the heading is on the first pick of each group."""
-+    top = sorted(picks, key=lambda p: (-p.score, p.rec_id))[:MAX_PICKS]
-+    out: list[tuple[str, DigestPick]] = []
-+    for lane, heading in GROUPS:
-+        group = [p for p in top if p.lane == lane]
-+        for i, p in enumerate(group):
-+            out.append((heading if i == 0 else "", p))
-+    others = [p for p in top if p.lane not in dict(GROUPS)]       # an unknown lane still shows, last
-+    out += [("Other" if i == 0 else "", p) for i, p in enumerate(others)]
-+    return out, len(picks) - len(top)
-+
-+
-+def pick_text(heading: str, p: DigestPick) -> str:
-+    title = f"**{safe_cut(p.title or '?', TITLE_MAX) or '?'}**" + (f" ({p.year})" if p.year else "")
-+    lines = ([f"### {heading}"] if heading else []) + [title]
-+    reason = _no_list(safe_cut(p.reason, REASON_MAX)) if one_line(p.reason) else ""
-+    if reason:
-+        lines.append(reason)
-+    lines.append(status_line(p))
-+    return "\n".join(lines)
-+
-+
-+def header_text(c: DigestContent) -> str:
-+    when = f"week of {_day(c.run_date)}" if c.scheduled else _day(c.run_date)
-+    n = len(c.picks)
-+    return f"**twosclub picks** · {when} · {n} new title{'s' if n != 1 else ''}"
-+
-+
-+def footer_text(c: DigestContent) -> str:
-+    if c.closed:
-+        return f"-# Responses closed {_day(c.closes_on)}"
-+    return ("-# Pick **Your take…** under a title: seen it, want it, or not for me.\n"
-+            f"-# You can change it until {_day(c.closes_on)}. The post shows counts, not names.")
-+
-+
-+def select_options() -> list[discord.SelectOption]:
-+    return [discord.SelectOption(label=label, value=key) for key, label, _ in ANSWERS]
-+
-+
-+def build_digest(c: DigestContent) -> discord.ui.LayoutView:
-+    view = discord.ui.LayoutView(timeout=None)
-+    view.add_item(discord.ui.TextDisplay(header_text(c)))
-+    rows, hidden = shown_picks(c.picks)
-+    for heading, p in rows:
-+        view.add_item(discord.ui.TextDisplay(pick_text(heading, p)))
-+        if not c.closed:
-+            view.add_item(discord.ui.ActionRow(
-+                DigestSelect(f"{c.digest_id}:{p.rec_id}", options=select_options(), placeholder="Your take…")))
-+    if hidden > 0:
-+        view.add_item(discord.ui.TextDisplay(f"+{hidden} more in The twosclub Collection on Plex"))
-+    view.add_item(discord.ui.TextDisplay(footer_text(c)))
-+    # discord.py counts components (raises above 40) but only reports text length: check it here,
-+    # since an over-limit post would be refused. The per-field budgets keep it far below (≈3,300).
-+    if view.content_length() > MAX_TEXT:
-+        raise ValueError(f"digest text is {view.content_length()} characters (limit {MAX_TEXT})")
-+    return view
-+
-+
-+def text_length(view: discord.ui.LayoutView) -> int:
-+    """Characters across all Text Displays (Discord's 4,000 limit counts these)."""
-+    return view.content_length()
-diff --git a/src/recommender/reasons.py b/src/recommender/reasons.py
++    async def _send(self, digest_id: int, run: sqlite3.Row, channel_id: str, rep: PostReport, *, repeat: bool) -> None:
++        content = await asyncio.to_thread(self.content, digest_id)
++        try:
++            view = build_digest(content)
++            _, channel = await self._channel(channel_id)
++            msg = await channel.send(view=view, nonce=run["nonce"] or f"dg{run['id']}",
++                                     allowed_mentions=discord.AllowedMentions.none())
++        except Exception as e:  # noqa: BLE001 - classified
++            kind = _classify(e, repeat=repeat)
++            what = f"{type(e).__name__}" + (f" {e.status}" if isinstance(e, discord.HTTPException) else "")
++            if kind == "deleted":
++                await asyncio.to_thread(self._finish, digest_id, run["id"], "deleted", self.clock(),
++                                        error="the digest was deleted; not reposted")
++                rep.deleted += 1
++            elif kind == "refused":
++                await asyncio.to_thread(self._update, digest_id, retry_after=self.clock() + REFUSAL_RETRY_S,
++                                        error=f"post refused ({what}); retried hourly")
++                log.warning("digest for run %s refused (%s); retried hourly", run["id"], what)
++                rep.waiting += 1
++            elif kind == "malformed":
++                await asyncio.to_thread(self._finish, digest_id, run["id"], "failed", self.clock(),
++                                        error=f"post rejected as malformed ({what})")
++                rep.failed += 1
++            else:
++                log.warning("digest for run %s: outcome unknown (%s); checked again next pass", run["id"], what)
++                rep.waiting += 1
++            return
++        await asyncio.to_thread(self._finish, digest_id, run["id"], "posted", self.clock(), message_id=str(msg.id))
++        rep.posted += 1
+diff --git a/tests/test_digest.py b/tests/test_digest.py
 new file mode 100644
-index 0000000..747f647
+index 0000000..4a0800a
 --- /dev/null
-+++ b/src/recommender/reasons.py
-@@ -0,0 +1,91 @@
-+"""Display reasons with viewer names (M6.6, owner answers 8 and S-Q4): one short line per pick.
++++ b/tests/test_digest.py
+@@ -0,0 +1,696 @@
++"""T19: idempotent digest posting (M6.1, M6.3, G1, G3). Discord is a fake that honours nonces."""
 +
-+"Because Sam, Priya and 4 others finished Knives Out" names the viewers who **finished** the pick's
-+top seed (by weight, as the engine's own reason uses). Finishing only ever comes from plays; other
-+engagement can be a partial watch or just a Seerr request (lineage doesn't say which), so nobody is
-+ever named as having "watched" something. When the top seed has no finishers, or the pick has no
-+lineage, the engine's stored reason is used (it gives counts, not names). Used by the digest, the
-+Plex summaries and the console; the engine's stored `reason` is never changed. Text here is plain;
-+`measure` lets a caller budget by the length the text will have once escaped (the digest does).
-+"""
-+
-+from __future__ import annotations
-+
-+ELLIPSIS = "…"
-+
-+
-+def names_phrase(names: list[str], shown: int = 2) -> str:
-+    """'Sam', 'Sam and Priya', 'Sam, Priya and Kai', 'Sam, Priya and 4 others' ('' for no names)."""
-+    names = [" ".join(str(n).split()) for n in names if n and str(n).strip()]
-+    if not names:
-+        return ""
-+    if len(names) <= shown + 1:                 # "and 1 other" reads worse than the name itself
-+        return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
-+    return ", ".join(names[:shown]) + f" and {len(names) - shown} others"
-+
-+
-+def _shorten(text: str, max_len: int, measure=len) -> str:
-+    """At most `max_len` by `measure`, ending on a word when that loses little, with "…"."""
-+    if measure(text) <= max_len:
-+        return text
-+    lo, hi = 0, len(text)                         # the longest prefix that fits with the ellipsis
-+    while lo < hi:
-+        mid = (lo + hi + 1) // 2
-+        if measure(text[:mid].rstrip() + ELLIPSIS) <= max_len:
-+            lo = mid
-+        else:
-+            hi = mid - 1
-+    cut = text[:lo].rstrip()
-+    space = cut.rfind(" ")
-+    if space >= lo // 2:
-+        cut = cut[:space].rstrip(" ,")
-+    return cut + ELLIPSIS
-+
-+
-+def _clean(text) -> str:
-+    return " ".join(str(text or "").split())
-+
-+
-+def _top_seed(seeds) -> tuple[str, list[str]] | None:
-+    """(title, finisher names) of the pick's top seed by weight, or None if it has no finishers or
-+    no real title (explain shows "seed <id>" when the seed row is missing)."""
-+    if not isinstance(seeds, list):
-+        return None
-+    ranked = sorted((s for s in seeds if isinstance(s, dict)), key=lambda s: -(s.get("weight") or 0))
-+    if not ranked:
-+        return None
-+    top = ranked[0]
-+    title = _clean(top.get("title"))
-+    if not title or title == f"seed {top.get('tmdb_id')}":
-+        return None
-+    names = [_clean(n) for n in (top.get("finished_by") or []) if _clean(n)]
-+    return (title, names) if names else None
-+
-+
-+def display_reason(seeds, stored: str | None, *, max_len: int = 80, measure=len) -> str:
-+    """The reason line for a pick, on one line and at most `max_len` by `measure`. `seeds` is
-+    explain's `seeds` (a list, or a gap message string); `stored` is the engine's reason, the fallback."""
-+    fits = lambda t: measure(t) <= max_len
-+    top = _top_seed(seeds)
-+    if top is None:
-+        return _shorten(_clean(stored), max_len, measure)
-+    title, names = top
-+    # most detail first, then fewer names, then a shortened title, so the line always fits
-+    for shown in (2, 1, 0):
-+        who = names_phrase(names, shown) if shown else (names[0] if len(names) == 1 else f"{len(names)} people")
-+        text = f"Because {who} finished {title}"
-+        if fits(text):
-+            return text
-+    who = names[0] if len(names) == 1 else f"{len(names)} people"
-+    head = f"Because {who} finished "
-+    if measure(head) + 8 <= max_len:
-+        return head + _shorten(title, max_len - measure(head), measure)
-+    return _shorten(f"{head}{title}", max_len, measure)      # an extreme name: shorten the whole line
-+
-+
-+def pick_reason(db, rec_id: int, *, max_len: int = 80, measure=len) -> str:
-+    """The display reason for a recommendation, from its lineage (explain) or its stored reason."""
-+    from .explain import explain
-+    d = explain(db, rec_id=rec_id)
-+    stored = d["reason"] if not str(d["reason"]).startswith(("no reason", "not recorded")) else None
-+    return display_reason(d["seeds"], stored, max_len=max_len, measure=measure)
-diff --git a/tests/test_digest_render.py b/tests/test_digest_render.py
-new file mode 100644
-index 0000000..23eed2b
---- /dev/null
-+++ b/tests/test_digest_render.py
-@@ -0,0 +1,240 @@
-+"""T18: the digest renderer, layout A (plan §2.6; M6.2, M6.4–M6.6, M6.11, M6.12)."""
-+
++import asyncio
 +import datetime as dt
++import json
++from types import SimpleNamespace
 +
++import aiohttp
 +import discord
-+
-+from recommender.console.bot import DigestSelect
-+from recommender.feedback.digest_render import (DigestContent, DigestPick, build_digest, counts_text, plex_url,
-+                                                text_length)
-+
-+MON = dt.date(2026, 12, 7)
-+CLOSE = dt.date(2026, 12, 21)
-+MACHINE = "a" * 40
-+
-+
-+def pick(rec_id, lane, score, title=None, **kw):
-+    return DigestPick(rec_id=rec_id, lane=lane, title=title or f"Title {rec_id}", year=2024, score=score,
-+                      reason=kw.pop("reason", f"Because Sam finished Seed {rec_id}"), **kw)
-+
-+
-+def week(n_extra=0, **kw):
-+    picks = [pick(1, "movie", .5), pick(2, "movie", .7), pick(3, "movie", .6), pick(4, "tv", .4), pick(5, "tv", .9),
-+             pick(6, "anime_movie", .3), pick(7, "anime_tv", .35)]
-+    picks += [pick(100 + i, "movie", .1 - i / 100) for i in range(n_extra)]
-+    return DigestContent(digest_id=12, run_date=MON, scheduled=True, picks=picks, closes_on=CLOSE, **kw)
-+
-+
-+def texts(view):
-+    return [i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay)]
-+
-+
-+def selects(view):
-+    return [i for i in view.walk_children() if isinstance(i, DigestSelect)]
-+
-+
-+def test_group_order_and_header_footer():
-+    v = build_digest(week())
-+    t = texts(v)
-+    assert t[0] == "**twosclub picks** · week of Mon 7 Dec · 7 new titles"
-+    headings = [x.split("\n")[0] for x in t[1:-1] if x.startswith("### ")]
-+    assert headings == ["### Movies", "### TV", "### Anime", "### Anime Movies"]   # fixed order, each once
-+    order = [s.item.custom_id for s in selects(v)]
-+    assert order == [f"dg:12:{r}" for r in (2, 3, 1, 5, 4, 7, 6)]                  # score order within groups
-+    footer = t[-1].split("\n")
-+    assert len(footer) <= 2 and "Mon 21 Dec" in t[-1]
-+    manual = build_digest(DigestContent(digest_id=1, run_date=dt.date(2026, 12, 10), scheduled=False,
-+                                        picks=[pick(1, "tv", .5)], closes_on=CLOSE))
-+    assert texts(manual)[0] == "**twosclub picks** · Thu 10 Dec · 1 new title"
-+    assert [x.split("\n")[0] for x in texts(manual)[1:-1]] == ["### TV"]           # empty groups omitted
-+
-+
-+def test_each_pick_at_most_3_lines_plus_heading():
-+    for x in texts(build_digest(week()))[1:-1]:
-+        lines = [ln for ln in x.split("\n") if not ln.startswith("### ")]
-+        assert 2 <= len(lines) <= 3
-+
-+
-+def test_top8_by_score_plus_more():
-+    v = build_digest(week(n_extra=4))                              # 11 picks
-+    assert len(selects(v)) == 8
-+    shown = {int(s.item.custom_id.split(":")[2]) for s in selects(v)}
-+    assert shown == {1, 2, 3, 4, 5, 6, 7, 100}                     # the 8 highest scores
-+    assert "+3 more in The twosclub Collection on Plex" in texts(v)
-+    assert texts(v)[0].endswith("11 new titles")
-+    assert not any("more in" in x for x in texts(build_digest(week())))
-+
-+
-+def test_counts_zero_omitted_no_names():
-+    assert counts_text({"seen": 2, "want": 3, "not_for_me": 1}) == "seen 2 · want 3 · not for me 1"
-+    assert counts_text({"seen": 0, "want": 1}) == "want 1"
-+    assert counts_text({}) == ""
-+    p = pick(1, "movie", .5, counts={"seen": 2, "not_for_me": 0})
-+    line = [x for x in texts(build_digest(DigestContent(1, MON, True, [p], CLOSE)))[1].split("\n")][-1]
-+    assert line == "On its way · seen 2"
-+    nobody = texts(build_digest(DigestContent(1, MON, True, [pick(2, "movie", .5)], CLOSE)))[1].split("\n")[-1]
-+    assert nobody == "On its way"
-+
-+
-+def test_status_lines_and_never_a_broken_link():
-+    good = pick(1, "movie", .5, status="playable", plex=(MACHINE, "4242"))
-+    bad = pick(2, "movie", .4, status="playable", plex=("not-hex", "4242"))
-+    gone = pick(3, "movie", .3, status="not_coming")
-+    t = texts(build_digest(DigestContent(1, MON, True, [good, bad, gone], CLOSE)))
-+    assert t[1].endswith(f"[Watch on Plex]({plex_url((MACHINE, '4242'))})")
-+    assert "%2Flibrary%2Fmetadata%2F4242" in t[1]
-+    assert t[2].endswith("On its way") and "Watch on Plex" not in t[2]          # malformed IDs: no link
-+    assert t[3].endswith("Not coming after all")
-+    assert plex_url((MACHINE, "12; DROP")) is None and plex_url(None) is None
-+
-+
-+def test_reason_truncated_80():
-+    p = pick(1, "movie", .5, reason="Because " + "x" * 200, title="T" * 150)
-+    body = texts(build_digest(DigestContent(1, MON, True, [p], CLOSE)))[1].split("\n")
-+    assert len(body[2]) <= 80 and body[2].endswith("…")
-+    assert body[1].startswith("**" + "T" * 89 + "…**")             # title cut at 90
-+
-+
-+def test_mentions_escaped_allowed_none():
-+    evil = pick(1, "movie", .5, title="@everyone **bold** <@123456789012345678>",
-+                reason="Because @here and <@&123456789012345678> finished `x`")
-+    t = texts(build_digest(DigestContent(1, MON, True, [evil], CLOSE)))[1]
-+    assert "@everyone" not in t and "@here" not in t                # zero-width break after @
-+    assert "<@123456789012345678>" not in t and "<@&123456789012345678>" not in t
-+    assert "\\*\\*bold\\*\\*" in t and "\\`x\\`" in t               # markdown escaped, so it can't restyle the post
-+    from recommender.console.bot import ConsoleBot, BotState
-+    assert ConsoleBot(BotState(enabled=False)).allowed_mentions.to_dict() == discord.AllowedMentions.none().to_dict()
-+
-+
-+def test_closed_variant_no_controls():
-+    v = build_digest(week(closed=True))
-+    assert selects(v) == [] and not [i for i in v.walk_children() if isinstance(i, discord.ui.ActionRow)]
-+    assert texts(v)[-1] == "-# Responses closed Mon 21 Dec"
-+    assert len(texts(v)) == 1 + 7 + 1                               # counts and statuses still shown
-+
-+
-+def test_select_options_and_custom_ids():
-+    s = selects(build_digest(week()))[0]
-+    assert [(o.label, o.value) for o in s.item.options] == [("Seen it", "seen"), ("Want it", "want"),
-+                                                            ("Not for me", "not_for_me")]
-+    assert s.item.placeholder == "Your take…" and len(s.item.custom_id) <= 100
-+
-+
-+def test_worst_case_8_picks_within_40_components_4000_chars():
-+    reason = "Because Alexandrina, Bartholomew and 9 others finished The Longest Seed Title Ever"[:80]
-+    lanes = ["movie", "movie", "movie", "tv", "tv", "anime_tv", "anime_movie", "anime_movie"]
-+    picks = [DigestPick(rec_id=10 ** 9 + i, lane=lanes[i], title="W" * 200, year=2026, score=1 - i / 10,
-+                        reason=reason + "x" * 50, status="playable", plex=(MACHINE, "9" * 12),
-+                        counts={"seen": 99, "want": 99, "not_for_me": 99}) for i in range(8)]
-+    picks += [DigestPick(rec_id=i, lane="movie", title="extra", year=None, score=0, reason="") for i in range(30)]
-+    v = build_digest(DigestContent(digest_id=10 ** 9, run_date=MON, scheduled=True, picks=picks, closes_on=CLOSE))
-+    assert v.total_children_count <= 40, v.total_children_count     # discord.py's own count (raises above 40)
-+    assert text_length(v) <= 4000, text_length(v)
-+    assert len(selects(v)) == 8
-+    assert all(len(s.item.custom_id) <= 100 for s in selects(v))
-+
-+
-+# ---- first-pass additions (tester) ----
-+
-+def body(p, **kw):
-+    return texts(build_digest(DigestContent(1, MON, True, [p], CLOSE, **kw)))[1]
-+
-+
-+def test_newlines_in_title_or_reason_keep_three_lines():
-+    p = pick(1, "movie", .5, title="Line one\nline two\n### Injected", reason="Because\nSam\n\nfinished X")
-+    lines = [ln for ln in body(p).split("\n") if not ln.startswith("### Movies")]
-+    assert len(lines) <= 3, lines
-+
-+
-+def test_heading_or_quote_injection_from_text_is_neutralised():
-+    p = pick(1, "movie", .5, title="# Big", reason="# Because Sam finished X")
-+    lines = body(p).split("\n")
-+    assert not any(ln.startswith("#") and not ln.startswith("### Movies") for ln in lines[1:]), lines
-+
-+
-+def test_unknown_lane_still_shown_last_with_other_heading():
-+    v = build_digest(DigestContent(1, MON, True, [pick(1, "movie", .5), pick(2, "podcast", .9)], CLOSE))
-+    assert [s.item.custom_id for s in selects(v)] == ["dg:1:1", "dg:1:2"]
-+    assert "### Other" in texts(v)[2]
-+
-+
-+def test_year_missing_has_no_parens():
-+    p = DigestPick(rec_id=1, lane="movie", title="Untitled", year=None, score=.5, reason="r")
-+    assert "(None)" not in body(p) and "()" not in body(p) and "**Untitled**\n" in body(p)
-+
-+
-+def test_more_line_boundaries_8_and_9():
-+    for n, more in ((8, False), (9, True)):
-+        picks = [pick(i, "movie", 1 - i / 100) for i in range(n)]
-+        v = build_digest(DigestContent(1, MON, True, picks, CLOSE))
-+        assert len(selects(v)) == 8
-+        assert any(x.startswith("+1 more") for x in texts(v)) is more
-+
-+
-+def test_score_ties_deterministic_by_rec_id():
-+    picks = [pick(i, "movie", .5) for i in (9, 3, 7, 1, 8, 2, 6, 5, 4, 10)]
-+    ids = [s.item.custom_id for s in selects(build_digest(DigestContent(1, MON, True, picks, CLOSE)))]
-+    assert ids == [f"dg:1:{i}" for i in range(1, 9)]
-+
-+
-+def test_closed_variant_with_more_line_and_no_controls():
-+    v = build_digest(week(n_extra=4, closed=True))
-+    assert selects(v) == [] and any(x.startswith("+3 more") for x in texts(v))
-+    assert texts(v)[-1].startswith("-# Responses closed")
-+
-+
-+def test_dates_at_month_and_year_boundary():
-+    c = DigestContent(1, dt.date(2026, 12, 28), True, [pick(1, "movie", .5)], dt.date(2027, 1, 11))
-+    t = texts(build_digest(c))
-+    assert "week of Mon 28 Dec" in t[0] and "Mon 11 Jan" in t[-1]
-+    closed = DigestContent(1, dt.date(2026, 12, 28), True, [pick(1, "movie", .5)], dt.date(2027, 1, 11), closed=True)
-+    assert texts(build_digest(closed))[-1] == "-# Responses closed Mon 11 Jan"
-+
-+
-+def test_zero_picks_renders_header_and_footer():
-+    t = texts(build_digest(DigestContent(1, MON, True, [], CLOSE)))
-+    assert t[0].endswith("0 new titles") and len(t) == 2
-+
-+
-+def test_worst_case_with_markdown_heavy_text_still_in_limits():
-+    """Escaping can double characters; the 4,000 budget must hold for adversarial titles and reasons."""
-+    picks = [DigestPick(rec_id=10 ** 9 + i, lane=["movie", "tv", "anime_tv", "anime_movie"][i % 4], title="*" * 200,
-+                        year=2026, score=1 - i / 10, reason="*" * 200, status="playable", plex=(MACHINE, "9" * 12),
-+                        counts={"seen": 99, "want": 99, "not_for_me": 99}) for i in range(8)]
-+    v = build_digest(DigestContent(10 ** 9, MON, True, picks, CLOSE))
-+    assert text_length(v) <= 4000, text_length(v)
-+
-+
-+
-+# --- T18 review fixes -----------------------------------------------------------------------------
-+def test_serialized_payload_through_the_library():
-+    """What discord.py actually sends: TD (10) and ActionRow (1) top level, each row one select (3)."""
-+    v = build_digest(week())
-+    comps = v.to_components()
-+    assert [c["type"] for c in comps] == [10] + [10, 1] * 7 + [10]
-+    for row in [c for c in comps if c["type"] == 1]:
-+        (sel,) = row["components"]
-+        assert sel["type"] == 3 and sel["custom_id"].startswith("dg:12:") and sel["placeholder"] == "Your take…"
-+        assert [o["value"] for o in sel["options"]] == ["seen", "want", "not_for_me"]
-+    closed = build_digest(week(closed=True)).to_components()
-+    assert {c["type"] for c in closed} == {10}
-+
-+
-+def test_reason_starting_with_a_number_isnt_a_list():
-+    t = texts(build_digest(DigestContent(1, MON, True, [pick(1, "movie", .5, reason="1. Great pick\n2. Also")], CLOSE)))
-+    reason = t[1].split("\n")[2]
-+    assert reason.startswith("1\\. Great pick 2. Also")
-+
-+
-+def test_footer_promises_counts_not_names():
-+    f = texts(build_digest(week()))[-1]
-+    assert "counts, not names" in f and "Only you see" not in f and len(f.split("\n")) == 2
-+
-+
-+def test_over_limit_text_is_refused_not_sent(monkeypatch):
-+    import pytest
-+
-+    from recommender.feedback import digest_render
-+    monkeypatch.setattr(digest_render, "MAX_TEXT", 100)
-+    with pytest.raises(ValueError, match="limit 100"):
-+        build_digest(week())
-diff --git a/tests/test_explain.py b/tests/test_explain.py
-index 953cfbd..ead9e3c 100644
---- a/tests/test_explain.py
-+++ b/tests/test_explain.py
-@@ -55,7 +55,7 @@ def test_explain_seeds_carry_weight_and_viewer_names(tmp_path):
-     assert isinstance(seeds, list) and seeds
-     assert [s["weight"] for s in seeds] == sorted((s["weight"] for s in seeds), reverse=True)
-     assert all(s["title"] for s in seeds)
--    assert any(s["finished_by"] for s in seeds) and all(set(s["finished_by"]) <= set(s["watched_by"]) for s in seeds)
-+    assert any(s["finished_by"] for s in seeds) and all(not set(s["finished_by"]) & set(s["engaged_by"]) for s in seeds)
- 
- 
- def test_backfill_gaps_rendered_not_blank(tmp_path):
-diff --git a/tests/test_reasons.py b/tests/test_reasons.py
-new file mode 100644
-index 0000000..a17663d
---- /dev/null
-+++ b/tests/test_reasons.py
-@@ -0,0 +1,167 @@
-+"""T18: display reasons with names (M6.6, owner answers 8 and S-Q4)."""
-+
 +import pytest
 +
-+from recommender.reasons import display_reason, names_phrase
++from recommender.config import Config
++from recommender.console.health import DIGEST_FAILED_KEY
++from recommender.db import DB
++from recommender.feedback import digest as dg
++from recommender.feedback.digest import LAUNCH_KEY, NONCE_WINDOW_S, DigestService
++from recommender.feedback.digest_render import escaped_len
++from recommender.feedback.schedule import TZ
++from recommender.feedback.store import FeedbackStore, kv_set
++
++CHANNEL, BOT = "999000999000999000", 4242
++MON = dt.datetime(2026, 12, 7, 10, 0, tzinfo=TZ).timestamp()
 +
 +
-+def seed(title, finished=(), watched=None, weight=0.1):
-+    return {"title": title, "weight": weight, "finished_by": list(finished),
-+            "engaged_by": list(watched if watched is not None else [])}
++def http_error(cls, status, msg="error", code=0):
++    return cls(SimpleNamespace(status=status, reason=msg), {"code": code, "message": msg})
 +
 +
-+@pytest.mark.parametrize("names,out", [
-+    (["Sam"], "Sam"), (["Sam", "Priya"], "Sam and Priya"), (["Sam", "Priya", "Kai"], "Sam, Priya and Kai"),
-+    (["Sam", "Priya", "Kai", "Lee"], "Sam, Priya and 2 others"),
-+    (["Sam", "Priya", "Kai", "Lee", "Ana", "Bo"], "Sam, Priya and 4 others")])
-+def test_names_two_plus_others(names, out):
-+    assert names_phrase(names) == out
++def _ns(d):
++    """A received message's components, as attribute objects (like discord.py's)."""
++    if isinstance(d, list):
++        return [_ns(x) for x in d]
++    if isinstance(d, dict):
++        return SimpleNamespace(**{k: _ns(v) for k, v in d.items()})
++    return d
 +
 +
-+def test_reason_from_the_top_seed_by_weight():
-+    """The top seed decides, as in the engine's own reason: a minor seed with a finisher doesn't win
-+    over a heavy seed that was only watched (e.g. a long-running show nobody has finished)."""
-+    seeds = [seed("Fleabag", finished=["Kai"], weight=0.02),
-+             seed("The Office", finished=[], watched=["Sam", "Priya", "Kai", "Lee", "Ana", "Bo"], weight=0.5)]
-+    assert display_reason(seeds, "stored") == "stored"             # no finishers on the top seed: nobody named
-+    seeds[1]["finished_by"] = ["Ana"]
-+    assert display_reason(seeds, "stored") == "Because Ana finished The Office"
++class World:
++    """The digest channel. Nonces behave as Discord's enforce_nonce: the same nonce within the window
++    returns the message already made; a deleted message's nonce raises NotFound."""
++
++    def __init__(self, clock):
++        self.clock = clock
++        self.messages = []            # (id, nonce, created, components)
++        self.sends = []               # every send call (nonce)
++        self.ready = True
++        self.fail_next = []           # exceptions for the next sends, in order
++        self.create_then_fail = False  # the message is created, but the caller sees a timeout
++        self.history_error = None
++        self.deleted_nonces = set()
++
++    async def send(self, view=None, nonce=None, allowed_mentions=None):
++        assert allowed_mentions is not None and allowed_mentions.to_dict() == discord.AllowedMentions.none().to_dict()
++        self.sends.append(nonce)
++        if nonce in self.deleted_nonces:
++            raise http_error(discord.NotFound, 404, "Unknown Message")
++        if self.fail_next:
++            raise self.fail_next.pop(0)
++        existing = next((m for m in self.messages if m["nonce"] == nonce
++                         and self.clock() - m["created"] < 300), None)
++        msg = existing or {"id": 10_000 + len(self.messages), "nonce": nonce, "created": self.clock(),
++                           "components": view.to_components()}
++        if existing is None:
++            self.messages.append(msg)
++        if self.create_then_fail:
++            self.create_then_fail -= 1                  # True or a count of sends that time out after creating
++            raise asyncio.TimeoutError()
++        return SimpleNamespace(id=msg["id"])
++
++    async def history(self, limit=None, after=None):
++        """As discord.py: with `after`, oldest first, at most `limit` messages (None = all)."""
++        if self.history_error:
++            raise self.history_error
++        msgs = sorted((m for m in self.messages if after is None or m["created"] > after.timestamp()),
++                      key=lambda m: m["created"])
++        for m in msgs[:limit] if limit is not None else msgs:
++            yield SimpleNamespace(id=m["id"], author=SimpleNamespace(id=m.get("author", BOT)), components=_ns(m["components"]))
++
++    def delete(self, nonce):
++        """Someone deletes the digest: later sends with its nonce get NotFound (Unknown Message)."""
++        self.messages = [m for m in self.messages if m["nonce"] != nonce]
++        self.deleted_nonces.add(nonce)
 +
 +
-+def test_nobody_named_when_nobody_finished_the_top_seed():
-+    """Engagement without a finish may be only a Seerr request: never "Because Sam watched Dune"."""
-+    assert display_reason([seed("Dune", finished=[], watched=["Sam"])], "Because 2 people watched Dune") == \
-+        "Because 2 people watched Dune"
++class Holder:
++    def __init__(self, world):
++        self.world = world
++
++    def ready_client(self):
++        w = self.world
++        if not w.ready:
++            return None
++        channel = SimpleNamespace(send=w.send, history=w.history)
++
++        async def fetch_channel(cid):
++            raise http_error(discord.NotFound, 404, "Unknown Channel", code=10003)
++        return SimpleNamespace(user=SimpleNamespace(id=BOT), fetch_channel=fetch_channel,
++                               get_channel=lambda cid: channel if cid == int(CHANNEL) else None)
 +
 +
-+@pytest.mark.parametrize("seeds", [None, [], "seed weights not recorded for this run", [seed("X", finished=[], watched=[])]])
-+def test_fallback_to_stored_reason(seeds):
-+    assert display_reason(seeds, "Because 2 people watched Your Name. (and 1 other favourite)") == \
-+        "Because 2 people watched Your Name. (and 1 other favourite)"
-+    assert display_reason(seeds, None) == ""
++def cfg(tmp_path, **discord_over):
++    return Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
++                                  "data_dir": str(tmp_path),
++                                  "discord": {"digest_enabled": True, "digest_channel_id": CHANNEL, **discord_over}})
 +
 +
-+@pytest.mark.parametrize("names", [["Alexandrina", "Bartholomew", "Constantine", "Dmitri"], ["Alexandrina"]])
-+@pytest.mark.parametrize("title", ["Knives Out", "The Lord of the Rings: The Fellowship of the Ring (Extended Edition) Remastered"])
-+def test_reason_truncated_80(names, title):
-+    out = display_reason([seed(title, finished=names)], None)
-+    assert len(out) <= 80 and out.startswith("Because ")
-+    if len(f"Because {names[0]} finished {title}") <= 80:
-+        assert title in out                                      # shortens names before the title
-+    long = "Because " + "x" * 200
-+    assert len(display_reason(None, long)) <= 80 and display_reason(None, long).endswith("…")
-+
-+
-+def test_pick_reason_uses_lineage_then_stored(tmp_path):
-+    """End to end on a recorded run: the reason names the viewers who finished the top seed."""
-+    import time
-+
-+    from test_replay import recorded_run
-+
-+    from recommender.reasons import pick_reason
-+    d, run, _ = recorded_run(tmp_path)
-+    c = d.conn.execute("SELECT c.* FROM candidate c JOIN candidate_seed s ON s.run_id = c.run_id AND s.lane = c.lane"
-+                       " AND s.cand_tmdb_id = c.tmdb_id WHERE c.run_id = ? AND c.outcome = 'picked' LIMIT 1", (run,)).fetchone()
-+    rid = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, reason,"
-+                         " features, added_at, status) VALUES (?, ?, ?, ?, ?, 0.5, '[]', 'stored reason', '{}', ?, 'added')",
-+                         (run, c["lane"], c["media_type"], c["tmdb_id"], c["title"], time.time())).lastrowid
-+    out = pick_reason(d, rid)
-+    assert out.startswith("Because ") and len(out) <= 80 and out != "stored reason"
-+    assert any(name in out for name in ("alex", "jo", "kai", "priya", "remy")), out   # a fixture viewer is named
-+    old = d.start_run("run")                                      # a pick without lineage
-+    rid2 = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, reason,"
-+                          " features, added_at, status) VALUES (?, 'movie', 'movie', 9, 'Old', 0.5, '[]', 'stored reason',"
-+                          " '{}', ?, 'added')", (old, time.time())).lastrowid
-+    assert pick_reason(d, rid2) == "stored reason"
-+
-+
-+# ---- first-pass additions (tester) ----
-+
-+def test_seed_without_title_is_skipped_then_falls_back():
-+    s = {"title": None, "weight": 0.9, "finished_by": ["Sam"], "engaged_by": []}
-+    assert display_reason([s, seed("Dune", finished=["Kai"], weight=0.1)], "stored") == "stored"   # the top seed decides
-+    assert display_reason([s], "stored") == "stored"
-+
-+
-+def test_weight_ties_and_missing_weight_do_not_crash():
-+    a = {"title": "A", "finished_by": ["Sam"]}
-+    b = {"title": "B", "weight": None, "finished_by": ["Kai"]}
-+    assert display_reason([a, b], None).startswith("Because ")
-+
-+
-+def test_names_with_markdown_stay_plain_and_fit():
-+    out = display_reason([seed("X", finished=["@everyone", "**Bo**"])], None)
-+    assert "@everyone" in out and len(out) <= 80                  # escaping happens at send time
-+
-+
-+def test_names_phrase_ignores_empty_names():
-+    assert names_phrase(["", "Sam"]) == "Sam"
-+
-+
-+def test_many_names_huge_title_never_over_80():
-+    out = display_reason([seed("T" * 300, finished=[f"Name{i}" * 5 for i in range(30)])], None)
-+    assert len(out) <= 80
-+
-+
-+
-+def test_blank_names_or_title_fall_back_to_stored():
-+    assert display_reason([seed("Dune", finished=["  ", "\n"])], "stored") == "stored"
-+    assert display_reason([seed("  ", finished=["Sam"])], "stored") == "stored"
-+    assert display_reason([seed("Dune\nPart Two", finished=["Sam\nLee"])], None) == "Because Sam Lee finished Dune Part Two"
-+
-+
-+
-+# --- T18 review fixes -----------------------------------------------------------------------------
-+def test_placeholder_seed_title_is_never_shown():
-+    s = {"tmdb_id": 12345, "title": "seed 12345", "weight": 0.9, "finished_by": ["Sam"], "engaged_by": []}
-+    assert display_reason([s], "stored") == "stored"
-+
-+
-+@pytest.mark.parametrize("plex_user_id", [None, 7])
-+def test_request_only_viewer_is_never_named(tmp_path, plex_user_id):
-+    """A viewer engaged with the top seed only by a Seerr request (with or without a Plex id: someone
-+    who plays other titles has one) is never named, whatever their engagement."""
-+    from test_replay import recorded_run
-+
-+    from recommender.explain import explain
-+    d, run, _ = recorded_run(tmp_path)
-+    c = d.conn.execute("SELECT c.lane, c.media_type, c.tmdb_id FROM candidate c WHERE c.run_id = ?"
-+                       " AND c.outcome = 'picked' AND EXISTS (SELECT 1 FROM candidate_seed s WHERE s.run_id = c.run_id"
-+                       " AND s.lane = c.lane AND s.cand_tmdb_id = c.tmdb_id) LIMIT 1", (run,)).fetchone()
-+    seeds = explain(d, run_id=run, media_type=c["media_type"], tmdb_id=c["tmdb_id"])["seeds"]
-+    top = seeds[0]                                                 # explain sorts by weight: the top seed
-+    d.conn.execute("UPDATE seed_user SET finished = 0 WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
-+                   (run, c["lane"], top["tmdb_id"]))                # nobody finished it...
-+    d.conn.execute("INSERT OR REPLACE INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name,"
-+                   " engagement, finished, share) VALUES (?, ?, ?, ?, ?, 'priya_r93', 99, 0, 0.9)",
-+                   (run, c["lane"], c["media_type"], top["tmdb_id"], plex_user_id))   # ...priya only requested it
++def add_run(d, *, kind="run", status="ok", trigger="schedule", finished=MON + 600, picks=3, report=None):
++    rid = d.conn.execute("INSERT INTO run (started_at, finished_at, kind, status, run_trigger, summary)"
++                         " VALUES (?, ?, ?, ?, ?, ?)", (finished - 300, finished, kind, status, trigger,
++                                                         json.dumps({"report": str(report)} if report else {}))).lastrowid
++    lanes = ["movie", "tv", "anime_tv", "anime_movie", "movie", "movie", "tv", "movie", "tv"]
++    for i in range(picks):
++        d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources,"
++                       " reason, features, added_at, status) VALUES (?, ?, ?, ?, ?, 2024, ?, '[]', ?, '{}', ?, 'added')",
++                       (rid, lanes[i], "tv" if "tv" in lanes[i] else "movie", rid * 1000 + i, f"Title {rid}-{i}",
++                        0.9 - i / 20, f"Because Sam finished Seed {i}", finished))
 +    d.conn.commit()
-+    seeds = explain(d, run_id=run, media_type=c["media_type"], tmdb_id=c["tmdb_id"])["seeds"]
-+    top = next(x for x in seeds if x["tmdb_id"] == top["tmdb_id"])
-+    assert top is seeds[0] and top["finished_by"] == [] and "priya_r93" in top["engaged_by"]
-+    out = display_reason(seeds, "stored reason")
-+    assert out == "stored reason" and "priya" not in out and "watched" not in out
++    return rid
 +
 +
-+def test_an_extreme_name_still_fits():
-+    out = display_reason([seed("Dune", finished=["N" * 120])], None)
-+    assert len(out) <= 80 and out.endswith("…")
-+    out = display_reason([seed("D" * 120, finished=["N" * 70])], None)
-+    assert len(out) <= 80
++@pytest.fixture
++def env(tmp_path):
++    clock = {"t": MON + 900}
++    d = DB(tmp_path / "engine.db")
++    world = World(lambda: clock["t"])
++    store = FeedbackStore(d)
++    store.write_now(lambda c: kv_set(c, LAUNCH_KEY, str(MON - 86400)))    # launched before these runs
++
++    def service(**over):
++        return DigestService(db=d, store=store, cfg=cfg(tmp_path, **over), holder=Holder(world), clock=lambda: clock["t"])
++    return SimpleNamespace(d=d, world=world, clock=clock, service=service, tmp=tmp_path)
 +
 +
-+def test_names_phrase_with_no_names():
-+    assert names_phrase([]) == "" and names_phrase(["", "  "]) == ""
++def run_pass(svc):
++    return asyncio.run(svc.post_pass())
++
++
++def digest_rows(d):
++    return [dict(r) for r in d.conn.execute("SELECT * FROM digest ORDER BY run_id")]
++
++
++def test_qualifying_runs_only(env):
++    d = env.d
++    good = [add_run(d, trigger="schedule"), add_run(d, trigger="manual")]
++    add_run(d, trigger="topoff")
++    add_run(d, trigger=None)                                       # lineage failed twice: NULL trigger
++    add_run(d, status="failed")
++    add_run(d, kind="dry-run", trigger=None)
++    add_run(d, picks=0)                                            # nothing added
++    add_run(d, finished=MON - 2 * 86400)                           # before the digest launch
++    rep = run_pass(env.service())
++    assert rep.qualifying == 2 and rep.posted == 2
++    assert [r["run_id"] for r in digest_rows(d)] == good and all(r["state"] == "posted" for r in digest_rows(d))
++    assert env.world.sends == [f"dg{good[0]}", f"dg{good[1]}"]
++    assert run_pass(env.service()).qualifying == 0                  # posted: never again
++
++
++def test_launch_set_on_first_pass_no_retroactive(env):
++    env.d.conn.execute("DELETE FROM kv WHERE key = ?", (LAUNCH_KEY,))
++    env.d.conn.commit()
++    add_run(env.d, finished=env.clock["t"] - 60)                   # finished before the first enabled pass
++    run_pass(env.service())
++    assert env.world.sends == [] and float(env.d.conn.execute("SELECT value FROM kv WHERE key = ?",
++                                                              (LAUNCH_KEY,)).fetchone()[0]) == env.clock["t"]
++
++
++def test_gated_by_digest_enabled_channel_and_bot(env):
++    add_run(env.d)
++    run_pass(env.service(digest_enabled=False))
++    run_pass(env.service(digest_channel_id=""))
++    env.world.ready = False
++    run_pass(env.service())
++    assert env.world.sends == [] and digest_rows(env.d) == []
++
++
++def test_claim_stores_picks_and_fixed_reasons(env):
++    rid = add_run(env.d, picks=3)
++    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE run_id = ? AND title LIKE '%-2'", (rid,))
++    env.d.conn.commit()
++    run_pass(env.service())
++    picks = env.d.conn.execute("SELECT position, status, reason FROM digest_pick ORDER BY position").fetchall()
++    assert [p[0] for p in picks] == [0, 1, 2]
++    assert [p[1] for p in picks] == ["coming", "coming", "not_coming"]
++    assert all(p[2] and escaped_len(p[2]) <= 80 for p in picks)
++    row = digest_rows(env.d)[0]
++    assert row["nonce"] == f"dg{rid}" and row["channel_id"] == CHANNEL and row["message_id"] == "10000"
++    assert row["closes_at"] == pytest.approx(env.clock["t"] + 14 * 86400)
++
++
++def test_claim_is_one_poster_only(env):
++    rid = add_run(env.d)
++    svc = env.service()
++    run = svc.qualifying_runs(0)[0]
++    assert svc._claim(run, env.clock["t"]) is not None
++    assert svc._claim(run, env.clock["t"]) is None                 # the UNIQUE run_id decides
++    assert env.d.conn.execute("SELECT COUNT(*) FROM digest_pick").fetchone()[0] == 3
++    assert [r["run_id"] for r in digest_rows(env.d)] == [rid]
++
++
++def test_timeout_then_adopt_existing_no_duplicate(env):
++    """The message was created but the call timed out. Within the nonce window the retry returns the
++    same message; past it, the history finds and adopts it. Either way: one post."""
++    add_run(env.d)
++    env.world.create_then_fail = True
++    rep = run_pass(env.service())
++    assert rep.waiting == 1 and digest_rows(env.d)[0]["state"] == "posting" and len(env.world.messages) == 1
++    env.clock["t"] += 30                                            # within the window: same nonce
++    rep = run_pass(env.service())
++    assert rep.retried == 1 and rep.posted == 1 and len(env.world.messages) == 1
++    assert digest_rows(env.d)[0]["message_id"] == str(env.world.messages[0]["id"])
++
++
++def test_timeout_past_window_adopts_from_history(env):
++    add_run(env.d)
++    env.world.create_then_fail = True
++    run_pass(env.service())
++    env.clock["t"] += NONCE_WINDOW_S + 1000                         # past Discord's nonce window too
++    sends = len(env.world.sends)
++    rep = run_pass(env.service())
++    assert rep.adopted == 1 and len(env.world.sends) == sends       # adopted without sending again
++    assert digest_rows(env.d)[0]["state"] == "posted" and len(env.world.messages) == 1
++
++
++def test_timeout_past_window_nothing_posted_sends_again(env):
++    add_run(env.d)
++    env.world.fail_next = [asyncio.TimeoutError()]                  # nothing was created
++    run_pass(env.service())
++    env.clock["t"] += NONCE_WINDOW_S + 1000
++    rep = run_pass(env.service())
++    assert rep.retried == 1 and rep.posted == 1 and len(env.world.messages) == 1
++
++
++def test_history_ignores_other_digests_and_bot_messages(env):
++    add_run(env.d)
++    env.world.messages.append({"id": 1, "nonce": "dg77", "created": 0, "components": [
++        {"type": 1, "components": [{"type": 3, "custom_id": "dg:77:5"}]}]})      # another digest
++    env.world.fail_next = [asyncio.TimeoutError()]
++    run_pass(env.service())
++    env.clock["t"] += NONCE_WINDOW_S + 1000
++    rep = run_pass(env.service())
++    assert rep.adopted == 0 and rep.posted == 1                     # dg:77 isn't this digest
++
++
++def sticky(env):
++    return env.d.conn.execute("SELECT value FROM kv WHERE key = ?", (DIGEST_FAILED_KEY,)).fetchone()
++
++
++def test_history_unreadable_no_retry_alert(env):
++    """Past the window with the history unreadable: nothing is sent (no blind retry), the sticky is
++    set, and the history is read again hourly; once readable, the existing post is adopted."""
++    env.world.create_then_fail = True                               # the post exists; the caller timed out
++    rid = add_run(env.d)
++    run_pass(env.service())
++    env.clock["t"] += NONCE_WINDOW_S + 1000
++    env.world.history_error = http_error(discord.Forbidden, 403, "Missing Access")
++    rep = run_pass(env.service())
++    row = digest_rows(env.d)[0]
++    assert rep.waiting == 1 and row["state"] == "posting" and "history unreadable" in row["error"]
++    assert row["retry_after"] == pytest.approx(env.clock["t"] + 3600) and sticky(env)
++    sends = len(env.world.sends)
++    for _ in range(3):                                              # within the hour: not even a re-read
++        env.clock["t"] += 600
++        run_pass(env.service())
++    assert len(env.world.sends) == sends
++    env.world.history_error = None                                  # the owner fixed Read Message History
++    env.clock["t"] += 3600
++    rep = run_pass(env.service())
++    assert rep.adopted == 1 and len(env.world.sends) == sends and len(env.world.messages) == 1
++    assert digest_rows(env.d)[0]["state"] == "posted" and sticky(env) is None
++    assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "posted"
++
++
++def test_deleted_not_reposted(env):
++    """The real sequence: posted, but the caller timed out; someone deletes the post; the retry with
++    the same nonce gets NotFound (Unknown Message): the digest is `deleted` and never reposted."""
++    rid = add_run(env.d)
++    env.world.create_then_fail = True
++    run_pass(env.service())
++    env.world.delete(f"dg{rid}")
++    env.clock["t"] += 30
++    rep = run_pass(env.service())
++    assert rep.deleted == 1 and digest_rows(env.d)[0]["state"] == "deleted"
++    sends = len(env.world.sends)
++    for _ in range(3):
++        env.clock["t"] += 3600
++        run_pass(env.service())
++    assert len(env.world.sends) == sends and env.world.messages == []
++
++
++def test_not_found_on_a_first_send_is_a_refusal_not_a_deletion(env):
++    """A first send can't hit a deleted message: NotFound there is the channel (or Unknown Channel on a
++    retry). It's retried hourly and alerted, never marked deleted."""
++    rid = add_run(env.d)
++    env.world.fail_next = [http_error(discord.NotFound, 404, "Unknown Channel", code=10003)]
++    rep = run_pass(env.service())
++    row = digest_rows(env.d)[0]
++    assert rep.waiting == 1 and row["state"] == "posting" and row["retry_after"] and sticky(env)
++    env.clock["t"] += 3601
++    rep = run_pass(env.service())                                   # history read, nothing there: sent again
++    assert rep.posted == 1 and digest_rows(env.d)[0]["state"] == "posted" and sticky(env) is None
++    assert digest_rows(env.d)[0]["run_id"] == rid
++
++
++def test_wrong_channel_id_is_a_refusal_with_an_alert(env):
++    """The channel can't be resolved (fetch_channel: Unknown Channel): never `deleted`, alerted."""
++    rid = add_run(env.d)
++    rep = run_pass(env.service(digest_channel_id="123123123123123123"))
++    row = digest_rows(env.d)[0]
++    assert rep.waiting == 1 and row["state"] == "posting" and "refused" in row["error"] and sticky(env)
++    assert env.d.conn.execute("SELECT COUNT(*) FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == 0
++
++
++@pytest.mark.parametrize("exc", [http_error(discord.DiscordServerError, 503), aiohttp.ClientConnectionError(),
++                                 asyncio.TimeoutError(), RuntimeError("Session is closed")])
++def test_unknown_outcomes_wait(env, exc):
++    add_run(env.d)
++    env.world.fail_next = [exc]
++    rep = run_pass(env.service())
++    row = digest_rows(env.d)[0]
++    assert rep.waiting == 1 and row["state"] == "posting" and row["retry_after"] is None   # checked next pass
++
++
++def test_failure_written_to_followup_and_report(env):
++    report = env.tmp / "reports" / "run.md"
++    report.parent.mkdir()
++    report.write_text("# Run\n")
++    rid = add_run(env.d, report=report)
++    env.world.fail_next = [http_error(discord.HTTPException, 400, "Invalid Form Body")]   # malformed: terminal
++    rep = run_pass(env.service())
++    assert rep.failed == 1
++    fu = env.d.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'digest'", (rid,)).fetchone()
++    assert fu[0] == "failed" and "malformed" in fu[1]
++    assert "Digest failed: post rejected as malformed (HTTPException 400)" in report.read_text()
++    assert sticky(env)
++    # the next successful digest clears the /healthz sticky
++    rid2 = add_run(env.d, finished=MON + 3 * 86400)
++    env.clock["t"] = MON + 3 * 86400 + 60
++    run_pass(env.service())
++    assert sticky(env) is None
++    assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid2,)).fetchone()[0] == "posted"
++
++
++def test_report_outside_reports_dir_is_never_written(env, tmp_path):
++    outside = tmp_path / "elsewhere.md"
++    outside.write_text("x")
++    add_run(env.d, report=outside)
++    env.world.fail_next = [http_error(discord.HTTPException, 400)]
++    run_pass(env.service())
++    assert outside.read_text() == "x"
++
++
++def test_bot_never_sends_other_channel_messages(env):
++    """Across a mix of outcomes, every send is a digest post with its run's nonce, at most one post
++    per run exists, and nothing else (no replies, no corrections) is ever sent."""
++    runs = [add_run(env.d, finished=MON + 600 + i) for i in range(4)]
++    env.world.create_then_fail = 2                                  # runs 0 and 1: created, then timeout
++    run_pass(env.service())
++    env.world.delete(f"dg{runs[1]}")                                # run 1: deleted before the retry
++    for step in range(5):
++        env.clock["t"] += 60 if step < 2 else NONCE_WINDOW_S + 500
++        run_pass(env.service())
++    assert set(env.world.sends) <= {f"dg{r}" for r in runs}
++    per_run = {}
++    for m in env.world.messages:
++        per_run[m["nonce"]] = per_run.get(m["nonce"], 0) + 1
++    assert all(n == 1 for n in per_run.values()) and f"dg{runs[1]}" not in per_run
++    assert sorted(r["state"] for r in digest_rows(env.d)) == ["deleted", "posted", "posted", "posted"]
++
++
++def test_content_header_uses_the_runs_chicago_date_and_trigger(env):
++    rid = add_run(env.d, trigger="manual", finished=dt.datetime(2026, 12, 10, 23, 30, tzinfo=TZ).timestamp())
++    env.clock["t"] = dt.datetime(2026, 12, 10, 23, 45, tzinfo=TZ).timestamp()
++    run_pass(env.service())
++    did = env.d.conn.execute("SELECT id FROM digest WHERE run_id = ?", (rid,)).fetchone()[0]
++    c = env.service().content(did)
++    assert c.run_date == dt.date(2026, 12, 10) and c.scheduled is False   # Chicago date, though UTC is the 11th
++    assert [p.title for p in c.picks] == [f"Title {rid}-0", f"Title {rid}-1", f"Title {rid}-2"]
++
++
++def test_v4_has_the_digest_columns(tmp_path):
++    d = DB(tmp_path / "e.db")
++    assert "attempted_at" in [r[1] for r in d.conn.execute("PRAGMA table_info(digest)")]
++    assert "reason" in [r[1] for r in d.conn.execute("PRAGMA table_info(digest_pick)")]
++
++
++def test_console_wires_the_digest_loop(tmp_path, monkeypatch):
++    from recommender.config import ConsoleSecrets
++    from recommender.console import main
++    secrets = ConsoleSecrets.model_validate({"seerr_api_key": "x", "tautulli_api_key": "x", "plex_token": "x",
++                                            "tmdb_api_key": "x", "discord_bot_token": "t"})
++    app, supervisor, _ = main.build(cfg(tmp_path), secrets, DB(tmp_path / "engine.db"))
++    assert "digest_post" in supervisor.states() and app.state.digests
 +
 +
 +
-+def test_measure_budgets_the_escaped_length():
-+    """The digest budgets by escaped length, so a reason with underscores is cut once, by names first."""
-+    from recommender.feedback.digest_render import escaped_len, safe, safe_cut
-+    names = ["priya_r93", "sam_k_77", "jo_x"]
-+    title = "The Grand Budapest Hotel Extended Cut"
-+    out = display_reason([seed(title, finished=names)], None, measure=escaped_len)
-+    assert escaped_len(out) <= 80 and out.endswith(title)       # names dropped, the title kept whole
-+    assert safe_cut(out, 80) == safe(out)                         # the renderer doesn't cut it again
-+    plain = display_reason([seed(title, finished=names)], None)   # by raw length it would need a second cut
-+    assert escaped_len(plain) > 80 or plain == out
++def test_malformed_post_fails_without_retry(env):
++    add_run(env.d)
++    env.world.fail_next = [http_error(discord.HTTPException, 400, "Invalid Form Body")]
++    rep = run_pass(env.service())
++    assert rep.failed == 1 and digest_rows(env.d)[0]["state"] == "failed"
++    env.clock["t"] += 3600
++    run_pass(env.service())
++    assert len(env.world.sends) == 1
++
++
++@pytest.mark.parametrize("exc", [http_error(discord.Forbidden, 403, "Missing Permissions"),
++                                 http_error(discord.HTTPException, 401, "Unauthorized"),
++                                 http_error(discord.HTTPException, 429, "Cloudflare ban")])
++def test_fixable_refusal_retried_hourly_until_fixed(env, exc):
++    """No Send Messages permission (or a ban): retried hourly, not every minute, and posted once fixed."""
++    add_run(env.d)
++    env.world.fail_next = [exc]
++    rep = run_pass(env.service())
++    assert rep.waiting == 1 and digest_rows(env.d)[0]["state"] == "posting" and sticky(env)
++    for _ in range(5):
++        env.clock["t"] += 600
++        run_pass(env.service())
++    assert len(env.world.sends) == 1                                # not hammered every minute
++    env.clock["t"] += 3600
++    rep = run_pass(env.service())                                   # fixed: history empty, a new epoch posts
++    assert rep.posted == 1 and len(env.world.messages) == 1 and sticky(env) is None
++
++
++def test_refusal_gives_up_after_24h(env):
++    rid = add_run(env.d)
++    env.world.fail_next = [http_error(discord.Forbidden, 403)] * 30
++    for _ in range(26):
++        env.clock["t"] += 3601
++        run_pass(env.service())
++    row = digest_rows(env.d)[0]
++    assert row["state"] == "failed" and "after 24 h" in row["error"] and sticky(env)
++    assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "failed"
++
++
++def test_crash_between_claim_and_send_resends(env):
++    """The process died after the claim: a posting row, attempted long ago, no message in the channel."""
++    rid = add_run(env.d)
++    svc = env.service()
++    assert svc._claim(svc.qualifying_runs(0)[0], env.clock["t"] - 3600) is not None
++    assert env.world.messages == []
++    rep = run_pass(env.service())
++    assert rep.retried == 1 and rep.posted == 1 and env.world.sends == [f"dg{rid}"]
++    assert digest_rows(env.d)[0]["state"] == "posted"
++
++
++def test_two_runs_same_week_each_adopts_its_own_message(env):
++    a, b = add_run(env.d, finished=MON + 600), add_run(env.d, trigger="manual", finished=MON + 700)
++    env.world.create_then_fail = 2                                  # both posts are created, both time out
++    run_pass(env.service())
++    assert len(env.world.messages) == 2 and {r["state"] for r in digest_rows(env.d)} == {"posting"}
++    env.clock["t"] += NONCE_WINDOW_S + 1000
++    sends = len(env.world.sends)
++    rep = run_pass(env.service())
++    assert rep.adopted == 2 and len(env.world.sends) == sends
++    rows = {r["run_id"]: r for r in digest_rows(env.d)}
++    by_nonce = {m["nonce"]: str(m["id"]) for m in env.world.messages}
++    assert rows[a]["message_id"] == by_nonce[f"dg{a}"] and rows[b]["message_id"] == by_nonce[f"dg{b}"]
++    assert rows[a]["message_id"] != rows[b]["message_id"]
++
++
++def test_history_message_from_a_non_bot_is_not_adopted(env):
++    rid = add_run(env.d)
++    env.world.fail_next = [asyncio.TimeoutError()]
++    run_pass(env.service())
++    did = digest_rows(env.d)[0]["id"]
++    env.world.messages.append({"id": 5, "nonce": "x", "created": 0, "author": BOT + 1, "components": [
++        {"type": 1, "components": [{"type": 3, "custom_id": f"dg:{did}:1"}]}]})   # someone else, same custom_id
++    env.clock["t"] += NONCE_WINDOW_S + 1000
++    rep = run_pass(env.service())
++    assert rep.adopted == 0 and rep.posted == 1
++    assert digest_rows(env.d)[0]["message_id"] != "5" and env.world.sends[-1] == f"dg{rid}"
++
++
++def test_digest_id_prefix_is_not_a_substring_match(env):
++    """dg:1: must not match a message for digest 11 (marker includes the trailing colon)."""
++    add_run(env.d)
++    env.world.fail_next = [asyncio.TimeoutError()]
++    run_pass(env.service())
++    did = digest_rows(env.d)[0]["id"]
++    env.world.messages.append({"id": 6, "nonce": "y", "created": 0, "components": [
++        {"type": 1, "components": [{"type": 3, "custom_id": f"dg:{did}0:1"}]}]})
++    env.clock["t"] += NONCE_WINDOW_S + 1000
++    assert run_pass(env.service()).adopted == 0
++
++
++def test_content_counts_per_answer_from_digest_feedback(env):
++    rid = add_run(env.d)
++    run_pass(env.service())
++    did = digest_rows(env.d)[0]["id"]
++    recs = [r[0] for r in env.d.conn.execute("SELECT id FROM recommendation WHERE run_id = ? ORDER BY score DESC, id", (rid,))]
++
++    def fb(source, ref, rec, user, ans):
++        env.d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, answer, created_at, updated_at)"
++                           " VALUES (?, ?, ?, ?, ?, 0, 0)", (source, ref, rec, user, ans))
++    fb("digest", did, recs[0], "u1", "want"); fb("digest", did, recs[0], "u2", "want"); fb("digest", did, recs[0], "u3", "skip")
++    fb("dm", did, recs[0], "u4", "want")                           # a DM with the same ref id: not counted
++    fb("digest", did + 1, recs[0], "u5", "want")                   # another digest: not counted
++    env.d.conn.commit()
++    picks = env.service().content(did).picks
++    assert picks[0].counts == {"want": 2, "skip": 1} and picks[1].counts == {}
++
++
++def test_digest_close_days_from_config(env):
++    add_run(env.d)
++    run_pass(env.service(digest_close_days=3))
++    assert digest_rows(env.d)[0]["closes_at"] == pytest.approx(env.clock["t"] + 3 * 86400)
++
++
++def test_failure_with_no_report_in_summary_is_fine(env):
++    rid = add_run(env.d)                                            # summary has no report
++    env.world.fail_next = [http_error(discord.HTTPException, 400)]
++    assert run_pass(env.service()).failed == 1
++    assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "failed"
++
++
++def test_deleted_is_appended_to_the_report(env):
++    report = env.tmp / "reports" / "run.md"
++    report.parent.mkdir()
++    report.write_text("# Run\n")
++    rid = add_run(env.d, report=report)
++    env.world.create_then_fail = True
++    run_pass(env.service())
++    env.world.delete(f"dg{rid}")
++    env.clock["t"] += 30
++    run_pass(env.service())
++    assert "Digest deleted" in report.read_text()
++    assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "deleted"
++
++
++def test_posting_timeout_with_unreadable_history_does_not_touch_other_runs(env):
++    """One digest's failed history read must not block the next run's digest."""
++    a = add_run(env.d, finished=MON + 600)
++    env.world.fail_next = [asyncio.TimeoutError()]
++    run_pass(env.service())
++    env.clock["t"] += NONCE_WINDOW_S + 1000
++    env.world.history_error = http_error(discord.Forbidden, 403)
++    b = add_run(env.d, finished=env.clock["t"] - 10)
++    run_pass(env.service())
++    states = {r["run_id"]: r["state"] for r in digest_rows(env.d)}
++    assert states == {a: "posting", b: "posted"}                    # a waits for a readable history
++
++
++
++# --- T19 review fixes -----------------------------------------------------------------------------
++def test_nonce_window_doesnt_slide_during_an_outage(env):
++    """The review's blocker: created, then minutes of unknown outcomes. The window is measured from the
++    epoch's first send, so past it the history is read and the post adopted: one message, not two."""
++    add_run(env.d)
++    env.world.create_then_fail = True
++    run_pass(env.service())
++    env.world.fail_next = [asyncio.TimeoutError()] * 6
++    for _ in range(8):                                              # 8 minutes, past the fake's 300 s window
++        env.clock["t"] += 60
++        run_pass(env.service())
++    assert len(env.world.messages) == 1 and digest_rows(env.d)[0]["state"] == "posted"
++    assert digest_rows(env.d)[0]["message_id"] == str(env.world.messages[0]["id"])
++
++
++def test_busy_channel_history_still_finds_the_digest(env):
++    """The Activity Feed is busy: 80 other messages after the run, then the digest. History is read
++    from the epoch start, all of it (oldest first), so it's found, not posted again."""
++    add_run(env.d)
++    env.clock["t"] = MON + 4 * 3600                                 # the bot was down for hours
++    for i in range(60):                                             # a burst of Tautulli posts just before the
++        env.world.messages.append({"id": i, "nonce": None, "created": env.clock["t"] - 100 + i, "author": 1,
++                                   "components": []})               # send, inside the history margin
++    env.world.create_then_fail = True
++    run_pass(env.service())
++    env.clock["t"] += NONCE_WINDOW_S + 1000
++    rep = run_pass(env.service())
++    assert rep.adopted == 1 and sum(1 for m in env.world.messages if m["nonce"]) == 1
++
++
++def test_overdue_posting_sets_the_sticky(env):
++    add_run(env.d)
++    env.world.fail_next = [asyncio.TimeoutError()]
++    run_pass(env.service())
++    assert sticky(env) is None                                      # inside the hour: just retrying
++    env.world.history_error = None
++    env.world.fail_next = [asyncio.TimeoutError()] * 100
++    env.clock["t"] = MON + 600 + 3601                                # an hour after the run finished
++    run_pass(env.service())
++    assert sticky(env)
++
++
++def test_unclaimed_qualifying_run_overdue_while_bot_is_down_sets_the_sticky(env):
++    add_run(env.d)
++    env.world.ready = False
++    env.clock["t"] = MON + 600 + 3601
++    run_pass(env.service())
++    assert sticky(env) and digest_rows(env.d) == []
++
++
++def test_failure_then_success_in_one_pass_keeps_the_alert_until_the_newer_posts(env):
++    """A malformed manual digest (older run) and the scheduled one posting in the same pass: the
++    latest outcome is a success, so the sticky clears; if the newer one had failed, it stays."""
++    a = add_run(env.d, finished=MON + 600)
++    b = add_run(env.d, finished=MON + 700)
++    env.world.fail_next = [http_error(discord.HTTPException, 400)]   # a fails, b posts
++    run_pass(env.service())
++    states = {r["run_id"]: r["state"] for r in digest_rows(env.d)}
++    assert states == {a: "failed", b: "posted"} and sticky(env) is None
++    c = add_run(env.d, finished=MON + 800)
++    env.world.fail_next = [http_error(discord.HTTPException, 400)]
++    run_pass(env.service())
++    assert {r["run_id"]: r["state"] for r in digest_rows(env.d)}[c] == "failed" and sticky(env)
++
++
++def test_retries_use_the_stored_channel_not_todays_config(env):
++    """Posting in the test channel when the owner switches the config (T22): the retry and the history
++    scan stay on the channel the digest was claimed for."""
++    add_run(env.d)
++    env.world.create_then_fail = True
++    run_pass(env.service())
++    env.clock["t"] += NONCE_WINDOW_S + 1000
++    rep = run_pass(env.service(digest_channel_id="555555555555555555"))
++    assert rep.adopted == 1 and digest_rows(env.d)[0]["channel_id"] == CHANNEL
++
++
++def test_finish_never_resurrects_a_finished_digest(env):
++    add_run(env.d)
++    run_pass(env.service())
++    svc = env.service()
++    did, rid = digest_rows(env.d)[0]["id"], digest_rows(env.d)[0]["run_id"]
++    env.d.conn.execute("UPDATE digest SET state = 'deleted' WHERE id = ?", (did,))
++    env.d.conn.commit()
++    svc._finish(did, rid, "posted", env.clock["t"], message_id="1")
++    assert digest_rows(env.d)[0]["state"] == "deleted"
++
++
++def test_unreadable_lineage_falls_back_to_the_stored_reason(env, monkeypatch):
++    add_run(env.d)
++    monkeypatch.setattr(dg, "pick_reason", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad row")))
++    run_pass(env.service())
++    reasons = [r[0] for r in env.d.conn.execute("SELECT reason FROM digest_pick ORDER BY position")]
++    assert reasons[0] == "Because Sam finished Seed 0" and digest_rows(env.d)[0]["state"] == "posted"
++
++
++def test_a_closed_session_mid_send_waits_not_fails(env):
++    add_run(env.d)
++    env.world.fail_next = [RuntimeError("Session is closed")]
++    rep = run_pass(env.service())
++    assert rep.waiting == 1 and digest_rows(env.d)[0]["state"] == "posting"
++
++
++def test_custom_ids_found_on_real_discord_component_objects(env):
++    """As discord.py builds a fetched message's components from the payload (message.py)."""
++    from discord.components import _component_factory
++
++    from recommender.feedback.digest import _custom_ids
++    from recommender.feedback.digest_render import DigestContent, DigestPick, build_digest
++    view = build_digest(DigestContent(digest_id=31, run_date=dt.date(2026, 12, 7), scheduled=True,
++                                      picks=[DigestPick(rec_id=8, lane="movie", title="T", year=None, score=1, reason="")],
++                                      closes_on=dt.date(2026, 12, 21)))
++    comps = [c for c in (_component_factory(d) for d in view.to_components()) if c is not None]
++    assert "dg:31:8" in _custom_ids(comps)
++
++
++
++def test_disabling_the_digest_clears_the_alert(env):
++    add_run(env.d)
++    env.world.fail_next = [http_error(discord.Forbidden, 403)]
++    run_pass(env.service())
++    assert sticky(env)
++    run_pass(env.service(digest_enabled=False))                     # the owner stops the test digest
++    assert sticky(env) is None
++
++
++def test_give_up_takes_a_last_look_and_adopts(env):
++    """Unknown outcome (the post was made), then the bot is gone for over a day: the first pass after
++    it's back adopts the post instead of failing it and orphaning its live selects."""
++    add_run(env.d)
++    env.world.create_then_fail = True
++    run_pass(env.service())
++    env.clock["t"] += 25 * 3600
++    rep = run_pass(env.service())
++    assert rep.adopted == 1 and digest_rows(env.d)[0]["state"] == "posted"
++
++
++def test_give_up_with_nothing_posted_fails(env):
++    add_run(env.d)
++    env.world.fail_next = [asyncio.TimeoutError()]
++    run_pass(env.service())
++    env.clock["t"] += 25 * 3600
++    rep = run_pass(env.service())
++    assert rep.failed == 1 and digest_rows(env.d)[0]["state"] == "failed" and env.world.messages == []
++
++
++def test_unchanged_health_writes_nothing(env, monkeypatch):
++    add_run(env.d)
++    run_pass(env.service())                                         # posted; sticky clear
++    svc = env.service()
++    calls = []
++    monkeypatch.setattr(svc.store, "write_now", lambda fn, **k: calls.append(fn))
++    svc.refresh_health(env.clock["t"])
++    assert calls == []
+diff --git a/tests/test_health.py b/tests/test_health.py
+index 61b5323..9884c2c 100644
+--- a/tests/test_health.py
++++ b/tests/test_health.py
+@@ -79,7 +79,7 @@ def test_digest_failure_sticky_until_success(clock):
+         clock.t += 3600
+         _fresh_identity(h, clock)
+         ok, body = h.check()
+-        assert not ok and body["problems"] == ["digest: the last post failed (see the run report)"]
++        assert not ok and body["problems"] == ["digest: not posted or failed (see the run report)"]
+     s.write_now(clear_digest_failed)
+     assert h.check()[0] is True
+ 
+@@ -150,7 +150,7 @@ def test_digest_failure_and_gateway_clear_independently(clock):
+     assert not ok and len(body["problems"]) == 2
+     st.up()
+     ok, body = h.check()
+-    assert not ok and body["problems"] == ["digest: the last post failed (see the run report)"]
++    assert not ok and body["problems"] == ["digest: not posted or failed (see the run report)"]
+     st.down()
+     s.write_now(clear_digest_failed)
+     ok, body = h.check()

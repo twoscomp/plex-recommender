@@ -2,7 +2,7 @@
 
 The Discord client runs on this loop too (off without a token). Background loops:
 feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
-dm_expire (T8, with a bot token); later the digest follow-up.
+dm_expire (T8) and digest_post (T19), with a bot token.
 Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
 """
 
@@ -23,6 +23,7 @@ from ..clients.tautulli import Tautulli
 from ..clients.tmdb import ConsoleCacheView, Tmdb
 from ..feedback.identity import sync_from_seerr
 from ..feedback.store import FeedbackStore
+from ..feedback.digest import DigestService
 from ..feedback.dm import DmService
 from ..feedback.watch import WatchPoller
 from .bot import BotHolder, BotState, run_bot
@@ -70,6 +71,10 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
         supervisor.every("dm_send", 60, dms.send_pass, initial_delay=90)
         supervisor.every("dm_expire", 3600, dms.expire_pass, initial_delay=300)
         app.state.dms = dms
+        # digest_enabled and digest_channel_id gate every post (a no-op pass otherwise)
+        digests = DigestService(db=db, store=store, cfg=cfg, holder=holder)
+        supervisor.every("digest_post", 60, digests.post_pass, initial_delay=120)
+        app.state.digests = digests
     return app, supervisor, health
 
 

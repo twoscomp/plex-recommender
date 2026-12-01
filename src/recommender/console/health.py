@@ -7,7 +7,8 @@ for the length of an outage and clears by itself when it's over (G3: one alert p
 - the Discord gateway has been down for more than 15 minutes, or the bot can't log in;
 - the Tautulli poller (T6) hasn't completed a pass for 30 minutes, or the kids list hasn't
   reloaded for 13 hours, or the DM sender has failed for 30 minutes;
-- a digest post failed (sticky in kv until the next successful post, T19);
+- the digest isn't posted when due, is stuck on a refusal, or the latest one failed (a kv sticky the
+  digest loop recomputes every pass, T19);
 - the identity sync hasn't succeeded for 3 hours, holds links for users missing from Seerr, or
   can't read some users' Seerr settings;
 - feedback writes are stuck or were lost (`FeedbackStore.problems`).
@@ -32,7 +33,8 @@ IDENTITY_STALE_S = 3 * 3600
 DIGEST_FAILED_KEY = "health_digest_failed"
 LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a problem
                 "kids_refresh": 13 * 3600,   # two 6-hourly refreshes missed: the kids list is going stale
-                "dm_send": 30 * 60}          # DMs stuck (only when the bot token is set)
+                "dm_send": 30 * 60,          # DMs stuck (only when the bot token is set)
+                "digest_post": 30 * 60}      # a digest pass failing every time (only with the bot token)
 
 
 def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:
@@ -97,8 +99,8 @@ class Health:
             problems.append(f"db: {type(e).__name__}")
         if self.bot is not None:
             problems += self.bot.problems()
-        if self._kv(DIGEST_FAILED_KEY):
-            problems.append("digest: the last post failed (see the run report)")
+        if self._kv(DIGEST_FAILED_KEY):                    # details stay in run_followup and the report:
+            problems.append("digest: not posted or failed (see the run report)")   # /healthz carries no ids
         problems += self._loop_problems()
         problems += self._identity_problems()
         if self.store is not None:

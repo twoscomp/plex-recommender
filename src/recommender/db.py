@@ -283,6 +283,11 @@ SCHEMA = [
     );
     -- one row per run and kind, its latest status (upserted); the daily summaries drift check logs in kv
     CREATE UNIQUE INDEX run_followup_one ON run_followup (run_id, kind);
+    -- digest (console tables from v3; v3 is frozen once T9 deploys, so additions go here)
+    ALTER TABLE digest ADD COLUMN attempted_at REAL;       -- start of the current send epoch (T19)
+    ALTER TABLE digest ADD COLUMN claimed_at REAL;         -- when the digest row was claimed (T19)
+    ALTER TABLE digest ADD COLUMN retry_after REAL;        -- a refusal or unreadable history: not before (T19)
+    ALTER TABLE digest_pick ADD COLUMN reason TEXT;        -- the display reason, fixed at post time (T19)
     """,
 ]
 

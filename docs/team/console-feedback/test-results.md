@@ -1,30 +1,27 @@
-Task: T18    Date: 2026-11-30    Result: FAIL
-Suite: 682/684 passed  (command: uv run pytest -q)
+Task: T19    Date: 2026-11-30    Result: PASS
+Suite: 727/727  (command: uv run pytest -q)  [tests/test_digest.py: 33]
 
-New/changed tests (all added by tester, existing tests untouched):
-- tests/test_digest_render.py::test_newlines_in_title_or_reason_keep_three_lines — newlines in title/reason keep the 3-line limit (M6.4)  [FAILS]
-- tests/test_digest_render.py::test_worst_case_with_markdown_heavy_text_still_in_limits — 4,000 chars holds when escaping inflates text (plan §2.6 worst case)  [FAILS]
-- ::test_heading_or_quote_injection_from_text_is_neutralised — "# x" in title/reason is escaped
-- ::test_unknown_lane_still_shown_last_with_other_heading
-- ::test_year_missing_has_no_parens
-- ::test_more_line_boundaries_8_and_9 — no "+N more" at 8, "+1 more" at 9
-- ::test_score_ties_deterministic_by_rec_id
-- ::test_closed_variant_with_more_line_and_no_controls
-- ::test_dates_at_month_and_year_boundary — header and footer across Dec/Jan, open and closed
-- ::test_zero_picks_renders_header_and_footer
-- tests/test_reasons.py::test_seed_without_title_is_skipped_then_falls_back, test_weight_ties_and_missing_weight_do_not_crash, test_names_with_markdown_stay_plain_and_fit, test_names_phrase_ignores_empty_names, test_many_names_huge_title_never_over_80
-Mutation check: removing safe() from the title in pick_text makes test_mentions_escaped_allowed_none fail (confirmed; source restored).
+New/changed tests (all in tests/test_digest.py; the fake World now takes an author override and `create_then_fail` as a count):
+- test_crash_between_claim_and_send_resends: claimed `posting` row, old attempted_at, no message -> sent again once with nonce dg<run> (M6.3, G1).
+- test_two_runs_same_week_each_adopts_its_own_message: two runs, both posts created then timed out; past the window each digest adopts its own message id, no resend.
+- test_history_message_from_a_non_bot_is_not_adopted: a non-bot message with a matching custom_id is ignored and the digest is sent again.
+- test_digest_id_prefix_is_not_a_substring_match: dg:<id>0: does not match digest <id>.
+- test_content_counts_per_answer_from_digest_feedback: counts by answer; ignores source 'dm' and other digests' rows.
+- test_digest_close_days_from_config: closes_at = now + digest_close_days.
+- test_failure_with_no_report_in_summary_is_fine; test_deleted_is_appended_to_the_report.
+- test_posting_timeout_with_unreadable_history_does_not_touch_other_runs: one failed history read doesn't block the next run's digest.
 
-Failures:
-- test_newlines_in_title_or_reason_keep_three_lines — a title "Line one\nline two\n### Injected" and a reason with newlines yield 8 lines in one Text Display instead of at most 3. safe() escapes markdown but not newlines; the title and reason are inserted raw. Likely cause: digest_render.py pick_text (title/reason), and display_reason has no whitespace collapsing. Fix idea: collapse whitespace (" ".join(text.split())) before _cut.
-- test_worst_case_with_markdown_heavy_text_still_in_limits — 8 picks with "*"-heavy title/reason total 4,503 characters (> 4,000). _cut runs before safe(), so escaping (each "*" becomes "\*") doubles the text. The measured worst case of 3,203 assumed plain text. Likely cause: digest_render.py pick_text cut-then-escape order; fix idea: cut the escaped text, or budget the worst case with escaping (take care not to cut mid-escape). Discord would reject the over-4,000 message.
+Mutation checks (source restored afterwards; git diff confirms digest.py unchanged by me):
+- Removed the digest-id match in _find_posted (any component id adopts): 3 tests fail (two-runs, other-digests, prefix).
+- Removed the bot-author check: test_history_message_from_a_non_bot_is_not_adopted fails.
+- Dropped the trailing colon in the marker: test_digest_id_prefix_is_not_a_substring_match fails.
+
+Failures: none.
 
 Untested criteria (and why):
-- Posting, answers and closing behaviour (T19 to T21) are out of scope for T18.
-- Exact Discord rendering (masked link, phone layout) is T22 owner checking.
+- ready_client returning None between gate and use: post_pass reads the client once per pass, so the gated test (ready=False) covers the only path.
+- Real Discord enforce_nonce window behaviour: the fake models it (300 s); the live check belongs to T22.
+- Concurrent posters in two processes: only the UNIQUE(run_id) claim is tested (test_claim_is_one_poster_only).
 
-## Re-run after fixes (main session)
-Result: PASS. Suite 693/693. The tester's two failures are fixed (whitespace collapsed to one line; text cut after escaping, never mid-escape). Review fixes covered: the top seed by weight decides the reason ("watched" when it has no finishers); request-only viewers (no Plex id) go under explain's `requested_by` and are never named; placeholder seed titles skipped; the length guarantee holds for extreme names; `names_phrase` with no names; serialized payload checked through `to_components()`; a reason starting "1. " isn't a list; the footer says "counts, not names"; over-limit text is refused before sending; `pick_reason` names a fixture viewer.
-
-## Re-run after the second review (main session)
-Result: PASS. Suite 695/695. Reasons name finishers of the top seed only (finishing comes only from plays); a request-only viewer, with or without a Plex id, is never named (parametrized test on the top seed); explain's seeds have `finished_by` and `engaged_by` (no "watched"); `measure=escaped_len` budgets the reason by its escaped length so the renderer never cuts it twice.
+## Re-run after review fixes (main session)
+Result: PASS. Suite 742/742; tests/test_digest.py 47. Covered: the nonce window doesn't slide (created, then 6 unknown outcomes over 8 minutes → one message; a mutation restoring the sliding window fails it); a busy channel (60 messages inside the history margin; a mutation limiting history to 50 fails it); NotFound on a first send and a wrong channel id are fixable refusals (retried hourly, alerted), never `deleted`; deleted only on a repeat send (the real created → timeout → deleted → retry sequence); 401/403/429 retried hourly and posted once fixed; malformed 400 terminal; give-up after 24 h; unreadable history re-read hourly, never a blind send; overdue posting and an overdue unclaimed run set the sticky; failure-then-success in one pass; retries use the stored channel; `_finish` never resurrects; unreadable lineage falls back to the stored reason; a closed session waits; `_custom_ids` on real discord.py component objects.

@@ -44,6 +44,9 @@ when a new class of bug gets past the first review.
 - [ ] A claim about a named person (watched, finished, answered) is backed by data that proves *that* fact for *that* title, not by a per-person attribute that happens to correlate. Lesson (T18): a Plex id is per person, so request-only viewers were still named as having "watched".
 - [ ] Text that's escaped for Discord is budgeted by its escaped length (escaping can double it), and user text is collapsed to one line before any line or length limit is checked. Lesson (T18).
 
+- [ ] Idempotency windows (nonces, dedup keys) are measured from when the thing was *created*, never from the latest retry; a retry must not move the window. A search for "did it happen?" reads everything since the first attempt (no small `limit` on a busy channel). Lesson (T19).
+- [ ] An error code is classified by context: Discord's NotFound means "deleted" only for a repeat of an earlier send, and a missing channel is a fixable refusal (alert, retry), never a silent terminal state. Lesson (T19).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

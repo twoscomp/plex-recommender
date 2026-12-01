@@ -1,24 +1,20 @@
-# Review: T18 display reasons with names, and the digest renderer
+# Review: T19 idempotent digest posting
 
-**Final verdict: PASS** (a first review, an interrupted re-check, and two re-checks by a fresh reviewer; suite 695/695)
-
-## Tester (first pass): FAIL, 2 source bugs (fixed)
-- Newlines in a title or reason broke the 3-line limit → `one_line` collapses whitespace.
-- Escaping after cutting pushed markdown-heavy text over 4,000 → `safe_cut` cuts the raw text so the escaped result fits, never mid-escape.
+**Final verdict: PASS** (same reviewer, two re-checks; suite 746/746)
 
 ## First review: CHANGES REQUESTED (all fixed)
-1. [major] The reason didn't come from the top seed (it skipped to any finished seed) → the top seed by weight.
-2. [major] Request-only viewers were named as "watched" → see the second review.
-3. [major] Newlines → as above.
-4. [minor] `display_reason` could exceed `max_len`; 5. `names_phrase` crashed on empty names; 6. no 4,000-character guard (`build_digest` now raises before sending, via `LayoutView.content_length()`); 7. the placeholder title "seed <id>" could reach Discord. All fixed.
-Notes applied: `to_components()` serialization tested; the footer says "The post shows counts, not names."; plan count 26/27; carried to T19 (store reasons at post time; Chicago `run_date`), T21 (a broken link after a deletion), T22 (headings and subtext on devices; the owner's names decision).
+1. **[blocker] The nonce window slid:** every same-nonce retry moved `attempted_at`, so during a few minutes of outage the history scan never ran and a second digest could be created once Discord's real window had passed. **Fixed:** an epoch model; `attempted_at` is set only at the claim and after a scan finds nothing. Test `test_nonce_window_doesnt_slide_during_an_outage` (a mutation restoring the slide fails it).
+2. **[major] NotFound from a wrong or deleted channel was marked `deleted`** (silent, never alerted). **Fixed:** `_classify(repeat=)`; deleted only for a repeat send that isn't Unknown Channel; channel errors are fixable refusals.
+3. **[major] History read the 50 oldest messages after the run:** a busy Activity Feed could hide the digest. **Fixed:** `limit=None`, `after` = the epoch start minus 2 min (a mutation to 50 fails the busy-channel test).
+4. **[major] A digest stuck `posting` gave no signal.** **Fixed:** the sticky is recomputed every pass (overdue posting, a pending refusal, an overdue unclaimed run, or the latest outcome failed); `digest_post` is in LOOP_MAX_AGE.
+5. **[major] 401/403 were terminal.** **Fixed:** refused → retried hourly via a history re-read; posts once fixed; gives up after 24 h. 429 (a Cloudflare ban) is treated the same; malformed 4xx stays terminal.
+Minors fixed: anything unclassified waits; the client is re-taken before each use; an unreadable lineage falls back to the stored reason; retries use the stored channel; `_finish` and `_update` are guarded by `state='posting'`; the report append logs rejections; `_custom_ids` is tested on real discord.py objects.
 
-## Second review: CHANGES REQUESTED (fixed)
-1. [major] The fix for 2 was incomplete: `seed_user.plex_user_id` is per person, so anyone with plays elsewhere was still named "watched" on a seed they only requested. **Fixed:** reasons name finishers of the top seed only (finishing comes only from plays); otherwise the stored reason. explain's seeds have `finished_by` and `engaged_by` (no "watched"). Test parametrized with and without a Plex id, on the asserted top seed.
-2. [minor] Stale module docstring → fixed.
-3. [minor] The reason was cut twice (raw, then escaped) → `measure=escaped_len` budgets it once; T19 must pass it.
+## Re-check: PASS (two minors fixed)
+Disabling the digest clears the alert; the 24 h give-up takes a last look and adopts the post if it's there. Also: `refresh_health` writes only on a change; the /healthz text is "digest: not posted or failed (see the run report)".
 
-## Third review: PASS, no findings.
-Notes (non-blocking): measure budgeting is best-effort for contrived `[..](..)` text (the hard limit still holds via `safe_cut`); `_no_list` can add 1 invisible character.
+## Second re-check: PASS, no findings.
 
-Checklist: two new lines (claims about named people need proof for that title; escaped-length budgets and one-line collapse).
+Carried: T17 (`<SHA>` at or after T19; v4 gained digest columns), T22 (bot permissions in the channel incl. Read Message History; `reports/` write access; stop-first updates). Checklist: two new lines (idempotency windows from creation; classify errors by context).
+
+The tester's first pass: PASS (727) with three mutation checks on adoption.

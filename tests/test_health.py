@@ -79,7 +79,7 @@ def test_digest_failure_sticky_until_success(clock):
         clock.t += 3600
         _fresh_identity(h, clock)
         ok, body = h.check()
-        assert not ok and body["problems"] == ["digest: the last post failed (see the run report)"]
+        assert not ok and body["problems"] == ["digest: not posted or failed (see the run report)"]
     s.write_now(clear_digest_failed)
     assert h.check()[0] is True
 
@@ -150,7 +150,7 @@ def test_digest_failure_and_gateway_clear_independently(clock):
     assert not ok and len(body["problems"]) == 2
     st.up()
     ok, body = h.check()
-    assert not ok and body["problems"] == ["digest: the last post failed (see the run report)"]
+    assert not ok and body["problems"] == ["digest: not posted or failed (see the run report)"]
     st.down()
     s.write_now(clear_digest_failed)
     ok, body = h.check()

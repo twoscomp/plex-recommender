@@ -1,11 +1,14 @@
 # Handoff: where feature work paused (2026-11-30)
 
-> **Current state (2026-11-30, paused mid-T18 by the owner to save usage):**
-> - Committed to `main`, each through the gate: T1–T8, T10–T16b (last commit `3b43034`). All engine-side code is done; it ships together in T17 after the 7 Dec run.
-> - **T18 (display reasons + digest renderer) is built but NOT committed** (working tree: `src/recommender/reasons.py`, `feedback/digest_render.py`, `explain.py` (`requested_by`), `tests/test_reasons.py`, `tests/test_digest_render.py`; suite 693 passed). The tester's two failures and all of the reviewer's first-pass findings are fixed; the reviewer's re-check was stopped before it finished. **To resume:** save the diff (`git diff -- src tests > docs/team/console-feedback/review-diff.patch`), run a fresh reviewer re-check of T18 against `review.md`-style notes in this file's history (first-pass findings: top seed by weight, request-only viewers never named, newlines, max_len guarantee, empty names, 4,000-char guard, placeholder titles), then save `review.md`, tick T18, commit.
-> - **T17 runbook written** (`docs/team/console-feedback/runbook-T17.md`, by the ops agent; 15 read-only "To confirm" items C1–C15). Nothing executed.
-> - **Waiting on the owner:** T9 actions (Discord token in nuc8-1 `.env`, invite, guild/channel IDs, OK for the runbook's read-only checks, the freeze kill-switch answer); O1 (copy the 29 Nov backup off nuc8-2) and O1b (backup right after the 7 Dec run); OK for an optional early read-only `backfill-lineage --dry-run` against the 29 Nov backup; the decision on which viewer names reasons use (plan, "Decisions for the owner", needed before T22).
-> - Next code tasks after T18: T19 (idempotent digest posting), T20, T21. Carried notes are in `tasks.md` ("From the Tn review").
+> **Current state (2026-12-01, after T19):**
+> - Committed to `main`, each through the gate: T1–T8, T10–T19 (T19 idempotent digest posting). All engine-side code is done; it ships together in T17 after the 7 Dec run. The T17 runbook is written (`runbook-T17.md`, 15 read-only "To confirm" items), and nothing is executed.
+> - T19 (idempotent digest posting) is committed. Next: T20 (digest answers, edits and closing).
+> - **Waiting on the owner:**
+>   - the T9 actions: the Discord token in nuc8-1 `.env`, the invite, the guild and channel IDs, OK for the read-only checks, and the freeze kill-switch answer;
+>   - O1 (copy the 29 Nov backup off nuc8-2) and O1b (a backup right after the 7 Dec run);
+>   - OK for an optional early read-only backfill dry run;
+>   - which viewer names the reasons use (plan, "Decisions for the owner"; needed before T22).
+> - Next code tasks: T20 (digest answers, edits and closing), then T21 (playable status). Carried notes are in `tasks.md` ("From the Tn review").
 
 > **Update 2026-11-30 (later):** the console + viewer-feedback feature has passed the spec and plan stages. The owner answered all open questions (`docs/team/console-feedback/owner-answers.md`) and approved `spec.md` and `plan.md`. Build follows `docs/team/console-feedback/tasks.md` from T1, one task at a time, with the tester and reviewer gating each. The "Where work paused", "Next steps" and "Open questions" sections below are history. Privacy fix item: superseded (owner answer 8). New owner actions: O1 (copy the 29 Nov backup off nuc8-2) and O1b (backup right after the 7 Dec run), see plan §5.
 
