@@ -294,9 +294,13 @@ class DmService:
                       " AND tmdb_id = ? AND season = ?", ev.key)
             return None
         # first contact unless a DM to this pair was recorded as delivered (an unknown-outcome one that
-        # later expired doesn't count: introducing twice is the safe direction)
+        # later expired doesn't count: introducing twice is the safe direction). DMs from before the owner
+        # relinked this Discord user after a "Not me" (dm_event 'relink', T26) don't count either: the
+        # relink re-introduces, with "Not me" on it again.
         first = c.execute("SELECT 1 FROM prompt WHERE plex_user_id = ? AND discord_user_id = ? AND status IN"
-                          " ('sent', 'expired') AND sent_at IS NOT NULL", (ev.plex_user_id, discord_id)).fetchone() is None
+                          " ('sent', 'expired') AND sent_at IS NOT NULL AND sent_at > COALESCE((SELECT MAX(at)"
+                          " FROM dm_event WHERE discord_user_id = ? AND kind = 'relink'), 0)",
+                          (ev.plex_user_id, discord_id, discord_id)).fetchone() is None
         if first and not has_name:               # decided in the same transaction: no slot used
             c.execute("UPDATE watch_event SET state = 'dropped' WHERE plex_user_id = ? AND media_type = ?"
                       " AND tmdb_id = ? AND season = ?", ev.key)

@@ -1,38 +1,42 @@
-Task: T25    Date: 2026-12-01    Result: PASS
-Suite: 916/916  (command: uv run pytest -q)  (was 896 before this pass; +20 tests, all in tests/test_metrics.py)
+Task: T26    Date: 2026-12-01    Result: PASS
+Suite: 964/964 passed  (command: uv run pytest -q)
 
-New/changed tests (tests/test_metrics.py), on top of the implementer's 9:
-- test_multi_source_pick_counts_under_each_source: a pick with 2 sources counts under each, once overall (M1.7).
-- test_failed_download_not_in_rate: failed shown, excluded from resolved/rate.
-- test_converted_and_seen_stays_converted: a converted pick with digest 'seen' is converted, not seen (M7.3).
-- test_seen_from_non_digest_source_is_still_a_miss: only digest 'seen' exempts a miss.
-- test_too_few_boundary_exactly_10: 9 resolved is too_few, 10 is not.
-- test_pending_date_across_dst: pending_until across the March DST change equals the Chicago-local date of imported_at + 60 d.
-- test_pending_dates_from_two_imports_next_and_last: next_resolves differs from pending_until.
-- test_disk_item_with_both_tags_counted_in_each_tag: pins double count (see Notes).
-- test_disk_missing_or_null_size_and_tags: missing/None size and tags don't crash, count 0.
-- test_disk_threshold_boundary_is_over: exactly 2.5 TB is over (>=), pct 100.
-- test_disk_zero_alert_threshold_has_no_pct: no ZeroDivisionError.
-- test_malformed_baseline_kv_falls_back_to_design.
-- test_taste_malformed_profile_body_skipped: bad JSON lane skipped, no 500.
-- test_taste_ignores_dry_run_profiles: only kind='run'.
-- test_scoreboard_html_for_group_with_no_rate_and_pending: "no resolved picks yet", pending dates, no "None%".
-- test_scoreboard_html_empty_db: /scoreboard and /taste return 200 on an empty DB.
-- test_baseline_exactly_six_days_old_is_remeasured: 6 d old re-measures, 6 d minus 1 s skips.
-- test_baseline_no_pmm_movies_is_a_noop.
-- test_baseline_failure_message_has_no_exception_text: no URL/key/IP in the returned message (checklist: secrets in errors).
-- test_run_report_shows_baseline_failure: the message reaches the run report.
+New/changed tests (this run; 21 added, all in tests/):
+tests/test_feedback_views.py
+- test_week_start_exactly_monday_midnight_and_one_second_before: Monday 00:00 is its own week, 1 s earlier is the prior week (M1.9)
+- test_week_start_across_fall_back_dst: 25-hour week, 8 distinct labels across the DST change
+- test_prompt_at_exact_week_boundary_lands_in_new_week
+- test_cap_exactly_cap_is_fine_and_cap_plus_one_violates (S4)
+- test_cap_prompts_exactly_7_days_apart_are_not_in_one_window (and 1 s short is a violation)
+- test_cap_counts_sending_and_expired_but_not_undeliverable_or_dropped
+- test_quiet_hours_boundaries: 22:00 and 08:59:59 in, 21:59:59 and 09:00 out, midnight in
+- test_sending_unknown_threshold: exactly 600 s not unknown, 601 s unknown
+- test_digest_with_no_picks_and_with_no_answers (M6.14)
+- test_empty_db_context_and_page
+- test_kids_prompt_counts_as_violation
+tests/test_web_identity.py
+- test_rows_without_plays_and_active_viewers_without_rows (M4.2, M4.5)
+- test_link_same_discord_id_again_is_idempotent (M4.4)
+- test_unlink_active_viewer_without_a_row_creates_a_locked_row; sync respects the lock (M4.3)
+- test_release_then_sync_may_relink
+- test_mixed_flags_not_me_dropped_other_flag_survives (" | " joined flags; M5.6)
+- test_seerr_flag_shown_without_prefix_and_not_me_is_a_flag_row
+- test_snapshot_cache_picks_up_a_newer_snapshot
+- test_discord_ids_never_shown_unmasked_outside_the_link_form (/identity, search view, /feedback)
+- test_blank_query_does_not_search
+- test_no_member_ids_in_logs_on_search_failure
 
-Mutation check: counting 'seen' as not_converted makes test_seen_it_separate fail (0, 2, 3, 33.3); source restored byte-identical (cmp).
+Mutation check: changed the cap window `>= 7 * 86400` to `> 7 * 86400` in views_feedback.py; test_cap_prompts_exactly_7_days_apart_are_not_in_one_window failed. Restored; `git diff --stat src` identical to before; 17/17 in the file pass.
 
 Failures: none.
 
-Notes (judgment, not failures):
-- Disk: an item tagged both `recommended` and `recommended-past` is added to both tag lines and counted twice in the total. Harmless if the tags are mutually exclusive in production (act moves recommended to recommended-past); if they can overlap, the total over-reports. The reviewer or owner can decide whether to dedupe by item. The test pins the current behaviour.
-- A resolved 'imported' pick whose window has already passed but lifecycle hasn't updated it yet shows as pending with a past date. Expected; not tested.
+Notes (not failures):
+- A search result's Link form carries the full Discord ID of the candidate in a hidden input (needed for the POST). Linked and "taken" members' IDs never appear. The page is owner-only, so this looks acceptable, but it is "full ID in HTML" for unlinked candidates; the test allows only that one spot.
+- Dropped-DM reasons are logs only (documented decision in the views_feedback docstring); not tested beyond the dropped count.
 
 Untested criteria (and why):
-- Real-browser rendering of the new pages (visual only; HTML content is asserted).
+- Real Discord REST search behaviour (Retry-After handling): no live calls; only the retries=1 wiring and the ApiError path are tested.
 
 ## Re-run after review fixes (main session)
-Result: PASS. Suite 924/924. The new-release row vs the baseline counts movie slot picks only (TV in its own row, no baseline); slot data required (`slot = 'new_release'`), with "slot not recorded for N picks" shown; the taste page says honestly that kids titles aren't excluded yet (until a run's inputs record it); `record_baseline` rolls back an open transaction on failure and runs after the archive is saved; the resolved count is shown, and the baseline's date and its too-few marker too; a baseline with no rate falls back to 40.6%; disk counts an item with both tags once in the total; past pending dates read "the next run"; taste seeds come from the seed table and a wrong-shaped profile shows a gap; "engaged" instead of "watched"; `disk_alert_tb > 0`. The perf data now has a prod-sized snapshot and profiles.
+Result: PASS. Suite 976/976. Fixed: same-pair relink after "Not me" (dm.py treats DMs before a `relink` dm_event as never sent, so the next DM is a first contact with "Not me"; no Link button for the member already linked to this row); delivered = `sent_at` recorded (an expired claim without it is "unknown"); quiet-hours breaches include unknown-outcome claims by claim time; S3 over viewers DM'd this week or last (≤ 100%); viewers linked by week from a kv record written by the hourly sync (best effort); busy DB → notice, nothing written; search: any unexpected error → notice; retries=0; holder-name fallback; sync time in Chicago; snapshot cache replaced atomically; digest people counted once; "Not me" opt-out on a Seerr relink listed under attention. New tests in test_dm.py, test_feedback_views.py, test_web_identity.py.
+Re-run after the reviewer's final notes (main session): PASS, 976/976.

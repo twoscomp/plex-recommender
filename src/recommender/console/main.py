@@ -26,7 +26,7 @@ from ..feedback.store import FeedbackStore
 from ..feedback.digest import DigestService
 from ..feedback.dm import DmService
 from ..feedback.watch import WatchPoller
-from .bot import BotHolder, BotState, run_bot
+from .bot import DiscordRest, BotHolder, BotState, run_bot
 from .health import Health
 from .supervisor import Supervisor
 from .web import create_app
@@ -65,6 +65,9 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
     app.state.store = store
     holder = BotHolder(bot_state) if bot_state else None
     app.state.bot = holder
+    if token and cfg.discord.guild_id:          # the identity page's member search (M4.2): REST, no gateway
+        rest = DiscordRest(token, retries=0)    # interactive: no retry (a retry sleeps the whole Retry-After)
+        app.state.member_search = lambda q: rest.search_members(cfg.discord.guild_id, q, limit=10)
     if holder is not None:                      # DMs need the bot; dm_enabled gates every send
         dms = DmService(db=db, store=store, cfg=cfg, holder=holder, tmdb=tmdb, kids=lambda: poller.kids)
         holder.handlers["dm"] = dms.handle

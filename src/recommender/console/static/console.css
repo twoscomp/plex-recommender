@@ -29,3 +29,5 @@ tr.top td { font-weight: 600; }
 .cols { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
 @media (max-width: 600px) { .cols { grid-template-columns: 1fr; } }
 nav a { margin-right: 12px; }
+form.inline { display: inline; }
+.notice { padding: .4rem .6rem; border-left: 3px solid var(--muted); }

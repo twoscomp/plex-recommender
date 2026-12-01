@@ -828,3 +828,27 @@ def test_stop_after_not_me_doesnt_promise_turning_back_on(tmp_path):
     it = Interaction(ALEX)
     w.run(w.svc.handle(it, f"{pid}:stop"))
     assert "DMs stay off" in _text(it.edits[-1]) and _labels(it.edits[-1]) == []
+
+
+def test_same_pair_relink_after_not_me_is_a_first_contact_again(tmp_path):
+    """T26 review: the owner unlinks and relinks the same pair after a "Not me"; the next DM must
+    re-introduce, with "Not me" on it, even though this pair already had a delivered DM."""
+    from recommender.console.views_identity import link, unlink
+    w = World(tmp_path)
+    pid = _sent_prompt(w)
+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:not_me"))
+    w.now += 60
+    w.store.write_now(lambda c: unlink(c, plex_user_id=7, account="alex", now=w.now))
+    w.store.write_now(lambda c: link(c, plex_user_id=7, account="alex", discord_user_id=ALEX, now=w.now))
+    assert w.db.conn.execute("SELECT 1 FROM discord_optout").fetchone() is None
+    w.now += 2 * 86400
+    w.sent.clear()
+    w.finish(tmdb=101, ago=600)
+    w.run(w.svc.send_pass())
+    assert "Not me" in _labels(w.sent[0].view) and w.prompts()[-1]["first_contact"] == 1
+    # and the one after that (past the 2-per-7-days cap) is an ordinary DM again
+    w.now += 8 * 86400
+    w.sent.clear()
+    w.finish(tmdb=102, ago=600)
+    w.run(w.svc.send_pass())
+    assert "Not me" not in _labels(w.sent[0].view)

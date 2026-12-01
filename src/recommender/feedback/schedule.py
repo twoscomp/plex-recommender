@@ -139,3 +139,10 @@ def decide(events: Iterable[Event], links: dict[int, str], optouts: set[str], se
         out.sends.append((ranked[0], discord_id))
         out.drops.extend((e, "lower_priority") for e in ranked[1:])
     return out
+
+
+def week_start(ts: float) -> float:
+    """Monday 00:00 Chicago of the week holding `ts` (the console's weeks: M1.9, S5)."""
+    d = dt.datetime.fromtimestamp(ts, TZ).date()
+    monday = d - dt.timedelta(days=d.weekday())
+    return dt.datetime.combine(monday, dt.time(0), TZ).timestamp()

@@ -97,16 +97,33 @@ def test_pages_under_2s_synthetic_year(tmp_path):
     rec_id, run = synthetic_year(d)
     assert d.conn.execute("SELECT COUNT(*) FROM candidate").fetchone()[0] > 180_000
     assert d.conn.execute("SELECT COUNT(*) FROM run WHERE kind IN ('dry-run', 'preview')").fetchone()[0] == 20
+    # a year of DMs: 37 viewers, about 2 a week each, with answers, stops and identity rows
+    t1 = d.conn.execute("SELECT MAX(started_at) FROM run").fetchone()[0]
+    for k in range(4000):
+        did, at = str(10 ** 17 + k % 37), t1 - k * 7800
+        pid = d.conn.execute("INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, due_at, sent_at,"
+                             " status) VALUES (?, ?, 'movie', ?, 0, ?, ?, ?)",
+                             (k % 37, did, k, at, at, "expired" if k % 9 else "undeliverable")).lastrowid
+        if k % 2:
+            d.conn.execute("INSERT INTO feedback (source, ref_id, discord_user_id, answer, created_at, updated_at)"
+                           " VALUES ('dm', ?, ?, 'loved', ?, ?)", (pid, did, at, at))
+        if k % 50 == 0:
+            d.conn.execute("INSERT INTO dm_event (discord_user_id, kind, at) VALUES (?, 'stop', ?)", (did, at))
+    for u in range(37):
+        d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (?, ?, ?, 'seerr')",
+                       (u, f"u{u}", str(10 ** 17 + u) if u % 2 else None))
+    d.conn.commit()
     app, _, _ = build(_cfg(tmp_path), _secrets(), d)
     client = TestClient(app, base_url=BASE)
     tid = d.conn.execute("SELECT tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'ranked' LIMIT 1", (run,)).fetchone()[0]
     assert "Preview title" in client.get("/picks?live=0").text      # the not-live list is really exercised
     assert "TB of" in client.get("/scoreboard").text and "Top seeds" in client.get("/taste").text   # the real paths
+    d.__dict__.pop("_active_viewers", None)                          # time /identity with a cold snapshot cache
     for path in ("/", "/picks", "/picks?lane=tv&status=imported", "/picks?live=0", "/picks?live=0&lane=tv",
                  f"/picks/{rec_id}",
                  f"/runs/{run}", f"/runs/{run}/why/movie/{tid}", f"/api/graph?rec={rec_id}",
                  f"/api/graph?rec={rec_id}&widen=week", f"/api/graph?run={run}", f"/graph?rec={rec_id}",
-                 "/scoreboard", "/taste"):
+                 "/scoreboard", "/taste", "/identity", "/feedback"):
         t = time.perf_counter()
         r = client.get(path)
         took = time.perf_counter() - t

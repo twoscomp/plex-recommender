@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Feedback health{% endblock %}
+{% block content %}
+<h1>Feedback health</h1>
+<p>Viewers linked to Discord now: <strong>{{ linked }}</strong>.
+{% if coverage %} Active viewers linked: {{ coverage.linked }} of {{ coverage.active }}{% if coverage.share is not none %}, {{ "%.0f"|format(100 * coverage.share) }}% of plays{% endif %} (goal: 18 linked, 75% of plays). <a href="/identity">Link more</a>.{% else %} <span class="gap">no snapshot yet, so no coverage</span>{% endif %}</p>
+
+<h2>Post-watch DMs by week</h2>
+<p class="muted">Weeks start Monday (Chicago). Linked = viewers linked at the end of the week, of those active (goal: 18 linked, 75% of plays). Response rate = answered / delivered (goal 40% or more). Stops = viewers who tapped Stop that week. Stop rate = those of them who got a DM that week or the week before / everyone who did (keep under 15%). Limit breaches count prompts over {{ cap }} per person in any 7 days, sent between {{ quiet[0] }} and {{ quiet[1] }}, or about a kids title (goal 0). Why a finish got no DM is in the console's logs.</p>
+<div class="cols"><table>
+  <thead><tr><th>Week</th><th>Linked</th><th>Sent</th><th>Delivered</th><th>Answered</th><th>Response rate</th><th>Undeliverable</th><th>Outcome unknown</th><th>Stops</th><th>Stop rate</th><th>Not me</th><th>No DM</th><th>Limit breaches</th></tr></thead>
+  <tbody>
+  {% for w in weeks %}
+    <tr><td>{{ w.label }}</td>
+      <td>{% if w.linked %}{{ w.linked.linked }} of {{ w.linked.active }}{% if w.linked.share is not none %}, {{ "%.0f"|format(100 * w.linked.share) }}%{% endif %}{% else %}<span class="muted">not recorded</span>{% endif %}</td>
+      <td>{{ w.sent }}</td><td>{{ w.delivered }}</td><td>{{ w.answered }}</td>
+      <td>{% if w.s2 is not none %}{{ w.s2 }}%{% else %}<span class="muted">none delivered</span>{% endif %}</td>
+      <td>{{ w.undeliverable }}</td><td>{{ w.unknown }}</td><td>{{ w.stops }}</td>
+      <td>{% if w.s3 is not none %}{{ w.s3 }}%{% else %}<span class="muted">nobody prompted</span>{% endif %}</td>
+      <td>{{ w.not_me }}</td><td>{{ w.dropped }}</td>
+      <td>{% if w.violations %}<strong>{{ w.violations }}</strong>{% else %}0{% endif %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+
+<h2>Weekly digests</h2>
+{% if not digests %}<p>No digests in these weeks.</p>{% endif %}
+{% for d in digests %}
+<h3><a href="/runs/{{ d.run_id }}">Run {{ d.run_id }}</a>, {{ d.when }}: {{ "failed (see the console's logs)" if d.state == "failed" else d.state }}</h3>
+<p>{{ d.people }} people answered ({{ d.linked }} linked, {{ d.unlinked }} not linked); {{ d.answers }} answers, {{ d.seen }} of them "Seen it".</p>
+{% if d.picks %}
+<table>
+  <thead><tr><th>Pick</th>{% for label, _ in d.picks[0].answers %}<th>{{ label }}</th>{% endfor %}</tr></thead>
+  <tbody>
+  {% for p in d.picks %}
+    <tr><td><a href="/picks/{{ p.rec_id }}">{{ p.title }}{% if p.year %} ({{ p.year }}){% endif %}</a></td>{% for _, n in p.answers %}<td>{{ n }}</td>{% endfor %}</tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endfor %}
+{% endblock %}

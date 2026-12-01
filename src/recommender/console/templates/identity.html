@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% from "_forms.html" import csrf_field %}
+{% block title %}Who's who on Discord{% endblock %}
+{% block content %}
+<h1>Who's who on Discord</h1>
+{% if done %}<p class="notice">{{ done }}</p>{% endif %}
+<p>{% if coverage %}Active viewers linked: <strong>{{ coverage.linked }} of {{ coverage.active }}</strong>{% if coverage.share is not none %}, {{ "%.0f"|format(100 * coverage.share) }}% of plays in the last year{% endif %} (goal: 18 linked, 75% of plays).{% else %}<span class="gap">No snapshot yet: active viewers and plays appear after the first collect.</span>{% endif %}
+{% if sync %}<br><span class="muted">Last Seerr sync {{ sync.when }}: {{ sync.summary }}.</span>{% else %}<br><span class="gap">The Seerr sync hasn't run yet.</span>{% endif %}</p>
+{% if sync and sync.changes %}<details><summary>What the last sync changed ({{ sync.changes|length }})</summary><ul>{% for c in sync.changes %}<li>{{ c }}</li>{% endfor %}</ul></details>{% endif %}
+<p class="muted">A wrong link DMs one friend about another friend's viewing. Link only when you're sure. Links and unlinks you make here are never undone by the Seerr sync.{% if not search_on %} <strong>Member search is off:</strong> it needs the bot token and <code>discord.guild_id</code>.{% endif %}</p>
+
+{% if attention %}
+<h2>Needs your attention</h2>
+<ul>{% for r in attention %}<li><a href="#p{{ r.plex_user_id }}">{{ r.name }}</a>: {{ r.flags|join("; ") }}</li>{% endfor %}</ul>
+{% endif %}
+
+<h2>Plex accounts</h2>
+<table>
+  <thead><tr><th>Viewer</th><th>Plays (year)</th><th>Discord</th><th></th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr id="p{{ r.plex_user_id }}">
+      <td>{{ r.name }}{% if r.account and r.account != r.name %} <span class="muted">(Plex account {{ r.account }})</span>{% endif %}
+        {% if not r.active %}<span class="muted"> · not active this year</span>{% endif %}
+        {% for f in r.flags %}<br><span class="gap">{{ f }}</span>{% endfor %}</td>
+      <td>{{ r.plays }}</td>
+      <td>{{ r.status }}{% if r.discord %} <span class="muted">({{ r.discord }})</span>{% endif %}
+        {% if r.optout %}<br><span class="muted">DMs off: {{ "they tapped Stop" if r.optout == "stop" else "they said Not me" }}</span>{% endif %}</td>
+      <td>
+        <form method="get" action="/identity#p{{ r.plex_user_id }}" class="inline">
+          <input type="hidden" name="search_for" value="{{ r.plex_user_id }}">
+          <input name="q" placeholder="Discord name starts with…" value="{{ q if search_for == r.plex_user_id else '' }}" maxlength="100" {% if not search_on %}disabled{% endif %}>
+          <button {% if not search_on %}disabled{% endif %}>Find</button>
+        </form>
+        {% if r.discord or not r.manual_lock %}
+        <form method="post" action="/identity/{{ r.plex_user_id }}/unlink" class="inline">{{ csrf_field() }}<button>{{ "Unlink" if r.discord else "Keep unlinked" }}</button></form>
+        {% elif r.manual_lock %}
+        <form method="post" action="/identity/{{ r.plex_user_id }}/release" class="inline">{{ csrf_field() }}<button>Let Seerr manage it again</button></form>
+        {% endif %}
+        {% if search_for == r.plex_user_id %}
+          {% if search_error %}<p class="gap">{{ search_error }}</p>{% endif %}
+          {% if q and not results and not search_error %}<p class="gap">No members start with that.</p>{% endif %}
+          {% for m in results %}
+          <div>{{ m.display }} <span class="muted">@{{ m.username }} ({{ m.masked }})</span>
+            {% if m.this_one %}<span class="muted"> · already linked to this account</span>
+            {% elif m.taken_by %}<span class="muted"> · linked to {{ m.taken_by }}: unlink there first</span>
+            {% else %}<form method="post" action="/identity/{{ r.plex_user_id }}/link" class="inline">{{ csrf_field() }}<input type="hidden" name="discord_user_id" value="{{ m.id }}"><button>Link to {{ r.name }}</button></form>{% endif %}
+          </div>
+          {% endfor %}
+        {% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

@@ -59,6 +59,9 @@ when a new class of bug gets past the first review.
 - [ ] A comparison against a baseline uses the same population and the same rule as the baseline (movies vs movies, the same finish rule); a page never states behaviour the engine doesn't have yet. Lesson (T25).
 - [ ] Once a schema version is deployed, changes go in a new version; never edit a deployed one (v4 freezes at the T17 deploy). Lesson (T17 runbook).
 
+- [ ] An owner action that undoes a viewer's safety signal ("Not me", Stop) restores the safeguard that came with it (re-introduction, the Not me button) for the same pair too, and a UI never offers a one-click action that looks like a no-op. Lesson (T26).
+- [ ] Counts match the code's own definitions elsewhere (delivered = `sent_at` recorded, as in dm.py); a status that changes later (sending → expired) never moves a shown week's number into a different bucket. Lesson (T26).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

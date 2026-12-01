@@ -288,39 +288,80 @@ def sync_from_seerr(seerr: Seerr, store: FeedbackStore, now: float | None = None
 
     rep = store.write_now(apply)
     log.info("identity sync: %s", rep.summary())
+    record_weekly_coverage(store, at)
     return rep
 
 
+COVERAGE_KEY = "identity_coverage_weekly"
+COVERAGE_WEEKS = 26
+
+
+def record_weekly_coverage(store: FeedbackStore, now: float) -> None:
+    """S5 by week (M1.9): the week's latest linked / active / share, overwritten every hourly sync, so a
+    week keeps its last value. Best effort: a failure costs a data point, never the sync."""
+    from .schedule import week_start
+    try:
+        cov = coverage(store.db)
+        if cov is None:
+            return
+
+        def put(c: sqlite3.Connection) -> None:
+            try:
+                weeks = json.loads(kv_get(c, COVERAGE_KEY) or "{}")
+                weeks = weeks if isinstance(weeks, dict) else {}
+            except ValueError:
+                weeks = {}
+            weeks[str(int(week_start(now)))] = {"linked": cov["linked"], "active": cov["active"], "share": cov["share"]}
+            kv_set(c, COVERAGE_KEY, json.dumps(dict(sorted(weeks.items())[-COVERAGE_WEEKS:])))
+        store.write_now(put)
+    except Exception as e:  # noqa: BLE001 - best effort
+        log.warning("weekly coverage not recorded: %s", type(e).__name__)
+
+
 # --- coverage (M4.5, S5) ------------------------------------------------------------------------
+
+def active_viewers(db: DB) -> tuple[int, dict[int, dict[str, Any]]] | None:
+    """(snapshot run, {plex_user_id: {plex_user_id, account, plays}}) for viewers active in the 365 days up to
+    the latest snapshot's newest play. Cached on the DB object per snapshot (parsing a prod snapshot is the
+    expensive part, and the console reads this on every identity page). None when there's no snapshot."""
+    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
+    if row is None:
+        return None
+    rid = row["run_id"]
+    per_user = db.__dict__.get("_active_viewers", {}).get(rid)
+    if per_user is None:
+        plays = db.load_snapshot(rid).get("plays", [])
+        per_user = {}
+        if plays:
+            start = max(p["date"] for p in plays) - ACTIVE_DAYS * 86400
+            for p in plays:
+                if p["date"] < start:
+                    continue
+                u = per_user.setdefault(p["user_id"], {"plex_user_id": p["user_id"], "account": p["user"], "plays": 0})
+                u["plays"] += 1
+        db.__dict__["_active_viewers"] = {rid: per_user}   # replaced whole (atomic): threadpool readers never see it half-done
+    return rid, per_user
+
 
 def coverage(db: DB) -> dict[str, Any] | None:
     """Linked active viewers out of active viewers, and their share of plays, from the latest snapshot.
 
     Active = played something in the 365 days up to the snapshot's newest play. Plays are the snapshot's play rows
-    (resolved titles). None when there's no snapshot yet.
+    (resolved titles). Names follow `lineage.display_names` (friendly name first). None when there's no snapshot yet.
     """
-    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
-    if row is None:
+    from ..lineage import display_names
+    got = active_viewers(db)
+    if got is None:
         return None
-    snap = db.load_snapshot(row["run_id"])
-    plays = snap.get("plays", [])
-    if not plays:
-        return {"snapshot_run": row["run_id"], "active": 0, "linked": 0, "plays": 0, "linked_plays": 0,
-                "share": None, "unlinked": []}
-    end = max(p["date"] for p in plays)
-    start = end - ACTIVE_DAYS * 86400
-    per_user: dict[int, dict[str, Any]] = {}
-    for p in plays:
-        if p["date"] < start:
-            continue
-        u = per_user.setdefault(p["user_id"], {"plex_user_id": p["user_id"], "name": p["user"], "plays": 0})
-        u["plays"] += 1
+    run_id, per_user = got
+    names = display_names(db)
     linked_ids = {r[0] for r in db.conn.execute("SELECT plex_user_id FROM identity WHERE discord_user_id IS NOT NULL")}
     total = sum(u["plays"] for u in per_user.values())
     linked_plays = sum(u["plays"] for pid, u in per_user.items() if pid in linked_ids)
-    unlinked = sorted((u for pid, u in per_user.items() if pid not in linked_ids), key=lambda u: -u["plays"])
+    unlinked = sorted(({**u, "name": names.get(pid, u["account"])} for pid, u in per_user.items() if pid not in linked_ids),
+                      key=lambda u: -u["plays"])
     return {
-        "snapshot_run": row["run_id"],
+        "snapshot_run": run_id,
         "active": len(per_user),
         "linked": sum(1 for pid in per_user if pid in linked_ids),
         "plays": total,
