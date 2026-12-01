@@ -38,6 +38,9 @@ when a new class of bug gets past the first review.
 - [ ] `/healthz` and flags are LAN-readable: counts and names only.
 - [ ] Log labels carry kinds and prompt/digest ids, never user IDs.
 
+- [ ] A retry-next-run path has an end: classify the error (gone/refused = terminal with a recorded reason; transient = retry), and a repeated failure doesn't write the same event every pass. Lesson (T16b): a deleted series would have been retried and logged weekly for two years.
+- [ ] Every explicit `commit()` sequence of two statements uses `with conn:` (commit or roll back), so a failure never leaves the write lock held.
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

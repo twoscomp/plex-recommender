@@ -1,23 +1,21 @@
-Task: T16    Date: 2026-11-30    Result: PASS
-Suite: 601/601  (command: uv run pytest -q)
+Task: T16b    Date: 2026-11-30    Result: PASS
+Suite: 628/628  (command: uv run pytest -q)
 
-New/changed tests (tests/test_backfill.py; the developer's 15 cover the named tests):
-- test_backfill_twice_replaces_rows: a rerun on a 'backfill' run replaces candidate/seed/input rows, no doubling; replay identical.
-- test_today_comes_from_run_start_not_snapshot: run_input `today` = the run's local start date (29 Nov, 7 Dec).
-- test_summary_lists_pick_add_picks_skipped: a summary pick with no `recommendation` row still counts for caps and matches.
-- test_summaryless_run_falls_back_to_recommendation_rows: summary NULL uses recommendation rows.
-- test_lineage_none_target_is_backfillable: target lineage 'none' becomes 'backfill', failure gap cleared.
-- test_missing_details_is_a_gap: deleted `details` rows give the "title details missing" gap.
-- test_extra_replayed_pick_never_shows_picked: a trimmed summary pick never ends as 'picked' candidate.
-Mutation check (scratch copy, src untouched): making `recommended` empty (`WHERE 0 AND run_id < ?`) fails test_recommended_as_of_run, test_two_source_backups_7dec_and_29nov, test_llm_answers_come_from_the_backup and test_cli_backfill.
+New/changed tests (tester additions in tests/test_lifecycle.py; the implementer's 7 + tests/test_seerr.py (8) reviewed and kept):
+- test_search_fails_after_update_is_retried_idempotently — update OK, search_series ApiError: row stays imported, next pass converts, repeating update/search is harmless (G1).
+- test_non_api_error_in_promote_propagates_and_row_stays_imported — a KeyError is not swallowed; row stays imported, no event written.
+- test_failed_promotion_event_uses_pass_time_and_is_capped — failed-promotion event `at` == pass `now`, detail <= 300 chars.
+- test_movie_conversion_writes_converted_event_with_pass_time — movie conversion: status converted, one event, `at` == now, no promotion.
+Already covered by the implementer's tests: test_promote_api_error_not_marked_converted, test_promote_retried_next_run (also checks no second promotion once converted), test_promote_retried_even_after_the_window_closes, test_each_status_change_writes_one_event_in_the_same_commit (imported/failed_download/not_converted, `at`==now), test_status_change_and_event_commit_together, test_dry_run_writes_no_events; test_seerr.py (paging, capped page size, short list, repeated ids).
+
+Mutation check: replaced the `continue` after a failed promotion with `pass` (so the row is written 'converted' anyway). Failed: test_promote_api_error_not_marked_converted, test_promote_retried_next_run, test_promote_retried_even_after_the_window_closes, and the new search-fails test (4 failures). Source restored afterwards; suite is back to 628 passing.
 
 Failures: none.
 
 Untested criteria (and why):
-- An extra replayed pick (replay picks a title the run didn't) in a lane where caps equal the recorded count is only reached via a swapped pick (test_unmatched_pick_marked_gap covers explain's 'ranked / not picked' row for it); my trimmed-summary test can't produce a true extra because caps follow the recorded count.
-- `today` mattering to scoring (freshness / new-release) isn't asserted separately; only its derivation is. The fixture doesn't make dates change the picks.
-- Peak RSS and the real 32-pick reproduction are T17 rehearsal items.
+- `collect` survives a capped Seerr page size end to end: no collect test harness exists (no tests/test_collect*); collect.py:94 just iterates `c.seerr.requests()`, and requests() itself is tested with MockTransport. Not added.
+- Secrets in the stored error string: the event detail stores `str(ApiError)`, which is the client's message (method, path, status). I did not verify that BaseClient never includes query strings or headers; reviewer should confirm against clients/base.py (the Seerr key is a header, so not expected).
+- Busy-DB behavior of the new event writes: covered by the existing test_writer_not_blocked_during_lifecycle for the per-row commit; no dedicated test for _event.
 
 ## Re-run after review fixes (main session)
-Result: PASS. Suite: see below. Backfill tests 31: cache judged at run time (a stale row is a miss replayed as 404; a late row is a gap), failed source run refused, order mismatch not matched, unreproduced pick in a second lane never shows dropped, LLM-failed lanes reproduced as none, the CLI never migrates or creates the target (dry-run on v3: bytes unchanged, no pre-v file; real mode exit 2; missing path exit 2, no file), a busy target gives per-run errors with nothing half-written and a re-run succeeds. Tests now run the "live" runs on a simulated clock and without `today` (as run_once did); the tester's `today` and extra-pick tests were updated to the old engine's behaviour and configured caps.
-Suite: 610 passed, 2 warnings in 46.11s
+Result: PASS. Suite 643/643. Covered: permanent promotion failures (404/410/400/422, series gone from the snapshot, wrong-shaped response) are terminal after one pass (converted, "not promoted: ..."), not retried, one event over three passes; transient failures (no response, 401/403/429/5xx) retried every pass with a single `promotion_failed` event, plus a new event when the error changes; no response body in `detail`; a failed transition rolls back and releases the lock (another connection writes at once); `imported` events stamped with the import time; Seerr re-reads once on a request added mid-read and raises on a second bad read. The tester's KeyError test now expects a terminal conversion instead of a crash (G1).

@@ -1,24 +1,19 @@
-# Review: T16 backfill-lineage
+# Review: T16b retry a failed show promotion (+ Seerr paging, recommendation_event writer)
 
-**Final verdict: PASS** (same reviewer, two re-checks; suite 610/610)
+**Final verdict: PASS** (same reviewer, one re-check; suite 643/643)
 
 ## First review: CHANGES REQUESTED (all fixed)
-1. **[major] Cache rows were used whatever their age.** A row past its max age at the run's start was re-fetched by the run (e.g. a 7 Dec seed list from 29 Nov whose re-fetch 404'd), so the backup's copy isn't what it read: spurious mismatches, or made-up seed edges. **Fixed:** `SourceDB.as_of` judges each row at the run's start (stale = miss, following the endpoint's rules); a row fetched after the run finished is a gap. The test world now runs its live runs on a simulated clock.
-2. **[major] The target was opened with `DB()`, which migrates**: `--dry-run` against prod before T17 would have put v4 on prod and written a pre-v copy; a missing path created a DB. **Fixed:** `--dry-run` opens `mode=ro`; real mode refuses an older schema unless `--migrate`; a missing file exits 2.
-3. [minor] `today` came from the local start date; the old engine used the snapshot's UTC date. **Fixed:** `today=None` (test with a 20:30 CST run).
-4. [minor] Caps for manual/schedule runs were lowered to the recorded count, hiding a cap the new code would fill. **Fixed:** configured caps plus a gap; only a topoff takes recorded counts.
-5. [minor] `matched_all` ignored order. **Fixed** (plus an order gap).
-6. [minor] Lineage and archive were separate transactions and a busy lock crashed the command. **Fixed:** `archive.write` inside the same transaction; `OperationalError` per run.
-7. [minor] An unreproduced pick also seen in another lane showed "dropped" beside "added". **Fixed:** explain uses the rec's own lane.
-8. [minor] Failed source runs were accepted. **Fixed:** refused.
-9. [minor] Replay skipped summary lanes missing from inputs. **Fixed.**
-Notes applied: native re-check inside the write (`before` hook), snapshot comparison, gap titles from the summary, `recorded_picks` in lineage.py, LLM lanes that failed in the run reproduced as none, and an early read-only dry-run suggestion carried to T17.
+1. **[major] A permanent promotion failure was retried and logged every pass, without end** (a series deleted inside its window → about 100 identical events over two years, then a wrong `not_converted`). **Fixed:** `_promote` classifies errors. Permanent (400/404/410/422, wrong-shaped response, series missing from the snapshot) → converted with "not promoted: <reason>" (`promote_skipped`). Transient (no response, 401/403/429/5xx) → retried every pass with one `promotion_failed` event (a new one only when the error changes).
+2. [minor] The failure event reused status `imported`. **Fixed:** `promotion_failed`; semantics recorded in plan §2.1.
+3. [minor] A failed event insert left a transaction holding the write lock. **Fixed:** `with db.conn:` in `_transition` and `_event`.
+4. [minor] A request added mid-read made Seerr paging raise and fail the run. **Fixed:** a shared `_all()` re-reads once, then raises (requests and users).
+5. [minor] A wrong-shaped Sonarr response crashed the run. **Fixed:** treated as permanent.
+6. [minor] The `imported` event was stamped with the pass time and a raw epoch. **Fixed:** `at` = the import time, detail "file imported".
+Event details hold no response bodies (the console is LAN-readable).
 
-## Re-check: PASS
-Notes applied: the docstring (no "whatever their age"), a real-mode LLM-lane test asserting empty suggestions and the recorded error, one shared `summary_lanes` helper.
+## Re-check: PASS, no findings.
+Notes applied: the re-read is logged only on an actual re-read; the length-cap test was renamed (reasons are short now); a T17 pre-check confirms Sonarr's series list is complete. Pre-existing issue carried to T35: with `s1_total` unknown, conversion falls to 1 episode.
 
-## Final check: PASS, no findings.
+Checklist: two new lines (retry paths need an end; two-statement commits use `with conn:`).
 
-Carried to T17: an early read-only `--dry-run` against the real 29 Nov backup (needs owner OK), `--migrate` on the rehearsal copy, and a peak-RSS check that includes the backfill. Checklist: two new lines (cache freshness as of the run; `DB()` migrates on open).
-
-The tester's first pass: PASS (601) with a mutation check on `recommended`; two of its tests were updated to the old engine's `today` and configured caps.
+The tester's first pass: PASS (628) with a mutation check; its KeyError test now expects a terminal conversion (G1).

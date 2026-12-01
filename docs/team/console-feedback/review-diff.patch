@@ -1,1151 +1,636 @@
-diff --git a/src/recommender/archive.py b/src/recommender/archive.py
-index 70f12c0..a3d2f39 100644
---- a/src/recommender/archive.py
-+++ b/src/recommender/archive.py
-@@ -69,22 +69,23 @@ class Recorder:
-         return {k: json.loads(zlib.decompress(self.blobs[h])) for k, h in self.keys.items()}
+diff --git a/src/recommender/clients/seerr.py b/src/recommender/clients/seerr.py
+index 609eb88..7810f55 100644
+--- a/src/recommender/clients/seerr.py
++++ b/src/recommender/clients/seerr.py
+@@ -1,40 +1,54 @@
+ from __future__ import annotations
  
- 
--def save(db: DB, run_id: int, recorder: Recorder, now: float | None = None) -> dict[str, int]:
--    """Store the run's responses in one transaction. Returns counts (keys, new blobs)."""
-+def write(c: sqlite3.Connection, run_id: int, recorder: Recorder, now: float | None = None) -> dict[str, int]:
-+    """Store a run's responses on an open transaction (replacing any earlier archive of the run)."""
-     now = now if now is not None else time.time()
-     rows = sorted(recorder.keys.items())
-+    new = 0
-+    c.execute("DELETE FROM run_response WHERE run_id = ?", (run_id,))
-+    for h, blob in recorder.blobs.items():
-+        new += c.execute("INSERT INTO response_blob (hash, body) VALUES (?, ?) ON CONFLICT (hash) DO NOTHING",
-+                         (h, blob)).rowcount
-+    c.executemany("INSERT INTO run_response (run_id, key, hash, archived_at) VALUES (?, ?, ?, ?)",
-+                  [(run_id, key, h, now) for key, h in rows])
-+    return {"keys": len(rows), "new_blobs": new}
- 
--    def write(c: sqlite3.Connection) -> dict[str, int]:
--        new = 0
--        c.execute("DELETE FROM run_response WHERE run_id = ?", (run_id,))
--        for h, blob in recorder.blobs.items():
--            new += c.execute("INSERT INTO response_blob (hash, body) VALUES (?, ?) ON CONFLICT (hash) DO NOTHING",
--                             (h, blob)).rowcount
--        c.executemany("INSERT INTO run_response (run_id, key, hash, archived_at) VALUES (?, ?, ?, ?)",
--                      [(run_id, key, h, now) for key, h in rows])
--        return {"keys": len(rows), "new_blobs": new}
- 
--    return FeedbackStore(db).write_now(write)
-+def save(db: DB, run_id: int, recorder: Recorder, now: float | None = None) -> dict[str, int]:
-+    """Store the run's responses in one transaction. Returns counts (keys, new blobs)."""
-+    return FeedbackStore(db).write_now(lambda c: write(c, run_id, recorder, now))
- 
- 
- def record_run(db: DB, run_id: int, recorder: Recorder | None) -> str | None:
-diff --git a/src/recommender/backfill.py b/src/recommender/backfill.py
-new file mode 100644
-index 0000000..8befc82
---- /dev/null
-+++ b/src/recommender/backfill.py
-@@ -0,0 +1,289 @@
-+"""`backfill-lineage` (M2.4): lineage for runs recorded before lineage existed, from a backup engine.db.
-+
-+For each given run, the cycle is replayed **cache-only** from the backup (opened `?immutable=1`, so
-+nothing can write to it), with the inputs that run had:
-+- the snapshot it collected, and `today` = that snapshot's collection date (as the old engine did);
-+- the TMDB and LLM answers in the backup, each judged as of the run: a row older than its max age
-+  when the run started was re-fetched by the run, so the backup's copy isn't what it read (a miss);
-+  a row fetched after the run finished replaced what it read (a gap);
-+- `recommended` = the picks of earlier runs;
-+- the configured caps (a topoff's caps = its recorded pick count per lane: it raised caps in memory
-+  only; MMR is greedy and the new-release slot comes first, so the first k picks equal a run with a
-+  larger cap);
-+- no LLM suggestions for a lane whose LLM call failed or was off in the run (its summary says so).
-+The replayed picks are compared, in order, with the recorded ones (the run summary's pick list;
-+`recommendation` rows if the summary has none). The result is written into the target DB as
-+`lineage='backfill'`, with the bodies used archived (so the run becomes exactly replayable) and
-+every gap listed in `lineage_gaps`.
-+
-+A recorded pick the replay doesn't reproduce keeps only its stored data (its candidate rows are
-+removed, so explain never shows it as "ranked" next to an added status) and is named in the gaps.
-+A replayed pick that wasn't recorded is stored as ranked, not picked.
-+
-+Decisions: a `recommendations` list missing from the backup is a TMDB 404 (the live client never
-+cached 404s and returned []); a missing `details` row is an unknown title ({}), as the live client
-+cached 404s; a missing discover/trending/search row or LLM answer means the backup doesn't hold the
-+run's inputs, and that run fails with a clear message (nothing written).
-+"""
-+
-+from __future__ import annotations
-+
-+import json
 +import logging
-+import sqlite3
-+from pathlib import Path
-+from typing import Any
 +
-+from . import archive
-+from .clients.base import ApiError
-+from .clients.tmdb import Tmdb
-+from .config import Config
-+from .db import DB
-+from .lineage import persist_cycle, recorded_picks, recorded_titles, summary_lanes
-+from .llm import LlmSource
-+from .pipeline import run_cycle
-+
+ from .base import ApiError, BaseClient
+ 
+ 
 +log = logging.getLogger(__name__)
-+TRIGGERS = ("manual", "topoff", "schedule")
-+LATE_SLACK_S = 5          # a row written in the run's last seconds is still the run's own
 +
 +
-+class BackfillError(Exception):
-+    """This run can't be backfilled; the message says why. Nothing was written for it."""
+ class Seerr(BaseClient):
+     name = "seerr"
+ 
+     def __init__(self, url: str, api_key: str, **kw):
+         super().__init__(url, headers={"X-Api-Key": api_key}, timeout=60, **kw)
+ 
++    def _all(self, path: str, label: str, **params) -> list[dict]:
++        """Every row of a paged list. Pages advance by what actually came back (a server capping the
++        page size would otherwise skip rows), and the list is re-read once from scratch if it comes
++        back short or with repeats (a row added or removed mid-read shifts the pages); a second bad
++        read raises: callers act on the full list, so a silently partial one is worse than none."""
++        problem = ""
++        for attempt in range(2):
++            if attempt:
++                log.warning("%s; reading it again", problem)
++            out: list[dict] = []
++            while True:
++                page = self.get(path, take=100, skip=len(out), **params)
++                total = page["pageInfo"]["results"]
++                out += page["results"]
++                if len(out) >= total:
++                    if len({r["id"] for r in out}) == len(out):
++                        return out
++                    problem = f"seerr: {label} list has repeated {label}s; paging isn't working"
++                    break
++                if not page["results"]:
++                    problem = f"seerr: {label} list stopped at {len(out)} of {total}"
++                    break
++        raise ApiError(problem)
++
+     def requests(self) -> list[dict]:
+-        out, skip, take = [], 0, 100
+-        while True:
+-            page = self.get("/api/v1/request", take=take, skip=skip, filter="all", sort="added")
+-            out += page["results"]
+-            skip += take
+-            if skip >= page["pageInfo"]["results"]:
+-                return out
++        """All Seerr requests (a request deleted mid-read can still be missed once; it's back next run)."""
++        return self._all("/api/v1/request", "request", filter="all", sort="added")
+ 
+     def users(self) -> list[dict]:
+         """All Seerr users (id, plexId, plexUsername, displayName, ...).
+ 
+-        Pages advance by what actually came back, and a short list raises: the identity sync
+-        unlinks users missing from it, so a silently partial list would unlink real viewers.
++        A short list raises (see `_all`): the identity sync unlinks users missing from it, so a
++        silently partial list would unlink real viewers.
+         """
+-        out: list[dict] = []
+-        while True:
+-            page = self.get("/api/v1/user", take=100, skip=len(out))
+-            total = page["pageInfo"]["results"]
+-            out += page["results"]
+-            if len(out) >= total:
+-                if len({u["id"] for u in out}) != len(out):   # a server ignoring `skip` repeats page 1
+-                    raise ApiError("seerr: user list has repeated users; paging isn't working")
+-                return out
+-            if not page["results"]:
+-                raise ApiError(f"seerr: user list stopped at {len(out)} of {total}")
++        return self._all("/api/v1/user", "user")
+ 
+     def discord_ids(self, user_id: int) -> list[str]:
+         """The Discord IDs a user saved in their Seerr notification settings, and nothing else.
+diff --git a/src/recommender/lifecycle.py b/src/recommender/lifecycle.py
+index 05767b3..2a4dfee 100644
+--- a/src/recommender/lifecycle.py
++++ b/src/recommender/lifecycle.py
+@@ -22,13 +22,31 @@ def _ts(iso: str | None) -> float | None:
+     return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() if iso else None
+ 
+ 
+-def _write(db: DB, sql: str, params: tuple, dry_run: bool = False) -> None:
+-    """One statement, committed at once: never hold the write lock across the Arr calls in this loop.
+-    A dry run computes and reports everything but writes no status change."""
++def _transition(db: DB, rid: int, status: str, sql: str, params: tuple, *, at: float, detail: str | None = None,
++                dry_run: bool = False) -> None:
++    """A status change and its `recommendation_event` row, in one commit (the console's history, M1.4).
++    Committed at once: never hold the write lock across the Arr calls in this loop. A dry run computes
++    and reports everything but writes neither."""
+     if dry_run:
+         return
+-    db.conn.execute(sql, params)
+-    db.conn.commit()
++    with db.conn:                                  # commit both, or roll both back (never leave the lock held)
++        db.conn.execute(sql, params)
++        db.conn.execute("INSERT INTO recommendation_event (rec_id, at, status, detail) VALUES (?, ?, ?, ?)",
++                        (rid, at, status, detail))
 +
 +
-+class SourceDB:
-+    """A backup engine.db, read-only and immutable: the backfill can't change it, even by accident.
-+
-+    `as_of(started, finished)` makes cache reads answer as the run saw them (see the module doc)."""
-+
-+    def __init__(self, path: str | Path):
-+        p = Path(path).resolve()
-+        if not p.is_file():
-+            raise FileNotFoundError(f"no backup at {p}")
-+        if Path(str(p) + "-wal").exists():
-+            # immutable=1 ignores a WAL file, so rows still in it would silently be missing
-+            raise ValueError(f"{p} has a -wal file; use a `.backup` or `VACUUM INTO` copy, not a raw file copy")
-+        self.path = str(p)
-+        self.conn = sqlite3.connect(p.as_uri() + "?immutable=1", uri=True)
-+        self.conn.row_factory = sqlite3.Row
-+        self.conn.execute("PRAGMA query_only = ON")
-+        self.as_of(None, None)
-+
-+    def as_of(self, started_at: float | None, finished_at: float | None) -> None:
-+        self.started_at, self.finished_at = started_at, finished_at
-+        self.stale: list[str] = []
-+        self.late: list[str] = []
-+
-+    def cache_get(self, key: str, max_age_s: float | None = None) -> Any | None:
-+        row = self.conn.execute("SELECT body, fetched_at FROM http_cache WHERE key = ?", (key,)).fetchone()
-+        if row is None:
-+            return None
-+        if self.started_at is not None and max_age_s is not None and self.started_at - row["fetched_at"] > max_age_s:
-+            self.stale.append(key)            # the run re-fetched this; its answer isn't in the backup
-+            return None
-+        if self.finished_at is not None and row["fetched_at"] > self.finished_at + LATE_SLACK_S:
-+            self.late.append(key)             # refreshed after the run: may not be what it read
-+        return json.loads(row["body"])
-+
-+    def cache_put(self, key: str, value: Any) -> None:
-+        """Never writes (a 404 branch in the client would otherwise try to cache {})."""
-+
-+    def load_snapshot(self, run_id: int) -> dict:
-+        row = self.conn.execute("SELECT body FROM snapshot WHERE run_id = ?", (run_id,)).fetchone()
-+        if row is None:
-+            raise BackfillError(f"the backup has no snapshot for run {run_id}")
-+        return json.loads(row["body"])
-+
-+    def recommended_keys(self) -> set[tuple[str, int]]:
-+        raise AssertionError("the backfill passes `recommended` explicitly")
-+
-+
-+class CacheOnlyTmdb(Tmdb):
-+    """Tmdb over a SourceDB that never fetches: a cache miss is answered as a TMDB 404, and counted.
-+
-+    It reuses `Tmdb.cached` (so the archive recorder sees exactly what the cycle read, 404s included)
-+    and every endpoint's own 404 handling."""
-+
-+    def __init__(self, db: SourceDB):
-+        super().__init__("cache-only", db, retries=0)
-+        self.misses: list[str] = []
-+
-+    def get(self, path: str, **params) -> Any:
-+        self.misses.append(path)
-+        raise ApiError(f"cache-only: GET {path}: HTTP 404 (not in the backup)", status=404)
-+
-+
-+class _LlmMiss(Exception):
-+    pass
-+
-+
-+class CacheOnlyLlm(LlmSource):
-+    """LlmSource that never calls the model: cached answers only. A lane whose LLM call failed or was
-+    off in the recorded run (`lane_errors` from its summary) gets no suggestions, as it did then."""
-+
-+    def __init__(self, *a, lane_errors: dict[str, str] | None = None, **k):
-+        super().__init__(*a, **k)
-+        self.lane_errors = lane_errors or {}
-+
-+    def suggestions(self, lane, profile):
-+        err = self.lane_errors.get(lane)
-+        if err in ("unavailable", "disabled"):
-+            return [], {"lane": lane, "asked": self.cfg.llm.suggestions, "returned": 0, "resolved": 0,
-+                        "error": err, "source": "as recorded"}
-+        return super().suggestions(lane, profile)
-+
-+    def _chat(self, prompt: str) -> dict:
-+        raise _LlmMiss("an LLM answer the run used isn't in the backup")
-+
-+
-+def _miss_kind(path: str) -> str:
-+    if path.endswith("/recommendations"):
-+        return "recommendations"
-+    if path.startswith(("/movie/", "/tv/")):
-+        return "details"
-+    return "other"
-+
-+
-+def _lane_llm_errors(src: SourceDB, run_id: int) -> dict[str, str]:
-+    """Per lane, the LLM error the run's summary recorded (unavailable, disabled, ...), if any."""
-+    out = {}
-+    for lane, v in (summary_lanes(src, run_id) or {}).items():
-+        err = ((v or {}).get("llm") or {}).get("error")
-+        if err:
-+            out[lane] = err
-+    return out
-+
-+
-+def backfill_run(src: SourceDB, target, run_id: int, trigger: str, cfg: Config, *,
-+                 dry_run: bool = False) -> dict:
-+    """Replay one recorded run from the backup and (unless dry_run) write its lineage into target.
-+    `target` is a DB (or, for a dry run, anything with a read-only `.conn`)."""
-+    if trigger not in TRIGGERS:
-+        raise BackfillError(f"run {run_id}: trigger must be one of {', '.join(TRIGGERS)}")
-+    s_run = src.conn.execute("SELECT * FROM run WHERE id = ?", (run_id,)).fetchone()
-+    if s_run is None or s_run["kind"] != "run":
-+        raise BackfillError(f"run {run_id} isn't a live run in the backup")
-+    if s_run["status"] != "ok":
-+        raise BackfillError(f"run {run_id} didn't finish ok in the backup (status {s_run['status']}); nothing to backfill")
-+    t_run = target.conn.execute("SELECT * FROM run WHERE id = ?", (run_id,)).fetchone()
-+    if t_run is None or t_run["kind"] != "run" or abs(t_run["started_at"] - s_run["started_at"]) > 1:
-+        raise BackfillError(f"run {run_id} in the target isn't the backup's run {run_id} (different database?)")
-+    if "lineage" in t_run.keys() and t_run["lineage"] == "native":
-+        raise BackfillError(f"run {run_id} already has native lineage; a backfill would replace better data")
-+    t_snap = target.conn.execute("SELECT body FROM snapshot WHERE run_id = ?", (run_id,)).fetchone()
-+    if t_snap is None:
-+        raise BackfillError(f"the target has no snapshot for run {run_id} (replay needs it)")
-+    snap = src.load_snapshot(run_id)
-+    if json.loads(t_snap["body"]) != snap:
-+        raise BackfillError(f"run {run_id}: the target's snapshot differs from the backup's (different database?)")
-+    s_recs = {(r[0], r[1]) for r in src.conn.execute("SELECT media_type, tmdb_id FROM recommendation WHERE run_id = ?", (run_id,))}
-+    t_recs = {(r[0], r[1]) for r in target.conn.execute("SELECT media_type, tmdb_id FROM recommendation WHERE run_id = ?", (run_id,))}
-+    if s_recs != t_recs:
-+        raise BackfillError(f"run {run_id}: the target's picks differ from the backup's (different database?)")
-+
-+    recorded = recorded_picks(src, run_id)
-+    titles = recorded_titles(src, run_id)
-+    recommended = {(r[0], r[1]) for r in src.conn.execute(
-+        "SELECT media_type, tmdb_id FROM recommendation WHERE run_id < ?", (run_id,))}
-+
-+    gaps: list[str] = []
-+    run_cfg = cfg.model_copy(deep=True)
-+    for lane, lane_cfg in run_cfg.output.lanes.items():
-+        n = len(recorded.get(lane, []))
-+        if trigger == "topoff":
-+            lane_cfg.cap = n                  # a topoff's caps lived in memory only: its pick counts
-+        elif n > lane_cfg.cap:
-+            gaps.append(f"lane {lane}: {n} picks recorded, more than its cap {lane_cfg.cap} (config changed since?)")
-+        elif n < lane_cfg.cap:
-+            gaps.append(f"lane {lane}: {n} picks recorded, fewer than its cap {lane_cfg.cap}")
-+
-+    src.as_of(s_run["started_at"], s_run["finished_at"])
-+    tmdb = CacheOnlyTmdb(src)
-+    rec = archive.Recorder()
-+    tmdb.recorder = rec
-+    llm = CacheOnlyLlm(run_cfg, "backfill", src, tmdb, recorder=rec, lane_errors=_lane_llm_errors(src, run_id))
-+    try:
-+        # today=None: the cycle takes the snapshot's collection date, exactly as the old engine's run did
-+        results = run_cycle(run_cfg, snap, tmdb, src, llm, recommended=recommended)
-+    except _LlmMiss as e:
-+        raise BackfillError(f"run {run_id}: {e}") from None
-+    except ApiError as e:
-+        raise BackfillError(f"run {run_id}: the backup lacks a response the run read ({e})") from None
-+    finally:
-+        tmdb.recorder = None
-+        stale, late = list(src.stale), list(src.late)
-+        src.as_of(None, None)
-+
-+    kinds: dict[str, int] = {}
-+    for path in tmdb.misses:
-+        kinds[_miss_kind(path)] = kinds.get(_miss_kind(path), 0) + 1
-+    if kinds.get("details"):
-+        gaps.append(f"{kinds['details']} title details missing from the backup (treated as unknown titles)")
-+    if late:
-+        gaps.append(f"{len(late)} cached responses were refreshed after the run (they may differ from what it read)")
-+
-+    report: dict[str, Any] = {"run_id": run_id, "trigger": trigger, "lanes": {},
-+                              "missing_recommendation_lists": kinds.get("recommendations", 0),
-+                              "stale_rows": len(stale), "late_rows": len(late), "written": False}
-+    replayed = {r.lane: [p.c.tmdb_id for p in r.picks] for r in results}
-+    unmatched: dict[str, set[int]] = {}
-+    extra: dict[str, set[int]] = {}
-+    for r in results:
-+        for c in r.all_candidates:
-+            titles.setdefault((r.lane, c.tmdb_id), c.title)
-+    for lane in sorted(set(recorded) | set(replayed)):
-+        want, got = recorded.get(lane, []), replayed.get(lane, [])
-+        unmatched[lane] = set(want) - set(got)
-+        extra[lane] = set(got) - set(want)
-+        report["lanes"][lane] = {"recorded": len(want), "matched": len(set(want) & set(got)),
-+                                 "unmatched": sorted(unmatched[lane]), "extra": sorted(extra[lane]),
-+                                 "same_order": want == got}
-+        for tid in sorted(unmatched[lane]):
-+            gaps.append(f"pick {titles.get((lane, tid)) or tid} ({lane}) not reproduced: "
-+                        "seed weights not recorded for this pick")
-+        for tid in sorted(extra[lane]):
-+            gaps.append(f"{titles.get((lane, tid)) or tid} ({lane}) picked by the replay but not by the run; "
-+                        "stored as ranked")
-+        if want != got and not unmatched[lane] and not extra[lane]:
-+            gaps.append(f"lane {lane}: same picks as the run, in a different order")
-+    report["gaps"] = gaps
-+    report["matched_all"] = all(v["same_order"] for v in report["lanes"].values())
++def _event(db: DB, rid: int, status: str, *, at: float, detail: str, dry_run: bool = False) -> None:
++    """An event without a status change (`promotion_failed`: a promotion that will be retried).
++    Written only when it says something new: not if the row's latest event already says the same."""
 +    if dry_run:
-+        return report
-+
-+    def guard(c: sqlite3.Connection) -> None:     # re-checked inside the write (check-then-act)
-+        row = c.execute("SELECT lineage FROM run WHERE id = ?", (run_id,)).fetchone()
-+        if row and row[0] == "native":
-+            raise BackfillError(f"run {run_id} got native lineage meanwhile; not overwritten")
-+
-+    archived: dict[str, int] = {}
-+
-+    def adjust(c: sqlite3.Connection) -> None:
-+        for lane in unmatched:
-+            for tid in unmatched[lane]:          # stored data only: explain falls back to the recommendation row
-+                c.execute("DELETE FROM candidate WHERE run_id = ? AND lane = ? AND tmdb_id = ?", (run_id, lane, tid))
-+                c.execute("DELETE FROM candidate_seed WHERE run_id = ? AND lane = ? AND cand_tmdb_id = ?",
-+                          (run_id, lane, tid))
-+            for tid in extra[lane]:
-+                c.execute("UPDATE candidate SET outcome = 'ranked', pick_rank = NULL, slot = NULL, mmr_penalty = NULL"
-+                          " WHERE run_id = ? AND lane = ? AND tmdb_id = ?", (run_id, lane, tid))
-+        archived.update(archive.write(c, run_id, rec))   # same transaction: lineage and archive, or neither
-+
-+    persist_cycle(target, run_id, results, cfg=run_cfg, snapshot_run_id=run_id, trigger=trigger,
-+                  lineage="backfill", gaps=gaps, before=guard, after=adjust)
-+    report["archive"] = archived
-+    report["written"] = True
-+    return report
-+
-+
-+def parse_runs(spec: str) -> list[tuple[int, str]]:
-+    """"1:manual,3:topoff" -> [(1, 'manual'), (3, 'topoff')]."""
-+    out = []
-+    for part in spec.split(","):
-+        rid, sep, trig = part.strip().partition(":")
-+        if not sep or not rid.isdigit() or trig not in TRIGGERS:
-+            raise ValueError(f"--runs: expected RUN:TRIGGER pairs like 1:manual,3:topoff (triggers "
-+                             f"{', '.join(TRIGGERS)}), got {part.strip()!r}")
-+        out.append((int(rid), trig))
-+    return out
-diff --git a/src/recommender/cli.py b/src/recommender/cli.py
-index 3de717e..cc03e5c 100644
---- a/src/recommender/cli.py
-+++ b/src/recommender/cli.py
-@@ -369,6 +369,61 @@ def cmd_explain(args) -> int:
-     return 0
++        return
++    last = db.conn.execute("SELECT status, detail FROM recommendation_event WHERE rec_id = ? ORDER BY at DESC, rowid DESC"
++                           " LIMIT 1", (rid,)).fetchone()
++    if last and tuple(last) == (status, detail):
++        return
++    with db.conn:
++        db.conn.execute("INSERT INTO recommendation_event (rec_id, at, status, detail) VALUES (?, ?, ?, ?)",
++                        (rid, at, status, detail))
  
  
-+def _open_backfill_target(path, dry_run: bool, migrate: bool):
-+    """The target engine.db, opened so a dry run can't write and a real run never migrates by surprise."""
-+    import sqlite3
-+    from pathlib import Path
-+    from types import SimpleNamespace
-+
-+    from .db import SCHEMA
-+    p = Path(path)
-+    if not p.is_file():
-+        raise ValueError(f"no engine.db at {p} (the target must be the existing engine database)")
-+    probe = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True)
-+    try:
-+        version = probe.execute("PRAGMA user_version").fetchone()[0]
-+    finally:
-+        probe.close()
-+    if dry_run:                                   # read-only: no migration, no writes, whatever the version
-+        conn = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True)
-+        conn.row_factory = sqlite3.Row
-+        return SimpleNamespace(conn=conn, path=str(p))
-+    if version < len(SCHEMA) and not migrate:
-+        raise ValueError(f"the target is at schema v{version}, not v{len(SCHEMA)}: deploy the engine first "
-+                         "(it migrates), or pass --migrate on a copy")
-+    return DB(p)
-+
-+
-+def cmd_backfill_lineage(args) -> int:
-+    """Lineage for runs recorded before lineage existed, replayed cache-only from a backup (M2.4)."""
-+    import sqlite3
-+    from pathlib import Path
-+
-+    from . import backfill
-+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
-+    cfg = load_config(args.config)
-+    try:
-+        runs = backfill.parse_runs(args.runs)
-+        if Path(args.from_db).resolve() == Path(cfg.db_path).resolve():
-+            raise ValueError("--from-db is the target database itself; pass a backup copy")
-+        src = backfill.SourceDB(args.from_db)
-+        target = _open_backfill_target(cfg.db_path, args.dry_run, args.migrate)
-+    except (ValueError, FileNotFoundError, sqlite3.Error) as e:
-+        print(f"backfill-lineage: {e}", file=sys.stderr)
-+        return 2
-+    failed = False
-+    for run_id, trigger in runs:
-+        try:
-+            report = backfill.backfill_run(src, target, run_id, trigger, cfg, dry_run=args.dry_run)
-+        except (backfill.BackfillError, sqlite3.OperationalError) as e:   # e.g. the console held the lock
-+            print(json.dumps({"run_id": run_id, "error": f"{type(e).__name__}: {e}"}))
-+            failed = True
-+            continue
-+        print(json.dumps(report))
-+        failed = failed or not report["matched_all"]
-+    return 1 if failed else 0
-+
-+
- def main(argv=None) -> int:
-     ap = argparse.ArgumentParser(prog="recommender")
-     ap.add_argument("-c", "--config", help="config.yaml (default $RECOMMENDER_CONFIG or /data/config.yaml)")
-@@ -393,6 +448,12 @@ def main(argv=None) -> int:
-     ap_prune.add_argument("--older-than", required=True, metavar="DAYS")
-     ap_prune.add_argument("--force", action="store_true", help="allow less than 30 days")
-     ap_prune.set_defaults(fn=cmd_archive_prune)
-+    bf = sub.add_parser("backfill-lineage", help="lineage for pre-lineage runs from a backup, e.g. --from-db B --runs 1:manual,3:topoff")
-+    bf.add_argument("--from-db", required=True, metavar="PATH", help="a backup engine.db (opened read-only, immutable)")
-+    bf.add_argument("--runs", required=True, metavar="RUN:TRIGGER,...", help="e.g. 1:manual,3:topoff")
-+    bf.add_argument("--dry-run", action="store_true", help="replay and compare; write nothing")
-+    bf.add_argument("--migrate", action="store_true", help="migrate an older target first (for a copy; prod migrates on deploy)")
-+    bf.set_defaults(fn=cmd_backfill_lineage)
-     rp = sub.add_parser("replay", help="re-run a recorded run from its archive, offline; exit 1 if picks differ")
-     rp.add_argument("run_id", type=int)
-     rp.set_defaults(fn=cmd_replay)
-diff --git a/src/recommender/explain.py b/src/recommender/explain.py
-index f3b9076..ee93659 100644
---- a/src/recommender/explain.py
-+++ b/src/recommender/explain.py
-@@ -26,7 +26,7 @@ from . import archive
- from .archive import ArchiveMiss, ArchiveTmdb
- from .config import Config
- from .db import DB
--from .lineage import ENGINE_SECTIONS
-+from .lineage import ENGINE_SECTIONS, recorded_picks
- from .pipeline import run_cycle
- from .lanes import LANES
+ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool, now: float | None = None) -> dict:
+@@ -68,12 +86,14 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
+                     dates = [_ts(f["dateAdded"]) for f in files if f.get("dateAdded")]
+                     imported = min(dates) if dates else None
+             if imported:
+-                _write(db, "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid), dry_run)
++                _transition(db, rid, "imported", "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?",
++                            (imported, rid), at=imported, detail="file imported", dry_run=dry_run)
+                 status = "imported"
+                 stats["newly_imported"] += 1
+                 found_imports[rid] = imported
+             elif status == "added" and now - r["added_at"] > lc.download_grace_days * DAY:
+-                _write(db, "UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,), dry_run)
++                _transition(db, rid, "failed_download", "UPDATE recommendation SET status='failed_download' WHERE id=?",
++                            (rid,), at=now, detail=f"no file after {lc.download_grace_days} days", dry_run=dry_run)
+                 status = "failed_download"
+                 stats["failed_download"] += 1
+         imp = imported or r["imported_at"]   # carried locally: a dry run doesn't write it
+@@ -90,14 +110,30 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
+                     len({k for k, d in eps if imp <= d <= window_end}) >= max(1, (s1_total or 2) // 2)
+                     for eps in s1_eps.get(r["tmdb_id"], {}).values())
+             if converted:
+-                # promote before recording: if the process dies in between, the next run still promotes
++                # promote before recording: if the process dies in between, or Sonarr refuses, the row
++                # stays 'imported' and the next lifecycle pass promotes again
++                detail = f"finished within {lc.conversion_window_days} days"
+                 if r["media_type"] == "tv" and not dry_run:
+-                    _promote(sonarr, r["arr_id"], r["title"])
+-                    stats["promoted"] += 1
+-                _write(db, "UPDATE recommendation SET status='converted' WHERE id=?", (rid,), dry_run)
++                    if r["arr_id"] not in sonarr_by_id:
++                        outcome = ("permanent", "series no longer in Sonarr")
++                    else:
++                        outcome = _promote(sonarr, r["arr_id"], r["title"])
++                    if outcome is None:
++                        stats["promoted"] += 1
++                        detail += "; all seasons monitored"
++                    elif outcome[0] == "transient":   # Sonarr down or busy: retried next pass
++                        stats["promote_failed"] += 1
++                        _event(db, rid, "promotion_failed", at=now, detail=f"retried next run: {outcome[1]}")
++                        continue
++                    else:                             # it won't work by retrying: converted, not promoted
++                        stats["promote_skipped"] += 1
++                        detail += f"; not promoted: {outcome[1]}"
++                _transition(db, rid, "converted", "UPDATE recommendation SET status='converted' WHERE id=?", (rid,),
++                            at=now, detail=detail, dry_run=dry_run)
+                 stats["converted"] += 1
+             elif now > window_end:
+-                _write(db, "UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,), dry_run)
++                _transition(db, rid, "not_converted", "UPDATE recommendation SET status='not_converted' WHERE id=?",
++                            (rid,), at=now, detail=f"no finish within {lc.conversion_window_days} days", dry_run=dry_run)
+                 stats["not_converted"] += 1
  
-@@ -120,10 +120,17 @@ def replay(db: DB, run_id: int) -> ReplayResult:
-         raise ReplayUnavailable(f"run {run_id}: the archive lacks a response the replay needed ({e})") from None
-     out = ReplayResult(run_id=run_id, identical=True)
-     replayed = {r.lane: [p.c.tmdb_id for p in r.picks] for r in results}
--    for lane in sorted(set(inputs["lanes"]) | set(replayed)):
--        recorded = [r[0] for r in db.conn.execute(
--            "SELECT tmdb_id FROM candidate WHERE run_id = ? AND lane = ? AND outcome = 'picked' ORDER BY pick_rank",
--            (run_id, lane))]
-+    backfilled = _run(db, run_id)["lineage"] == "backfill"
-+    # a backfilled run is compared with what the run itself recorded (its summary's picks), not with
-+    # the candidate rows the backfill wrote from its own replay (that would be circular)
-+    original = recorded_picks(db, run_id) if backfilled else {}
-+    for lane in sorted(set(inputs["lanes"]) | set(replayed) | set(original)):
-+        if backfilled:
-+            recorded = original.get(lane, [])
-+        else:
-+            recorded = [r[0] for r in db.conn.execute(
-+                "SELECT tmdb_id FROM candidate WHERE run_id = ? AND lane = ? AND outcome = 'picked' ORDER BY pick_rank",
-+                (run_id, lane))]
-         out.lanes[lane] = {"recorded": recorded, "replayed": replayed.get(lane, [])}
-         if recorded != replayed.get(lane, []):
-             out.identical = False
-@@ -182,11 +189,16 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
-     run = db.conn.execute("SELECT * FROM run WHERE id = ?", (run_id,)).fetchone()
-     if run is None:
-         raise LookupError(f"no run {run_id}")
--    # the same title can be a candidate in two lanes: prefer where it was picked, then ranked, then dropped
--    cand = db.conn.execute(
--        "SELECT * FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
--        " ORDER BY CASE outcome WHEN 'picked' THEN 0 WHEN 'ranked' THEN 1 ELSE 2 END, lane",
--        (run_id, media_type, tmdb_id)).fetchone()
-+    # the same title can be a candidate in two lanes: a recommendation's own lane only (another lane's
-+    # "dropped" must never sit beside its added status); else prefer picked, then ranked, then dropped
-+    if rec is not None:
-+        cand = db.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
-+                               " AND lane = ?", (run_id, media_type, tmdb_id, rec["lane"])).fetchone()
-+    else:
-+        cand = db.conn.execute(
-+            "SELECT * FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
-+            " ORDER BY CASE outcome WHEN 'picked' THEN 0 WHEN 'ranked' THEN 1 ELSE 2 END, lane",
-+            (run_id, media_type, tmdb_id)).fetchone()
-     has_lineage = run["lineage"] in ("native", "backfill")
-     gaps = list(json.loads(run["lineage_gaps"] or "[]")) if run["lineage"] else []
-     nr = "not recorded for this run"
-@@ -215,8 +227,11 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
-         feats = json.loads(rec["features"] or "{}")
-         if feats:
-             out["gaps"] = out["gaps"] + ["feature weights not recorded for this run"]
-+        lanes_seen = [r[0] for r in db.conn.execute(
-+            "SELECT lane FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ? ORDER BY lane",
-+            (run_id, media_type, tmdb_id))] if has_lineage else None
-         out.update(title=rec["title"], lane=rec["lane"], outcome="picked", score=rec["score"],
--                   other_lanes=f"other lanes {nr}",
-+                   other_lanes=lanes_seen if lanes_seen is not None else f"other lanes {nr}",
-                    sources=_sources(json.loads(rec["sources"] or "[]")), pick=f"picked; pick order {nr}",
-                    features=_features(feats, None) if feats else out["features"])
-         if rec["year"] is not None:
-diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
-index 129ccd8..66e5d7c 100644
---- a/src/recommender/lineage.py
-+++ b/src/recommender/lineage.py
-@@ -63,13 +63,18 @@ def run_inputs(results: list[Any]) -> dict:
+     stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run, found_imports))
+@@ -113,8 +149,14 @@ def _season1_size(sonarr: Sonarr, series_id: int) -> int | None:
+     return (s1 or {}).get("statistics", {}).get("totalEpisodeCount")
  
  
- def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
--                  trigger: str | None, lineage: str = "native", gaps: list[str] | tuple = ()) -> dict[str, int]:
--    """Write the cycle's lineage in one `write_now` transaction. Returns row counts."""
-+                  trigger: str | None, lineage: str = "native", gaps: list[str] | tuple = (),
-+                  before=None, after=None) -> dict[str, int]:
-+    """Write the cycle's lineage in one `write_now` transaction. Returns row counts.
-+    `before(conn)` runs first and `after(conn)` last inside the same transaction (the backfill's
-+    re-check and corrections); either may raise to roll everything back."""
-     inputs = json.dumps(run_inputs(results), sort_keys=True)
-     cfg_json, cfg_hash = config_json(cfg), config_hash(cfg)
+-def _promote(sonarr: Sonarr, series_id: int, title: str) -> None:
+-    """Season 1 converted: monitor every season and search."""
++PERMANENT_STATUS = (400, 404, 410, 422)   # the series is gone or Sonarr refuses this request: retrying won't help
++
++
++def _promote(sonarr: Sonarr, series_id: int, title: str) -> tuple[str, str] | None:
++    """Season 1 converted: monitor every season and search. None on success, else (kind, reason):
++    'transient' (no response, 401/403, 429, 5xx: the caller leaves the pick 'imported' and the next
++    pass repeats it, which is harmless) or 'permanent' (404/410 gone, 400/422 refused, or a response
++    of the wrong shape). The reason is short (no response body: the console shows it on the LAN)."""
+     try:
+         s = sonarr.one(series_id)
+         for season in s["seasons"]:
+@@ -122,9 +164,16 @@ def _promote(sonarr: Sonarr, series_id: int, title: str) -> None:
+                 season["monitored"] = True
+         sonarr.update(s)
+         sonarr.search_series(series_id)
+-        log.info("promoted %s: all seasons monitored", title)
+     except ApiError as e:
+-        log.error("could not promote %s: %s", title, e)
++        reason = f"Sonarr HTTP {e.status}" if e.status else "Sonarr not reachable"
++        kind = "permanent" if e.status in PERMANENT_STATUS else "transient"
++        log.error("could not promote %s (%s): %s", title, kind, e)
++        return kind, reason
++    except (KeyError, TypeError) as e:
++        log.error("could not promote %s: unexpected Sonarr response (%s)", title, e)
++        return "permanent", "unexpected Sonarr response"
++    log.info("promoted %s: all seasons monitored", title)
++    return None
  
-     def write(c: sqlite3.Connection) -> dict[str, int]:
-         n = {"seed": 0, "seed_user": 0, "candidate": 0, "candidate_seed": 0}
-+        if before is not None:
-+            before(c)
-         for table in LINEAGE_TABLES:          # re-recording a run replaces it (backfill, retries)
-             c.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
-         c.execute("UPDATE run SET run_trigger = ?, snapshot_run_id = ?, lineage = ?, lineage_gaps = ?"
-@@ -115,6 +120,8 @@ def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snaps
-                                   " direction, weight) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                   (run_id, r.lane, cand.media_type, cand.tmdb_id, seed_id, direction, w))
-                         n["candidate_seed"] += 1
-+        if after is not None:
-+            after(c)
-         return n
  
-     return FeedbackStore(db).write_now(write)
-@@ -138,3 +145,34 @@ def record_lineage(db: DB, run_id: int, results: list[Any], *, cfg: Config, snap
-         return f"lineage not recorded: {type(e).__name__}: {e}"[:300]
-     log.info("lineage for run %s: %s", run_id, counts)
-     return None
-+
-+
-+def summary_lanes(db, run_id: int) -> dict | None:
-+    """The `lanes` dict of a run's summary JSON, or None."""
-+    row = db.conn.execute("SELECT summary FROM run WHERE id = ?", (run_id,)).fetchone()
-+    summary = json.loads(row["summary"]) if row and row["summary"] else {}
-+    lanes = summary.get("lanes") if isinstance(summary, dict) else None
-+    return lanes if isinstance(lanes, dict) and lanes else None
-+
-+
-+def recorded_picks(db, run_id: int) -> dict[str, list[int]]:
-+    """Per lane, what a run picked, in pick order: its summary's list (every pick, added or skipped as
-+    already in Radarr/Sonarr), else its `recommendation` rows (added picks only). `db` has `.conn`."""
-+    lanes = summary_lanes(db, run_id)
-+    if lanes:
-+        return {lane: [int(p["tmdb_id"]) for p in (v.get("picks") or [])] for lane, v in lanes.items()}
-+    out: dict[str, list[int]] = {}
-+    for r in db.conn.execute("SELECT lane, tmdb_id FROM recommendation WHERE run_id = ? ORDER BY id", (run_id,)):
-+        out.setdefault(r["lane"], []).append(r["tmdb_id"])
-+    return out
-+
-+
-+def recorded_titles(db, run_id: int) -> dict[tuple[str, int], str]:
-+    """(lane, tmdb_id) -> title for a run's recorded picks (summary, then recommendation rows)."""
-+    out = {(r["lane"], r["tmdb_id"]): r["title"] for r in db.conn.execute(
-+        "SELECT lane, tmdb_id, title FROM recommendation WHERE run_id = ?", (run_id,))}
-+    for lane, v in (summary_lanes(db, run_id) or {}).items():
-+        for p in v.get("picks") or []:
-+            if p.get("title"):
-+                out[(lane, int(p["tmdb_id"]))] = p["title"]
-+    return out
-diff --git a/tests/cycle_fixture.py b/tests/cycle_fixture.py
-index 751cf49..32533fe 100644
---- a/tests/cycle_fixture.py
-+++ b/tests/cycle_fixture.py
-@@ -208,6 +208,12 @@ def fixture_transport(calls):
-             return httpx.Response(200, json={"results": fake.trending(m.group(1), int(q.get("page", 1)))})
-         if path.startswith("/collection/"):
-             return httpx.Response(200, json=fake.cached(path))
-+        if m := re.fullmatch(r"/search/(movie|tv)", path):              # exact title match, as the LLM resolver needs
-+            mt = m.group(1)
-+            hits = re.fullmatch(r"(?:Film|Show) (\d+)", q.get("query", ""))
-+            tid = int(hits.group(1)) if hits else -1
-+            ok = tid in (MOVIE_IDS if mt == "movie" else TV_IDS)
-+            return httpx.Response(200, json={"results": [result(mt, tid)] if ok else []})
-         return httpx.Response(404, json={})
+ def rotate(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool,
+diff --git a/tests/test_lifecycle.py b/tests/test_lifecycle.py
+index 4c7595a..b3f71a2 100644
+--- a/tests/test_lifecycle.py
++++ b/tests/test_lifecycle.py
+@@ -1,6 +1,8 @@
+ import json
+ import time
  
-     return httpx.MockTransport(handler)
-diff --git a/tests/test_backfill.py b/tests/test_backfill.py
-new file mode 100644
-index 0000000..9b25f3a
---- /dev/null
-+++ b/tests/test_backfill.py
-@@ -0,0 +1,575 @@
-+"""T16: `backfill-lineage` replays pre-lineage runs cache-only from a backup and writes their lineage (M2.4)."""
-+
-+import datetime as dt
-+import hashlib
-+import json
-+import sqlite3
-+import time
-+
 +import pytest
-+from types import SimpleNamespace
-+from cycle_fixture import fixture_transport, snapshot
-+
-+from recommender import cli
-+from recommender.backfill import BackfillError, SourceDB, backfill_run, parse_runs
-+from recommender.clients.tmdb import Tmdb
-+from recommender.config import Config
-+from recommender.db import DB
-+from recommender.explain import explain, replay
-+from recommender.llm import LlmSource
-+from recommender.pipeline import run_cycle
-+
-+URLS = {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}
-+CST = dt.timezone(dt.timedelta(hours=-6))
-+NOV29 = dt.datetime(2026, 11, 29, 13, 25, tzinfo=CST)
-+DEC7 = dt.datetime(2026, 12, 7, 10, 0, tzinfo=CST)
-+TOPOFF_CAPS = {"movie": 6, "tv": 5, "anime_movie": 3, "anime_tv": 3}
-+
-+
-+def cfg(**over):
-+    return Config.model_validate({"urls": URLS, **over})
-+
-+
-+def _live_run(d: DB, c: Config, when: dt.datetime, *, llm=None, transport_calls=None) -> tuple[int, list]:
-+    """What the old engine did, on a simulated clock (`when`): start a run, collect a snapshot, run
-+    the cycle against the live cache (re-fetching what's past its max age at `when`), add every pick
-+    to `recommendation`, and finish with a summary listing the picks and each lane's LLM stats."""
-+    from unittest import mock
-+
-+    from recommender import db as dbmod
-+    t0 = time.time()
-+    clock = SimpleNamespace(time=lambda: when.timestamp() + (time.time() - t0), sleep=time.sleep)
-+    with mock.patch.object(dbmod, "time", clock):
-+        return _live_run_inner(d, c, when, llm, transport_calls)
-+
-+
-+def _live_run_inner(d, c, when, llm, transport_calls):
-+    run = d.start_run("run")
-+    snap = snapshot()
-+    snap["collected_at"] = when.astimezone(dt.timezone.utc).isoformat()   # the old engine's `today` source
-+    d.save_snapshot(run, snap)
-+    tmdb = Tmdb("k", d, transport=fixture_transport(transport_calls if transport_calls is not None else []), retries=0)
-+    llm_src = LlmSource(c, "key", d, tmdb) if llm else None
-+    if llm_src:
-+        llm_src._chat = llm
-+    results = run_cycle(c, snap, tmdb, d, llm_src)            # no `today`: as run_once called it
-+    for r in results:
-+        for p in r.picks:
-+            d.conn.execute(
-+                "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason,"
-+                " features, added_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'added')",
-+                (run, r.lane, p.c.media_type, p.c.tmdb_id, p.c.title, p.c.year, p.score,
-+                 json.dumps(sorted(p.c.sources)), p.reason, json.dumps(p.features), when.timestamp()))
-+    d.finish_run(run, "ok", {"lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title}
-+                                                           for p in r.picks], "llm": r.llm} for r in results}})
-+    return run, results
-+
-+
-+def _copy(d: DB, path) -> None:
-+    """`sqlite3 engine.db ".backup PATH"`: a standalone copy, no WAL file."""
-+    dst = sqlite3.connect(path)
-+    d.conn.backup(dst)
-+    dst.close()
-+
-+
-+def world(tmp_path, *, llm=None, tamper=None):
-+    """The prod DB's history: run 1 (manual, 29 Nov), run 2 (collect), run 3 (topoff, raised caps),
-+    backup B29; then run 4 (7 Dec) after some cache rows changed, backup B7; the target is a copy of
-+    B7 whose cache has moved on again. Returns (target, b29, b7, picks per run)."""
-+    c = cfg(**({"urls": {**URLS, "litellm": "http://llm"}} if llm else {}))
-+    live = DB(tmp_path / "live.db")
-+    r1, res1 = _live_run(live, c, NOV29, llm=llm)
-+    live.start_run("collect")
-+    topoff = c.model_copy(deep=True)
-+    for lane, cap in TOPOFF_CAPS.items():
-+        topoff.output.lanes[lane].cap = cap
-+    r3, res3 = _live_run(live, topoff, NOV29 + dt.timedelta(minutes=30), llm=llm)
-+    if tamper:
-+        tamper(live, r1, res1)
-+    _copy(live, tmp_path / "b29.db")
-+    # between the backups the trending lists changed (refreshed on the morning of 7 Dec): the 7 Dec
-+    # run reads those, so only the 7 Dec backup holds its inputs
-+    for key, body in live.conn.execute("SELECT key, body FROM http_cache WHERE key LIKE 'tmdb:/trending/%'").fetchall():
-+        b = json.loads(body)
-+        b["results"] = list(reversed(b.get("results", [])))
-+        live.conn.execute("UPDATE http_cache SET body = ?, fetched_at = ? WHERE key = ?",
-+                          (json.dumps(b), (DEC7 - dt.timedelta(hours=2)).timestamp(), key))
-+    live.conn.commit()
-+    r4, res4 = _live_run(live, c, DEC7, llm=llm)
-+    _copy(live, tmp_path / "b7.db")
-+    _copy(live, tmp_path / "engine.db")
-+    target = DB(tmp_path / "engine.db")
-+    target.conn.execute("UPDATE http_cache SET body = '{}'")       # the cache keeps moving after the backups
-+    target.conn.commit()
-+    picks = {run: {r.lane: [p.c.tmdb_id for p in r.picks] for r in res}
-+             for run, res in ((r1, res1), (r3, res3), (r4, res4))}
-+    return target, tmp_path / "b29.db", tmp_path / "b7.db", picks, c
-+
-+
-+def test_two_source_backups_7dec_and_29nov(tmp_path):
-+    target, b29, b7, picks, c = world(tmp_path)
-+    reports = [backfill_run(SourceDB(b29), target, 1, "manual", c),
-+               backfill_run(SourceDB(b29), target, 3, "topoff", c),
-+               backfill_run(SourceDB(b7), target, 4, "schedule", c)]
-+    for rep in reports:
-+        assert rep["matched_all"] and rep["written"], rep
-+        assert all(v["same_order"] for v in rep["lanes"].values())
-+    for run, trig in ((1, "manual"), (3, "topoff"), (4, "schedule")):
-+        row = target.conn.execute("SELECT lineage, run_trigger, snapshot_run_id FROM run WHERE id = ?", (run,)).fetchone()
-+        assert tuple(row) == ("backfill", trig, run)
-+        res = replay(target, run)                                  # exactly replayable from the archive
-+        assert res.identical, res.diff()
-+        assert {lane: v["replayed"] for lane, v in res.lanes.items() if v["replayed"]} == \
-+            {lane: ids for lane, ids in picks[run].items() if ids}
-+    assert sum(len(v) for v in picks[1].values()) == 7 and sum(len(v) for v in picks[3].values()) == sum(TOPOFF_CAPS.values())
-+
-+
-+def test_the_7dec_run_needs_its_own_backup(tmp_path):
-+    """The 29 Nov backup predates the 7 Dec run (and its changed lists), so run 4 can only come from
-+    the 7 Dec backup; asking B29 for it is refused, not guessed."""
-+    target, b29, b7, picks, c = world(tmp_path)
-+    t29 = SourceDB(b29)
-+    with pytest.raises(BackfillError, match="isn't a live run in the backup"):
-+        backfill_run(t29, target, 4, "schedule", c, dry_run=True)   # B29 predates run 4
-+
-+
-+def test_topoff_caps_from_recorded_picks(tmp_path):
-+    target, b29, _, picks, c = world(tmp_path)
-+    rep = backfill_run(SourceDB(b29), target, 3, "topoff", c)
-+    assert {lane: v["recorded"] for lane, v in rep["lanes"].items()} == TOPOFF_CAPS
-+    stored = json.loads(target.conn.execute("SELECT config FROM run_input WHERE run_id = 3").fetchone()[0])
-+    assert {lane: v["cap"] for lane, v in stored["output"]["lanes"].items()} == TOPOFF_CAPS
-+    assert not [g for g in rep["gaps"] if "cap" in g]               # a topoff's raised caps aren't a gap
-+    run1 = backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    stored1 = json.loads(target.conn.execute("SELECT config FROM run_input WHERE run_id = 1").fetchone()[0])
-+    assert {lane: v["cap"] for lane, v in stored1["output"]["lanes"].items()} == \
-+        {lane: len(ids) for lane, ids in picks[1].items()} and run1["matched_all"]
-+
-+
-+def test_recommended_as_of_run(tmp_path):
-+    target, b29, b7, picks, c = world(tmp_path)
-+    backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    backfill_run(SourceDB(b29), target, 3, "topoff", c)
-+    backfill_run(SourceDB(b7), target, 4, "schedule", c)
-+
-+    def rec(run):
-+        return {tuple(k) for k in json.loads(target.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?",
-+                                                                  (run,)).fetchone()[0])["recommended"]}
-+    mt = {"movie": "movie", "anime_movie": "movie", "tv": "tv", "anime_tv": "tv"}
-+    keys = {run: {(mt[lane], t) for lane, ids in picks[run].items() for t in ids} for run in picks}
-+    assert rec(1) == set()
-+    assert rec(3) == keys[1]
-+    assert rec(4) == keys[1] | keys[3]                              # the 7 Dec run: every earlier pick
-+    assert len(rec(4)) == 7 + sum(TOPOFF_CAPS.values())
-+
-+
-+def _swap_first_pick(live, run, results):
-+    """The recorded run picked a different title than this code would: replace its first movie pick."""
-+    lane = next(r for r in results if r.lane == "movie")
-+    first = lane.picks[0]
-+    taken = {t for (t,) in live.conn.execute("SELECT tmdb_id FROM recommendation WHERE media_type = 'movie'")}
-+    other = next(c for c in lane.ranked if c.c.tmdb_id not in taken)   # a title no run recorded
-+    live.conn.execute("UPDATE recommendation SET tmdb_id = ?, title = ? WHERE run_id = ? AND tmdb_id = ?",
-+                      (other.c.tmdb_id, other.c.title, run, first.c.tmdb_id))
-+    summary = json.loads(live.conn.execute("SELECT summary FROM run WHERE id = ?", (run,)).fetchone()[0])
-+    for p in summary["lanes"]["movie"]["picks"]:
-+        if p["tmdb_id"] == first.c.tmdb_id:
-+            p.update(tmdb_id=other.c.tmdb_id, title=other.c.title)
-+    live.conn.execute("UPDATE run SET summary = ? WHERE id = ?", (json.dumps(summary), run))
-+    live.conn.commit()
-+    live.swapped = (first.c.tmdb_id, other.c.tmdb_id, other.c.title)
-+
-+
-+def test_unmatched_pick_marked_gap(tmp_path, monkeypatch, capsys):
-+    holder = {}
-+
-+    def tamper(live, run, results):
-+        _swap_first_pick(live, run, results)
-+        holder["swap"] = live.swapped
-+    target, b29, _, _, c = world(tmp_path, tamper=tamper)
-+    replayed_id, recorded_id, recorded_title = holder["swap"]
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    assert not rep["matched_all"]
-+    assert rep["lanes"]["movie"]["unmatched"] == [recorded_id] and rep["lanes"]["movie"]["extra"] == [replayed_id]
-+    gaps = json.loads(target.conn.execute("SELECT lineage_gaps FROM run WHERE id = 1").fetchone()[0])
-+    assert any(g.startswith(f"pick {recorded_title} (movie) not reproduced") for g in gaps)
-+    # the unreproduced pick has stored data only: no candidate row that could read "ranked" beside "added"
-+    assert not target.conn.execute("SELECT 1 FROM candidate WHERE run_id = 1 AND tmdb_id = ?", (recorded_id,)).fetchone()
-+    rec_id = target.conn.execute("SELECT id FROM recommendation WHERE run_id = 1 AND tmdb_id = ?", (recorded_id,)).fetchone()[0]
-+    out = explain(target, rec_id=rec_id)
-+    assert out["outcome"] == "picked" and out["lineage"] == "backfill"
-+    assert isinstance(out["seeds"], str) and "not recorded" in out["seeds"]
-+    assert any("not reproduced" in g for g in out["gaps"])
-+    extra = explain(target, run_id=1, media_type="movie", tmdb_id=replayed_id)
-+    assert extra["outcome"] == "ranked" and extra["pick"].startswith("not picked")
-+    # replay compares with what the run recorded, so it reports the difference (not the backfill's own rows)
-+    assert not replay(target, 1).identical
-+    monkeypatch.setattr(cli, "load_config", lambda p: c.model_copy(update={"data_dir": tmp_path}))
-+    assert cli.main(["backfill-lineage", "--from-db", str(b29), "--runs", "1:manual"]) == 1
-+    assert json.loads(capsys.readouterr().out.splitlines()[0])["matched_all"] is False
-+
-+
-+def test_source_db_opened_immutable(tmp_path):
-+    target, b29, _, _, c = world(tmp_path)
-+    before = hashlib.sha256(b29.read_bytes()).hexdigest()
-+    src = SourceDB(b29)
-+    with pytest.raises(sqlite3.Error):
-+        src.conn.execute("DELETE FROM http_cache")
-+    src.cache_put("tmdb:x", {"a": 1})                              # a no-op, never a write
-+    assert src.cache_get("tmdb:x") is None
-+    backfill_run(src, target, 1, "manual", c)
-+    backfill_run(src, target, 3, "topoff", c)
-+    assert hashlib.sha256(b29.read_bytes()).hexdigest() == before
-+    assert not (tmp_path / "b29.db-wal").exists() and not (tmp_path / "b29.db-journal").exists()
-+
-+
-+def test_backup_with_a_wal_file_is_refused(tmp_path):
-+    d = DB(tmp_path / "raw.db")                                    # a live WAL database, copied raw
-+    d.conn.execute("INSERT INTO kv VALUES ('a', 'b')")
-+    d.conn.commit()
-+    assert (tmp_path / "raw.db-wal").exists()
-+    with pytest.raises(ValueError, match="-wal file"):
-+        SourceDB(tmp_path / "raw.db")
-+
-+
-+def test_dry_run_writes_nothing(tmp_path):
-+    target, b29, _, _, c = world(tmp_path)
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c, dry_run=True)
-+    assert rep["matched_all"] and not rep["written"]
-+    assert target.conn.execute("SELECT lineage, run_trigger FROM run WHERE id = 1").fetchone()[0] is None
-+    for table in ("run_input", "candidate", "seed", "run_response"):
-+        assert target.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0, table
-+
-+
-+def test_refusals_say_why_and_write_nothing(tmp_path):
-+    target, b29, _, _, c = world(tmp_path)
-+    src = SourceDB(b29)
-+    with pytest.raises(BackfillError, match="isn't a live run"):
-+        backfill_run(src, target, 2, "manual", c)                  # run 2 is a collect
-+    target.conn.execute("UPDATE run SET started_at = started_at + 3600 WHERE id = 1")
-+    target.conn.commit()
-+    with pytest.raises(BackfillError, match="different database"):
-+        backfill_run(src, target, 1, "manual", c)
-+    target.conn.execute("UPDATE run SET started_at = started_at - 3600, lineage = 'native' WHERE id = 1")
-+    target.conn.commit()
-+    with pytest.raises(BackfillError, match="native lineage"):
-+        backfill_run(src, target, 1, "manual", c)
-+    target.conn.execute("UPDATE run SET lineage = NULL WHERE id = 3")
-+    target.conn.execute("DELETE FROM snapshot WHERE run_id = 3")
-+    target.conn.commit()
-+    with pytest.raises(BackfillError, match="no snapshot"):
-+        backfill_run(src, target, 3, "topoff", c)
-+    assert target.conn.execute("SELECT COUNT(*) FROM run_input").fetchone()[0] == 0
-+
-+
-+def test_backup_missing_a_list_the_run_read_fails_cleanly(tmp_path):
-+    target, b29, _, _, c = world(tmp_path)
-+    con = sqlite3.connect(b29)                                     # an older or partial backup
-+    con.execute("DELETE FROM http_cache WHERE key LIKE 'tmdb:/discover/%'")
-+    con.commit()
-+    con.close()
-+    with pytest.raises(BackfillError, match="lacks a response the run read"):
-+        backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    assert target.conn.execute("SELECT lineage FROM run WHERE id = 1").fetchone()[0] is None
-+
-+
-+def test_missing_recommendation_lists_are_404s_and_counted(tmp_path):
-+    target, b29, _, _, c = world(tmp_path)
-+    con = sqlite3.connect(b29)
-+    n = con.execute("DELETE FROM http_cache WHERE key IN (SELECT key FROM http_cache"
-+                    " WHERE key LIKE 'tmdb:/movie/%/recommendations%' LIMIT 3)").rowcount
-+    con.commit()
-+    con.close()
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c, dry_run=True)
-+    assert n == 3 and rep["missing_recommendation_lists"] >= 3     # treated as [] like the live client's 404
-+
-+
-+def _llm_answer(prompt):
-+    """A canned model answer naming titles the fixture's search can resolve (right title and year)."""
-+    from cycle_fixture import _attrs
-+    mt = "tv" if "TV" in prompt or "show" in prompt.lower() else "movie"
-+    ids = range(1200, 1212) if mt == "movie" else range(2140, 2152)
-+    return {"suggestions": [{"title": _attrs(mt, t)["title"], "year": _attrs(mt, t)["date"].year, "why": "because"}
-+                            for t in ids]}
-+
-+
-+def test_llm_answers_come_from_the_backup(tmp_path):
-+    target, b29, b7, picks, c = world(tmp_path, llm=_llm_answer)
-+    assert target.conn.execute("SELECT COUNT(*) FROM http_cache WHERE key LIKE 'llm:%'").fetchone()[0] > 0
-+    for run, trig, src in ((1, "manual", b29), (3, "topoff", b29), (4, "schedule", b7)):
-+        rep = backfill_run(SourceDB(src), target, run, trig, c)
-+        assert rep["matched_all"], rep
-+        assert replay(target, run).identical
-+    inputs = json.loads(target.conn.execute("SELECT inputs FROM run_input WHERE run_id = 1").fetchone()[0])
-+    assert any(v["stats"].get("error") is None for v in inputs["llm"].values())   # the LLM was really used
-+    assert sum(len(v["suggestions"]) for v in inputs["llm"].values()) > 0          # and its titles resolved
-+
-+
-+def test_llm_answer_missing_from_backup_fails_cleanly(tmp_path):
-+    target, b29, _, _, c = world(tmp_path, llm=_llm_answer)
-+    con = sqlite3.connect(b29)
-+    con.execute("DELETE FROM http_cache WHERE key LIKE 'llm:%'")
-+    con.commit()
-+    con.close()
-+    t0 = time.time()
-+    with pytest.raises(BackfillError, match="LLM answer"):
-+        backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    assert time.time() - t0 < 5                                    # no retry sleep, no network
-+
-+
-+def test_cli_backfill(tmp_path, monkeypatch, capsys):
-+    target, b29, b7, _, c = world(tmp_path)
-+    monkeypatch.setattr(cli, "load_config", lambda p: c.model_copy(update={"data_dir": tmp_path}))
-+    assert cli.main(["backfill-lineage", "--from-db", str(b29), "--runs", "1:manual,3:topoff", "--dry-run"]) == 0
-+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
-+    assert [x["run_id"] for x in lines] == [1, 3] and not any(x["written"] for x in lines)
-+    assert cli.main(["backfill-lineage", "--from-db", str(b29), "--runs", "1:manual,3:topoff"]) == 0
-+    capsys.readouterr()
-+    for bad in (["--runs", "1"], ["--runs", "1:weekly"], ["--runs", "x:manual"]):
-+        assert cli.main(["backfill-lineage", "--from-db", str(b29), *bad]) == 2
-+    assert cli.main(["backfill-lineage", "--from-db", str(tmp_path / "engine.db"), "--runs", "1:manual"]) == 2
-+    assert cli.main(["backfill-lineage", "--from-db", str(tmp_path / "nope.db"), "--runs", "1:manual"]) == 2
-+    assert cli.main(["backfill-lineage", "--from-db", str(b29), "--runs", "2:manual"]) == 1   # a refusal
-+    assert "isn't a live run" in capsys.readouterr().out
-+
-+
-+def test_parse_runs():
-+    assert parse_runs("1:manual, 3:topoff") == [(1, "manual"), (3, "topoff")]
-+    with pytest.raises(ValueError):
-+        parse_runs("1:manual,3")
-+
-+
-+# ---- added by the T16 test pass ----
-+
-+def _counts(target, run):
-+    return {t: target.conn.execute(f"SELECT COUNT(*) FROM {t} WHERE run_id = ?", (run,)).fetchone()[0]
-+            for t in ("candidate", "candidate_seed", "seed", "run_input")}
-+
-+
-+def test_backfill_twice_replaces_rows(tmp_path):
-+    target, b29, _, picks, c = world(tmp_path)
-+    backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    first = _counts(target, 1)
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c)       # rerun: lineage 'backfill' is allowed
-+    assert rep["written"] and rep["matched_all"]
-+    assert _counts(target, 1) == first                              # replaced, not doubled
-+    assert replay(target, 1).identical
-+
-+
-+def test_today_is_the_snapshot_date_like_the_old_engine(tmp_path):
-+    target, b29, b7, _, c = world(tmp_path)
-+    backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    backfill_run(SourceDB(b7), target, 4, "schedule", c)
-+    today = lambda run: json.loads(target.conn.execute(
-+        "SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])["today"]
-+    assert today(1) == "2026-11-29" and today(4) == "2026-12-07"
-+
-+
-+def test_evening_run_uses_the_utc_collection_date(tmp_path):
-+    """run_once never passed `today`: the cycle used the snapshot's UTC date. A run at 20:30 Chicago
-+    collected on the next UTC day, and the backfill must use that date too (discover keys carry it)."""
-+    c = cfg()
-+    live = DB(tmp_path / "live.db")
-+    late = dt.datetime(2026, 11, 29, 20, 30, tzinfo=CST)      # 02:30 UTC on 30 Nov
-+    run, _ = _live_run(live, c, late)
-+    _copy(live, tmp_path / "b.db")
-+    _copy(live, tmp_path / "engine.db")
-+    target = DB(tmp_path / "engine.db")
-+    rep = backfill_run(SourceDB(tmp_path / "b.db"), target, run, "manual", c)
-+    assert rep["matched_all"], rep
-+    inputs = json.loads(target.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
-+    assert inputs["today"] == "2026-11-30"
-+
-+
-+def test_summary_lists_pick_add_picks_skipped(tmp_path):
-+    """The summary names a pick with no recommendation row (add_picks skipped it): it's still a recorded
-+    pick, so caps include it and the replay matches it."""
-+    def tamper(live, run, results):
-+        lane = next(r for r in results if r.lane == "movie")
-+        victim = lane.picks[-1].c.tmdb_id
-+        live.conn.execute("DELETE FROM recommendation WHERE run_id = ? AND tmdb_id = ?", (run, victim))
-+        live.conn.commit()
-+    target, b29, _, picks, c = world(tmp_path, tamper=tamper)
-+    assert target.conn.execute("SELECT COUNT(*) FROM recommendation WHERE run_id = 1").fetchone()[0] == 6
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    assert rep["lanes"]["movie"]["recorded"] == len(picks[1]["movie"]) and rep["matched_all"], rep
-+    assert replay(target, 1).identical
-+
-+
-+def test_summaryless_run_falls_back_to_recommendation_rows(tmp_path):
-+    def tamper(live, run, results):
-+        live.conn.execute("UPDATE run SET summary = NULL WHERE id = ?", (run,))
-+        live.conn.commit()
-+    target, b29, _, picks, c = world(tmp_path, tamper=tamper)
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    assert rep["matched_all"] and {k: v["recorded"] for k, v in rep["lanes"].items() if v["recorded"]} == \
-+        {k: len(v) for k, v in picks[1].items() if v}
-+
-+
-+def test_lineage_none_target_is_backfillable(tmp_path):
-+    target, b29, _, _, c = world(tmp_path)
-+    target.conn.execute("UPDATE run SET lineage = 'none', lineage_gaps = '[\"lineage not recorded\"]' WHERE id = 1")
-+    target.conn.commit()
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    row = target.conn.execute("SELECT lineage, lineage_gaps FROM run WHERE id = 1").fetchone()
-+    assert rep["written"] and row[0] == "backfill" and "lineage not recorded" not in row[1]
-+
-+
-+def test_missing_details_is_a_gap(tmp_path):
-+    target, b29, _, _, c = world(tmp_path)
-+    con = sqlite3.connect(b29)
-+    n = con.execute("DELETE FROM http_cache WHERE key IN (SELECT key FROM http_cache"
-+                    " WHERE key LIKE 'tmdb:/movie/%' AND key NOT LIKE '%/recommendations%' LIMIT 2)").rowcount
-+    con.commit()
-+    con.close()
-+    assert n == 2
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c, dry_run=True)
-+    assert any("title details missing from the backup" in g for g in rep["gaps"]), rep["gaps"]
-+
-+
-+def test_extra_replayed_pick_never_shows_picked(tmp_path):
-+    """The recorded run picked fewer in a lane than its cap allows (summary and rows both trimmed):
-+    the replay, at the configured cap, picks one more, which is stored as ranked and reported."""
-+    def tamper(live, run, results):
-+        lane = next(r for r in results if r.lane == "movie")
-+        live.conn.execute("DELETE FROM recommendation WHERE run_id = ? AND tmdb_id = ?", (run, lane.picks[-1].c.tmdb_id))
-+        live.conn.commit()
-+    target, b29, _, picks, c = world(tmp_path, tamper=tamper)
-+    con = sqlite3.connect(b29)
-+    s = json.loads(con.execute("SELECT summary FROM run WHERE id = 1").fetchone()[0])
-+    gone = s["lanes"]["movie"]["picks"].pop()["tmdb_id"]
-+    con.execute("UPDATE run SET summary = ? WHERE id = 1", (json.dumps(s),))
-+    con.commit()
-+    con.close()
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    assert rep["lanes"]["movie"]["extra"] == [gone] and not rep["matched_all"]
-+    assert any("fewer than its cap" in g for g in rep["gaps"])
-+    assert target.conn.execute("SELECT outcome FROM candidate WHERE run_id = 1 AND lane = 'movie' AND tmdb_id = ?",
-+                               (gone,)).fetchone()[0] == "ranked"
-+
-+
-+# --- T16 review fixes -----------------------------------------------------------------------------
-+def _read(path, sql, *args):
-+    con = sqlite3.connect(path)
-+    try:
-+        return con.execute(sql, args).fetchone()[0]
-+    finally:
-+        con.close()
-+
-+
-+def _edit(path, sql, *args):
-+    con = sqlite3.connect(path)
-+    con.execute(sql, args)
-+    con.commit()
-+    con.close()
-+
-+
-+def test_row_past_its_max_age_at_run_start_is_a_miss(tmp_path):
-+    """The run re-fetched a list older than 7 days; if that answer isn't in the backup (a 404 wasn't
-+    cached), the backup's older copy is not what the run read: it's a miss (recommendations -> [])."""
-+    target, b29, _, _, c = world(tmp_path)
-+    key = _read(b29, "SELECT key FROM http_cache WHERE key LIKE 'tmdb:/movie/%/recommendations%' LIMIT 1")
-+    _edit(b29, "UPDATE http_cache SET fetched_at = ? WHERE key = ?", (NOV29 - dt.timedelta(days=8)).timestamp(), key)
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    assert rep["stale_rows"] >= 1
-+    from recommender import archive
-+    assert archive.load(target, 1).get(key) == archive.NOT_FOUND   # replayed as the 404 the run saw
-+
-+
-+def test_row_refreshed_after_the_run_is_a_gap(tmp_path):
-+    target, b29, _, _, c = world(tmp_path)
-+    _edit(b29, "UPDATE http_cache SET fetched_at = ? WHERE key IN (SELECT key FROM http_cache"
-+               " WHERE key LIKE 'tmdb:/discover/%' LIMIT 2)", (NOV29 + dt.timedelta(hours=5)).timestamp())
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c, dry_run=True)
-+    assert rep["late_rows"] >= 1 and any("refreshed after the run" in g for g in rep["gaps"])
-+
-+
-+def test_failed_source_run_is_refused(tmp_path):
-+    target, b29, _, _, c = world(tmp_path)
-+    _edit(b29, "UPDATE run SET status = 'failed' WHERE id = 1")
-+    with pytest.raises(BackfillError, match="didn't finish ok"):
-+        backfill_run(SourceDB(b29), target, 1, "manual", c)
-+
-+
-+def test_same_picks_in_a_different_order_isnt_matched(tmp_path):
-+    target, b29, _, _, c = world(tmp_path)
-+    s = json.loads(_read(b29, "SELECT summary FROM run WHERE id = 1"))
-+    s["lanes"]["movie"]["picks"].reverse()
-+    _edit(b29, "UPDATE run SET summary = ? WHERE id = 1", json.dumps(s))
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c, dry_run=True)
-+    assert not rep["matched_all"] and rep["lanes"]["movie"]["same_order"] is False
-+    assert any("different order" in g for g in rep["gaps"])
-+
-+
-+def test_unreproduced_pick_also_in_another_lane_never_shows_dropped(tmp_path):
-+    holder = {}
-+
-+    def tamper(live, run, results):
-+        _swap_first_pick(live, run, results)
-+        holder["swap"] = live.swapped
-+    target, b29, _, _, c = world(tmp_path, tamper=tamper)
-+    _, recorded_id, _ = holder["swap"]
-+    backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    target.conn.execute("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, outcome, drop_reason)"
-+                        " VALUES (1, 'anime_movie', 'movie', ?, 'x', 'dropped', 'not_anime')", (recorded_id,))
-+    target.conn.commit()
-+    rec_id = target.conn.execute("SELECT id FROM recommendation WHERE run_id = 1 AND tmdb_id = ?", (recorded_id,)).fetchone()[0]
-+    out = explain(target, rec_id=rec_id)
-+    assert out["outcome"] == "picked" and out["drop_reason"] == "not dropped" and out["other_lanes"] == ["anime_movie"]
-+
-+
-+def test_llm_failed_lane_in_the_run_is_reproduced_as_none(tmp_path):
-+    """A lane whose LLM call failed in the run (its summary says so) gets no suggestions, as then."""
-+    target, b29, _, _, c = world(tmp_path, llm=_llm_answer)
-+    s = json.loads(_read(b29, "SELECT summary FROM run WHERE id = 1"))
-+    for v in s["lanes"].values():
-+        v["llm"] = {"error": "unavailable"}
-+    _edit(b29, "UPDATE run SET summary = ? WHERE id = 1", json.dumps(s))
-+    _edit(b29, "DELETE FROM http_cache WHERE key LIKE 'llm:%'")        # nothing cached: the calls had failed
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c)    # no refusal (it would be an LLM miss)
-+    assert rep["written"]
-+    llm = json.loads(_read(tmp_path / "engine.db", "SELECT inputs FROM run_input WHERE run_id = 1"))["llm"]
-+    for lane, v in llm.items():
-+        assert v["suggestions"] == [] and v["stats"]["error"] == "unavailable", lane
-+    assert replay(target, 1).lanes                                 # replayable from what was recorded
-+
-+
-+def test_cli_never_migrates_or_creates_the_target(tmp_path, monkeypatch, capsys):
-+    target, b29, _, _, c = world(tmp_path)
-+    eng = tmp_path / "engine.db"
-+    target.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-+    target.conn.execute("PRAGMA user_version = 3")               # an older engine's database
-+    target.conn.commit()
-+    before = hashlib.sha256(eng.read_bytes()).hexdigest()
-+    monkeypatch.setattr(cli, "load_config", lambda p: c.model_copy(update={"data_dir": tmp_path}))
-+    assert cli.main(["backfill-lineage", "--from-db", str(b29), "--runs", "1:manual", "--dry-run"]) in (0, 1)
-+    assert hashlib.sha256(eng.read_bytes()).hexdigest() == before
-+    assert not list(tmp_path.glob("engine.db.pre-v*"))
-+    assert cli.main(["backfill-lineage", "--from-db", str(b29), "--runs", "1:manual"]) == 2
-+    assert "schema v3" in capsys.readouterr().err
-+    assert not list(tmp_path.glob("engine.db.pre-v*"))
-+    empty = tmp_path / "none"
-+    empty.mkdir()
-+    monkeypatch.setattr(cli, "load_config", lambda p: c.model_copy(update={"data_dir": empty}))
-+    assert cli.main(["backfill-lineage", "--from-db", str(b29), "--runs", "1:manual", "--dry-run"]) == 2
-+    assert not (empty / "engine.db").exists()
-+
-+
-+def test_busy_target_is_a_clean_per_run_error_and_nothing_half_written(tmp_path, monkeypatch, capsys):
-+    from recommender import db as dbmod
-+    target, b29, _, _, c = world(tmp_path)
-+    monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_S", 0.2)
-+    monkeypatch.setattr(cli, "load_config", lambda p: c.model_copy(update={"data_dir": tmp_path}))
-+    holder = sqlite3.connect(tmp_path / "engine.db")
-+    holder.execute("BEGIN IMMEDIATE")                             # the console holds the write lock
-+    try:
-+        assert cli.main(["backfill-lineage", "--from-db", str(b29), "--runs", "1:manual,3:topoff"]) == 1
-+    finally:
-+        holder.rollback()
-+        holder.close()
-+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
-+    assert [x["run_id"] for x in lines] == [1, 3] and all("OperationalError" in x["error"] for x in lines)
-+    check = DB(tmp_path / "engine.db")
-+    assert check.conn.execute("SELECT COUNT(*) FROM run WHERE lineage IS NOT NULL").fetchone()[0] == 0
-+    assert check.conn.execute("SELECT COUNT(*) FROM run_response").fetchone()[0] == 0
-+    assert cli.main(["backfill-lineage", "--from-db", str(b29), "--runs", "1:manual"]) == 0   # a re-run succeeds
++
+ from recommender.config import Config
+ from recommender.db import DB
+ from recommender.lifecycle import rotate
+@@ -225,3 +227,322 @@ def test_dry_run_rotation_counts_imports_found_this_pass(tmp_path):
+             "sonarr": [], "plays": []}
+     stats = update(cfg, db, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=True, now=now)
+     assert stats["newly_imported"] == 1 and stats["rotated_out"] == 1    # what a live run would rotate
++
++
++# --- T16b: promotion retry and status events -----------------------------------------------------
++def _show_row(db, imported):
++    db.conn.execute("""INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources,
++                       features, added_at, arr_id, imported_at, status)
++                       VALUES (1,'tv','tv',500,'Show',0.5,'[]','{}',?,50,?,'imported')""", (imported, imported))
++    db.conn.commit()
++
++
++def _converted_show_snap(imported):
++    plays = [{"media_type": "tv", "percent_complete": 100, "season": 1, "tmdb_id": 500, "user": "u",
++              "episode_key": k, "date": imported + DAY} for k in ("e1", "e2")]
++    return {"radarr": [], "sonarr": [{"id": 50, "tags": []}], "plays": plays}
++
++
++class FlakySonarr(FakeArr):
++    """Sonarr whose update fails with an API error until `ok` is set."""
++
++    def __init__(self):
++        super().__init__()
++        self.ok = False
++        self.updates = 0
++        self.searches = 0
++
++    def one(self, series_id):
++        return {"seasons": [{"seasonNumber": 1, "monitored": True, "statistics": {"totalEpisodeCount": 2}},
++                            {"seasonNumber": 2, "monitored": False}]}
++
++    def update(self, s):
++        from recommender.clients.base import ApiError
++        self.updates += 1
++        if not self.ok:
++            raise ApiError("sonarr: PUT /api/v3/series/50: HTTP 500: boom", status=500)
++        assert all(x["monitored"] for x in s["seasons"])
++
++    def search_series(self, series_id):
++        self.searches += 1
++
++
++def test_promote_api_error_not_marked_converted(tmp_path):
++    from recommender.lifecycle import update
++    db = DB(tmp_path / "e.db")
++    now = time.time()
++    _show_row(db, now - 10 * DAY)
++    sonarr = FlakySonarr()
++    stats = update(_cfg(), db, _converted_show_snap(now - 10 * DAY), FakeArr(), sonarr, dry_run=False, now=now)
++    assert stats["promote_failed"] == 1 and stats.get("converted", 0) == 0 and stats.get("promoted", 0) == 0
++    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "imported"
++    ev = db.conn.execute("SELECT status, detail FROM recommendation_event").fetchall()
++    assert [tuple(e) for e in ev] == [("promotion_failed", "retried next run: Sonarr HTTP 500")]   # no body text
++
++
++def test_promote_retried_next_run(tmp_path):
++    from recommender.lifecycle import update
++    db = DB(tmp_path / "e.db")
++    now = time.time()
++    _show_row(db, now - 10 * DAY)
++    sonarr = FlakySonarr()
++    snap = _converted_show_snap(now - 10 * DAY)
++    update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=now)
++    sonarr.ok = True                                              # Sonarr is back next week
++    stats = update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=now + 7 * DAY)
++    assert stats["promoted"] == 1 and stats["converted"] == 1 and sonarr.searches == 1
++    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"
++    assert [r[0] for r in db.conn.execute("SELECT status FROM recommendation_event ORDER BY at, rowid")] == \
++        ["promotion_failed", "converted"]
++    stats = update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=now + 14 * DAY)
++    assert stats.get("promoted", 0) == 0 and sonarr.searches == 1    # converted: never promoted twice
++
++
++def test_promote_retried_even_after_the_window_closes(tmp_path):
++    """The finish happened inside the window, so a promotion that failed stays owed after it closes."""
++    from recommender.lifecycle import update
++    db = DB(tmp_path / "e.db")
++    now = time.time()
++    imported = now - 10 * DAY
++    _show_row(db, imported)
++    sonarr = FlakySonarr()
++    snap = _converted_show_snap(imported)
++    update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=now)
++    sonarr.ok = True
++    later = imported + (_cfg().lifecycle.conversion_window_days + 5) * DAY
++    stats = update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=later)
++    assert stats["converted"] == 1 and stats.get("not_converted", 0) == 0
++
++
++def test_each_status_change_writes_one_event_in_the_same_commit(tmp_path):
++    from recommender.lifecycle import update
++    db = DB(tmp_path / "e.db")
++    now = 1_800_000_000.0
++    rows = [(1, 300, now - DAY, 30, "added"),                      # its file arrived: imported
++            (2, 301, now - 40 * DAY, 31, "added"),                 # no file for 40 days: failed download
++            (3, 302, now - 100 * DAY, 32, "imported")]             # imported long ago, never watched
++    for rid, tmdb, added, arr, status in rows:
++        db.conn.execute(
++            "INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++            " added_at, arr_id, imported_at, status) VALUES (?, 1, 'movie', 'movie', ?, 't', 0.5, '[]', '{}', ?, ?, ?, ?)",
++            (rid, tmdb, added, arr, added if status == "imported" else None, status))
++    db.conn.commit()
++    snap = {"radarr": [{"id": 30, "has_file": True, "file_added": None, "tags": []},
++                       {"id": 31, "has_file": False, "file_added": None, "tags": []},
++                       {"id": 32, "has_file": True, "file_added": None, "tags": []}],
++            "sonarr": [], "plays": [{"media_type": "movie", "tmdb_id": 300, "percent_complete": 90, "date": now - 3600}]}
++    update(_cfg(), db, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=False, now=now)
++    status = dict(db.conn.execute("SELECT id, status FROM recommendation"))
++    events = db.conn.execute("SELECT rec_id, status, at, detail FROM recommendation_event ORDER BY rec_id, rowid").fetchall()
++    # every row's latest event is its current status; each has a reason; an import is stamped with
++    # the import time, other transitions with the pass's time
++    latest = {}
++    for rid, st, at, detail in events:
++        latest[rid] = st
++        assert detail
++        imported_at = db.conn.execute("SELECT imported_at FROM recommendation WHERE id = ?", (rid,)).fetchone()[0]
++        assert at == (imported_at if st == "imported" else now), (rid, st)
++    assert latest == {rid: st for rid, st in status.items() if rid in latest}
++    assert {rid for rid, *_ in events} == {1, 2, 3}
++    assert status[2] == "failed_download" and status[3] == "not_converted"
++
++
++def test_status_change_and_event_commit_together(tmp_path, monkeypatch):
++    """If the event insert fails, the status change isn't committed either (one commit per transition)."""
++    import sqlite3
++
++    import pytest
++
++    from recommender.lifecycle import _transition
++    db = DB(tmp_path / "e.db")
++    db.conn.execute("INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources,"
++                    " features, added_at, status) VALUES (1, 1, 'movie', 'movie', 1, 't', 0.5, '[]', '{}', 0, 'added')")
++    db.conn.commit()
++    db.conn.execute("DROP TABLE recommendation_event")            # make the second statement fail
++    with pytest.raises(sqlite3.OperationalError):
++        _transition(db, 1, "failed_download", "UPDATE recommendation SET status='failed_download' WHERE id=?", (1,), at=0)
++    db.conn.rollback()
++    assert DB(tmp_path / "e.db").conn.execute("SELECT status FROM recommendation").fetchone()[0] == "added"
++
++
++def test_dry_run_writes_no_events(tmp_path):
++    from recommender.lifecycle import update
++    db = DB(tmp_path / "e.db")
++    now = time.time()
++    _show_row(db, now - 10 * DAY)
++    update(_cfg(), db, _converted_show_snap(now - 10 * DAY), FakeArr(), FlakySonarr(), dry_run=True, now=now)
++    assert db.conn.execute("SELECT COUNT(*) FROM recommendation_event").fetchone()[0] == 0
++
++
++# --- T16b tester additions -----------------------------------------------------------------------
++def test_search_fails_after_update_is_retried_idempotently(tmp_path):
++    """update() succeeded but search_series raised ApiError: still 'imported', retried; second pass converts."""
++    from recommender.clients.base import ApiError
++    from recommender.lifecycle import update
++
++    class SearchFails(FlakySonarr):
++        def update(self, s):
++            self.updates += 1
++
++        def search_series(self, series_id):
++            self.searches += 1
++            if not self.ok:
++                raise ApiError("sonarr: POST /api/v3/command: HTTP 503", status=503)
++
++    db = DB(tmp_path / "e.db")
++    now = time.time()
++    _show_row(db, now - 10 * DAY)
++    sonarr = SearchFails()
++    snap = _converted_show_snap(now - 10 * DAY)
++    stats = update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=now)
++    assert stats["promote_failed"] == 1 and stats.get("converted", 0) == 0
++    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "imported"
++    sonarr.ok = True
++    stats = update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=now + DAY)
++    assert stats["converted"] == 1 and sonarr.updates == 2 and sonarr.searches == 2
++    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"
++
++
++def test_wrong_shaped_sonarr_response_is_permanent_not_a_crash(tmp_path):
++    """A KeyError/TypeError from Sonarr's response no longer fails the whole run (G1): the pick is
++    converted, not promoted, and that's said in its event."""
++    from recommender.lifecycle import update
++
++    class Bug(FlakySonarr):
++        def one(self, series_id):
++            return {"no_seasons": []}
++
++    db = DB(tmp_path / "e.db")
++    now = time.time()
++    _show_row(db, now - 10 * DAY)
++    stats = update(_cfg(), db, _converted_show_snap(now - 10 * DAY), FakeArr(), Bug(), dry_run=False, now=now)
++    assert stats["promote_skipped"] == 1 and stats["converted"] == 1
++    detail = db.conn.execute("SELECT detail FROM recommendation_event WHERE status = 'converted'").fetchone()[0]
++    assert detail.endswith("not promoted: unexpected Sonarr response")
++
++
++def test_failed_promotion_event_uses_pass_time_and_a_short_reason(tmp_path):
++    from recommender.clients.base import ApiError
++    from recommender.lifecycle import update
++
++    class LongError(FlakySonarr):
++        def update(self, s):
++            raise ApiError("sonarr: " + "x" * 1000, status=500)
++
++    db = DB(tmp_path / "e.db")
++    now = 1_800_000_000.0
++    _show_row(db, now - 10 * DAY)
++    update(_cfg(), db, _converted_show_snap(now - 10 * DAY), FakeArr(), LongError(), dry_run=False, now=now)
++    at, detail = db.conn.execute("SELECT at, detail FROM recommendation_event").fetchone()
++    assert at == now and detail == "retried next run: Sonarr HTTP 500"   # no body text
++
++
++def test_movie_conversion_writes_converted_event_with_pass_time(tmp_path):
++    from recommender.lifecycle import update
++    db = DB(tmp_path / "e.db")
++    now = 1_800_000_000.0
++    imported = now - 10 * DAY
++    db.conn.execute("""INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources,
++                       features, added_at, arr_id, imported_at, status)
++                       VALUES (1,'movie','movie',700,'Film',0.5,'[]','{}',?,70,?,'imported')""", (imported, imported))
++    db.conn.commit()
++    snap = {"radarr": [{"id": 70, "has_file": True, "file_added": None, "tags": []}], "sonarr": [],
++            "plays": [{"media_type": "movie", "tmdb_id": 700, "percent_complete": 95, "date": imported + DAY}]}
++    stats = update(_cfg(), db, snap, FakeArr(), FakeArr(), dry_run=False, now=now)
++    assert stats["converted"] == 1 and stats.get("promoted", 0) == 0
++    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"
++    ev = db.conn.execute("SELECT status, at, detail FROM recommendation_event").fetchall()
++    assert len(ev) == 1 and ev[0][0] == "converted" and ev[0][1] == now and "finished within" in ev[0][2]
++
++
++
++# --- T16b review fixes ----------------------------------------------------------------------------
++class StatusSonarr(FlakySonarr):
++    """Sonarr whose update fails with a given HTTP status (None = not reachable)."""
++
++    def __init__(self, status):
++        super().__init__()
++        self.status = status
++
++    def update(self, s):
++        from recommender.clients.base import ApiError
++        self.updates += 1
++        raise ApiError(f"sonarr: PUT /api/v3/series/50: HTTP {self.status}: <html>stack trace</html>", status=self.status)
++
++
++def _passes(db, sonarr, n, start, snap=None, imported=None):
++    from recommender.lifecycle import update
++    out = []
++    for i in range(n):
++        out.append(update(_cfg(), db, snap or _converted_show_snap(imported), FakeArr(), sonarr, dry_run=False,
++                          now=start + i * 7 * DAY))
++    return out
++
++
++@pytest.mark.parametrize("status,reason", [(404, "Sonarr HTTP 404"), (410, "Sonarr HTTP 410"),
++                                           (422, "Sonarr HTTP 422"), (400, "Sonarr HTTP 400")])
++def test_permanent_promotion_failure_is_terminal(tmp_path, status, reason):
++    db = DB(tmp_path / "e.db")
++    now = time.time()
++    _show_row(db, now - 10 * DAY)
++    sonarr = StatusSonarr(status)
++    stats = _passes(db, sonarr, 3, now, imported=now - 10 * DAY)
++    assert stats[0]["promote_skipped"] == 1 and stats[0]["converted"] == 1
++    assert sonarr.updates == 1                                    # not retried on later passes
++    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"
++    ev = db.conn.execute("SELECT status, detail FROM recommendation_event").fetchall()
++    assert len(ev) == 1 and ev[0][1].endswith(f"not promoted: {reason}") and "stack" not in ev[0][1]
++
++
++def test_series_gone_from_sonarr_is_terminal_without_calling_it(tmp_path):
++    db = DB(tmp_path / "e.db")
++    now = time.time()
++    _show_row(db, now - 10 * DAY)
++    snap = _converted_show_snap(now - 10 * DAY)
++    snap["sonarr"] = []                                           # deleted (owner or Maintainerr)
++    sonarr = FlakySonarr()
++    stats = _passes(db, sonarr, 3, now, snap=snap)
++    assert stats[0]["promote_skipped"] == 1 and sonarr.updates == 0
++    ev = db.conn.execute("SELECT status, detail FROM recommendation_event").fetchall()
++    assert len(ev) == 1 and ev[0][1].endswith("not promoted: series no longer in Sonarr")
++
++
++@pytest.mark.parametrize("status", [None, 401, 403, 429, 500, 503])
++def test_transient_failure_retried_each_pass_with_one_event(tmp_path, status):
++    db = DB(tmp_path / "e.db")
++    now = time.time()
++    _show_row(db, now - 10 * DAY)
++    sonarr = StatusSonarr(status)
++    stats = _passes(db, sonarr, 3, now, imported=now - 10 * DAY)
++    assert [x["promote_failed"] for x in stats] == [1, 1, 1] and sonarr.updates == 3   # retried every pass
++    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "imported"
++    assert db.conn.execute("SELECT COUNT(*) FROM recommendation_event").fetchone()[0] == 1   # said once
++
++
++def test_changed_transient_error_is_a_new_event(tmp_path):
++    db = DB(tmp_path / "e.db")
++    now = time.time()
++    _show_row(db, now - 10 * DAY)
++    _passes(db, StatusSonarr(500), 2, now, imported=now - 10 * DAY)
++    _passes(db, StatusSonarr(None), 1, now + 14 * DAY, imported=now - 10 * DAY)
++    assert [r[0] for r in db.conn.execute("SELECT detail FROM recommendation_event ORDER BY at, rowid")] == \
++        ["retried next run: Sonarr HTTP 500", "retried next run: Sonarr not reachable"]
++
++
++def test_failed_transition_releases_the_write_lock(tmp_path, monkeypatch):
++    """A failed event insert rolls the status change back and leaves no transaction holding the lock."""
++    import sqlite3
++
++    from recommender.lifecycle import _transition
++    db = DB(tmp_path / "e.db")
++    db.conn.execute("INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources,"
++                    " features, added_at, status) VALUES (1, 1, 'movie', 'movie', 1, 't', 0.5, '[]', '{}', 0, 'added')")
++    db.conn.commit()
++    db.conn.execute("DROP TABLE recommendation_event")
++    with pytest.raises(sqlite3.OperationalError):
++        _transition(db, 1, "failed_download", "UPDATE recommendation SET status='failed_download' WHERE id=?", (1,), at=0)
++    assert not db.conn.in_transaction
++    other = sqlite3.connect(tmp_path / "e.db", timeout=0.1)       # the console writing right after
++    other.execute("UPDATE recommendation SET title = 'u' WHERE id = 1")
++    other.commit()
++    assert other.execute("SELECT status FROM recommendation").fetchone()[0] == "added"
+diff --git a/tests/test_seerr.py b/tests/test_seerr.py
+new file mode 100644
+index 0000000..8ab251c
+--- /dev/null
++++ b/tests/test_seerr.py
+@@ -0,0 +1,85 @@
++"""T16b (from the T4 test pass): Seerr `requests()` pages by rows received and never returns a partial list."""
++
++import httpx
++import pytest
++
++from recommender.clients.base import ApiError
++from recommender.clients.seerr import Seerr
++
++
++def server(rows, *, page_size=None, ignore_skip=False, stop_at=None):
++    calls = []
++
++    def handler(req):
++        assert req.url.path == "/api/v1/request"
++        take, skip = int(req.url.params["take"]), int(req.url.params["skip"])
++        calls.append((take, skip))
++        if ignore_skip:
++            skip = 0
++        n = min(take, page_size or take)
++        page = rows[skip:skip + n] if stop_at is None or skip < stop_at else []
++        return httpx.Response(200, json={"pageInfo": {"results": len(rows)}, "results": page})
++
++    return Seerr("http://seerr", "k", transport=httpx.MockTransport(handler), retries=0), calls
++
++
++REQS = [{"id": i, "media": {"tmdbId": 5000 + i}} for i in range(1, 251)]
++
++
++@pytest.mark.parametrize("n", [0, 1, 100, 101, 250])
++def test_requests_all_pages(n):
++    seerr, calls = server(REQS[:n])
++    assert [r["id"] for r in seerr.requests()] == [r["id"] for r in REQS[:n]]
++    assert all(take == 100 for take, _ in calls)
++
++
++def test_requests_complete_when_server_caps_page_size():
++    seerr, calls = server(REQS, page_size=30)                     # asks for 100, gets 30 at a time
++    assert [r["id"] for r in seerr.requests()] == [r["id"] for r in REQS]
++    assert [skip for _, skip in calls][:3] == [0, 30, 60]         # advances by rows received
++
++
++def test_requests_short_list_raises():
++    seerr, _ = server(REQS, stop_at=100)
++    with pytest.raises(ApiError, match="stopped at 100 of 250"):
++        seerr.requests()
++
++
++def test_requests_server_ignoring_skip_raises():
++    seerr, _ = server(REQS[:150], ignore_skip=True)
++    with pytest.raises(ApiError, match="repeated requests"):
++        seerr.requests()
++
++
++
++def test_request_added_mid_read_is_tolerated_by_one_reread():
++    """Seerr lists newest first: a request added after page 1 shifts page 2 by one (a repeat). The
++    list is read again once, consistently, instead of failing the Monday run."""
++    rows = [{"id": i} for i in range(150, 0, -1)]                 # newest first
++    state = {"calls": 0}
++
++    def handler(req):
++        take, skip = int(req.url.params["take"]), int(req.url.params["skip"])
++        state["calls"] += 1
++        if state["calls"] == 2:                                   # a new request arrives between pages
++            rows.insert(0, {"id": 151})
++        return httpx.Response(200, json={"pageInfo": {"results": len(rows)}, "results": rows[skip:skip + take]})
++
++    seerr = Seerr("http://seerr", "k", transport=httpx.MockTransport(handler), retries=0)
++    out = seerr.requests()
++    assert [r["id"] for r in out] == list(range(151, 0, -1)) and state["calls"] == 4
++
++
++def test_users_short_list_reread_once_then_raises():
++    calls = []
++
++    def handler(req):
++        skip = int(req.url.params["skip"])
++        calls.append(skip)
++        rows = [{"id": i} for i in range(1, 51)] if skip == 0 else []
++        return httpx.Response(200, json={"pageInfo": {"results": 120}, "results": rows})
++
++    seerr = Seerr("http://seerr", "k", transport=httpx.MockTransport(handler), retries=0)
++    with pytest.raises(ApiError, match="user list stopped at 50 of 120"):
++        seerr.users()
++    assert calls == [0, 50, 0, 50]                                # read twice, then refused

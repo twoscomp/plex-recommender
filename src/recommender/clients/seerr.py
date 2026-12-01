@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import logging
+
 from .base import ApiError, BaseClient
+
+
+log = logging.getLogger(__name__)
 
 
 class Seerr(BaseClient):
@@ -9,32 +14,41 @@ class Seerr(BaseClient):
     def __init__(self, url: str, api_key: str, **kw):
         super().__init__(url, headers={"X-Api-Key": api_key}, timeout=60, **kw)
 
+    def _all(self, path: str, label: str, **params) -> list[dict]:
+        """Every row of a paged list. Pages advance by what actually came back (a server capping the
+        page size would otherwise skip rows), and the list is re-read once from scratch if it comes
+        back short or with repeats (a row added or removed mid-read shifts the pages); a second bad
+        read raises: callers act on the full list, so a silently partial one is worse than none."""
+        problem = ""
+        for attempt in range(2):
+            if attempt:
+                log.warning("%s; reading it again", problem)
+            out: list[dict] = []
+            while True:
+                page = self.get(path, take=100, skip=len(out), **params)
+                total = page["pageInfo"]["results"]
+                out += page["results"]
+                if len(out) >= total:
+                    if len({r["id"] for r in out}) == len(out):
+                        return out
+                    problem = f"seerr: {label} list has repeated {label}s; paging isn't working"
+                    break
+                if not page["results"]:
+                    problem = f"seerr: {label} list stopped at {len(out)} of {total}"
+                    break
+        raise ApiError(problem)
+
     def requests(self) -> list[dict]:
-        out, skip, take = [], 0, 100
-        while True:
-            page = self.get("/api/v1/request", take=take, skip=skip, filter="all", sort="added")
-            out += page["results"]
-            skip += take
-            if skip >= page["pageInfo"]["results"]:
-                return out
+        """All Seerr requests (a request deleted mid-read can still be missed once; it's back next run)."""
+        return self._all("/api/v1/request", "request", filter="all", sort="added")
 
     def users(self) -> list[dict]:
         """All Seerr users (id, plexId, plexUsername, displayName, ...).
 
-        Pages advance by what actually came back, and a short list raises: the identity sync
-        unlinks users missing from it, so a silently partial list would unlink real viewers.
+        A short list raises (see `_all`): the identity sync unlinks users missing from it, so a
+        silently partial list would unlink real viewers.
         """
-        out: list[dict] = []
-        while True:
-            page = self.get("/api/v1/user", take=100, skip=len(out))
-            total = page["pageInfo"]["results"]
-            out += page["results"]
-            if len(out) >= total:
-                if len({u["id"] for u in out}) != len(out):   # a server ignoring `skip` repeats page 1
-                    raise ApiError("seerr: user list has repeated users; paging isn't working")
-                return out
-            if not page["results"]:
-                raise ApiError(f"seerr: user list stopped at {len(out)} of {total}")
+        return self._all("/api/v1/user", "user")
 
     def discord_ids(self, user_id: int) -> list[str]:
         """The Discord IDs a user saved in their Seerr notification settings, and nothing else.

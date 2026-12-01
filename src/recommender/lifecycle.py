@@ -22,13 +22,31 @@ def _ts(iso: str | None) -> float | None:
     return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() if iso else None
 
 
-def _write(db: DB, sql: str, params: tuple, dry_run: bool = False) -> None:
-    """One statement, committed at once: never hold the write lock across the Arr calls in this loop.
-    A dry run computes and reports everything but writes no status change."""
+def _transition(db: DB, rid: int, status: str, sql: str, params: tuple, *, at: float, detail: str | None = None,
+                dry_run: bool = False) -> None:
+    """A status change and its `recommendation_event` row, in one commit (the console's history, M1.4).
+    Committed at once: never hold the write lock across the Arr calls in this loop. A dry run computes
+    and reports everything but writes neither."""
     if dry_run:
         return
-    db.conn.execute(sql, params)
-    db.conn.commit()
+    with db.conn:                                  # commit both, or roll both back (never leave the lock held)
+        db.conn.execute(sql, params)
+        db.conn.execute("INSERT INTO recommendation_event (rec_id, at, status, detail) VALUES (?, ?, ?, ?)",
+                        (rid, at, status, detail))
+
+
+def _event(db: DB, rid: int, status: str, *, at: float, detail: str, dry_run: bool = False) -> None:
+    """An event without a status change (`promotion_failed`: a promotion that will be retried).
+    Written only when it says something new: not if the row's latest event already says the same."""
+    if dry_run:
+        return
+    last = db.conn.execute("SELECT status, detail FROM recommendation_event WHERE rec_id = ? ORDER BY at DESC, rowid DESC"
+                           " LIMIT 1", (rid,)).fetchone()
+    if last and tuple(last) == (status, detail):
+        return
+    with db.conn:
+        db.conn.execute("INSERT INTO recommendation_event (rec_id, at, status, detail) VALUES (?, ?, ?, ?)",
+                        (rid, at, status, detail))
 
 
 def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool, now: float | None = None) -> dict:
@@ -68,12 +86,14 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
                     dates = [_ts(f["dateAdded"]) for f in files if f.get("dateAdded")]
                     imported = min(dates) if dates else None
             if imported:
-                _write(db, "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid), dry_run)
+                _transition(db, rid, "imported", "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?",
+                            (imported, rid), at=imported, detail="file imported", dry_run=dry_run)
                 status = "imported"
                 stats["newly_imported"] += 1
                 found_imports[rid] = imported
             elif status == "added" and now - r["added_at"] > lc.download_grace_days * DAY:
-                _write(db, "UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,), dry_run)
+                _transition(db, rid, "failed_download", "UPDATE recommendation SET status='failed_download' WHERE id=?",
+                            (rid,), at=now, detail=f"no file after {lc.download_grace_days} days", dry_run=dry_run)
                 status = "failed_download"
                 stats["failed_download"] += 1
         imp = imported or r["imported_at"]   # carried locally: a dry run doesn't write it
@@ -90,14 +110,30 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
                     len({k for k, d in eps if imp <= d <= window_end}) >= max(1, (s1_total or 2) // 2)
                     for eps in s1_eps.get(r["tmdb_id"], {}).values())
             if converted:
-                # promote before recording: if the process dies in between, the next run still promotes
+                # promote before recording: if the process dies in between, or Sonarr refuses, the row
+                # stays 'imported' and the next lifecycle pass promotes again
+                detail = f"finished within {lc.conversion_window_days} days"
                 if r["media_type"] == "tv" and not dry_run:
-                    _promote(sonarr, r["arr_id"], r["title"])
-                    stats["promoted"] += 1
-                _write(db, "UPDATE recommendation SET status='converted' WHERE id=?", (rid,), dry_run)
+                    if r["arr_id"] not in sonarr_by_id:
+                        outcome = ("permanent", "series no longer in Sonarr")
+                    else:
+                        outcome = _promote(sonarr, r["arr_id"], r["title"])
+                    if outcome is None:
+                        stats["promoted"] += 1
+                        detail += "; all seasons monitored"
+                    elif outcome[0] == "transient":   # Sonarr down or busy: retried next pass
+                        stats["promote_failed"] += 1
+                        _event(db, rid, "promotion_failed", at=now, detail=f"retried next run: {outcome[1]}")
+                        continue
+                    else:                             # it won't work by retrying: converted, not promoted
+                        stats["promote_skipped"] += 1
+                        detail += f"; not promoted: {outcome[1]}"
+                _transition(db, rid, "converted", "UPDATE recommendation SET status='converted' WHERE id=?", (rid,),
+                            at=now, detail=detail, dry_run=dry_run)
                 stats["converted"] += 1
             elif now > window_end:
-                _write(db, "UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,), dry_run)
+                _transition(db, rid, "not_converted", "UPDATE recommendation SET status='not_converted' WHERE id=?",
+                            (rid,), at=now, detail=f"no finish within {lc.conversion_window_days} days", dry_run=dry_run)
                 stats["not_converted"] += 1
 
     stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run, found_imports))
@@ -113,8 +149,14 @@ def _season1_size(sonarr: Sonarr, series_id: int) -> int | None:
     return (s1 or {}).get("statistics", {}).get("totalEpisodeCount")
 
 
-def _promote(sonarr: Sonarr, series_id: int, title: str) -> None:
-    """Season 1 converted: monitor every season and search."""
+PERMANENT_STATUS = (400, 404, 410, 422)   # the series is gone or Sonarr refuses this request: retrying won't help
+
+
+def _promote(sonarr: Sonarr, series_id: int, title: str) -> tuple[str, str] | None:
+    """Season 1 converted: monitor every season and search. None on success, else (kind, reason):
+    'transient' (no response, 401/403, 429, 5xx: the caller leaves the pick 'imported' and the next
+    pass repeats it, which is harmless) or 'permanent' (404/410 gone, 400/422 refused, or a response
+    of the wrong shape). The reason is short (no response body: the console shows it on the LAN)."""
     try:
         s = sonarr.one(series_id)
         for season in s["seasons"]:
@@ -122,9 +164,16 @@ def _promote(sonarr: Sonarr, series_id: int, title: str) -> None:
                 season["monitored"] = True
         sonarr.update(s)
         sonarr.search_series(series_id)
-        log.info("promoted %s: all seasons monitored", title)
     except ApiError as e:
-        log.error("could not promote %s: %s", title, e)
+        reason = f"Sonarr HTTP {e.status}" if e.status else "Sonarr not reachable"
+        kind = "permanent" if e.status in PERMANENT_STATUS else "transient"
+        log.error("could not promote %s (%s): %s", title, kind, e)
+        return kind, reason
+    except (KeyError, TypeError) as e:
+        log.error("could not promote %s: unexpected Sonarr response (%s)", title, e)
+        return "permanent", "unexpected Sonarr response"
+    log.info("promoted %s: all seasons monitored", title)
+    return None
 
 
 def rotate(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool,
