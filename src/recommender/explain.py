@@ -27,10 +27,11 @@ from .archive import ArchiveMiss, ArchiveTmdb
 from .config import Config
 from .db import DB
 from .lineage import ENGINE_SECTIONS, display_names, recorded_picks, viewer_name
+from .rules import SeedExclusions
 from .pipeline import run_cycle
 from .lanes import LANES
 
-INPUTS_VERSION = 1
+INPUTS_VERSIONS = (1, 2)    # 2 adds the seed exclusions (T29)
 NO_LINEAGE_GAPS = ["seed weights not recorded for this run", "runners-up not recorded for this run",
                    "drop reasons not recorded for this run"]
 SOURCE_WORDS = {"seed_recs": "recommended from a seed title", "discover": "highly rated in a favourite genre",
@@ -77,8 +78,10 @@ def replay_inputs(db: DB, run_id: int) -> tuple[Config, dict, dict, dict[str, An
         raise ReplayUnavailable(f"run {run_id} has no recorded inputs")
     inputs = json.loads(ri["inputs"])
     v = inputs.get("v")
-    if v != INPUTS_VERSION:
-        raise ReplayUnavailable(f"run {run_id}: inputs format {v!r} not understood (expected {INPUTS_VERSION})")
+    if v not in INPUTS_VERSIONS:
+        raise ReplayUnavailable(f"run {run_id}: inputs format {v!r} not understood (expected one of {INPUTS_VERSIONS})")
+    if v == 2 and not isinstance(inputs.get("seed_exclusions"), dict):
+        raise ReplayUnavailable(f"run {run_id}: inputs format 2 without its seed exclusions")
     for key in ("today", "recommended", "lanes", "llm"):
         if inputs.get(key) is None:
             raise ReplayUnavailable(f"run {run_id}: recorded inputs lack {key!r} (a recording bug)")
@@ -106,7 +109,11 @@ def replay_inputs(db: DB, run_id: int) -> tuple[Config, dict, dict, dict[str, An
         snap = db.load_snapshot(run["snapshot_run_id"])
     except KeyError:
         raise ReplayUnavailable(f"run {run_id}: its snapshot (run {run['snapshot_run_id']}) is gone") from None
-    inputs = {**inputs, "today": today}
+    try:                                      # v2: the seed exclusions the run applied (T29)
+        excl = SeedExclusions.from_inputs(inputs) if "seed_exclusions" in inputs else None
+    except (TypeError, ValueError, KeyError) as e:
+        raise ReplayUnavailable(f"run {run_id}: its recorded seed exclusions don't load ({type(e).__name__})") from None
+    inputs = {**inputs, "today": today, "_exclusions": excl}
     return cfg, inputs, snap, archive.load(db, run_id)
 
 
@@ -115,7 +122,8 @@ def replay(db: DB, run_id: int) -> ReplayResult:
     try:
         results = run_cycle(cfg, snap, ArchiveTmdb(bodies), db, None, today=inputs["today"],
                             recommended={(m, int(t)) for m, t in inputs["recommended"]},
-                            llm_suggestions={lane: v["suggestions"] for lane, v in inputs["llm"].items()})
+                            llm_suggestions={lane: v["suggestions"] for lane, v in inputs["llm"].items()},
+                            exclusions=inputs["_exclusions"])
     except ArchiveMiss as e:
         raise ReplayUnavailable(f"run {run_id}: the archive lacks a response the replay needed ({e})") from None
     out = ReplayResult(run_id=run_id, identical=True)

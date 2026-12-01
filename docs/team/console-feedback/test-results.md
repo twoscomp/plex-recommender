@@ -1,37 +1,31 @@
-Task: T28    Date: 2026-12-01    Result: FAIL
-Suite: 1086/1090 passed  (command: uv run pytest -q); 4 failures, all one new test, all a source bug (below)
+Task: T29    Date: 2026-12-01    Result: PASS
+Suite: 1101/1101  (command: uv run pytest -q)   [1080 before; +21 in tests/test_exclusions.py]
 
-New/changed tests (all in tests/test_rules.py, 93 added cases across 33 test functions; the 5 tests the task names already existed):
-- test_normalise_refusals_say_why (17 cases): every refusal path in normalise, message asserted (unknown kind, media type, tmdb id 0/negative/float/None, title empty/301, genre on title rule, note 501, lane on block/seed, lane/id on genre rule, unknown/None genre)
-- test_boundary_lengths_accepted_and_normalised: title 300 and note 500 accepted, stripped; blank note -> None
-- test_wrong_typed_json_values_are_refused_not_crashes (6 cases): FAILS 4/6, see Failures
-- test_every_profile_genre_name_is_accepted (24, from GENRE_NAMES) / test_near_miss_genre_names_refused (case, whitespace, "Sci-Fi", "Other", empty) (M3.4)
-- test_pins_exactly_at_cap_ok_one_over_refused (4 lanes, caps 3/2/1/1); test_other_lanes_and_non_pins_dont_count_toward_the_cap; test_removed_pin_frees_a_cap_slot (M3.2)
-- test_pin_in_each_lane_with_matching_or_mismatched_media_type (4 lanes x 2 types); test_mismatch_message_names_both_sides; test_pin_without_lane_or_empty_lane_refused
-- test_tvdb_tristate (False / None / int in have_tvdb / int not in / 0); test_tvdb_value_is_ignored_for_movies_and_for_non_pins; test_tvdb_false_is_not_confused_with_zero_in_have_tvdb
-- test_pin_of_already_recommended_title_refused_per_media_type; test_have_is_keyed_by_media_type; test_refusal_precedence_is_stable_have_before_recommended_before_kids
-- test_same_id_across_media_types_never_conflicts; test_same_id_same_media_type_conflicts_both_ways_with_reason (message names the earlier rule)
-- test_removed_rule_no_longer_blocks_a_new_one; test_consumed_pin_no_longer_blocks_a_block_or_a_new_pin_of_the_same_title; test_remove_rule_on_consumed_pin_changes_nothing; test_all_rules_newest_first_and_includes_removed_and_consumed; test_refused_save_writes_nothing_and_rule_roundtrips (M3.5)
-- test_v5_is_purely_additive_existing_table_definitions_unchanged (v4 tables/indexes byte-identical; v5 adds exactly owner_rule, owner_rule_active, run_rule)
-- test_v4_era_queries_still_work_on_a_v5_db (v4-column inserts/selects, start_run, recommended_keys on a migrated DB)
-- test_code_with_four_schemas_leaves_a_v5_db_alone (monkeypatched SCHEMA[:4]: user_version stays 5, rows intact, no pre-v6 copy, no new files besides WAL/SHM)
-- test_pre_v5_copy_is_a_v4_snapshot_with_the_data_and_is_not_overwritten; test_fresh_db_makes_no_premigration_copy
-- test_run_rule_primary_key_is_run_and_rule; test_owner_rule_required_columns
+New tests (tests/test_exclusions.py, no network, synthetic titles; the existing T29 section in tests/test_rules.py is kept):
+- test_excluded_engagement_leaves_no_trace_in_shares_movie_lane: plays, a request and an owner rating on an excluded title; the profile equals one built without them (genres, languages, decades, media mix, user shares, seeds); an unfiltered control shows the inputs do move it (M3.1 c, d).
+- test_excluded_tv_lane_episode_engagement_dropped: episode-based TV engagement plus a Seerr request excluded; the `excluded` engagement counts both.
+- test_request_only_title_is_excluded_and_recorded, test_owner_rating_only_title_is_excluded_and_recorded.
+- test_genre_exclusion_catches_a_folded_tv_genre[878|14]: a TV 10765 show is excluded by either folded movie genre.
+- test_excluded_capped_at_seed_count_and_ordered_by_engagement; test_excluded_goes_to_the_titles_own_lane_and_sums_users.
+- test_excluded_title_can_still_be_recommended: titles excluded as seeds still come out as the same picks (exclusion is seeds only).
+- test_taste_page_shows_excluded_seed_with_reason_and_kids_sentence: after a real persist_cycle, taste_context and the /taste page show the excluded seed, its reason and the kids sentence.
+- test_taste_kids_sentence_v2_with_empty_kids_is_applied / _v2_without_kids_says_not_applied / _v1_predates: the three sentences.
+- test_kuma_suffix_short_and_only_for_not_applied (no error text leaks in); test_notes_text_names_count_and_failures.
+- test_dry_run_applies_and_reports_exclusions, test_dry_run_says_loudly_when_the_snapshot_has_no_kids: the cmd_dry_run path passes exclusions, persists excluded seeds and inputs v2, and writes the report section.
+- test_replay_applies_recorded_exclusion_after_the_owner_rule_is_removed: a real owner rule is removed after the run; the live DB no longer has it; replay is still identical.
+- test_v2_inputs_without_seed_exclusions_not_replayable, test_unknown_inputs_version_not_replayable.
+- test_collect_kids_with_no_labelled_items_is_applied_and_empty: keys [] (applied, empty), not None; the rule loads with no notes.
 
-Failures:
-- tests/test_rules.py::test_wrong_typed_json_values_are_refused_not_crashes[bad0, bad1, bad4, bad5]
-  - {"kind":"seed_genre","genre":["Drama"]} and genre={"a":1}: TypeError unhashable (`genre not in GENRES`, a frozenset) at src/recommender/rules.py:129
-  - title=5: AttributeError 'int' has no 'strip' at rules.py:117 ((new.get("title") or "").strip())
-  - note=5: AttributeError at rules.py:111 ((new.get("note") or "").strip())
-  - Cause: normalise assumes strings. Console input is JSON/form data, so a wrong type becomes a 500 instead of a RuleRefused with a reason (spec M3.4: every refusal says why). Fix: check isinstance(..., str) before strip/membership (also media_type/kind lists are already safe because they test against tuples). Tests are correct; not weakened.
+Mutation check: in rules.py SeedExclusions.reason, `for g in genre_ids:` -> `for g in []:` made 4 tests fail (test_genre_exclusion_catches_a_folded_tv_genre[878], [14], test_rules.py::test_seed_title_and_genre_excluded_from_profile, test_title_reason_wins_over_genre_and_kids_over_rules). Restored; `git diff --stat src` identical to before; full suite green.
 
-Mutation check: changed `len(pins) >= cap` to `> cap` in rules.py:164; 12 tests failed (the cap tests above plus test_pins_over_lane_cap_refused). Restored from a backup; `git diff --stat src` identical to before, and the file byte-identical.
+Failures: none.
 
-Untested criteria (and why):
-- T28 "rules config section goes into lineage.ENGINE_SECTIONS": no rules section was added to Config (rules live in the DB), and the existing classification test (tests/test_lineage.py:378) passes. Nothing to add unless a config section appears.
-- Concurrency of two saves (write_now transaction): add_rule is called in the caller's transaction; that FeedbackStore.write_now wiring isn't in T28 (T33). Only the stale-list case is tested.
-- Applying rules (block/pin/seed effects, kids keys, consumption, run_rule rows) is T29-T31.
+Observations (not failures):
+- The Kuma suffix reads "; kids rule NOT applied, owner rules NOT applied" (about 48 chars, fixed text), not the shorter "kids rule, owner rules" one might expect from the code's intent (split(":")[0] keeps "NOT applied"). Still short and independent of error text; pinned as is.
+- users_counted includes the synthetic "__owner_rating__" pseudo-user when any owner rating exists (existing behaviour, not T29).
+
+Untested criteria: none known. A live Plex label read (collect with a real Plex) is not exercised, by design (no network); collect_kids is covered with a fake Plex.
 
 ## Re-run after review fixes (main session)
-Result: PASS. Suite 1061/1061. The tester's wrong-typed-input failures are fixed (type checks before membership tests and `.strip()`). `rules.py` reworked per the review: title rules require TMDB details (no details = unknown title; the title comes from TMDB, collapsed to one line); a pin's lane is `lanes.lane_of_details` (a different chosen lane is refused, naming the right one); the hard rules match score.py (adult, on the server or requested, Radarr/Sonarr exclusion lists with their own reason, recommended before, kids, a usable TVDB id; falsy = none); genre exclusions stored as TMDB ids (`owner_rule.genre_id`); `tmdb_id < 2**31`; explicit column list. `tests/test_rules.py` adapted to the new API, keeping the tester's schema, removal and old-engine tests; new: writes through the real `FeedbackStore.write_now` (commit, rollback, a second connection), context from the newest of two snapshots, a later column added to `owner_rule`.
-Re-run after the reviewer's re-check (main session): PASS, 86 rules tests; full suite above.
+Result: PASS (see the suite count in the review re-check request). Fixed: kids items resolved the way plays are (`Resolver.resolve_item`; one item's lookup failure = unresolved, not fatal); `rules.context_from` reads the snapshot's kids keys and refuses pins when they're unknown (fails closed); malformed kids keys fail open with a note; plain INSERT for excluded seeds; malformed v2 exclusions → ReplayUnavailable; the report heading says per part ("Kids rule: K labelled titles. Owner rules: R seed rule(s)." or NOT applied); the taste page mentions unmatched kids titles; `recommender profile` applies the exclusions. New tests: resolver path for TVDB/IMDb-only kids items, the plays' cache keys, context kids + fail-closed pins, malformed kids keys, requests and owner ratings dropped, the kids sentence for each kind of run, the Kuma message through cmd_run, the replay really using the recorded exclusions (stripped → differs; malformed → exit 2). tasks.md test name aligned (`test_excluded_recorded_with_reason`).
+Re-run after the reviewer's re-check minor (main session): PASS, 1110/1110.

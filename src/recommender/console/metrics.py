@@ -167,15 +167,21 @@ def taste_context(db: DB) -> dict[str, Any]:
 
 
 def _kids_rule(db: DB, run_id: int) -> str:
-    """Say what the run actually did about kids titles (the exclusion arrives with T29)."""
+    """Say what the run actually did about kids titles. Runs from T29 on record `kids` in their inputs only
+    when the Plex labels were read and the rule applied (rules.SeedExclusions.to_inputs)."""
     row = db.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run_id,)).fetchone()
     try:
-        applied = row is not None and "kids" in json.loads(row[0])
+        inputs = json.loads(row[0]) if row is not None else {}
+        inputs = inputs if isinstance(inputs, dict) else {}
     except ValueError:
-        applied = False
-    if applied:
-        return "Titles labelled maintainerr_keep_kids were left out of seeds (the standing rule)."
-    return "Kids titles (maintainerr_keep_kids) aren't left out of seeds yet: that standing rule arrives with owner rules."
+        inputs = {}
+    if isinstance(inputs.get("kids"), list):
+        missed = [n for n in inputs.get("rule_notes") or [] if isinstance(n, str) and "kids-labelled" in n]
+        return (f"Titles labelled maintainerr_keep_kids were left out of seeds (the standing rule; "
+                f"{len(inputs['kids'])} labelled titles)." + (f" But {missed[0]}." if missed else ""))
+    if "seed_exclusions" in inputs:
+        return "Kids titles were NOT left out in this run: the Plex labels couldn't be read (see the run report)."
+    return "This run predates the standing kids rule: kids titles (maintainerr_keep_kids) weren't left out of seeds."
 
 
 def register(app, templates, db: DB, cfg, clock) -> None:

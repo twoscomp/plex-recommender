@@ -113,6 +113,9 @@ class TasteProfile:
     media_mix: dict[str, float]         # movie / tv share of engagement
     user_shares: list[float]            # sorted desc, for checking the cap works
     seeds: list[Seed] = field(default_factory=list)
+    # titles left out by the kids rule or an owner rule (M1.8): {tmdb_id, media_type, title, year,
+    # engagement, excluded_by}, most engaged first, at most as many as the lane's seeds
+    excluded: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -141,7 +144,11 @@ def _cap_shares(raw: dict[str, float], cap: float) -> dict[str, float]:
 
 
 def build_profiles(snap: dict, tmdb: Tmdb, *, half_life_days: float = 240, user_cap: float = 0.15,
-                   seeds_per_lane: dict[str, int] | None = None, now: float | None = None) -> dict[str, TasteProfile]:
+                   seeds_per_lane: dict[str, int] | None = None, now: float | None = None,
+                   exclusions=None) -> dict[str, TasteProfile]:
+    """Per-lane taste profiles. `exclusions` (rules.SeedExclusions): engagement with an excluded title, or
+    a title of an excluded genre, is dropped before shares are computed, so it shapes neither seeds nor
+    genre, language, decade or user shares (M3.1 c, d; plan §2.4). The title can still be recommended."""
     seeds_per_lane = seeds_per_lane or {"movie": 25, "tv": 15, "anime_movie": 10, "anime_tv": 15}
     now = now or dt.datetime.fromisoformat(snap["collected_at"]).timestamp()
 
@@ -189,18 +196,30 @@ def build_profiles(snap: dict, tmdb: Tmdb, *, half_life_days: float = 240, user_
             if rating is not None and it.get("tmdb_id"):
                 raw[("__owner_rating__", mt, it["tmdb_id"])] += 1.0 if rating >= 8 else (-1.0 if rating <= 4 else 0.0)
 
-    # split by lane; drop non-positive and unknown titles
+    # split by lane; drop non-positive and unknown titles, and excluded ones (recorded with the reason)
     by_lane: dict[str, dict[str, dict[tuple[str, int], float]]] = {l: defaultdict(dict) for l in LANES}
+    left_out: dict[str, dict[tuple[str, int], list]] = {l: {} for l in LANES}   # key -> [reason, engagement]
     for (user, mt, tid), w in raw.items():
         if w <= 0 or not det(mt, tid):
             continue
-        by_lane[lane_of_details(mt, det(mt, tid))][user][(mt, tid)] = w
+        lane = lane_of_details(mt, det(mt, tid))
+        why = exclusions.reason((mt, tid), genres_of(det(mt, tid))) if exclusions is not None else None
+        if why:
+            left_out[lane].setdefault((mt, tid), [why, 0.0])[1] += w
+            continue
+        by_lane[lane][user][(mt, tid)] = w
 
     user_ids = {p["user"]: p.get("user_id") for p in snap["plays"]}
     display = {p["user"]: p["friendly_name"] for p in snap["plays"] if p.get("friendly_name")}
-    return {lane: _lane_profile(lane, eng, det, finished, user_cap, seeds_per_lane.get(lane, 15), snap["collected_at"],
-                                user_ids, display)
-            for lane, eng in by_lane.items()}
+    out = {lane: _lane_profile(lane, eng, det, finished, user_cap, seeds_per_lane.get(lane, 15), snap["collected_at"],
+                               user_ids, display)
+           for lane, eng in by_lane.items()}
+    for lane, keys in left_out.items():
+        top = sorted(keys.items(), key=lambda kv: (-kv[1][1], kv[0]))[:seeds_per_lane.get(lane, 15)]
+        out[lane].excluded = [{"tmdb_id": k[1], "media_type": k[0], "title": det(*k).get("title") or det(*k).get("name") or "?",
+                               "year": year_of(det(*k)), "engagement": round(e, 5), "excluded_by": why}
+                              for k, (why, e) in top]
+    return out
 
 
 def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, user_ids=None,

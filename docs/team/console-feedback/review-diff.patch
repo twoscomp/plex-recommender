@@ -1,771 +1,1340 @@
-diff --git a/src/recommender/db.py b/src/recommender/db.py
-index ddc90d8..4d01523 100644
---- a/src/recommender/db.py
-+++ b/src/recommender/db.py
-@@ -292,6 +292,31 @@ SCHEMA = [
-     ALTER TABLE digest_pick ADD COLUMN missing_since REAL; -- a playable title's key first missing from Plex (T21)
-     ALTER TABLE seed_user ADD COLUMN display_name TEXT;    -- Tautulli's friendly name, for display only (T24b)
-     """,
-+    # v5: owner rules (T28; engine + console). v4 is frozen from the T17 deploy (3418a24): additions go here.
-+    # The standing kids rule isn't a row: it's code, shown as a fixed rule (M3.6).
-+    """
-+    CREATE TABLE owner_rule (
-+        id              INTEGER PRIMARY KEY,
-+        kind            TEXT NOT NULL,          -- block | pin | seed_title | seed_genre
-+        media_type      TEXT,                   -- movie | tv (title rules)
-+        tmdb_id         INTEGER,                -- title rules: chosen from TMDB search, never free text
-+        genre_id        INTEGER,                -- seed_genre: a TMDB genre id (a profile.GENRE_NAMES key; names are display only)
-+        lane            TEXT,                   -- pin: the lane whose slot it takes
-+        title           TEXT,                   -- TMDB's title when it was saved (from details, not the form)
-+        note            TEXT,
-+        created_at      REAL NOT NULL,
-+        removed_at      REAL,                   -- soft removal: removed rules stay in the history (M3.5)
-+        consumed_run_id INTEGER                 -- pin: the live run that used it up, used or not (M3.2)
-+    );
-+    CREATE INDEX owner_rule_active ON owner_rule (removed_at, consumed_run_id);
-+    CREATE TABLE run_rule (                     -- per run, what each active rule did (T31, M2.2)
-+        run_id          INTEGER NOT NULL,
-+        rule_id         INTEGER NOT NULL,
-+        effect          TEXT NOT NULL,          -- changed_outcome | applied_no_change | skipped:<reason> | not_computed
-+        detail          TEXT,
-+        PRIMARY KEY (run_id, rule_id)
-+    );
-+    """,
- ]
+diff --git a/src/recommender/cli.py b/src/recommender/cli.py
+index 41f10c8..877efff 100644
+--- a/src/recommender/cli.py
++++ b/src/recommender/cli.py
+@@ -11,6 +11,7 @@ from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
+ from .db import DB
+ from . import archive
+ from .lineage import record_baseline, record_lineage
++from .rules import load_seed_exclusions
+ from .llm import LlmSource
+ from .pipeline import run_cycle
+ from .profile import build_profiles, render
+@@ -75,9 +76,10 @@ def cmd_profile(args) -> int:
+     cfg, db, c = _setup(args)
+     run_id, snap = _latest_snapshot(db)
+     h = cfg.history
++    excl = load_seed_exclusions(db.conn, snap)   # the same seeds left out as a run would
+     ps = build_profiles(snap, c.tmdb, half_life_days=h.half_life_days, user_cap=h.user_cap,
+-                        seeds_per_lane=h.seeds_per_lane)
+-    text = "\n".join(render(p) for p in ps.values())
++                        seeds_per_lane=h.seeds_per_lane, exclusions=excl)
++    text = "\n".join(render(p) for p in ps.values()) + _rule_notes_text(excl)
+     out = cfg.data_dir / "reports" / f"profile-{snap['collected_at'][:10]}.md"
+     out.parent.mkdir(exist_ok=True)
+     out.write_text(text)
+@@ -103,7 +105,8 @@ def cmd_dry_run(args) -> int:
+     try:
+         llm = None if args.no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
+         c.tmdb.recorder = rec
+-        results = run_cycle(cfg, snap, c.tmdb, db, llm)
++        excl = load_seed_exclusions(db.conn, snap)
++        results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl)
+     except Exception:
+         db.finish_run(run_id, "failed")
+         raise
+@@ -112,7 +115,7 @@ def cmd_dry_run(args) -> int:
+     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_snap, trigger=None)
+     lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
+     when = snap["collected_at"][:10]
+-    text = render_cycle(cfg, results, when, dry_run=True)
++    text = render_cycle(cfg, results, when, dry_run=True) + _rule_notes_text(excl)
+     if lineage_err:
+         text += f"\n**{lineage_err}**\n"
+     out = cfg.data_dir / "reports" / f"dry-run-{when}-run{run_id}.md"
+@@ -129,6 +132,20 @@ def cmd_dry_run(args) -> int:
+     return 0
  
  
-diff --git a/tests/test_lineage.py b/tests/test_lineage.py
-index 60fa0be..f46c289 100644
---- a/tests/test_lineage.py
-+++ b/tests/test_lineage.py
-@@ -375,7 +375,7 @@ def test_topoff_honours_config_dry_run(tmp_path, monkeypatch):
++def _rule_notes_text(excl) -> str:
++    """The report's line about seed exclusions; failures to apply them are said loudly (G1)."""
++    kids = f"{len(excl.kids)} labelled titles" if excl.kids is not None else "NOT applied"
++    rules = f"{len(excl.rules)} seed rule(s)" if excl.rules is not None else "NOT applied"
++    head = f"\n## Seeds left out\n\nKids rule: {kids}. Owner rules: {rules}.\n"
++    return head + "".join(f"\n**{n}**\n" for n in excl.notes)
++
++
++def _rules_suffix(s: dict) -> str:
++    """For the Kuma message: owner rules or the kids rule NOT applied."""
++    bad = [n.split(":")[0] for n in s.get("rule_notes", []) if "NOT applied" in n]
++    return f"; {', '.join(bad)}" if bad else ""
++
++
+ def _kuma(url: str, status: str, msg: str) -> None:
+     if not url:
+         return
+@@ -152,8 +169,9 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
+         rec = archive.Recorder()              # exactly what the cycle reads, for replay (M2.3)
+         llm = None if no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
+         c.tmdb.recorder = rec
++        excl = load_seed_exclusions(db.conn, snap)   # fail-open per part: notes say what wasn't applied (G1)
+         try:
+-            results = run_cycle(cfg, snap, c.tmdb, db, llm)
++            results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl)
+         finally:
+             c.tmdb.recorder = None
+         added = [] if dry_run else act.add_picks(cfg, results, c.radarr, c.sonarr, db, run_id, pre)
+@@ -167,7 +185,7 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
+         lineage_err = "; ".join(e for e in (lineage_err, record_baseline(
+             db, snap, c.radarr, window_days=cfg.lifecycle.conversion_window_days)) if e) or None
+     when = snap["collected_at"][:10]
+-    text = render_cycle(cfg, results, when, dry_run=dry_run)
++    text = render_cycle(cfg, results, when, dry_run=dry_run) + _rule_notes_text(excl)
+     if lineage_err:
+         text += f"\n**{lineage_err}**\n"
+     text += "\n## This run\n\n" + f"Lifecycle: {json.dumps(life)}\n\n" + (
+@@ -177,6 +195,7 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
+     out.parent.mkdir(exist_ok=True)
+     out.write_text(text)
+     summary = {"added": added, "lifecycle": life, "report": str(out), "lineage": lineage_err or "recorded",
++               "rule_notes": list(excl.notes),
+                "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,
+                                               "sources": sorted(p.c.sources), "features": p.features,
+                                               "reason": p.reason} for p in r.picks],
+@@ -196,7 +215,7 @@ def cmd_run(args) -> int:
+         _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
+         raise
+     picks = sum(len(v["picks"]) for v in s["lanes"].values())
+-    _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if dry else ''}{len(s['added'])} added, {picks} picked")
++    _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if dry else ''}{len(s['added'])} added, {picks} picked{_rules_suffix(s)}")
+     return 0
  
  
- def test_every_config_section_is_classified_for_the_hash():
--    """A new pick-deciding section (rules T28, multipliers T35) must be added to ENGINE_SECTIONS."""
-+    """A new pick-deciding config section (multipliers T35) must be added to ENGINE_SECTIONS. (T28 added none: rules live in the DB.)"""
-     fields = set(Config.model_fields)
-     assert fields == set(lineage.ENGINE_SECTIONS) | set(lineage.NON_ENGINE_SECTIONS)
-     assert not set(lineage.ENGINE_SECTIONS) & set(lineage.NON_ENGINE_SECTIONS)
+@@ -294,7 +313,7 @@ def cmd_serve(args) -> int:
+             s = run_once(cfg, db, c, secrets, cfg.dry_run, trigger="schedule")
+             picks = sum(len(v["picks"]) for v in s["lanes"].values())
+             _kuma(secrets.kuma_push_url, "up",
+-                  f"{note}{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked")
++                  f"{note}{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked{_rules_suffix(s)}")
+         except Exception as e:  # noqa: BLE001 - keep the service alive; Kuma alerts
+             log.exception("run failed")
+             _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
+diff --git a/src/recommender/collect.py b/src/recommender/collect.py
+index de84da0..d932dad 100644
+--- a/src/recommender/collect.py
++++ b/src/recommender/collect.py
+@@ -20,6 +20,8 @@ from .ids import Resolver, norm_title
+ log = logging.getLogger(__name__)
+ 
+ YEAR_SUFFIX = re.compile(r"\s*\((\d{4})\)\s*$")
++KIDS_LABEL = "maintainerr_keep_kids"
++ROLE_MEDIA = {"movies": "movie", "anime_movies": "movie", "tv": "tv", "anime": "tv"}
+ 
+ 
+ @dataclass
+@@ -50,6 +52,38 @@ def _tmdb_of(ext: dict[str, str]) -> int | None:
+     return int(ext["tmdb"]) if ext.get("tmdb", "").isdigit() else None
+ 
+ 
++def collect_kids(cfg: Config, plex: Plex, resolver: Resolver | None = None) -> tuple[dict | None, str | None]:
++    """The kids-labelled titles (M3.6): ({"keys": [[media_type, tmdb_id], ...], "unresolved": n}, None), or
++    (None, error type) if Plex can't list them. Each item is resolved the way its plays are
++    (`Resolver.resolve_item`), so a show Plex knows only by TVDB id is still matched; an item whose lookup
++    fails counts as unresolved, never dropping the whole list. Fail open (G1): without the list the run goes
++    on without the kids rule and the report says so; an empty list means "checked, none", never "unknown"."""
++    keys: set[tuple[str, int]] = set()
++    unresolved = 0
++    try:
++        for sid, role in sorted(cfg.plex_sections.items()):
++            mt = ROLE_MEDIA.get(role)
++            if mt is None:
++                continue
++            for it in plex.labelled_items(sid, KIDS_LABEL):
++                tid = _tmdb_of(external_ids(it))
++                if tid is None and resolver is not None:
++                    try:
++                        r = resolver.resolve_item(it, mt)
++                        tid = r.tmdb_id if r else None
++                    except Exception as e:  # noqa: BLE001 - one item, not the list
++                        log.warning("kids item lookup failed (%s)", type(e).__name__)
++                if tid is None:
++                    unresolved += 1               # can't be matched to plays: reported
++                else:
++                    keys.add((mt, tid))
++    except Exception as e:  # noqa: BLE001 - fail open, reported
++        log.warning("kids labels not read (%s): the run goes on without the kids rule", type(e).__name__)
++        return None, type(e).__name__
++    log.info("kids labels: %d titles (%d without a TMDB id)", len(keys), unresolved)
++    return {"keys": sorted([list(k) for k in keys]), "unresolved": unresolved}, None
++
++
+ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> dict:
+     today = today or dt.date.today()
+ 
+@@ -154,7 +188,8 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
+     log.info("resolution: %s%% of watch time (%s%% of plays)",
+              resolution["resolved_pct_by_time"], resolution["resolved_pct_by_plays"])
+ 
+-    return {
++    kids, kids_error = collect_kids(cfg, c.plex, resolver)
++    out = {
+         "collected_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+         "history_after": after,
+         "library": library,
+@@ -164,4 +199,8 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
+         "requests": requests,
+         "plays": plays,
+         "resolution": resolution,
++        "kids": kids,                         # None = the labels couldn't be read (see kids_error)
+     }
++    if kids_error:
++        out["kids_error"] = kids_error
++    return out
+diff --git a/src/recommender/console/metrics.py b/src/recommender/console/metrics.py
+index bcc4e8b..8933ae6 100644
+--- a/src/recommender/console/metrics.py
++++ b/src/recommender/console/metrics.py
+@@ -167,15 +167,21 @@ def taste_context(db: DB) -> dict[str, Any]:
+ 
+ 
+ def _kids_rule(db: DB, run_id: int) -> str:
+-    """Say what the run actually did about kids titles (the exclusion arrives with T29)."""
++    """Say what the run actually did about kids titles. Runs from T29 on record `kids` in their inputs only
++    when the Plex labels were read and the rule applied (rules.SeedExclusions.to_inputs)."""
+     row = db.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run_id,)).fetchone()
+     try:
+-        applied = row is not None and "kids" in json.loads(row[0])
++        inputs = json.loads(row[0]) if row is not None else {}
++        inputs = inputs if isinstance(inputs, dict) else {}
+     except ValueError:
+-        applied = False
+-    if applied:
+-        return "Titles labelled maintainerr_keep_kids were left out of seeds (the standing rule)."
+-    return "Kids titles (maintainerr_keep_kids) aren't left out of seeds yet: that standing rule arrives with owner rules."
++        inputs = {}
++    if isinstance(inputs.get("kids"), list):
++        missed = [n for n in inputs.get("rule_notes") or [] if isinstance(n, str) and "kids-labelled" in n]
++        return (f"Titles labelled maintainerr_keep_kids were left out of seeds (the standing rule; "
++                f"{len(inputs['kids'])} labelled titles)." + (f" But {missed[0]}." if missed else ""))
++    if "seed_exclusions" in inputs:
++        return "Kids titles were NOT left out in this run: the Plex labels couldn't be read (see the run report)."
++    return "This run predates the standing kids rule: kids titles (maintainerr_keep_kids) weren't left out of seeds."
+ 
+ 
+ def register(app, templates, db: DB, cfg, clock) -> None:
+diff --git a/src/recommender/explain.py b/src/recommender/explain.py
+index e9d0db7..ae130f3 100644
+--- a/src/recommender/explain.py
++++ b/src/recommender/explain.py
+@@ -27,10 +27,11 @@ from .archive import ArchiveMiss, ArchiveTmdb
+ from .config import Config
+ from .db import DB
+ from .lineage import ENGINE_SECTIONS, display_names, recorded_picks, viewer_name
++from .rules import SeedExclusions
+ from .pipeline import run_cycle
+ from .lanes import LANES
+ 
+-INPUTS_VERSION = 1
++INPUTS_VERSIONS = (1, 2)    # 2 adds the seed exclusions (T29)
+ NO_LINEAGE_GAPS = ["seed weights not recorded for this run", "runners-up not recorded for this run",
+                    "drop reasons not recorded for this run"]
+ SOURCE_WORDS = {"seed_recs": "recommended from a seed title", "discover": "highly rated in a favourite genre",
+@@ -77,8 +78,10 @@ def replay_inputs(db: DB, run_id: int) -> tuple[Config, dict, dict, dict[str, An
+         raise ReplayUnavailable(f"run {run_id} has no recorded inputs")
+     inputs = json.loads(ri["inputs"])
+     v = inputs.get("v")
+-    if v != INPUTS_VERSION:
+-        raise ReplayUnavailable(f"run {run_id}: inputs format {v!r} not understood (expected {INPUTS_VERSION})")
++    if v not in INPUTS_VERSIONS:
++        raise ReplayUnavailable(f"run {run_id}: inputs format {v!r} not understood (expected one of {INPUTS_VERSIONS})")
++    if v == 2 and not isinstance(inputs.get("seed_exclusions"), dict):
++        raise ReplayUnavailable(f"run {run_id}: inputs format 2 without its seed exclusions")
+     for key in ("today", "recommended", "lanes", "llm"):
+         if inputs.get(key) is None:
+             raise ReplayUnavailable(f"run {run_id}: recorded inputs lack {key!r} (a recording bug)")
+@@ -106,7 +109,11 @@ def replay_inputs(db: DB, run_id: int) -> tuple[Config, dict, dict, dict[str, An
+         snap = db.load_snapshot(run["snapshot_run_id"])
+     except KeyError:
+         raise ReplayUnavailable(f"run {run_id}: its snapshot (run {run['snapshot_run_id']}) is gone") from None
+-    inputs = {**inputs, "today": today}
++    try:                                      # v2: the seed exclusions the run applied (T29)
++        excl = SeedExclusions.from_inputs(inputs) if "seed_exclusions" in inputs else None
++    except (TypeError, ValueError, KeyError) as e:
++        raise ReplayUnavailable(f"run {run_id}: its recorded seed exclusions don't load ({type(e).__name__})") from None
++    inputs = {**inputs, "today": today, "_exclusions": excl}
+     return cfg, inputs, snap, archive.load(db, run_id)
+ 
+ 
+@@ -115,7 +122,8 @@ def replay(db: DB, run_id: int) -> ReplayResult:
+     try:
+         results = run_cycle(cfg, snap, ArchiveTmdb(bodies), db, None, today=inputs["today"],
+                             recommended={(m, int(t)) for m, t in inputs["recommended"]},
+-                            llm_suggestions={lane: v["suggestions"] for lane, v in inputs["llm"].items()})
++                            llm_suggestions={lane: v["suggestions"] for lane, v in inputs["llm"].items()},
++                            exclusions=inputs["_exclusions"])
+     except ArchiveMiss as e:
+         raise ReplayUnavailable(f"run {run_id}: the archive lacks a response the replay needed ({e})") from None
+     out = ReplayResult(run_id=run_id, identical=True)
+diff --git a/src/recommender/ids.py b/src/recommender/ids.py
+index 5b61332..2f2d6d9 100644
+--- a/src/recommender/ids.py
++++ b/src/recommender/ids.py
+@@ -69,6 +69,25 @@ class Resolver:
+             )
+         return None
+ 
++    def resolve_item(self, item: dict, media_type: str) -> Resolved | None:
++        """A Plex library item (e.g. a kids-labelled one) resolved exactly as its plays are: its Guids (or the
++        library's), then the id map entry its plays use, then the provider / legacy guid / Arr title. An item
++        without the id its plays are keyed by (TV: ratingKey; movie: guid) never touches the id map: an empty
++        key would be shared by every such item."""
++        key = str(item.get("ratingKey") or "")
++        guid = item.get("guid") or ""
++        ext = external_ids(item) or (self.library.get(key) if key else None)
++        if ext:
++            r = self._from_external(ext, media_type, "library")
++            if r:
++                return r
++        if not (key if media_type == "tv" else guid):
++            tmdb_id = self.arr_titles.get((media_type, norm_title(item.get("title") or ""), item.get("year")))
++            return Resolved(tmdb_id, media_type, "arr-title") if tmdb_id else None
++        return self._resolve(media_type=media_type, rating_key=key,
++                             cache_key=f"plexshow-of:{key}" if media_type == "tv" else f"plexguid:{guid}",
++                             guid=guid, episode=False, title=item.get("title") or "", year=item.get("year"))
++
+     # -- internals -----------------------------------------------------------------
+     def _resolve(self, *, media_type, rating_key, cache_key, guid, episode, title, year) -> Resolved | None:
+         ext = self.library.get(rating_key)
+diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
+index 3c139a6..3c2877e 100644
+--- a/src/recommender/lineage.py
++++ b/src/recommender/lineage.py
+@@ -53,13 +53,19 @@ def config_hash(cfg: Config) -> str:
+ def run_inputs(results: list[Any]) -> dict:
+     """The non-snapshot inputs of a cycle, as stored in `run_input.inputs`."""
+     shared = dict(results[0].inputs) if results else {}
+-    return {
+-        "v": 1,                               # later versions add rules, kids, multipliers, removals
++    out = {
++        "v": 1,                               # v2 adds seed exclusions (T29); later: pins/blocks, multipliers
+         "today": shared.get("today"),
+         "recommended": [list(k) for k in shared.get("recommended", [])],
+         "lanes": [r.lane for r in results],
+         "llm": {r.lane: {"suggestions": list(r.suggestions), "stats": dict(r.llm)} for r in results},
+     }
++    if "seed_exclusions" in shared:           # rules.SeedExclusions.to_inputs(): replays apply the same ones
++        out["v"] = 2
++        for k in ("seed_exclusions", "kids", "rules", "rule_notes"):
++            if k in shared:
++                out[k] = shared[k]
++    return out
+ 
+ 
+ def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
+@@ -100,6 +106,12 @@ def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snaps
+                               (run_id, r.lane, s.media_type, s.tmdb_id, v.plex_user_id, v.user_name,
+                                v.engagement, int(v.finished), v.share, v.display_name))
+                     n["seed_user"] += 1
++            for e in getattr(p, "excluded", []):   # seeds left out, with why (M1.8; no rank, no viewers)
++                c.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, year, rank, strength,"
++                          " rank_score, finishers, engagers, genres, excluded_by)"
++                          " VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, '[]', ?)",
++                          (run_id, r.lane, e["media_type"], e["tmdb_id"], e["title"], e["year"], e["excluded_by"]))
++                n["seed"] += 1
+             for cand, outcome, sc in r.outcomes():
+                 c.execute(
+                     "INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, year, sources, outcome,"
+diff --git a/src/recommender/pipeline.py b/src/recommender/pipeline.py
+index cf69302..16ceb86 100644
+--- a/src/recommender/pipeline.py
++++ b/src/recommender/pipeline.py
+@@ -48,17 +48,21 @@ class LaneResult:
+ 
+ def run_cycle(cfg: Config, snap: dict, tmdb: Tmdb, db: DB, llm: LlmSource | None,
+               today: dt.date | None = None, *, recommended: set[tuple[str, int]] | None = None,
+-              llm_suggestions: dict[str, list[dict]] | None = None) -> list[LaneResult]:
++              llm_suggestions: dict[str, list[dict]] | None = None, exclusions=None) -> list[LaneResult]:
+     """One cycle over a snapshot. Inputs that would otherwise come from live state can be passed
+     explicitly, so a replay of an old run uses that run's inputs: `recommended` (keys picked before;
+-    default: the DB's) and `llm_suggestions` (resolved suggestions per lane; default: ask `llm`)."""
++    default: the DB's) and `llm_suggestions` (resolved suggestions per lane; default: ask `llm`).
++    `exclusions` (rules.SeedExclusions): seeds left out (kids rule, owner seed rules); None = none, as
++    for runs recorded before T29. Live runs pass `rules.load_seed_exclusions`, a replay the recorded ones."""
+     today = today or dt.date.fromisoformat(snap["collected_at"][:10])
+     h = cfg.history
+     profiles = build_profiles(snap, tmdb, half_life_days=h.half_life_days, user_cap=h.user_cap,
+-                              seeds_per_lane=h.seeds_per_lane)
++                              seeds_per_lane=h.seeds_per_lane, exclusions=exclusions)
+     recommended = db.recommended_keys() if recommended is None else {tuple(k) for k in recommended}
+     ex = build_exclusions(snap, recommended, cfg.filters.watched_pct)
+     inputs = {"today": today.isoformat(), "recommended": sorted(recommended)}
++    if exclusions is not None:
++        inputs.update(exclusions.to_inputs())
+     results = []
+     for lane in LANES:
+         lane_cfg = cfg.output.lanes.get(lane)
+diff --git a/src/recommender/profile.py b/src/recommender/profile.py
+index f22167d..5177a36 100644
+--- a/src/recommender/profile.py
++++ b/src/recommender/profile.py
+@@ -113,6 +113,9 @@ class TasteProfile:
+     media_mix: dict[str, float]         # movie / tv share of engagement
+     user_shares: list[float]            # sorted desc, for checking the cap works
+     seeds: list[Seed] = field(default_factory=list)
++    # titles left out by the kids rule or an owner rule (M1.8): {tmdb_id, media_type, title, year,
++    # engagement, excluded_by}, most engaged first, at most as many as the lane's seeds
++    excluded: list[dict] = field(default_factory=list)
+ 
+     def to_dict(self) -> dict:
+         return asdict(self)
+@@ -141,7 +144,11 @@ def _cap_shares(raw: dict[str, float], cap: float) -> dict[str, float]:
+ 
+ 
+ def build_profiles(snap: dict, tmdb: Tmdb, *, half_life_days: float = 240, user_cap: float = 0.15,
+-                   seeds_per_lane: dict[str, int] | None = None, now: float | None = None) -> dict[str, TasteProfile]:
++                   seeds_per_lane: dict[str, int] | None = None, now: float | None = None,
++                   exclusions=None) -> dict[str, TasteProfile]:
++    """Per-lane taste profiles. `exclusions` (rules.SeedExclusions): engagement with an excluded title, or
++    a title of an excluded genre, is dropped before shares are computed, so it shapes neither seeds nor
++    genre, language, decade or user shares (M3.1 c, d; plan §2.4). The title can still be recommended."""
+     seeds_per_lane = seeds_per_lane or {"movie": 25, "tv": 15, "anime_movie": 10, "anime_tv": 15}
+     now = now or dt.datetime.fromisoformat(snap["collected_at"]).timestamp()
+ 
+@@ -189,18 +196,30 @@ def build_profiles(snap: dict, tmdb: Tmdb, *, half_life_days: float = 240, user_
+             if rating is not None and it.get("tmdb_id"):
+                 raw[("__owner_rating__", mt, it["tmdb_id"])] += 1.0 if rating >= 8 else (-1.0 if rating <= 4 else 0.0)
+ 
+-    # split by lane; drop non-positive and unknown titles
++    # split by lane; drop non-positive and unknown titles, and excluded ones (recorded with the reason)
+     by_lane: dict[str, dict[str, dict[tuple[str, int], float]]] = {l: defaultdict(dict) for l in LANES}
++    left_out: dict[str, dict[tuple[str, int], list]] = {l: {} for l in LANES}   # key -> [reason, engagement]
+     for (user, mt, tid), w in raw.items():
+         if w <= 0 or not det(mt, tid):
+             continue
+-        by_lane[lane_of_details(mt, det(mt, tid))][user][(mt, tid)] = w
++        lane = lane_of_details(mt, det(mt, tid))
++        why = exclusions.reason((mt, tid), genres_of(det(mt, tid))) if exclusions is not None else None
++        if why:
++            left_out[lane].setdefault((mt, tid), [why, 0.0])[1] += w
++            continue
++        by_lane[lane][user][(mt, tid)] = w
+ 
+     user_ids = {p["user"]: p.get("user_id") for p in snap["plays"]}
+     display = {p["user"]: p["friendly_name"] for p in snap["plays"] if p.get("friendly_name")}
+-    return {lane: _lane_profile(lane, eng, det, finished, user_cap, seeds_per_lane.get(lane, 15), snap["collected_at"],
+-                                user_ids, display)
+-            for lane, eng in by_lane.items()}
++    out = {lane: _lane_profile(lane, eng, det, finished, user_cap, seeds_per_lane.get(lane, 15), snap["collected_at"],
++                               user_ids, display)
++           for lane, eng in by_lane.items()}
++    for lane, keys in left_out.items():
++        top = sorted(keys.items(), key=lambda kv: (-kv[1][1], kv[0]))[:seeds_per_lane.get(lane, 15)]
++        out[lane].excluded = [{"tmdb_id": k[1], "media_type": k[0], "title": det(*k).get("title") or det(*k).get("name") or "?",
++                               "year": year_of(det(*k)), "engagement": round(e, 5), "excluded_by": why}
++                              for k, (why, e) in top]
++    return out
+ 
+ 
+ def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, user_ids=None,
 diff --git a/src/recommender/rules.py b/src/recommender/rules.py
-new file mode 100644
-index 0000000..4150da5
---- /dev/null
+index 4150da5..a628068 100644
+--- a/src/recommender/rules.py
 +++ b/src/recommender/rules.py
-@@ -0,0 +1,237 @@
-+"""Owner rules (M3): the model, save-time validation and soft removal (T28). Applying them is T29–T31.
-+
-+Four kinds, stored in `owner_rule` (v5):
-+- `block` a title: never picked in any lane while the rule exists (M3.1a);
-+- `pin` a title for the next live run: takes the lowest-scored slot in the title's lane, never adds one
-+  (M3.2); used up by the next live run with trigger schedule or manual, used or not;
-+- `seed_title` / `seed_genre`: the title, or every title of the genre, stops shaping the taste profile
-+  (M3.1c, d). They don't stop it being recommended; that's what block is for.
-+The standing kids rule (`maintainerr_keep_kids`) isn't a row: it's code (M3.6, T29).
-+
-+Validation at save (M3.4, M3.2), so nothing is discovered on Monday:
-+- a title rule needs the title's TMDB details, fetched by the caller before the write (the console's
-+  cache-first TMDB client). No details = an unknown title, refused. The stored title comes from the
-+  details, never from the form. A genre is a TMDB genre id from `profile.GENRE_NAMES`.
-+- duplicates, a pin and a block on the same title, and two pins of one title are refused;
-+- a pin's lane is the engine's own (`lanes.lane_of_details`): a chosen lane that differs is refused
-+  with the right one named; pins can't exceed the lane's cap;
-+- a pin must pass the engine's hard rules (score.py): not adult, not already on the server or requested,
-+  not on a Radarr/Sonarr exclusion list, not recommended before, not kids-labelled, and a show needs a
-+  TVDB id. They're checked again at run time (T30), since the server changes in between.
-+Every refusal says why. Removal is soft (`removed_at`): removed rules stay in the history (M3.5).
-+"""
-+
-+from __future__ import annotations
-+
-+import re
-+import sqlite3
-+from dataclasses import dataclass, field
-+from typing import Any
-+
-+from .lanes import lane_of_details, media_type_of
-+from .profile import GENRE_NAMES
-+
-+KINDS = ("block", "pin", "seed_title", "seed_genre")
-+TITLE_KINDS = ("block", "pin", "seed_title")
-+MEDIA_TYPES = ("movie", "tv")
-+MAX_TITLE, MAX_NOTE = 300, 500
-+MAX_TMDB_ID = 2 ** 31                  # far above any TMDB id; keeps SQLite's integer range out of reach
-+KIND_WORDS = {"block": "block", "pin": "pin", "seed_title": "seed exclusion", "seed_genre": "genre exclusion"}
-+LANE_WORDS = {"movie": "Movies", "tv": "TV", "anime_movie": "Anime Movies", "anime_tv": "Anime"}
-+COLUMNS = ("id", "kind", "media_type", "tmdb_id", "genre_id", "lane", "title", "note", "created_at", "removed_at",
-+           "consumed_run_id")
-+_SPACE = re.compile(r"\s+")
+@@ -77,8 +77,9 @@ class Rule:
+ @dataclass
+ class Context:
+     """What a rule is validated against: the latest snapshot's server contents (plus requests), the
+-    Radarr/Sonarr exclusion lists, the titles recommended before, the kids-labelled keys (empty until
+-    T29 records them) and each lane's cap."""
++    Radarr/Sonarr exclusion lists, the titles recommended before, the snapshot's kids-labelled keys and
++    each lane's cap. `kids_known` False (the snapshot couldn't read the labels, or predates them): pins
++    are refused, since a kids title can't be ruled out (missing kids data fails closed)."""
+     have: set[tuple[str, int]] = field(default_factory=set)
+     have_tvdb: set[int] = field(default_factory=set)
+     excluded: set[tuple[str, int]] = field(default_factory=set)
+@@ -86,22 +87,36 @@ class Context:
+     recommended: set[tuple[str, int]] = field(default_factory=set)
+     kids: frozenset[tuple[str, int]] = frozenset()
+     caps: dict[str, int] = field(default_factory=dict)
++    kids_known: bool = True
+ 
+ 
+-def context_from(db, cfg, kids: frozenset[tuple[str, int]] = frozenset()) -> Context:
++def context_from(db, cfg) -> Context:
+     from .score import build_exclusions
+     caps = {name: lane.cap for name, lane in cfg.output.lanes.items()}
+     recommended = db.recommended_keys()
+     row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
+     if row is None:
+-        return Context(recommended=recommended, kids=kids, caps=caps)
++        return Context(recommended=recommended, caps=caps, kids_known=False)
+     snap = db.load_snapshot(row["run_id"])
++    kids_keys = _kids_keys(snap)
+     ex = build_exclusions(snap, recommended, cfg.filters.watched_pct)
+     lists = snap.get("exclusions") or {}
+     excluded = {("movie", t) for t in lists.get("movie", [])}
+     excluded_tvdb = set(lists.get("tv_tvdb", []))
+     return Context(have=set(ex.have) - excluded, have_tvdb=set(ex.have_tvdb) - excluded_tvdb, excluded=excluded,
+-                   excluded_tvdb=excluded_tvdb, recommended=recommended, kids=kids, caps=caps)
++                   excluded_tvdb=excluded_tvdb, recommended=recommended, kids=frozenset(kids_keys or ()), caps=caps,
++                   kids_known=kids_keys is not None)
 +
 +
-+class RuleRefused(ValueError):
-+    """A rule that can't be saved; the message is the reason, shown to the owner."""
++def _kids_keys(snap: dict) -> list[tuple[str, int]] | None:
++    """The snapshot's kids-labelled keys, or None when unknown (not read, predates T29, or malformed)."""
++    kids = snap.get("kids")
++    if not isinstance(kids, dict) or not isinstance(kids.get("keys"), list):
++        return None
++    try:
++        return [(str(m), int(t)) for m, t in kids["keys"]]
++    except (TypeError, ValueError):
++        return None
+ 
+ 
+ def _row(r: sqlite3.Row) -> Rule:
+@@ -214,6 +229,9 @@ def validate(new: dict[str, Any], rules: list[Rule], ctx: Context, details: dict
+         raise RuleRefused("already recommended before")
+     if key in ctx.kids:
+         raise RuleRefused("labelled maintainerr_keep_kids: kids titles are never picked")
++    if not ctx.kids_known:
++        raise RuleRefused("the kids labels are unknown in the latest snapshot, so a kids title can't be ruled out: "
++                          "try again after the next collect")
+     if r["media_type"] == "tv" and tvdb is None:
+         raise RuleRefused("TMDB has no TVDB id for this show, so Sonarr can't add it")
+     return r
+@@ -235,3 +253,82 @@ def remove_rule(conn: sqlite3.Connection, rule_id: int, now: float) -> bool:
+     """Soft removal; False if there's no such rule or it's already removed or used up."""
+     return conn.execute("UPDATE owner_rule SET removed_at = ? WHERE id = ? AND removed_at IS NULL"
+                         " AND consumed_run_id IS NULL", (now, rule_id)).rowcount == 1
 +
 +
-+@dataclass(frozen=True)
-+class Rule:
-+    id: int
-+    kind: str
-+    media_type: str | None
-+    tmdb_id: int | None
-+    genre_id: int | None
-+    lane: str | None
-+    title: str | None
-+    note: str | None
-+    created_at: float
-+    removed_at: float | None = None
-+    consumed_run_id: int | None = None
++# --- seed exclusions for a run (T29: M3.1 c, d; M3.6; G1) ---------------------------------------------
 +
-+    @property
-+    def key(self) -> tuple[str, int] | None:
-+        return (self.media_type, self.tmdb_id) if self.tmdb_id is not None else None
-+
-+    @property
-+    def genre(self) -> str | None:
-+        return GENRE_NAMES.get(self.genre_id) if self.genre_id is not None else None
-+
-+    @property
-+    def active(self) -> bool:
-+        return self.removed_at is None and self.consumed_run_id is None
++KIDS_REASON = "standing kids rule (maintainerr_keep_kids)"
 +
 +
 +@dataclass
-+class Context:
-+    """What a rule is validated against: the latest snapshot's server contents (plus requests), the
-+    Radarr/Sonarr exclusion lists, the titles recommended before, the kids-labelled keys (empty until
-+    T29 records them) and each lane's cap."""
-+    have: set[tuple[str, int]] = field(default_factory=set)
-+    have_tvdb: set[int] = field(default_factory=set)
-+    excluded: set[tuple[str, int]] = field(default_factory=set)
-+    excluded_tvdb: set[int] = field(default_factory=set)
-+    recommended: set[tuple[str, int]] = field(default_factory=set)
-+    kids: frozenset[tuple[str, int]] = frozenset()
-+    caps: dict[str, int] = field(default_factory=dict)
++class SeedExclusions:
++    """What a run leaves out of the taste profile: titles and genres, each with the reason shown on the
++    taste page and the why page (`seed.excluded_by`). `kids` is None when the kids rule wasn't applied,
++    `rules` None when the owner rules weren't (a load failure: the run goes on without them and `notes`
++    says so in the report and the Kuma message, G1)."""
++    titles: dict[tuple[str, int], str] = field(default_factory=dict)
++    genres: dict[int, str] = field(default_factory=dict)
++    kids: list[tuple[str, int]] | None = None
++    rules: list[int] | None = None
++    notes: list[str] = field(default_factory=list)
 +
-+
-+def context_from(db, cfg, kids: frozenset[tuple[str, int]] = frozenset()) -> Context:
-+    from .score import build_exclusions
-+    caps = {name: lane.cap for name, lane in cfg.output.lanes.items()}
-+    recommended = db.recommended_keys()
-+    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
-+    if row is None:
-+        return Context(recommended=recommended, kids=kids, caps=caps)
-+    snap = db.load_snapshot(row["run_id"])
-+    ex = build_exclusions(snap, recommended, cfg.filters.watched_pct)
-+    lists = snap.get("exclusions") or {}
-+    excluded = {("movie", t) for t in lists.get("movie", [])}
-+    excluded_tvdb = set(lists.get("tv_tvdb", []))
-+    return Context(have=set(ex.have) - excluded, have_tvdb=set(ex.have_tvdb) - excluded_tvdb, excluded=excluded,
-+                   excluded_tvdb=excluded_tvdb, recommended=recommended, kids=kids, caps=caps)
-+
-+
-+def _row(r: sqlite3.Row) -> Rule:
-+    return Rule(*(r[c] for c in COLUMNS))
-+
-+
-+_SELECT = f"SELECT {', '.join(COLUMNS)} FROM owner_rule"   # explicit columns: a later column can't break old code
-+
-+
-+def all_rules(conn: sqlite3.Connection) -> list[Rule]:
-+    """Every rule ever saved, newest first (the console's history, M3.5)."""
-+    return [_row(r) for r in conn.execute(f"{_SELECT} ORDER BY created_at DESC, id DESC")]
-+
-+
-+def active_rules(conn: sqlite3.Connection) -> list[Rule]:
-+    """Rules in force: not removed, and (pins) not used up by a live run."""
-+    return [_row(r) for r in conn.execute(f"{_SELECT} WHERE removed_at IS NULL AND consumed_run_id IS NULL ORDER BY id")]
-+
-+
-+def _describe(r: Rule) -> str:
-+    what = r.genre if r.kind == "seed_genre" else (r.title or f"{r.media_type} {r.tmdb_id}")
-+    return f"the {KIND_WORDS[r.kind]} of {what} (saved earlier)"
-+
-+
-+def _line(v: Any, what: str, limit: int) -> str | None:
-+    if v is None:
++    def reason(self, key: tuple[str, int], genre_ids) -> str | None:
++        if key in self.titles:
++            return self.titles[key]
++        for g in genre_ids:
++            if g in self.genres:
++                return self.genres[g]
 +        return None
-+    if not isinstance(v, str):
-+        raise RuleRefused(f"the {what} must be text")
-+    v = _SPACE.sub(" ", v).strip()                # one line: rules appear as single lines in the run report
-+    if len(v) > limit:
-+        raise RuleRefused(f"the {what} is longer than {limit} characters")
-+    return v or None
++
++    def to_inputs(self) -> dict[str, Any]:
++        """For `run_input.inputs` (v2): enough to apply exactly the same exclusions in a replay. `kids` and
++        `rules` appear only when they were applied (the taste page reads `kids` that way)."""
++        out: dict[str, Any] = {"seed_exclusions": {
++            "titles": sorted([m, t, why] for (m, t), why in self.titles.items()),
++            "genres": sorted([g, why] for g, why in self.genres.items())}}
++        if self.kids is not None:
++            out["kids"] = sorted([m, t] for m, t in self.kids)
++        if self.rules is not None:
++            out["rules"] = sorted(self.rules)
++        if self.notes:
++            out["rule_notes"] = list(self.notes)
++        return out
++
++    @classmethod
++    def from_inputs(cls, inputs: dict[str, Any]) -> "SeedExclusions":
++        """A recorded run's exclusions; none for runs recorded before T29 (inputs v1)."""
++        se = inputs.get("seed_exclusions") or {}
++        return cls(titles={(m, int(t)): why for m, t, why in se.get("titles", [])},
++                   genres={int(g): why for g, why in se.get("genres", [])},
++                   kids=[(m, int(t)) for m, t in inputs["kids"]] if "kids" in inputs else None,
++                   rules=list(inputs["rules"]) if "rules" in inputs else None,
++                   notes=list(inputs.get("rule_notes", [])))
 +
 +
-+def normalise(new: dict[str, Any]) -> dict[str, Any]:
-+    """Shape checks only: the fields a kind needs, of the right types, and nothing it doesn't."""
-+    kind = new.get("kind")
-+    if not isinstance(kind, str) or kind not in KINDS:
-+        raise RuleRefused(f"unknown rule type {kind!r}")
-+    out: dict[str, Any] = {"kind": kind, "media_type": None, "tmdb_id": None, "genre_id": None, "lane": None,
-+                           "title": None, "note": _line(new.get("note"), "note", MAX_NOTE)}
-+    if kind in TITLE_KINDS:
-+        mt, tid = new.get("media_type"), new.get("tmdb_id")
-+        if not isinstance(mt, str) or mt not in MEDIA_TYPES:
-+            raise RuleRefused("choose the title from the search results (movie or show)")
-+        if isinstance(tid, bool) or not isinstance(tid, int) or not 0 < tid < MAX_TMDB_ID:
-+            raise RuleRefused("choose the title from the search results (no TMDB id)")
-+        if new.get("genre_id") is not None:
-+            raise RuleRefused("a title rule has no genre")
-+        out.update(media_type=mt, tmdb_id=tid)
++def load_seed_exclusions(conn: sqlite3.Connection, snap: dict) -> SeedExclusions:
++    """The live run's exclusions: the snapshot's kids keys and the active seed rules, each part failing
++    open on its own with a note."""
++    ex = SeedExclusions()
++    keys = _kids_keys(snap)
++    if keys is not None:
++        ex.kids = keys
++        for k in ex.kids:
++            ex.titles[k] = KIDS_REASON
++        unresolved = snap["kids"].get("unresolved")
++        if isinstance(unresolved, int) and unresolved > 0:
++            ex.notes.append(f"{unresolved} kids-labelled titles couldn't be matched to TMDB and weren't left out")
 +    else:
-+        gid = new.get("genre_id")
-+        if isinstance(gid, bool) or not isinstance(gid, int) or gid not in GENRE_NAMES:
-+            raise RuleRefused(f"unknown genre {gid!r}: choose one from the list")
-+        if new.get("tmdb_id") is not None or new.get("lane") is not None:
-+            raise RuleRefused("a genre exclusion has no title or lane")
-+        out["genre_id"] = gid
-+    lane = new.get("lane")
-+    if kind == "pin":
-+        if lane is not None and (not isinstance(lane, str) or lane not in LANE_WORDS):
-+            raise RuleRefused(f"unknown lane {lane!r}")
-+        out["lane"] = lane
-+    elif lane is not None:
-+        raise RuleRefused(f"a {KIND_WORDS[kind]} applies to every lane: no lane")
-+    return out
-+
-+
-+def validate(new: dict[str, Any], rules: list[Rule], ctx: Context, details: dict[str, Any] | None = None) -> dict[str, Any]:
-+    """The rule as it will be stored, or RuleRefused with the reason. `rules` are the active rules;
-+    `details` are the title's TMDB details (with external_ids and keywords), required for a title rule."""
-+    r = normalise(new)
-+    if r["kind"] in TITLE_KINDS:
-+        if not isinstance(details, dict) or not details or details.get("id") not in (None, r["tmdb_id"]):
-+            raise RuleRefused("TMDB doesn't know this title: choose it from the search results")
-+        title = details.get("title") or details.get("name")
-+        r["title"] = _line(title, "title", MAX_TITLE) if isinstance(title, str) else None
-+        if not r["title"]:
-+            raise RuleRefused("TMDB has no title for this: choose it from the search results")
-+    key = (r["media_type"], r["tmdb_id"]) if r["tmdb_id"] is not None else None
-+    for old in rules:
-+        same_target = (old.key == key) if key else (old.kind == "seed_genre" and old.genre_id == r["genre_id"])
-+        if not same_target:
-+            continue
-+        if old.kind == r["kind"]:
-+            raise RuleRefused(f"already saved: {_describe(old)}")
-+        if {old.kind, r["kind"]} == {"pin", "block"}:
-+            raise RuleRefused(f"contradicts {_describe(old)}: a title can't be both pinned and blocked")
-+    if r["kind"] != "pin":
-+        return r
-+    lane = lane_of_details(r["media_type"], details)            # the engine's own lane rule (score.py)
-+    if r["lane"] is not None and r["lane"] != lane:
-+        raise RuleRefused(f"{r['title']} belongs in {LANE_WORDS[lane]}, not {LANE_WORDS[r['lane']]}")
-+    if lane not in ctx.caps or media_type_of(lane) != r["media_type"]:
-+        raise RuleRefused(f"no {LANE_WORDS.get(lane, lane)} lane is configured")
-+    r["lane"] = lane
-+    pins = [o for o in rules if o.kind == "pin" and o.lane == lane]
-+    if len(pins) >= ctx.caps[lane]:
-+        raise RuleRefused(f"{LANE_WORDS[lane]} already has {len(pins)} pin(s), its weekly count: a pin takes a slot, "
-+                          f"never adds one")
-+    tvdb = (details.get("external_ids") or {}).get("tvdb_id") if r["media_type"] == "tv" else None
-+    tvdb = tvdb if isinstance(tvdb, int) and not isinstance(tvdb, bool) and tvdb > 0 else None
-+    if details.get("adult"):
-+        raise RuleRefused("TMDB marks this title adult: it's never picked")
-+    if key in ctx.excluded or (tvdb is not None and tvdb in ctx.excluded_tvdb):
-+        raise RuleRefused("on the Radarr/Sonarr exclusion list: remove it there first")
-+    if key in ctx.have or (tvdb is not None and tvdb in ctx.have_tvdb):
-+        raise RuleRefused("already on the server, or requested in Seerr")
-+    if key in ctx.recommended:
-+        raise RuleRefused("already recommended before")
-+    if key in ctx.kids:
-+        raise RuleRefused("labelled maintainerr_keep_kids: kids titles are never picked")
-+    if r["media_type"] == "tv" and tvdb is None:
-+        raise RuleRefused("TMDB has no TVDB id for this show, so Sonarr can't add it")
-+    return r
-+
-+
-+def add_rule(conn: sqlite3.Connection, new: dict[str, Any], ctx: Context, now: float,
-+             details: dict[str, Any] | None = None) -> int:
-+    """Validate against the rules in force at write time and insert, in the caller's transaction
-+    (`FeedbackStore.write_now`: BEGIN IMMEDIATE), so two saves can't both pass a check meant for one.
-+    Fetch `details` before the write (network calls never happen inside a transaction)."""
-+    r = validate(new, active_rules(conn), ctx, details)
-+    return conn.execute(
-+        "INSERT INTO owner_rule (kind, media_type, tmdb_id, genre_id, lane, title, note, created_at)"
-+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-+        (r["kind"], r["media_type"], r["tmdb_id"], r["genre_id"], r["lane"], r["title"], r["note"], now)).lastrowid
-+
-+
-+def remove_rule(conn: sqlite3.Connection, rule_id: int, now: float) -> bool:
-+    """Soft removal; False if there's no such rule or it's already removed or used up."""
-+    return conn.execute("UPDATE owner_rule SET removed_at = ? WHERE id = ? AND removed_at IS NULL"
-+                        " AND consumed_run_id IS NULL", (now, rule_id)).rowcount == 1
++        why = snap.get("kids_error") or ("the snapshot predates kids labels" if "kids" not in snap else "unknown")
++        ex.notes.append(f"kids rule NOT applied: Plex labels couldn't be read ({why})")
++    try:
++        rules = [r for r in active_rules(conn) if r.kind in ("seed_title", "seed_genre")]
++    except Exception as e:  # noqa: BLE001 - fail open (G1), reported
++        ex.notes.append(f"owner rules NOT applied: they couldn't be loaded ({type(e).__name__})")
++        return ex
++    ex.rules = [r.id for r in rules]
++    for r in rules:
++        if r.kind == "seed_title":
++            ex.titles.setdefault(r.key, f"owner rule {r.id} (seed exclusion)")
++        elif r.genre_id is not None:
++            ex.genres.setdefault(r.genre_id, f"owner rule {r.id} (genre exclusion: {r.genre or r.genre_id})")
++    return ex
+diff --git a/tests/test_metrics.py b/tests/test_metrics.py
+index 6c1e18e..1fd2416 100644
+--- a/tests/test_metrics.py
++++ b/tests/test_metrics.py
+@@ -124,7 +124,7 @@ def test_excluded_seeds_shown_with_reason(tmp_path):
+     lane = next(l for l in t["lanes"] if l["lane"] == s["lane"])
+     assert lane["excluded"] == [{"title": s["title"], "why": "kids title (maintainerr_keep_kids)"}]
+     assert lane["seeds"] and lane["genres"] and t["run"]["id"] == run
+-    assert "aren't left out of seeds yet" in t["kids_rule"]          # honest until T29 applies it
++    assert "predates the standing kids rule" in t["kids_rule"]       # a run recorded before T29
+     assert taste_context(DB(tmp_path / "empty.db"))["lanes"] == []
+ 
+ 
+diff --git a/tests/test_replay.py b/tests/test_replay.py
+index 3e54568..d0a3fd9 100644
+--- a/tests/test_replay.py
++++ b/tests/test_replay.py
+@@ -120,8 +120,11 @@ def test_replay_missing_input_key_is_a_bug_and_newer_version_refused(tmp_path):
+     _edit_inputs(d, run, lambda i: i.pop("today"))
+     with pytest.raises(ReplayUnavailable, match="lack 'today'"):
+         replay(d, run)
+-    _edit_inputs(d, run, lambda i: i.update(v=2, today=TODAY.isoformat()))
+-    with pytest.raises(ReplayUnavailable, match="format 2 not understood"):
++    _edit_inputs(d, run, lambda i: i.update(v=3, today=TODAY.isoformat()))
++    with pytest.raises(ReplayUnavailable, match="format 3 not understood"):
++        replay(d, run)
++    _edit_inputs(d, run, lambda i: i.update(v=2))                  # v2 must carry its seed exclusions
++    with pytest.raises(ReplayUnavailable, match="without its seed exclusions"):
+         replay(d, run)
+ 
+ 
 diff --git a/tests/test_rules.py b/tests/test_rules.py
-new file mode 100644
-index 0000000..5af2b5f
---- /dev/null
+index 5af2b5f..651928e 100644
+--- a/tests/test_rules.py
 +++ b/tests/test_rules.py
-@@ -0,0 +1,473 @@
-+"""T28: owner rules: schema v5, validation at save, soft removal (M3.2, M3.4, M3.5). Synthetic titles only."""
+@@ -1,5 +1,6 @@
+ """T28: owner rules: schema v5, validation at save, soft removal (M3.2, M3.4, M3.5). Synthetic titles only."""
+ 
++import json
+ import sqlite3
+ 
+ import pytest
+@@ -322,10 +323,11 @@ def test_context_from_latest_snapshot_and_recommended(d):
+     d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
+                    " added_at, status) VALUES (?, 'movie', 'movie', 5, 'x', 0.5, '[]', '{}', 0, 'added')", (live,))
+     d.conn.commit()
+-    c = context_from(d, cfg, kids=frozenset({("movie", 6)}))
++    c = context_from(d, cfg)
+     assert c.have == {("movie", 1), ("movie", 2), ("tv", 3)}     # the newest snapshot only (99 was older)
+     assert c.excluded == {("movie", 4)} and c.excluded_tvdb == {71} and c.have_tvdb == {70}
+-    assert c.recommended == {("movie", 5)} and ("movie", 6) in c.kids
++    assert c.recommended == {("movie", 5)}
++    assert c.kids == frozenset() and not c.kids_known            # this snapshot has no kids labels: unknown
+ 
+ 
+ 
+@@ -471,3 +473,360 @@ def test_details_without_an_id_are_accepted():
+     details = det(1)
+     details.pop("id")
+     assert validate(block(1), [], ctx(), details)["title"] == "T1"
 +
-+import sqlite3
++
++# ===================================================================================================
++# T29: kids and seed exclusions in the profile (M3.1 c, d; M3.6; M1.8; G1)
++# ===================================================================================================
++from test_profile import DET, FakeTmdb, play, snap as psnap  # noqa: E402
++
++from recommender.profile import build_profiles  # noqa: E402
++from recommender.rules import KIDS_REASON, SeedExclusions, load_seed_exclusions  # noqa: E402
++
++PNOW = 2_000_000_000
++KDET = {**DET, ("movie", 4): {"title": "Family Film", "genres": [{"id": 10751}], "original_language": "en",
++                              "release_date": "2019-01-01"}}
++
++
++def profiles(plays, ex=None):
++    return build_profiles(psnap(plays), FakeTmdb(KDET), now=PNOW, exclusions=ex)
++
++
++def test_kids_labelled_never_seed():
++    plays = [play("a", "movie", 1), play("b", "movie", 2), play("c", "movie", 4), play("d", "movie", 4)]
++    before = profiles(plays)["movie"]
++    assert 4 in {s.tmdb_id for s in before.seeds} and "Family" in before.genres
++    ex = SeedExclusions(titles={("movie", 4): KIDS_REASON}, kids=[("movie", 4)])
++    after = profiles(plays, ex)["movie"]
++    assert 4 not in {s.tmdb_id for s in after.seeds}
++    assert "Family" not in after.genres                         # dropped before shares: no genre weight either
++    assert after.users_counted == 2                             # c and d only watched the kids title
++    assert after.genres == {"Drama": 0.5, "Science Fiction": 0.5}
++    (e,) = after.excluded
++    assert (e["tmdb_id"], e["title"], e["excluded_by"]) == (4, "Family Film", KIDS_REASON) and e["engagement"] > 0
++
++
++def test_seed_title_and_genre_excluded_from_profile():
++    plays = [play("a", "movie", 1), play("b", "movie", 2), play("c", "movie", 4)]
++    ex = SeedExclusions(titles={("movie", 1): "owner rule 7 (seed exclusion)"},
++                        genres={10751: "owner rule 8 (genre exclusion: Family)"})
++    p = profiles(plays, ex)["movie"]
++    assert [s.tmdb_id for s in p.seeds] == [2] and p.genres == {"Drama": 1.0}
++    assert {e["tmdb_id"]: e["excluded_by"] for e in p.excluded} == {
++        1: "owner rule 7 (seed exclusion)", 4: "owner rule 8 (genre exclusion: Family)"}
++
++
++def test_title_reason_wins_over_genre_and_kids_over_rules():
++    ex = SeedExclusions(titles={("movie", 4): KIDS_REASON}, genres={10751: "owner rule 8"})
++    assert ex.reason(("movie", 4), [10751]) == KIDS_REASON
++    assert ex.reason(("movie", 9), [10751]) == "owner rule 8" and ex.reason(("movie", 9), [18]) is None
++
++
++def test_no_exclusions_changes_nothing():
++    plays = [play("a", "movie", 1), play("b", "movie", 2), play("c", "movie", 4)]
++    a, b = profiles(plays), profiles(plays, SeedExclusions())
++    assert {k: v.to_dict() for k, v in a.items()} == {k: v.to_dict() for k, v in b.items()}
++
++
++def _snap_with_kids(kids):
++    s = {"plays": []}
++    if kids is not ...:
++        s["kids"] = kids
++    return s
++
++
++def test_load_seed_exclusions_from_snapshot_and_rules(d):
++    save(d, seed_title(1))
++    save(d, genre(HORROR))
++    save(d, block(2))                                          # not a seed rule: not here
++    ex = load_seed_exclusions(d.conn, _snap_with_kids({"keys": [["movie", 4], ["tv", 5]], "unresolved": 0}))
++    assert ex.titles == {("movie", 4): KIDS_REASON, ("tv", 5): KIDS_REASON, ("movie", 1): "owner rule 1 (seed exclusion)"}
++    assert ex.genres == {HORROR: "owner rule 2 (genre exclusion: Horror)"}
++    assert ex.kids == [("movie", 4), ("tv", 5)] and ex.rules == [1, 2] and ex.notes == []
++
++
++def test_kids_title_also_seed_excluded_keeps_the_kids_reason(d):
++    save(d, seed_title(4))
++    ex = load_seed_exclusions(d.conn, _snap_with_kids({"keys": [["movie", 4]], "unresolved": 0}))
++    assert ex.titles[("movie", 4)] == KIDS_REASON
++
++
++@pytest.mark.parametrize("kids, why", [(None, "unknown"), (..., "predates kids labels"), ({"keys": None}, "unknown")])
++def test_kids_rule_fails_open_with_a_note(d, kids, why):
++    ex = load_seed_exclusions(d.conn, _snap_with_kids(kids))
++    assert ex.kids is None and ex.titles == {}
++    assert any("kids rule NOT applied" in n and why in n for n in ex.notes)
++
++
++def test_kids_error_named_in_the_note(d):
++    ex = load_seed_exclusions(d.conn, {"kids": None, "kids_error": "ApiError"})
++    assert ex.notes == ["kids rule NOT applied: Plex labels couldn't be read (ApiError)"]
++
++
++def test_unresolved_kids_titles_are_reported(d):
++    ex = load_seed_exclusions(d.conn, _snap_with_kids({"keys": [], "unresolved": 3}))
++    assert ex.kids == [] and "3 kids-labelled titles couldn't be matched" in ex.notes[0]
++
++
++def test_rules_fail_open_reported(d, monkeypatch):
++    import recommender.rules as rmod
++
++    def broken(conn):
++        raise sqlite3.OperationalError("no such table: owner_rule")
++    monkeypatch.setattr(rmod, "active_rules", broken)
++    ex = load_seed_exclusions(d.conn, _snap_with_kids({"keys": [["movie", 4]], "unresolved": 0}))
++    assert ex.rules is None and ex.kids == [("movie", 4)]       # the kids rule still applies
++    assert ex.notes == ["owner rules NOT applied: they couldn't be loaded (OperationalError)"]
++    i = ex.to_inputs()
++    assert "rules" not in i and i["kids"] == [["movie", 4]] and i["rule_notes"] == ex.notes
++
++
++def test_run_reports_rules_not_applied_in_report_summary_and_kuma(tmp_path, monkeypatch):
++    import recommender.rules as rmod
++    from recommender import cli
++    from test_lineage import _fake_run_once_env
++    c, db, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    monkeypatch.setattr(rmod, "active_rules", lambda conn: (_ for _ in ()).throw(sqlite3.OperationalError("x")))
++    s = cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True)
++    assert any("owner rules NOT applied" in n for n in s["rule_notes"])
++    assert "owner rules NOT applied" in open(s["report"]).read()
++    assert "owner rules NOT applied" in cli._rules_suffix(s)
++
++
++def test_excluded_recorded_with_reason(tmp_path):
++    from cycle_fixture import TODAY, fixture_transport, llm_suggestions, recommended, snapshot
++    from test_replay import cfg as rcfg
++
++    from recommender import archive
++    from recommender.archive import Recorder
++    from recommender.clients.tmdb import Tmdb
++    from recommender.explain import replay
++    from recommender.lineage import persist_cycle
++    from recommender.pipeline import run_cycle
++    c = rcfg()
++    d = DB(tmp_path / "engine.db")
++    snap_run = d.start_run("collect")
++    d.save_snapshot(snap_run, snapshot())
++    tmdb = Tmdb("secret-key", d, transport=fixture_transport([]), retries=0)
++    plain = run_cycle(c, snapshot(), tmdb, d, None, today=TODAY, recommended=recommended(),
++                      llm_suggestions=llm_suggestions())
++    top = plain[0].profile.seeds[0]                             # exclude the first lane's top seed
++    ex = SeedExclusions(titles={(top.media_type, top.tmdb_id): "owner rule 1 (seed exclusion)"}, kids=[], rules=[1])
++    run = d.start_run("run")
++    rec = Recorder()
++    tmdb.recorder = rec
++    live = run_cycle(c, snapshot(), tmdb, d, None, today=TODAY, recommended=recommended(),
++                     llm_suggestions=llm_suggestions(), exclusions=ex)
++    tmdb.recorder = None
++    assert top.tmdb_id not in {s.tmdb_id for s in live[0].profile.seeds}
++    persist_cycle(d, run, live, cfg=c, snapshot_run_id=snap_run, trigger="manual")
++    archive.save(d, run, rec)
++    d.finish_run(run, "ok")
++    row = d.conn.execute("SELECT rank, excluded_by FROM seed WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
++                         (run, live[0].lane, top.tmdb_id)).fetchone()
++    assert tuple(row) == (None, "owner rule 1 (seed exclusion)")
++    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
++    assert inputs["v"] == 2 and inputs["rules"] == [1] and inputs["kids"] == []
++    res = replay(d, run)                                        # the recorded exclusions are applied again
++    assert res.identical, res.diff()
++
++
++def test_old_snapshot_without_kids_replays(tmp_path):
++    """A run recorded before T29 (inputs v1, snapshot without kids) replays with no exclusions."""
++    from test_replay import recorded_run
++
++    from recommender.explain import replay
++    d, run, live = recorded_run(tmp_path)
++    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
++    assert inputs["v"] == 1 and "seed_exclusions" not in inputs and "kids" not in d.load_snapshot(1)
++    assert replay(d, run).identical
++
++
++def test_inputs_roundtrip():
++    ex = SeedExclusions(titles={("movie", 4): KIDS_REASON, ("tv", 9): "owner rule 2 (seed exclusion)"},
++                        genres={27: "owner rule 3 (genre exclusion: Horror)"}, kids=[("movie", 4)], rules=[2, 3],
++                        notes=["n"])
++    back = SeedExclusions.from_inputs(json.loads(json.dumps(ex.to_inputs())))
++    assert back == ex
++
++
++# --- collect: the kids labels ----------------------------------------------------------------------
++def test_collect_kids_keys_from_plex_labels():
++    from recommender.collect import KIDS_LABEL, collect_kids
++    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
++                                 "plex_sections": {"1": "movies", "2": "tv", "9": "music"}})
++    asked = []
++
++    class Plex:
++        def labelled_items(self, sid, label):
++            asked.append((sid, label))
++            return {"1": [{"Guid": [{"id": "tmdb://11"}]}, {"Guid": [{"id": "imdb://tt1"}]}],
++                    "2": [{"Guid": [{"id": "tmdb://22"}, {"id": "tvdb://5"}]}]}[sid]
++    kids, err = collect_kids(cfg, Plex())                       # no resolver: TMDB Guids only
++    assert err is None and kids == {"keys": [["movie", 11], ["tv", 22]], "unresolved": 1}
++    assert asked == [("1", KIDS_LABEL), ("2", KIDS_LABEL)]            # sections without a role skipped
++
++
++def test_collect_kids_fails_open():
++    from recommender.clients.base import ApiError
++    from recommender.collect import collect_kids
++    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
++                                 "plex_sections": {"1": "movies"}})
++
++    class Plex:
++        def labelled_items(self, sid, label):
++            raise ApiError("GET http://plex/library?X-Plex-Token=SECRET failed", status=500)
++    assert collect_kids(cfg, Plex()) == (None, "ApiError")
++
++
++
++# --- T29 review fixes -------------------------------------------------------------------------------
++def test_collect_kids_resolves_items_the_way_plays_do():
++    """A TVDB-only show and an IMDb-only movie resolve through the same Resolver path as their plays."""
++    from recommender.collect import collect_kids
++    from recommender.ids import Resolved
++    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
++                                 "plex_sections": {"1": "movies", "2": "tv"}})
++
++    class Plex:
++        def labelled_items(self, sid, label):
++            return {"1": [{"ratingKey": 7, "Guid": [{"id": "imdb://tt1"}]}, {"ratingKey": 8, "Guid": []}],
++                    "2": [{"ratingKey": 9, "Guid": [{"id": "tvdb://5"}]}]}[sid]
++
++    class Res:
++        def resolve_item(self, it, mt):
++            if it["ratingKey"] == 8:
++                raise RuntimeError("TMDB down")                  # one item's failure: unresolved, not fatal
++            return Resolved({7: 111, 9: 222}[it["ratingKey"]], mt, "library+x")
++    kids, err = collect_kids(cfg, Plex(), Res())
++    assert err is None and kids == {"keys": [["movie", 111], ["tv", 222]], "unresolved": 1}
++
++
++def test_resolve_item_uses_the_plays_cache_keys(tmp_path):
++    from recommender.ids import Resolver
++    d = DB(tmp_path / "e.db")
++    d.put_id("plexshow-of:9", 222, "tv", "plex-provider")        # what a play of this show resolved to
++    d.put_id("plexguid:plex://movie/abc", 111, "movie", "plex-provider")
++    r = Resolver(d, provider=None, tmdb=None, library={}, arr_titles={})
++    assert r.resolve_item({"ratingKey": 9, "guid": "plex://show/x", "title": "S"}, "tv").tmdb_id == 222
++    assert r.resolve_item({"ratingKey": 7, "guid": "plex://movie/abc", "title": "M"}, "movie").tmdb_id == 111
++
++
++def test_context_reads_kids_from_snapshot_and_pins_fail_closed_without(d):
++    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
++    run = d.start_run("collect")
++    d.save_snapshot(run, {**_snap(), "kids": {"keys": [["movie", 6]], "unresolved": 0}})
++    c = context_from(d, cfg)
++    assert c.kids == frozenset({("movie", 6)}) and c.kids_known
++    with pytest.raises(RuleRefused, match="maintainerr_keep_kids"):
++        save(d, pin(6), c)
++    save(d, pin(7), c)
++    run2 = d.start_run("collect")
++    d.save_snapshot(run2, {**_snap(), "kids": None, "kids_error": "ApiError"})
++    c2 = context_from(d, cfg)
++    assert not c2.kids_known
++    with pytest.raises(RuleRefused, match="kids labels are unknown"):
++        save(d, pin(8), c2)
++    save(d, block(8), c2)                                        # only pins need the kids check
++
++
++def test_malformed_kids_keys_fail_open_not_crash(d):
++    ex = load_seed_exclusions(d.conn, {"kids": {"keys": [["movie"], ["tv", "x"]]}})
++    assert ex.kids is None and "kids rule NOT applied" in ex.notes[0]
++
++
++def test_requests_and_owner_ratings_on_an_excluded_title_are_dropped():
++    s = psnap([play("a", "movie", 1)], requests=[{"user": "b", "media_type": "movie", "tmdb_id": 4,
++                                                   "created_at": "2033-05-01T00:00:00Z"}])
++    s["library"] = {"movies": [{"tmdb_id": 4, "user_rating": 9}]}
++    before = build_profiles(s, FakeTmdb(KDET), now=PNOW)["movie"]
++    assert 4 in {x.tmdb_id for x in before.seeds}
++    after = build_profiles(s, FakeTmdb(KDET), now=PNOW, exclusions=SeedExclusions(titles={("movie", 4): KIDS_REASON}))["movie"]
++    assert 4 not in {x.tmdb_id for x in after.seeds} and "Family" not in after.genres
++    assert after.excluded[0]["tmdb_id"] == 4 and after.excluded[0]["engagement"] > 1.0   # request + rating summed
++
++
++def test_kids_sentence_for_each_kind_of_run(tmp_path):
++    from recommender.console.metrics import _kids_rule
++    d = DB(tmp_path / "e.db")
++    for rid, inputs in ((1, {"v": 1}), (2, {"v": 2, "seed_exclusions": {}, "kids": [["movie", 1], ["movie", 2]]}),
++                        (3, {"v": 2, "seed_exclusions": {}, "rule_notes": ["kids rule NOT applied: x"]}),
++                        (4, {"v": 2, "seed_exclusions": {}, "kids": [["movie", 1]],
++                             "rule_notes": ["2 kids-labelled titles couldn't be matched to TMDB and weren't left out"]})):
++        d.conn.execute("INSERT INTO run_input (run_id, config, config_hash, inputs) VALUES (?, '{}', 'h', ?)",
++                       (rid, json.dumps(inputs)))
++    d.conn.commit()
++    assert "predates" in _kids_rule(d, 1)
++    assert "were left out of seeds" in _kids_rule(d, 2) and "2 labelled titles" in _kids_rule(d, 2)
++    assert "were NOT left out" in _kids_rule(d, 3)
++    assert "But 2 kids-labelled titles couldn't be matched" in _kids_rule(d, 4)
++
++
++def test_kuma_message_carries_the_suffix(tmp_path, monkeypatch):
++    import recommender.rules as rmod
++    from recommender import cli
++    from test_lineage import _fake_run_once_env
++    c, db, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    monkeypatch.setattr(rmod, "active_rules", lambda conn: (_ for _ in ()).throw(sqlite3.OperationalError("x")))
++    sent = []
++    monkeypatch.setattr(cli, "_kuma", lambda url, status, msg: sent.append((status, msg)))
++    monkeypatch.setattr(cli, "_setup", lambda args: (c, db, clients))
++    secrets.kuma_push_url = "http://kuma.invalid/push"
++    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: secrets))
++
++    class A:
++        dry_run, no_llm = False, True
++    cli.cmd_run(A())
++    assert sent and sent[-1][0] == "up" and "owner rules NOT applied" in sent[-1][1]
++
++
++def test_replay_really_uses_the_recorded_exclusions(tmp_path):
++    """Strip the recorded exclusions: the replay no longer matches (so it did apply them)."""
++    from cycle_fixture import TODAY, fixture_transport, llm_suggestions, recommended, snapshot
++    from test_replay import _edit_inputs, cfg as rcfg
++
++    from recommender import archive
++    from recommender.archive import Recorder
++    from recommender.clients.tmdb import Tmdb
++    from recommender.explain import ReplayUnavailable, replay
++    from recommender.lineage import persist_cycle
++    from recommender.pipeline import run_cycle
++    c = rcfg()
++    d = DB(tmp_path / "engine.db")
++    snap_run = d.start_run("collect")
++    d.save_snapshot(snap_run, snapshot())
++    tmdb = Tmdb("secret-key", d, transport=fixture_transport([]), retries=0)
++    plain = run_cycle(c, snapshot(), tmdb, d, None, today=TODAY, recommended=recommended(),
++                      llm_suggestions=llm_suggestions())
++    # exclude every lane's seeds, so the picks must change
++    ex = SeedExclusions(titles={(s.media_type, s.tmdb_id): "owner rule 1 (seed exclusion)"
++                                for r in plain for s in r.profile.seeds}, kids=[], rules=[1])
++    run = d.start_run("run")
++    rec = Recorder()
++    tmdb.recorder = rec
++    live = run_cycle(c, snapshot(), tmdb, d, None, today=TODAY, recommended=recommended(),
++                     llm_suggestions=llm_suggestions(), exclusions=ex)
++    tmdb.recorder = None
++    assert [[p.c.tmdb_id for p in r.picks] for r in live] != [[p.c.tmdb_id for p in r.picks] for r in plain]
++    persist_cycle(d, run, live, cfg=c, snapshot_run_id=snap_run, trigger="manual")
++    archive.save(d, run, rec)
++    d.finish_run(run, "ok")
++    assert replay(d, run).identical
++    _edit_inputs(d, run, lambda i: i.update(seed_exclusions={"titles": [["movie", "x", "y"]]}))
++    with pytest.raises(ReplayUnavailable, match="seed exclusions don't load"):
++        replay(d, run)                                           # malformed: exit 2, never a traceback
++    _edit_inputs(d, run, lambda i: (i.update(v=1), i.pop("seed_exclusions"), i.pop("kids"), i.pop("rules")))
++    try:
++        assert not replay(d, run).identical                      # without them, the picks differ
++    except ReplayUnavailable:
++        pass                                                     # or the archive lacks what the other picks need
++
++
++def test_items_without_their_play_key_never_share_an_id_map_entry(tmp_path):
++    from recommender.ids import Resolver
++    d = DB(tmp_path / "e.db")
++    r = Resolver(d, provider=None, tmdb=None, library={}, arr_titles={("movie", "first", 2001): 111})
++    assert r.resolve_item({"ratingKey": 1, "title": "First", "year": 2001}, "movie").tmdb_id == 111
++    assert r.resolve_item({"ratingKey": 2, "title": "Second", "year": 2002}, "movie") is None   # not 111
++    assert r.resolve_item({"title": "Show"}, "tv") is None
++    assert d.conn.execute("SELECT COUNT(*) FROM id_map").fetchone()[0] == 0     # nothing cached under ''
+diff --git a/tests/test_exclusions.py b/tests/test_exclusions.py
+new file mode 100644
+index 0000000..41b6920
+--- /dev/null
++++ b/tests/test_exclusions.py
+@@ -0,0 +1,340 @@
++"""T29 (tester pass): seed exclusions end to end. Synthetic titles only; no network."""
++
++import copy
++import json
++from types import SimpleNamespace
 +
 +import pytest
++from cycle_fixture import TODAY, fixture_transport, llm_suggestions, recommended, snapshot
++from fastapi.testclient import TestClient
++from test_profile import FakeTmdb, play, snap as psnap
++from test_replay import cfg as rcfg
++from test_rules import NOW as RNOW, ctx as rctx, det as rdet, seed_title
++from test_web import BASE, _cfg, _secrets
 +
-+import recommender.db as dbmod
++from recommender import archive, cli
++from recommender.archive import Recorder
++from recommender.clients.tmdb import Tmdb
 +from recommender.config import Config
-+from recommender.db import DB, SCHEMA
-+from recommender.feedback.store import FeedbackStore
-+from recommender.profile import GENRE_NAMES
-+from recommender.rules import (Context, RuleRefused, active_rules, add_rule, all_rules, context_from, normalise,
-+                               remove_rule, validate)
++from recommender.console.main import build
++from recommender.console.metrics import taste_context
++from recommender.db import DB
++from recommender.explain import ReplayUnavailable, replay
++from recommender.lineage import persist_cycle
++from recommender.pipeline import run_cycle
++from recommender.profile import build_profiles
++from recommender.rules import KIDS_REASON, SeedExclusions, add_rule, load_seed_exclusions, remove_rule
 +
-+NOW = 1_800_000_000.0
-+CAPS = {"movie": 3, "tv": 2, "anime_movie": 1, "anime_tv": 1}
-+ANIM, DRAMA, HORROR = 16, 18, 27
-+MT_OF = {"movie": "movie", "anime_movie": "movie", "tv": "tv", "anime_tv": "tv"}
++PNOW = 2_000_000_000
++DAY = 86400
++WHY = "owner rule 7 (seed exclusion)"
++GWHY = "owner rule 8 (genre exclusion: Science Fiction)"
 +
 +
-+def det(tid, mt="movie", *, anime=False, tvdb=None, adult=False, title=None):
-+    """TMDB details as the engine reads them: genres, language, keywords, external ids."""
-+    d = {"id": tid, "genres": [{"id": ANIM if anime else DRAMA}], "original_language": "ja" if anime else "en",
-+         "keywords": {"keywords": []}, "adult": adult}
-+    d["title" if mt == "movie" else "name"] = title or f"T{tid}"
-+    if mt == "tv":
-+        d["external_ids"] = {"tvdb_id": 10_000 + tid if tvdb is None else tvdb}
++def D(title, genres, lang="en", date="2015-01-01", tv=False, eps=4):
++    d = {"genres": [{"id": g} for g in genres], "original_language": lang}
++    if tv:
++        d.update(name=title, first_air_date=date, status="Ended", number_of_episodes=eps)
++    else:
++        d.update(title=title, release_date=date)
 +    return d
 +
 +
-+def ctx(**kw):
-+    return Context(caps=dict(CAPS), **kw)
++DETS = {
++    ("movie", 1): D("Keep One", [18], "ko", "2010-06-01"),
++    ("movie", 2): D("Keep Two", [35], "en", "2001-06-01"),
++    ("movie", 5): D("Excluded Film", [28], "fr", "1985-06-01"),
++    ("tv", 10): D("Excluded Show", [10765], "en", "2015-01-01", tv=True),
++    ("tv", 11): D("Keep Show", [18], "en", "2005-01-01", tv=True),
++    ("movie", 6): D("Space Film", [878], "en", "1999-01-01"),
++}
 +
 +
-+def pin(tid=1, lane="movie", **kw):
-+    return {"kind": "pin", "media_type": MT_OF.get(lane, "movie"), "tmdb_id": tid, "lane": lane, **kw}
++def eps(user, tid, n, date=PNOW):
++    return [play(user, "tv", tid, role="tv", ep=f"s1e{i}", date=date) for i in range(n)]
 +
 +
-+def block(tid=1, mt="movie"):
-+    return {"kind": "block", "media_type": mt, "tmdb_id": tid}
++def strip(p):
++    d = p.to_dict()
++    d.pop("excluded")
++    return d
 +
 +
-+def seed_title(tid=1, mt="movie"):
-+    return {"kind": "seed_title", "media_type": mt, "tmdb_id": tid}
++def build_p(plays, requests=(), library=None, ex=None, **kw):
++    s = psnap(plays, requests)
++    s["library"] = library or {}
++    return build_profiles(s, FakeTmdb(DETS), now=PNOW, exclusions=ex, **kw)
 +
 +
-+def genre(gid, **kw):
-+    return {"kind": "seed_genre", "genre_id": gid, **kw}
++def req(user, tid, mt="movie"):
++    return {"user": user, "media_type": mt, "tmdb_id": tid, "created_at": "2033-05-18T03:33:20Z"}
 +
 +
-+def auto(new):
-+    """Details matching the rule's lane (a pin into an anime lane gets anime details)."""
-+    if new.get("tmdb_id") is None:
-+        return None
-+    return det(new["tmdb_id"], new["media_type"], anime=str(new.get("lane") or "").startswith("anime"))
++# --- an excluded title's engagement is gone from every share --------------------------------------------
++def test_excluded_engagement_leaves_no_trace_in_shares_movie_lane():
++    base = [play("a", "movie", 1), play("b", "movie", 2), play("c", "movie", 2)]
++    extra = [play("a", "movie", 5), play("d", "movie", 5), play("a", "movie", 5, date=PNOW - 3 * DAY)]
++    lib = {"movies": [{"tmdb_id": 5, "user_rating": 9}, {"tmdb_id": 1, "user_rating": 9}]}
++    clean = build_p(base, requests=[], library={"movies": [{"tmdb_id": 1, "user_rating": 9}]})["movie"]
++    ex = SeedExclusions(titles={("movie", 5): WHY})
++    got = build_p(base + extra, requests=[req("e", 5)], library=lib, ex=ex)["movie"]
++    assert strip(got) == strip(clean)                  # genres, languages, decades, media mix, user shares, seeds
++    assert got.users_counted == 4 and "Action" not in got.genres and "fr" not in got.languages
++    assert "1980s" not in got.decades and 5 not in {s.tmdb_id for s in got.seeds}
++    (e,) = got.excluded
++    assert e["tmdb_id"] == 5 and e["excluded_by"] == WHY
++    # without the exclusion those same inputs do move the profile (the test is not vacuous)
++    unfiltered = build_p(base + extra, requests=[req("e", 5)], library=lib)["movie"]
++    assert strip(unfiltered) != strip(clean) and "Action" in unfiltered.genres
 +
 +
-+@pytest.fixture
-+def d(tmp_path):
-+    return DB(tmp_path / "e.db")
++def test_excluded_tv_lane_episode_engagement_dropped():
++    base = eps("a", 11, 4) + eps("b", 11, 2)
++    extra = eps("a", 10, 4) + eps("c", 10, 3, date=PNOW - 30 * DAY)
++    clean = build_p(base)["tv"]
++    got = build_p(base + extra, requests=[req("z", 10, "tv")], ex=SeedExclusions(titles={("tv", 10): WHY}))["tv"]
++    assert strip(got) == strip(clean) and got.users_counted == 2
++    (e,) = got.excluded
++    assert e["media_type"] == "tv" and e["tmdb_id"] == 10 and e["engagement"] > 1.0   # episodes + request counted
 +
 +
-+def save(d, new, c=None, details="auto"):
-+    rid = add_rule(d.conn, new, c or ctx(), NOW, auto(new) if details == "auto" else details)
-+    d.conn.commit()
-+    return rid
++def test_request_only_title_is_excluded_and_recorded():
++    got = build_p([play("a", "movie", 1)], requests=[req("r", 5)],
++                  ex=SeedExclusions(titles={("movie", 5): WHY}))["movie"]
++    assert got.users_counted == 1 and [e["tmdb_id"] for e in got.excluded] == [5]
 +
 +
-+# --- schema --------------------------------------------------------------------------------------------
-+def test_v5_applies_on_a_v4_db_with_data(tmp_path):
-+    p = tmp_path / "e.db"
-+    _v4_db(p)
-+    d = DB(p)
-+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 5 == len(SCHEMA)
-+    tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-+    assert {"owner_rule", "run_rule"} <= tables
-+    cols = {r[1] for r in d.conn.execute("PRAGMA table_info(owner_rule)")}
-+    assert "genre_id" in cols and "genre" not in cols
-+    assert sqlite3.connect(tmp_path / "e.db.pre-v5").execute("PRAGMA user_version").fetchone()[0] == 4
++def test_owner_rating_only_title_is_excluded_and_recorded():
++    got = build_p([play("a", "movie", 1)], library={"movies": [{"tmdb_id": 5, "user_rating": 10}]},
++                  ex=SeedExclusions(titles={("movie", 5): WHY}))["movie"]
++    assert got.users_counted == 1 and [e["tmdb_id"] for e in got.excluded] == [5]
 +
 +
-+# --- unknown titles and genres (M3.4) ------------------------------------------------------------------
-+def test_unknown_genre_refused(d):
-+    for bad in (999, "Drama", "18", None, True, 18.0, [18], {"id": 18}):
-+        with pytest.raises(RuleRefused, match="unknown genre"):
-+            save(d, genre(bad))
-+    rid = save(d, genre(ANIM))
-+    (r,) = all_rules(d.conn)
-+    assert r.id == rid and r.genre_id == ANIM and r.genre == "Animation"     # stored by id, shown by name
++@pytest.mark.parametrize("gid", [878, 14])
++def test_genre_exclusion_catches_a_folded_tv_genre(gid):
++    """TV 10765 (Sci-Fi & Fantasy) folds onto 878/14: excluding either movie genre excludes the show."""
++    base = eps("a", 11, 4)
++    clean = build_p(base)["tv"]
++    got = build_p(base + eps("b", 10, 4), ex=SeedExclusions(genres={gid: GWHY}))["tv"]
++    assert strip(got) == strip(clean)
++    assert [(e["tmdb_id"], e["excluded_by"]) for e in got.excluded] == [(10, GWHY)]
 +
 +
-+@pytest.mark.parametrize("gid", sorted(GENRE_NAMES))
-+def test_every_profile_genre_is_accepted(d, gid):
-+    assert save(d, genre(gid))
++def test_excluded_capped_at_seed_count_and_ordered_by_engagement():
++    ids = {7: 5, 8: 1, 9: 3, 12: 2}             # tmdb id -> days ago: smaller is more recent, so more engaged
++    dets = dict(DETS) | {("movie", t): D(f"X{t}", [28]) for t in ids}
++    plays = [play("a", "movie", 1)] + [play("a", "movie", t, date=PNOW - n * DAY) for t, n in ids.items()]
++    ex = SeedExclusions(titles={("movie", t): WHY for t in ids})
++    s = psnap(plays)
++    s["library"] = {}
++    p = build_profiles(s, FakeTmdb(dets), now=PNOW, exclusions=ex, seeds_per_lane={"movie": 3})["movie"]
++    assert [e["tmdb_id"] for e in p.excluded] == [8, 12, 9]          # 1, 2, 3 days ago; the 5-day one is cut
++    assert [e["engagement"] for e in p.excluded] == sorted((e["engagement"] for e in p.excluded), reverse=True)
++    assert len(p.seeds) == 1
 +
 +
-+def test_unknown_title_refused_without_tmdb_details(d):
-+    for details in (None, {}, "x", det(2)):                       # none, empty, junk, another title's details
-+        with pytest.raises(RuleRefused, match="TMDB doesn't know this title"):
-+            save(d, block(1), details=details)
-+    with pytest.raises(RuleRefused, match="no title"):
-+        save(d, block(1), details={"id": 1, "genres": []})
-+    assert all_rules(d.conn) == []
++def test_excluded_goes_to_the_titles_own_lane_and_sums_users():
++    dets = dict(DETS) | {("movie", 20): D("Anime Film", [16], "ja")}
++    plays = [play("a", "movie", 20), play("b", "movie", 20), play("a", "movie", 1)]
++    s = psnap(plays)
++    s["library"] = {}
++    out = build_profiles(s, FakeTmdb(dets), now=PNOW, exclusions=SeedExclusions(titles={("movie", 20): WHY}))
++    assert [e["tmdb_id"] for e in out["anime_movie"].excluded] == [20] and out["movie"].excluded == []
++    assert out["anime_movie"].excluded[0]["engagement"] == pytest.approx(2.0)     # two users, summed
 +
 +
-+def test_title_comes_from_tmdb_not_the_form(d):
-+    save(d, {**block(1), "title": "Something else"}, details=det(1, title="Real\nTitle  Here"))
-+    assert all_rules(d.conn)[0].title == "Real Title Here"        # one line, from TMDB
-+
-+
-+@pytest.mark.parametrize("bad, why", [
-+    ({"kind": "mute", "media_type": "movie", "tmdb_id": 1}, "unknown rule type"),
-+    ({"kind": ["block"], "media_type": "movie", "tmdb_id": 1}, "unknown rule type"),
-+    ({"kind": "block", "media_type": "film", "tmdb_id": 1}, "movie or show"),
-+    ({"kind": "block", "media_type": ["movie"], "tmdb_id": 1}, "movie or show"),
-+    ({"kind": "block", "media_type": "movie", "tmdb_id": 0}, "no TMDB id"),
-+    ({"kind": "block", "media_type": "movie", "tmdb_id": -3}, "no TMDB id"),
-+    ({"kind": "block", "media_type": "movie", "tmdb_id": "12"}, "no TMDB id"),
-+    ({"kind": "block", "media_type": "movie", "tmdb_id": True}, "no TMDB id"),
-+    ({"kind": "block", "media_type": "movie", "tmdb_id": 2 ** 63}, "no TMDB id"),
-+    ({"kind": "block", "media_type": "movie", "tmdb_id": 1, "lane": "movie"}, "every lane"),
-+    ({"kind": "seed_title", "media_type": "movie", "tmdb_id": 1, "genre_id": DRAMA}, "no genre"),
-+    ({"kind": "seed_genre", "genre_id": DRAMA, "tmdb_id": 5}, "no title or lane"),
-+    ({"kind": "seed_genre", "genre_id": DRAMA, "lane": "movie"}, "no title or lane"),
-+    ({"kind": "block", "media_type": "movie", "tmdb_id": 1, "note": "x" * 501}, "longer than 500"),
-+    ({"kind": "block", "media_type": "movie", "tmdb_id": 1, "note": 5}, "must be text"),
-+    ({"kind": "pin", "media_type": "movie", "tmdb_id": 1, "lane": ["movie"]}, "unknown lane"),
-+    ({"kind": "pin", "media_type": "movie", "tmdb_id": 1, "lane": "docs"}, "unknown lane"),
-+])
-+def test_malformed_input_refused_with_a_reason_never_a_crash(d, bad, why):
-+    with pytest.raises(RuleRefused, match=why):
-+        save(d, bad, details=det(1))
-+    assert all_rules(d.conn) == []
-+
-+
-+def test_note_is_one_line_and_empty_is_none():
-+    assert normalise({**block(1), "note": "  two\n lines\tand  tabs "})["note"] == "two lines and tabs"
-+    assert normalise({**block(1), "note": "   "})["note"] is None
-+    assert normalise({**block(1), "note": "x" * 500})["note"] == "x" * 500
-+
-+
-+# --- duplicates and contradictions (M3.4) -------------------------------------------------------------
-+def test_duplicates_refused(d):
-+    save(d, block(1))
-+    with pytest.raises(RuleRefused, match="already saved"):
-+        save(d, block(1))
-+    save(d, block(1, mt="tv"))                                    # same id, other media type: another title
-+    save(d, genre(HORROR))
-+    with pytest.raises(RuleRefused, match="already saved"):
-+        save(d, genre(HORROR))
-+
-+
-+def test_pin_and_block_conflict_refused(d):
-+    save(d, block(1))
-+    with pytest.raises(RuleRefused, match="both pinned and blocked"):
-+        save(d, pin(1))
-+    save(d, pin(2))
-+    with pytest.raises(RuleRefused, match="both pinned and blocked"):
-+        save(d, block(2))
-+    save(d, seed_title(2))                                        # seed exclusions don't conflict
-+
-+
-+def test_same_id_across_media_types_never_conflicts(d):
-+    save(d, block(1))
-+    save(d, pin(1, lane="tv"))
-+
-+
-+def test_two_pins_of_one_title_refused(d):
-+    save(d, pin(1))
-+    with pytest.raises(RuleRefused, match="already saved"):
-+        save(d, pin(1, lane=None))
-+
-+
-+# --- the pin's lane is the engine's ------------------------------------------------------------------
-+@pytest.mark.parametrize("anime, mt, right", [(False, "movie", "movie"), (True, "movie", "anime_movie"),
-+                                              (False, "tv", "tv"), (True, "tv", "anime_tv")])
-+def test_pin_lane_derived_from_details_and_wrong_lane_refused(d, anime, mt, right):
-+    details = det(1, mt, anime=anime)
-+    r = validate({"kind": "pin", "media_type": mt, "tmdb_id": 1}, [], ctx(), details)
-+    assert r["lane"] == right                                     # no lane given: the engine's lane
-+    for lane in CAPS:
-+        if lane == right:
-+            continue
-+        with pytest.raises(RuleRefused, match="belongs in|unknown lane"):
-+            validate({"kind": "pin", "media_type": mt, "tmdb_id": 1, "lane": lane}, [], ctx(), details)
-+
-+
-+def test_wrong_lane_message_names_the_right_one():
-+    with pytest.raises(RuleRefused, match="T1 belongs in Movies, not Anime Movies"):
-+        validate(pin(1, lane="anime_movie"), [], ctx(), det(1))
-+
-+
-+def test_pin_in_an_unconfigured_lane_refused():
-+    with pytest.raises(RuleRefused, match="no Anime lane is configured"):
-+        validate(pin(1, lane="anime_tv"), [], Context(caps={"movie": 3, "tv": 2}), det(1, "tv", anime=True))
-+
-+
-+# --- pin limits (M3.2) --------------------------------------------------------------------------------
-+@pytest.mark.parametrize("lane", list(CAPS))
-+def test_pins_exactly_at_cap_ok_one_over_refused(d, lane):
-+    for i in range(CAPS[lane]):
-+        save(d, pin(100 + i, lane=lane))
-+    with pytest.raises(RuleRefused, match="never adds one"):
-+        save(d, pin(200, lane=lane))
-+
-+
-+def test_other_lanes_and_non_pins_dont_count_toward_the_cap(d):
-+    save(d, pin(1, lane="anime_movie"))
-+    save(d, block(2))
-+    save(d, seed_title(3))
-+    save(d, pin(4, lane="movie"))
-+    save(d, pin(5, lane="anime_tv"))
-+
-+
-+def test_removed_or_used_pin_frees_a_cap_slot(d):
-+    a = save(d, pin(1, lane="anime_movie"))
-+    remove_rule(d.conn, a, NOW)
-+    b = save(d, pin(2, lane="anime_movie"))
-+    d.conn.execute("UPDATE owner_rule SET consumed_run_id = 4 WHERE id = ?", (b,))
-+    d.conn.commit()
-+    save(d, pin(3, lane="anime_movie"))
-+
-+
-+# --- the engine's hard rules for pins (M3.2) ----------------------------------------------------------
-+def test_pin_refused_hard_rules(d):
-+    c = ctx(have={("movie", 1)}, have_tvdb={777}, recommended={("movie", 2)}, kids=frozenset({("movie", 3)}),
-+            excluded={("movie", 8)}, excluded_tvdb={888})
-+    for tid, why in ((1, "already on the server"), (2, "recommended before"), (3, "maintainerr_keep_kids"),
-+                     (8, "exclusion list")):
-+        with pytest.raises(RuleRefused, match=why):
-+            save(d, pin(tid), c)
-+    with pytest.raises(RuleRefused, match="adult"):
-+        save(d, pin(9), c, details=det(9, adult=True))
-+    with pytest.raises(RuleRefused, match="already on the server"):
-+        save(d, pin(5, lane="tv"), c, details=det(5, "tv", tvdb=777))     # on Sonarr by TVDB id
-+    with pytest.raises(RuleRefused, match="exclusion list"):
-+        save(d, pin(6, lane="tv"), c, details=det(6, "tv", tvdb=888))
-+    assert all_rules(d.conn) == []
-+    # hard rules are for pins only
-+    save(d, block(1), c)
-+    save(d, seed_title(3), c)
-+
-+
-+@pytest.mark.parametrize("tvdb", [None, 0, "123", False, -1])
-+def test_show_without_a_usable_tvdb_id_refused(d, tvdb):
-+    details = det(5, "tv")
-+    details["external_ids"] = {"tvdb_id": tvdb}
-+    with pytest.raises(RuleRefused, match="no TVDB id"):
-+        save(d, pin(5, lane="tv"), details=details)
-+    details.pop("external_ids")
-+    with pytest.raises(RuleRefused, match="no TVDB id"):
-+        save(d, pin(5, lane="tv"), details=details)
-+
-+
-+def test_hard_rule_keys_are_per_media_type(d):
-+    c = ctx(have={("tv", 1)}, recommended={("tv", 2)})
-+    save(d, pin(1), c)                                            # movie 1 isn't tv 1
-+    save(d, pin(2), c)
-+
-+
-+# --- writes through the real store ---------------------------------------------------------------------
-+def test_add_rule_through_write_now_commits_or_rolls_back(tmp_path):
++# --- exclusion is seeds only ---------------------------------------------------------------------------
++def test_excluded_title_can_still_be_recommended(tmp_path):
++    c = rcfg()
 +    d = DB(tmp_path / "e.db")
-+    store = FeedbackStore(d)
-+    rid = store.write_now(lambda c: add_rule(c, pin(1, lane="anime_movie"), ctx(), NOW, auto(pin(1, lane="anime_movie"))))
-+    other = DB(tmp_path / "e.db")                                 # a second connection (the engine, say) sees it
-+    assert [r.id for r in active_rules(other.conn)] == [rid]
-+    with pytest.raises(RuleRefused):                              # over the cap: refused inside the write
-+        store.write_now(lambda c: add_rule(c, pin(2, lane="anime_movie"), ctx(), NOW, auto(pin(2, lane="anime_movie"))))
-+    assert not d.conn.in_transaction
-+    assert len(all_rules(other.conn)) == 1
-+    # a save from the second connection sees the first's pin too
-+    with pytest.raises(RuleRefused, match="already saved"):
-+        FeedbackStore(other).write_now(lambda c: add_rule(c, pin(1, lane="anime_movie"), ctx(), NOW,
-+                                                          auto(pin(1, lane="anime_movie"))))
++    tmdb = Tmdb("k", d, transport=fixture_transport([]), retries=0)
++    kw = dict(today=TODAY, recommended=recommended(), llm_suggestions=llm_suggestions())
++    plain = run_cycle(c, snapshot(), tmdb, d, None, **kw)
++    picks = {(p.c.media_type, p.c.tmdb_id) for r in plain for p in r.picks}
++    assert picks
++    ex = SeedExclusions(titles={k: WHY for k in picks}, kids=[], rules=[])      # excluded as seeds, never played
++    again = run_cycle(c, snapshot(), tmdb, d, None, exclusions=ex, **kw)
++    assert {(p.c.media_type, p.c.tmdb_id) for r in again for p in r.picks} == picks
 +
 +
-+def test_validation_sees_rules_saved_in_between(d):
-+    stale = active_rules(d.conn)
-+    save(d, pin(1, lane="anime_movie"))
-+    validate(pin(2, lane="anime_movie"), stale, ctx(), auto(pin(2, lane="anime_movie")))   # the stale view allows it...
-+    with pytest.raises(RuleRefused):
-+        save(d, pin(2, lane="anime_movie"))                        # ...the write doesn't
++# --- the taste page after a real persist -----------------------------------------------------------------
++def record(tmp_path, ex_fn):
++    """A live-like run with exclusions from `ex_fn(db, top_seed)`; returns db, run, results."""
++    c = rcfg()
++    d = DB(tmp_path / "engine.db")
++    snap_run = d.start_run("collect")
++    d.save_snapshot(snap_run, snapshot())
++    tmdb = Tmdb("k", d, transport=fixture_transport([]), retries=0)
++    kw = dict(today=TODAY, recommended=recommended(), llm_suggestions=llm_suggestions())
++    top = run_cycle(c, snapshot(), tmdb, d, None, **kw)[0].profile.seeds[0]
++    ex = ex_fn(d, top)
++    run = d.start_run("run")
++    rec = Recorder()
++    tmdb.recorder = rec
++    live = run_cycle(c, snapshot(), tmdb, d, None, exclusions=ex, **kw)
++    tmdb.recorder = None
++    persist_cycle(d, run, live, cfg=c, snapshot_run_id=snap_run, trigger="manual")
++    archive.save(d, run, rec)
++    d.finish_run(run, "ok")
++    return d, run, live, top
 +
 +
-+# --- removal (M3.5) ----------------------------------------------------------------------------------
-+def test_soft_delete_keeps_history(d):
-+    rid = save(d, block(1))
-+    assert remove_rule(d.conn, rid, NOW + 60)
++def test_taste_page_shows_excluded_seed_with_reason_and_kids_sentence(tmp_path):
++    d, run, live, top = record(tmp_path, lambda d, top: SeedExclusions(
++        titles={(top.media_type, top.tmdb_id): KIDS_REASON}, kids=[(top.media_type, top.tmdb_id)], rules=[]))
++    t = taste_context(d)
++    lane = next(x for x in t["lanes"] if x["lane"] == live[0].lane)
++    assert {"title": top.title, "why": KIDS_REASON} in lane["excluded"]
++    assert top.title not in {s["title"] for s in lane["seeds"]}
++    assert t["kids_rule"].startswith("Titles labelled maintainerr_keep_kids were left out of seeds")
++    assert "1 labelled titles" in t["kids_rule"]
++    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
++    page = TestClient(app, base_url=BASE).get("/taste").text
++    assert top.title in page and "standing kids rule" in page and "were left out of seeds" in page
++
++
++def test_taste_kids_sentence_v2_with_empty_kids_is_applied(tmp_path):
++    d, run, *_ = record(tmp_path, lambda d, top: SeedExclusions(kids=[], rules=[]))
++    assert "were left out of seeds" in taste_context(d)["kids_rule"] and "0 labelled" in taste_context(d)["kids_rule"]
++
++
++def test_taste_kids_sentence_v2_without_kids_says_not_applied(tmp_path):
++    d, run, *_ = record(tmp_path, lambda d, top: SeedExclusions(kids=None, rules=[], notes=["kids rule NOT applied: x"]))
++    k = taste_context(d)["kids_rule"]
++    assert "NOT left out" in k and "predates" not in k
++
++
++def test_taste_kids_sentence_v1_predates(tmp_path):
++    from test_replay import recorded_run
++    d, run, _ = recorded_run(tmp_path)
++    assert "predates the standing kids rule" in taste_context(d)["kids_rule"]
++
++
++# --- notes, Kuma ------------------------------------------------------------------------------------------
++def test_kuma_suffix_short_and_only_for_not_applied():
++    both = {"rule_notes": ["kids rule NOT applied: Plex labels couldn't be read (" + "E" * 500 + ")",
++                           "owner rules NOT applied: they couldn't be loaded (OperationalError)"]}
++    s = cli._rules_suffix(both)
++    assert s == "; kids rule NOT applied, owner rules NOT applied" and len(s) < 60   # no error text leaks in
++    assert cli._rules_suffix({"rule_notes": ["3 kids-labelled titles have no TMDB id in Plex"]}) == ""
++    assert cli._rules_suffix({}) == ""
++
++
++def test_notes_text_names_count_and_failures():
++    ex = SeedExclusions(titles={("movie", 1): WHY}, genres={27: GWHY}, notes=["kids rule NOT applied: x (y)"])
++    t = cli._rule_notes_text(ex)
++    assert "Kids rule: NOT applied. Owner rules: NOT applied." in t and "**kids rule NOT applied: x (y)**" in t
++    ok = SeedExclusions(titles={("movie", 1): WHY}, kids=[("movie", 1), ("movie", 2)], rules=[5])
++    assert "Kids rule: 2 labelled titles. Owner rules: 1 seed rule(s)." in cli._rule_notes_text(ok)
++
++
++# --- dry runs apply and report exclusions -----------------------------------------------------------------
++def _dry(tmp_path, monkeypatch, snap):
++    c = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
++    c.data_dir = tmp_path
++    d = DB(tmp_path / "engine.db")
++    tmdb = Tmdb("k", d, transport=fixture_transport([]), retries=0)
++    seen = {}
++    real = cli.run_cycle
++
++    def cyc(cfg_, s, t, db, llm, **k):
++        seen.update(k)
++        return real(cfg_, s, t, db, llm, today=TODAY, recommended=recommended(), llm_suggestions=llm_suggestions(), **k)
++    monkeypatch.setattr(cli, "_setup", lambda args: (c, d, SimpleNamespace(tmdb=tmdb)))
++    monkeypatch.setattr(cli, "_latest_snapshot", lambda db: (1, snap), raising=False)
++    monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(litellm_api_key="")))
++    monkeypatch.setattr(cli, "run_cycle", cyc)
++    (tmp_path / "reports").mkdir()
++    cli.cmd_dry_run(SimpleNamespace(no_llm=True, snapshot=None, fresh=False, config=None))
++    report = next((tmp_path / "reports").glob("dry-run-*.md")).read_text()
++    run = d.conn.execute("SELECT id FROM run WHERE kind = 'dry-run'").fetchone()[0]
++    return d, run, seen, report
++
++
++def test_dry_run_applies_and_reports_exclusions(tmp_path, monkeypatch):
++    s = snapshot()
++    t = Tmdb("k", DB(tmp_path / "probe.db"), transport=fixture_transport([]), retries=0)
++    top = run_cycle(rcfg(), s, t, DB(tmp_path / "probe.db"), None, today=TODAY, recommended=recommended(),
++                    llm_suggestions=llm_suggestions())[0].profile.seeds[0]
++    played = {"media_type": top.media_type, "tmdb_id": top.tmdb_id}
++    s["kids"] = {"keys": [[played["media_type"], played["tmdb_id"]]], "unresolved": 0}
++    d, run, seen, report = _dry(tmp_path, monkeypatch, s)
++    assert isinstance(seen["exclusions"], SeedExclusions) and seen["exclusions"].kids
++    assert "## Seeds left out" in report and "kids rule NOT applied" not in report
++    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
++    assert inputs["v"] == 2 and inputs["kids"] == [[played["media_type"], played["tmdb_id"]]]
++    why = d.conn.execute("SELECT DISTINCT excluded_by FROM seed WHERE run_id = ? AND excluded_by IS NOT NULL",
++                         (run,)).fetchall()
++    assert [r[0] for r in why] == [KIDS_REASON]
++
++
++def test_dry_run_says_loudly_when_the_snapshot_has_no_kids(tmp_path, monkeypatch):
++    s = snapshot()
++    s.pop("kids", None)
++    d, run, seen, report = _dry(tmp_path, monkeypatch, s)
++    assert "kids rule NOT applied" in report and seen["exclusions"].kids is None
++
++
++# --- replay uses the recorded exclusions, not the live DB ---------------------------------------------------
++def test_replay_applies_recorded_exclusion_after_the_owner_rule_is_removed(tmp_path):
++    rid = {}
++
++    def ex_fn(d, top):
++        rid["id"] = add_rule(d.conn, seed_title(top.tmdb_id, top.media_type), rctx(), RNOW,
++                             rdet(top.tmdb_id, top.media_type))
++        d.conn.commit()
++        s = snapshot()
++        s["kids"] = {"keys": [], "unresolved": 0}
++        ex = load_seed_exclusions(d.conn, s)
++        assert ex.titles and ex.rules == [rid["id"]]
++        return ex
++
++    d, run, live, top = record(tmp_path, ex_fn)
++    assert top.tmdb_id not in {s.tmdb_id for s in live[0].profile.seeds}
++    assert remove_rule(d.conn, rid["id"], RNOW + 1)
 +    d.conn.commit()
-+    assert active_rules(d.conn) == []
-+    (r,) = all_rules(d.conn)
-+    assert r.id == rid and r.removed_at == NOW + 60 and not r.active
-+    assert not remove_rule(d.conn, rid, NOW + 120)
-+    assert all_rules(d.conn)[0].removed_at == NOW + 60
-+    assert not remove_rule(d.conn, 999, NOW)
-+    save(d, pin(1))                                               # the block is gone, so a pin is allowed now
++    s = snapshot()
++    s["kids"] = {"keys": [], "unresolved": 0}
++    assert load_seed_exclusions(d.conn, s).titles == {}            # the live DB no longer has the rule
++    res = replay(d, run)
++    assert res.identical, res.diff()
 +
 +
-+def test_old_code_reading_rules_survives_a_later_column(d):
-+    d.conn.execute("ALTER TABLE owner_rule ADD COLUMN future TEXT")
-+    save(d, block(1))
-+    assert active_rules(d.conn)[0].tmdb_id == 1                  # explicit column list, not SELECT *
-+
-+
-+# --- context from the DB ------------------------------------------------------------------------------
-+def _snap(radarr=(), library=(), exclusions=None):
-+    return {"radarr": [{"tmdb_id": t} for t in radarr], "sonarr": [{"tmdb_id": None, "tvdb_id": 70}],
-+            "library": {"movies": [{"tmdb_id": t} for t in library]}, "requests": [{"media_type": "tv", "tmdb_id": 3}],
-+            "exclusions": exclusions or {"movie": [4], "tv_tvdb": [71]}, "plays": []}
-+
-+
-+def test_context_from_latest_snapshot_and_recommended(d):
-+    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
-+    c0 = context_from(d, cfg)
-+    assert c0.have == set() and c0.caps == {"movie": 3, "tv": 2, "anime_movie": 1, "anime_tv": 1}
-+    old = d.start_run("collect")
-+    d.save_snapshot(old, _snap(radarr=[99]))
-+    run = d.start_run("collect")
-+    d.save_snapshot(run, _snap(radarr=[1], library=[2]))
-+    live = d.start_run("run")
-+    d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                   " added_at, status) VALUES (?, 'movie', 'movie', 5, 'x', 0.5, '[]', '{}', 0, 'added')", (live,))
++def test_v2_inputs_without_seed_exclusions_not_replayable(tmp_path):
++    d, run, *_ = record(tmp_path, lambda d, top: SeedExclusions(kids=[], rules=[]))
++    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
++    inputs.pop("seed_exclusions")
++    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (json.dumps(inputs), run))
 +    d.conn.commit()
-+    c = context_from(d, cfg, kids=frozenset({("movie", 6)}))
-+    assert c.have == {("movie", 1), ("movie", 2), ("tv", 3)}     # the newest snapshot only (99 was older)
-+    assert c.excluded == {("movie", 4)} and c.excluded_tvdb == {71} and c.have_tvdb == {70}
-+    assert c.recommended == {("movie", 5)} and ("movie", 6) in c.kids
++    with pytest.raises(ReplayUnavailable):
++        replay(d, run)
 +
 +
-+
-+def test_consumed_pin_no_longer_blocks_a_block_or_a_new_pin_of_the_same_title(d):
-+    rid = save(d, pin(1, lane="anime_movie"))
-+    d.conn.execute("UPDATE owner_rule SET consumed_run_id = 3 WHERE id = ?", (rid,))
++def test_unknown_inputs_version_not_replayable(tmp_path):
++    d, run, *_ = record(tmp_path, lambda d, top: SeedExclusions(kids=[], rules=[]))
++    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
++    inputs["v"] = 3
++    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (json.dumps(inputs), run))
 +    d.conn.commit()
-+    save(d, block(1))                                             # no pin/block conflict with a used-up pin
-+    other = save(d, pin(2, lane="anime_movie"))                   # and its cap slot is free
-+    assert other != rid
++    with pytest.raises(ReplayUnavailable):
++        replay(d, run)
 +
 +
-+def test_remove_rule_on_consumed_pin_changes_nothing(d):
-+    rid = save(d, pin(1, lane="anime_movie"))
-+    d.conn.execute("UPDATE owner_rule SET consumed_run_id = 3 WHERE id = ?", (rid,))
-+    d.conn.commit()
-+    assert remove_rule(d.conn, rid, NOW + 5) is False
-+    (r,) = all_rules(d.conn)
-+    assert r.removed_at is None and r.consumed_run_id == 3 and not r.active
++# --- collect_kids: checked-and-none is not unknown -----------------------------------------------------------
++def test_collect_kids_with_no_labelled_items_is_applied_and_empty():
++    from recommender.collect import collect_kids
++    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
++                                 "plex_sections": {"1": "movies", "2": "tv"}})
++
++    class Plex:
++        def labelled_items(self, sid, label):
++            return []
++    kids, err = collect_kids(cfg, Plex())
++    assert err is None and kids == {"keys": [], "unresolved": 0}
++    ex = load_seed_exclusions(_mem().conn, {"kids": kids})
++    assert ex.kids == [] and ex.notes == [] and ex.to_inputs()["kids"] == []
 +
 +
-+def test_all_rules_newest_first_and_includes_removed_and_consumed(d):
-+    a = save(d, block(1))
-+    b = save(d, block(2))
-+    remove_rule(d.conn, a, NOW)
-+    d.conn.commit()
-+    assert [r.id for r in all_rules(d.conn)] == [b, a]
-+    assert [r.id for r in active_rules(d.conn)] == [b]
-+
-+
-+def test_refused_save_writes_nothing_and_rule_roundtrips(d):
-+    with pytest.raises(RuleRefused):
-+        save(d, {**pin(1, lane="tv"), "media_type": "movie"}, details=det(1))   # a movie into the TV lane
-+    assert d.conn.execute("SELECT COUNT(*) FROM owner_rule").fetchone()[0] == 0
-+    rid = save(d, {**pin(4, lane="movie"), "note": "  because  "})
-+    (r,) = all_rules(d.conn)
-+    assert (r.id, r.kind, r.media_type, r.tmdb_id, r.lane, r.title, r.note, r.created_at) == \
-+        (rid, "pin", "movie", 4, "movie", "T4", "because", NOW)
-+    assert r.key == ("movie", 4) and r.active and r.genre is None
-+
-+
-+# --- schema v5 and the old engine ------------------------------------------------------------------------------
-+def _v4_db(p, with_data=True):
-+    c = sqlite3.connect(p)
-+    for script in SCHEMA[:4]:
-+        c.executescript(script)
-+    c.execute("PRAGMA user_version = 4")
-+    if with_data:
-+        c.execute("INSERT INTO run (started_at, kind, status) VALUES (1, 'run', 'ok')")
-+        c.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                  " added_at, status) VALUES (1, 'movie', 'movie', 5, 'x', 0.5, '[]', '{}', 0, 'added')")
-+    c.commit()
-+    c.close()
-+
-+
-+def test_v5_is_purely_additive_existing_table_definitions_unchanged(tmp_path):
-+    a, b = tmp_path / "a.db", tmp_path / "b.db"
-+    _v4_db(a, with_data=False)
-+    DB(b)                                                         # fresh: all five versions
-+    ca, cb = sqlite3.connect(a), sqlite3.connect(b)
-+    q = "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'"
-+    v4 = dict(ca.execute(q).fetchall())
-+    v5 = dict(cb.execute(q).fetchall())
-+    assert set(v5) - set(v4) == {"owner_rule", "owner_rule_active", "run_rule"}
-+    assert all(v5[k] == v4[k] for k in v4)
-+
-+
-+def test_v4_era_queries_still_work_on_a_v5_db(tmp_path):
-+    p = tmp_path / "e.db"
-+    _v4_db(p)
-+    d = DB(p)
-+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 5
-+    # old-engine style statements, naming only v4 columns
-+    rid = d.start_run("run")
-+    d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                   " added_at, status) VALUES (?, 'tv', 'tv', 6, 'y', 0.4, '[]', '{}', 0, 'added')", (rid,))
-+    d.conn.commit()
-+    rows = d.conn.execute("SELECT run_id, lane, tmdb_id FROM recommendation ORDER BY tmdb_id").fetchall()
-+    assert [tuple(r) for r in rows] == [(1, "movie", 5), (rid, "tv", 6)]
-+    assert d.recommended_keys() == {("movie", 5), ("tv", 6)}
-+    assert d.conn.execute("SELECT COUNT(*) FROM run").fetchone()[0] == 2
-+    assert d.conn.execute("SELECT COUNT(*) FROM owner_rule").fetchone()[0] == 0
-+
-+
-+def test_code_with_four_schemas_leaves_a_v5_db_alone(tmp_path, monkeypatch):
-+    """Rollback to a v4 build: it must open a v5 DB without touching, downgrading or copying it."""
-+    p = tmp_path / "e.db"
-+    _v4_db(p)
-+    d = DB(p)
-+    rid = save(d, block(1))
-+    d.conn.close()
-+    before = {f.name for f in tmp_path.iterdir()}
-+    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:4])
-+    old = DB(p)
-+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 5
-+    assert old.conn.execute("SELECT id FROM owner_rule").fetchall()[0][0] == rid
-+    assert old.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0] == 1
-+    assert {f.name for f in tmp_path.iterdir()} - before <= {"e.db-wal", "e.db-shm"}
-+    assert not (tmp_path / "e.db.pre-v6").exists()
-+
-+
-+def test_pre_v5_copy_is_a_v4_snapshot_with_the_data_and_is_not_overwritten(tmp_path):
-+    p = tmp_path / "e.db"
-+    _v4_db(p)
-+    DB(p).conn.close()
-+    cp = tmp_path / "e.db.pre-v5"
-+    c = sqlite3.connect(cp)
-+    assert c.execute("PRAGMA user_version").fetchone()[0] == 4
-+    assert c.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0] == 1
-+    assert "owner_rule" not in {r[0] for r in c.execute("SELECT name FROM sqlite_master")}
-+    c.close()
-+    marker = cp.read_bytes()
-+    # restore-and-redeploy: a v4 DB again, stale copy still there -> kept, not overwritten
-+    p.unlink()
-+    _v4_db(p, with_data=False)
-+    DB(p).conn.close()
-+    assert cp.read_bytes() == marker
-+
-+
-+def test_fresh_db_makes_no_premigration_copy(tmp_path):
-+    DB(tmp_path / "e.db").conn.close()
-+    assert not [f for f in tmp_path.iterdir() if ".pre-v" in f.name]
-+
-+
-+def test_run_rule_primary_key_is_run_and_rule(d):
-+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect) VALUES (1, 1, 'not_computed')")
-+    with pytest.raises(sqlite3.IntegrityError):
-+        d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect) VALUES (1, 1, 'changed_outcome')")
-+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (1, 2, 'applied_no_change', NULL)")
-+    d.conn.rollback()
-+
-+
-+def test_owner_rule_required_columns(d):
-+    with pytest.raises(sqlite3.IntegrityError):
-+        d.conn.execute("INSERT INTO owner_rule (kind, created_at) VALUES (NULL, 1)")
-+    with pytest.raises(sqlite3.IntegrityError):
-+        d.conn.execute("INSERT INTO owner_rule (kind) VALUES ('block')")
-+    d.conn.rollback()
-+
-+
-+def test_details_without_an_id_are_accepted():
-+    """Deliberately lenient: some cached TMDB responses lack "id"; a different id is still refused."""
-+    details = det(1)
-+    details.pop("id")
-+    assert validate(block(1), [], ctx(), details)["title"] == "T1"
++def _mem():
++    import tempfile
++    return DB(f"{tempfile.mkdtemp()}/x.db")

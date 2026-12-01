@@ -124,7 +124,7 @@ def test_excluded_seeds_shown_with_reason(tmp_path):
     lane = next(l for l in t["lanes"] if l["lane"] == s["lane"])
     assert lane["excluded"] == [{"title": s["title"], "why": "kids title (maintainerr_keep_kids)"}]
     assert lane["seeds"] and lane["genres"] and t["run"]["id"] == run
-    assert "aren't left out of seeds yet" in t["kids_rule"]          # honest until T29 applies it
+    assert "predates the standing kids rule" in t["kids_rule"]       # a run recorded before T29
     assert taste_context(DB(tmp_path / "empty.db"))["lanes"] == []
 
 

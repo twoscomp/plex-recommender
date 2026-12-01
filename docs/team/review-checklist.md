@@ -62,6 +62,8 @@ when a new class of bug gets past the first review.
 - [ ] An owner action that undoes a viewer's safety signal ("Not me", Stop) restores the safeguard that came with it (re-introduction, the Not me button) for the same pair too, and a UI never offers a one-click action that looks like a no-op. Lesson (T26).
 - [ ] Counts match the code's own definitions elsewhere (delivered = `sent_at` recorded, as in dm.py); a status that changes later (sending → expired) never moves a shown week's number into a different bucket. Lesson (T26).
 
+- [ ] Two code paths that identify the same thing (a kids title for DMs and for seeds; a play and a library item) resolve it the same way, through one function; a cache key built from an optional field is never written when the field is empty. Lesson (T29).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

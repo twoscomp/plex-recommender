@@ -1,12 +1,13 @@
-# Review: T28 migration v5, the owner-rule model and validation
+# Review: T29 kids and seed exclusions in the profile
 
-**Final verdict: PASS** (one re-check; suite 1062/1062)
+**Final verdict: PASS** (one re-check, one confirmed minor; suite 1110/1110)
 
 ## First review: CHANGES REQUESTED (all fixed)
-1. [major] A pin was checked only against its lane's media type: a live-action movie in Anime Movies (or an invented TMDB id) passed at save and failed on Monday (M3.4), or would have been added to the wrong root folder. **Fixed:** title rules require the title's TMDB details (fetched before the write); the title comes from TMDB; a pin's lane is `lanes.lane_of_details`, and a different chosen lane is refused naming the right one; the hard rules follow score.py.
-Minors fixed: wrong-typed input refused, not crashing (also the tester's failing test); `tmdb_id < 2**31`; a falsy TVDB id is none; exclusion lists get their own reason; explicit column list; title and note collapsed to one line; genre exclusions stored by TMDB id (`genre_id`).
+1. [major] Kids titles were matched only by a TMDB Guid while their plays resolve through the Resolver (TVDB/IMDb, id map, provider): a TVDB-only kids show still shaped the profile. **Fixed:** `Resolver.resolve_item` resolves labelled items exactly as plays; a per-item failure counts as unresolved.
+2. [major] The T28 note wasn't done: `rules.context_from` took kids from the caller (default empty), so a pin on a kids title could save. **Fixed:** it reads the snapshot's kids keys; unknown kids → pins refused (fails closed).
+Minors fixed: plain INSERT for excluded seeds; malformed v2 exclusions → ReplayUnavailable; the kids part fails open on malformed keys; report heading per part; the taste page mentions unmatched kids titles; `recommender profile` applies the exclusions.
 
-## Re-check: PASS
-The missing test (details without an `id` accepted) was added. Notes for T33 (empty form fields, int conversion, TMDB unreachable) carried into tasks.md, as were notes for T29–T31.
+## Re-check: PASS, one minor confirmed fixed
+`resolve_item` never reads or writes the id map for an item without its play key (an empty key would be shared). Notes carried: T30 (blocks fail closed; `inputs["rules"]` meaning), T32 (empty anime lanes; "and K more"), T34 (pins refused until the next collect after the deploy). plan.md: kids rule and owner rules fail open separately (decided), and the owner note on Kuma not alerting on message text.
 
-Tester first pass: FAIL on wrong-typed input (a source bug, fixed); 93 new cases; mutation check on the lane cap.
+Tester first pass: PASS (1101), mutation check on genre matching.

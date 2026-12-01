@@ -11,6 +11,7 @@ from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
 from .db import DB
 from . import archive
 from .lineage import record_baseline, record_lineage
+from .rules import load_seed_exclusions
 from .llm import LlmSource
 from .pipeline import run_cycle
 from .profile import build_profiles, render
@@ -75,9 +76,10 @@ def cmd_profile(args) -> int:
     cfg, db, c = _setup(args)
     run_id, snap = _latest_snapshot(db)
     h = cfg.history
+    excl = load_seed_exclusions(db.conn, snap)   # the same seeds left out as a run would
     ps = build_profiles(snap, c.tmdb, half_life_days=h.half_life_days, user_cap=h.user_cap,
-                        seeds_per_lane=h.seeds_per_lane)
-    text = "\n".join(render(p) for p in ps.values())
+                        seeds_per_lane=h.seeds_per_lane, exclusions=excl)
+    text = "\n".join(render(p) for p in ps.values()) + _rule_notes_text(excl)
     out = cfg.data_dir / "reports" / f"profile-{snap['collected_at'][:10]}.md"
     out.parent.mkdir(exist_ok=True)
     out.write_text(text)
@@ -103,7 +105,8 @@ def cmd_dry_run(args) -> int:
     try:
         llm = None if args.no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
         c.tmdb.recorder = rec
-        results = run_cycle(cfg, snap, c.tmdb, db, llm)
+        excl = load_seed_exclusions(db.conn, snap)
+        results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl)
     except Exception:
         db.finish_run(run_id, "failed")
         raise
@@ -112,7 +115,7 @@ def cmd_dry_run(args) -> int:
     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_snap, trigger=None)
     lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
     when = snap["collected_at"][:10]
-    text = render_cycle(cfg, results, when, dry_run=True)
+    text = render_cycle(cfg, results, when, dry_run=True) + _rule_notes_text(excl)
     if lineage_err:
         text += f"\n**{lineage_err}**\n"
     out = cfg.data_dir / "reports" / f"dry-run-{when}-run{run_id}.md"
@@ -127,6 +130,20 @@ def cmd_dry_run(args) -> int:
     print(text)
     log.info("written to %s", out)
     return 0
+
+
+def _rule_notes_text(excl) -> str:
+    """The report's line about seed exclusions; failures to apply them are said loudly (G1)."""
+    kids = f"{len(excl.kids)} labelled titles" if excl.kids is not None else "NOT applied"
+    rules = f"{len(excl.rules)} seed rule(s)" if excl.rules is not None else "NOT applied"
+    head = f"\n## Seeds left out\n\nKids rule: {kids}. Owner rules: {rules}.\n"
+    return head + "".join(f"\n**{n}**\n" for n in excl.notes)
+
+
+def _rules_suffix(s: dict) -> str:
+    """For the Kuma message: owner rules or the kids rule NOT applied."""
+    bad = [n.split(":")[0] for n in s.get("rule_notes", []) if "NOT applied" in n]
+    return f"; {', '.join(bad)}" if bad else ""
 
 
 def _kuma(url: str, status: str, msg: str) -> None:
@@ -152,8 +169,9 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
         rec = archive.Recorder()              # exactly what the cycle reads, for replay (M2.3)
         llm = None if no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
         c.tmdb.recorder = rec
+        excl = load_seed_exclusions(db.conn, snap)   # fail-open per part: notes say what wasn't applied (G1)
         try:
-            results = run_cycle(cfg, snap, c.tmdb, db, llm)
+            results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl)
         finally:
             c.tmdb.recorder = None
         added = [] if dry_run else act.add_picks(cfg, results, c.radarr, c.sonarr, db, run_id, pre)
@@ -167,7 +185,7 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
         lineage_err = "; ".join(e for e in (lineage_err, record_baseline(
             db, snap, c.radarr, window_days=cfg.lifecycle.conversion_window_days)) if e) or None
     when = snap["collected_at"][:10]
-    text = render_cycle(cfg, results, when, dry_run=dry_run)
+    text = render_cycle(cfg, results, when, dry_run=dry_run) + _rule_notes_text(excl)
     if lineage_err:
         text += f"\n**{lineage_err}**\n"
     text += "\n## This run\n\n" + f"Lifecycle: {json.dumps(life)}\n\n" + (
@@ -177,6 +195,7 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
     out.parent.mkdir(exist_ok=True)
     out.write_text(text)
     summary = {"added": added, "lifecycle": life, "report": str(out), "lineage": lineage_err or "recorded",
+               "rule_notes": list(excl.notes),
                "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,
                                               "sources": sorted(p.c.sources), "features": p.features,
                                               "reason": p.reason} for p in r.picks],
@@ -196,7 +215,7 @@ def cmd_run(args) -> int:
         _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
         raise
     picks = sum(len(v["picks"]) for v in s["lanes"].values())
-    _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if dry else ''}{len(s['added'])} added, {picks} picked")
+    _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if dry else ''}{len(s['added'])} added, {picks} picked{_rules_suffix(s)}")
     return 0
 
 
@@ -294,7 +313,7 @@ def cmd_serve(args) -> int:
             s = run_once(cfg, db, c, secrets, cfg.dry_run, trigger="schedule")
             picks = sum(len(v["picks"]) for v in s["lanes"].values())
             _kuma(secrets.kuma_push_url, "up",
-                  f"{note}{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked")
+                  f"{note}{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked{_rules_suffix(s)}")
         except Exception as e:  # noqa: BLE001 - keep the service alive; Kuma alerts
             log.exception("run failed")
             _kuma(secrets.kuma_push_url, "down", f"failed: {e}")

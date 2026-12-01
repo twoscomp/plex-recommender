@@ -48,17 +48,21 @@ class LaneResult:
 
 def run_cycle(cfg: Config, snap: dict, tmdb: Tmdb, db: DB, llm: LlmSource | None,
               today: dt.date | None = None, *, recommended: set[tuple[str, int]] | None = None,
-              llm_suggestions: dict[str, list[dict]] | None = None) -> list[LaneResult]:
+              llm_suggestions: dict[str, list[dict]] | None = None, exclusions=None) -> list[LaneResult]:
     """One cycle over a snapshot. Inputs that would otherwise come from live state can be passed
     explicitly, so a replay of an old run uses that run's inputs: `recommended` (keys picked before;
-    default: the DB's) and `llm_suggestions` (resolved suggestions per lane; default: ask `llm`)."""
+    default: the DB's) and `llm_suggestions` (resolved suggestions per lane; default: ask `llm`).
+    `exclusions` (rules.SeedExclusions): seeds left out (kids rule, owner seed rules); None = none, as
+    for runs recorded before T29. Live runs pass `rules.load_seed_exclusions`, a replay the recorded ones."""
     today = today or dt.date.fromisoformat(snap["collected_at"][:10])
     h = cfg.history
     profiles = build_profiles(snap, tmdb, half_life_days=h.half_life_days, user_cap=h.user_cap,
-                              seeds_per_lane=h.seeds_per_lane)
+                              seeds_per_lane=h.seeds_per_lane, exclusions=exclusions)
     recommended = db.recommended_keys() if recommended is None else {tuple(k) for k in recommended}
     ex = build_exclusions(snap, recommended, cfg.filters.watched_pct)
     inputs = {"today": today.isoformat(), "recommended": sorted(recommended)}
+    if exclusions is not None:
+        inputs.update(exclusions.to_inputs())
     results = []
     for lane in LANES:
         lane_cfg = cfg.output.lanes.get(lane)

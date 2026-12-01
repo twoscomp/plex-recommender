@@ -69,6 +69,25 @@ class Resolver:
             )
         return None
 
+    def resolve_item(self, item: dict, media_type: str) -> Resolved | None:
+        """A Plex library item (e.g. a kids-labelled one) resolved exactly as its plays are: its Guids (or the
+        library's), then the id map entry its plays use, then the provider / legacy guid / Arr title. An item
+        without the id its plays are keyed by (TV: ratingKey; movie: guid) never touches the id map: an empty
+        key would be shared by every such item."""
+        key = str(item.get("ratingKey") or "")
+        guid = item.get("guid") or ""
+        ext = external_ids(item) or (self.library.get(key) if key else None)
+        if ext:
+            r = self._from_external(ext, media_type, "library")
+            if r:
+                return r
+        if not (key if media_type == "tv" else guid):
+            tmdb_id = self.arr_titles.get((media_type, norm_title(item.get("title") or ""), item.get("year")))
+            return Resolved(tmdb_id, media_type, "arr-title") if tmdb_id else None
+        return self._resolve(media_type=media_type, rating_key=key,
+                             cache_key=f"plexshow-of:{key}" if media_type == "tv" else f"plexguid:{guid}",
+                             guid=guid, episode=False, title=item.get("title") or "", year=item.get("year"))
+
     # -- internals -----------------------------------------------------------------
     def _resolve(self, *, media_type, rating_key, cache_key, guid, episode, title, year) -> Resolved | None:
         ext = self.library.get(rating_key)

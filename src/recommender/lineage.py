@@ -53,13 +53,19 @@ def config_hash(cfg: Config) -> str:
 def run_inputs(results: list[Any]) -> dict:
     """The non-snapshot inputs of a cycle, as stored in `run_input.inputs`."""
     shared = dict(results[0].inputs) if results else {}
-    return {
-        "v": 1,                               # later versions add rules, kids, multipliers, removals
+    out = {
+        "v": 1,                               # v2 adds seed exclusions (T29); later: pins/blocks, multipliers
         "today": shared.get("today"),
         "recommended": [list(k) for k in shared.get("recommended", [])],
         "lanes": [r.lane for r in results],
         "llm": {r.lane: {"suggestions": list(r.suggestions), "stats": dict(r.llm)} for r in results},
     }
+    if "seed_exclusions" in shared:           # rules.SeedExclusions.to_inputs(): replays apply the same ones
+        out["v"] = 2
+        for k in ("seed_exclusions", "kids", "rules", "rule_notes"):
+            if k in shared:
+                out[k] = shared[k]
+    return out
 
 
 def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
@@ -100,6 +106,12 @@ def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snaps
                               (run_id, r.lane, s.media_type, s.tmdb_id, v.plex_user_id, v.user_name,
                                v.engagement, int(v.finished), v.share, v.display_name))
                     n["seed_user"] += 1
+            for e in getattr(p, "excluded", []):   # seeds left out, with why (M1.8; no rank, no viewers)
+                c.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, year, rank, strength,"
+                          " rank_score, finishers, engagers, genres, excluded_by)"
+                          " VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, '[]', ?)",
+                          (run_id, r.lane, e["media_type"], e["tmdb_id"], e["title"], e["year"], e["excluded_by"]))
+                n["seed"] += 1
             for cand, outcome, sc in r.outcomes():
                 c.execute(
                     "INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, year, sources, outcome,"

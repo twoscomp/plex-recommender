@@ -120,8 +120,11 @@ def test_replay_missing_input_key_is_a_bug_and_newer_version_refused(tmp_path):
     _edit_inputs(d, run, lambda i: i.pop("today"))
     with pytest.raises(ReplayUnavailable, match="lack 'today'"):
         replay(d, run)
-    _edit_inputs(d, run, lambda i: i.update(v=2, today=TODAY.isoformat()))
-    with pytest.raises(ReplayUnavailable, match="format 2 not understood"):
+    _edit_inputs(d, run, lambda i: i.update(v=3, today=TODAY.isoformat()))
+    with pytest.raises(ReplayUnavailable, match="format 3 not understood"):
+        replay(d, run)
+    _edit_inputs(d, run, lambda i: i.update(v=2))                  # v2 must carry its seed exclusions
+    with pytest.raises(ReplayUnavailable, match="without its seed exclusions"):
         replay(d, run)
 
 

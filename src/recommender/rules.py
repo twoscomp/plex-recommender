@@ -77,8 +77,9 @@ class Rule:
 @dataclass
 class Context:
     """What a rule is validated against: the latest snapshot's server contents (plus requests), the
-    Radarr/Sonarr exclusion lists, the titles recommended before, the kids-labelled keys (empty until
-    T29 records them) and each lane's cap."""
+    Radarr/Sonarr exclusion lists, the titles recommended before, the snapshot's kids-labelled keys and
+    each lane's cap. `kids_known` False (the snapshot couldn't read the labels, or predates them): pins
+    are refused, since a kids title can't be ruled out (missing kids data fails closed)."""
     have: set[tuple[str, int]] = field(default_factory=set)
     have_tvdb: set[int] = field(default_factory=set)
     excluded: set[tuple[str, int]] = field(default_factory=set)
@@ -86,22 +87,36 @@ class Context:
     recommended: set[tuple[str, int]] = field(default_factory=set)
     kids: frozenset[tuple[str, int]] = frozenset()
     caps: dict[str, int] = field(default_factory=dict)
+    kids_known: bool = True
 
 
-def context_from(db, cfg, kids: frozenset[tuple[str, int]] = frozenset()) -> Context:
+def context_from(db, cfg) -> Context:
     from .score import build_exclusions
     caps = {name: lane.cap for name, lane in cfg.output.lanes.items()}
     recommended = db.recommended_keys()
     row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
     if row is None:
-        return Context(recommended=recommended, kids=kids, caps=caps)
+        return Context(recommended=recommended, caps=caps, kids_known=False)
     snap = db.load_snapshot(row["run_id"])
+    kids_keys = _kids_keys(snap)
     ex = build_exclusions(snap, recommended, cfg.filters.watched_pct)
     lists = snap.get("exclusions") or {}
     excluded = {("movie", t) for t in lists.get("movie", [])}
     excluded_tvdb = set(lists.get("tv_tvdb", []))
     return Context(have=set(ex.have) - excluded, have_tvdb=set(ex.have_tvdb) - excluded_tvdb, excluded=excluded,
-                   excluded_tvdb=excluded_tvdb, recommended=recommended, kids=kids, caps=caps)
+                   excluded_tvdb=excluded_tvdb, recommended=recommended, kids=frozenset(kids_keys or ()), caps=caps,
+                   kids_known=kids_keys is not None)
+
+
+def _kids_keys(snap: dict) -> list[tuple[str, int]] | None:
+    """The snapshot's kids-labelled keys, or None when unknown (not read, predates T29, or malformed)."""
+    kids = snap.get("kids")
+    if not isinstance(kids, dict) or not isinstance(kids.get("keys"), list):
+        return None
+    try:
+        return [(str(m), int(t)) for m, t in kids["keys"]]
+    except (TypeError, ValueError):
+        return None
 
 
 def _row(r: sqlite3.Row) -> Rule:
@@ -214,6 +229,9 @@ def validate(new: dict[str, Any], rules: list[Rule], ctx: Context, details: dict
         raise RuleRefused("already recommended before")
     if key in ctx.kids:
         raise RuleRefused("labelled maintainerr_keep_kids: kids titles are never picked")
+    if not ctx.kids_known:
+        raise RuleRefused("the kids labels are unknown in the latest snapshot, so a kids title can't be ruled out: "
+                          "try again after the next collect")
     if r["media_type"] == "tv" and tvdb is None:
         raise RuleRefused("TMDB has no TVDB id for this show, so Sonarr can't add it")
     return r
@@ -235,3 +253,82 @@ def remove_rule(conn: sqlite3.Connection, rule_id: int, now: float) -> bool:
     """Soft removal; False if there's no such rule or it's already removed or used up."""
     return conn.execute("UPDATE owner_rule SET removed_at = ? WHERE id = ? AND removed_at IS NULL"
                         " AND consumed_run_id IS NULL", (now, rule_id)).rowcount == 1
+
+
+# --- seed exclusions for a run (T29: M3.1 c, d; M3.6; G1) ---------------------------------------------
+
+KIDS_REASON = "standing kids rule (maintainerr_keep_kids)"
+
+
+@dataclass
+class SeedExclusions:
+    """What a run leaves out of the taste profile: titles and genres, each with the reason shown on the
+    taste page and the why page (`seed.excluded_by`). `kids` is None when the kids rule wasn't applied,
+    `rules` None when the owner rules weren't (a load failure: the run goes on without them and `notes`
+    says so in the report and the Kuma message, G1)."""
+    titles: dict[tuple[str, int], str] = field(default_factory=dict)
+    genres: dict[int, str] = field(default_factory=dict)
+    kids: list[tuple[str, int]] | None = None
+    rules: list[int] | None = None
+    notes: list[str] = field(default_factory=list)
+
+    def reason(self, key: tuple[str, int], genre_ids) -> str | None:
+        if key in self.titles:
+            return self.titles[key]
+        for g in genre_ids:
+            if g in self.genres:
+                return self.genres[g]
+        return None
+
+    def to_inputs(self) -> dict[str, Any]:
+        """For `run_input.inputs` (v2): enough to apply exactly the same exclusions in a replay. `kids` and
+        `rules` appear only when they were applied (the taste page reads `kids` that way)."""
+        out: dict[str, Any] = {"seed_exclusions": {
+            "titles": sorted([m, t, why] for (m, t), why in self.titles.items()),
+            "genres": sorted([g, why] for g, why in self.genres.items())}}
+        if self.kids is not None:
+            out["kids"] = sorted([m, t] for m, t in self.kids)
+        if self.rules is not None:
+            out["rules"] = sorted(self.rules)
+        if self.notes:
+            out["rule_notes"] = list(self.notes)
+        return out
+
+    @classmethod
+    def from_inputs(cls, inputs: dict[str, Any]) -> "SeedExclusions":
+        """A recorded run's exclusions; none for runs recorded before T29 (inputs v1)."""
+        se = inputs.get("seed_exclusions") or {}
+        return cls(titles={(m, int(t)): why for m, t, why in se.get("titles", [])},
+                   genres={int(g): why for g, why in se.get("genres", [])},
+                   kids=[(m, int(t)) for m, t in inputs["kids"]] if "kids" in inputs else None,
+                   rules=list(inputs["rules"]) if "rules" in inputs else None,
+                   notes=list(inputs.get("rule_notes", [])))
+
+
+def load_seed_exclusions(conn: sqlite3.Connection, snap: dict) -> SeedExclusions:
+    """The live run's exclusions: the snapshot's kids keys and the active seed rules, each part failing
+    open on its own with a note."""
+    ex = SeedExclusions()
+    keys = _kids_keys(snap)
+    if keys is not None:
+        ex.kids = keys
+        for k in ex.kids:
+            ex.titles[k] = KIDS_REASON
+        unresolved = snap["kids"].get("unresolved")
+        if isinstance(unresolved, int) and unresolved > 0:
+            ex.notes.append(f"{unresolved} kids-labelled titles couldn't be matched to TMDB and weren't left out")
+    else:
+        why = snap.get("kids_error") or ("the snapshot predates kids labels" if "kids" not in snap else "unknown")
+        ex.notes.append(f"kids rule NOT applied: Plex labels couldn't be read ({why})")
+    try:
+        rules = [r for r in active_rules(conn) if r.kind in ("seed_title", "seed_genre")]
+    except Exception as e:  # noqa: BLE001 - fail open (G1), reported
+        ex.notes.append(f"owner rules NOT applied: they couldn't be loaded ({type(e).__name__})")
+        return ex
+    ex.rules = [r.id for r in rules]
+    for r in rules:
+        if r.kind == "seed_title":
+            ex.titles.setdefault(r.key, f"owner rule {r.id} (seed exclusion)")
+        elif r.genre_id is not None:
+            ex.genres.setdefault(r.genre_id, f"owner rule {r.id} (genre exclusion: {r.genre or r.genre_id})")
+    return ex

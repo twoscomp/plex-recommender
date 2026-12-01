@@ -20,6 +20,8 @@ from .ids import Resolver, norm_title
 log = logging.getLogger(__name__)
 
 YEAR_SUFFIX = re.compile(r"\s*\((\d{4})\)\s*$")
+KIDS_LABEL = "maintainerr_keep_kids"
+ROLE_MEDIA = {"movies": "movie", "anime_movies": "movie", "tv": "tv", "anime": "tv"}
 
 
 @dataclass
@@ -48,6 +50,38 @@ class Clients:
 
 def _tmdb_of(ext: dict[str, str]) -> int | None:
     return int(ext["tmdb"]) if ext.get("tmdb", "").isdigit() else None
+
+
+def collect_kids(cfg: Config, plex: Plex, resolver: Resolver | None = None) -> tuple[dict | None, str | None]:
+    """The kids-labelled titles (M3.6): ({"keys": [[media_type, tmdb_id], ...], "unresolved": n}, None), or
+    (None, error type) if Plex can't list them. Each item is resolved the way its plays are
+    (`Resolver.resolve_item`), so a show Plex knows only by TVDB id is still matched; an item whose lookup
+    fails counts as unresolved, never dropping the whole list. Fail open (G1): without the list the run goes
+    on without the kids rule and the report says so; an empty list means "checked, none", never "unknown"."""
+    keys: set[tuple[str, int]] = set()
+    unresolved = 0
+    try:
+        for sid, role in sorted(cfg.plex_sections.items()):
+            mt = ROLE_MEDIA.get(role)
+            if mt is None:
+                continue
+            for it in plex.labelled_items(sid, KIDS_LABEL):
+                tid = _tmdb_of(external_ids(it))
+                if tid is None and resolver is not None:
+                    try:
+                        r = resolver.resolve_item(it, mt)
+                        tid = r.tmdb_id if r else None
+                    except Exception as e:  # noqa: BLE001 - one item, not the list
+                        log.warning("kids item lookup failed (%s)", type(e).__name__)
+                if tid is None:
+                    unresolved += 1               # can't be matched to plays: reported
+                else:
+                    keys.add((mt, tid))
+    except Exception as e:  # noqa: BLE001 - fail open, reported
+        log.warning("kids labels not read (%s): the run goes on without the kids rule", type(e).__name__)
+        return None, type(e).__name__
+    log.info("kids labels: %d titles (%d without a TMDB id)", len(keys), unresolved)
+    return {"keys": sorted([list(k) for k in keys]), "unresolved": unresolved}, None
 
 
 def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> dict:
@@ -154,7 +188,8 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
     log.info("resolution: %s%% of watch time (%s%% of plays)",
              resolution["resolved_pct_by_time"], resolution["resolved_pct_by_plays"])
 
-    return {
+    kids, kids_error = collect_kids(cfg, c.plex, resolver)
+    out = {
         "collected_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "history_after": after,
         "library": library,
@@ -164,4 +199,8 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
         "requests": requests,
         "plays": plays,
         "resolution": resolution,
+        "kids": kids,                         # None = the labels couldn't be read (see kids_error)
     }
+    if kids_error:
+        out["kids_error"] = kids_error
+    return out
