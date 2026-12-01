@@ -13,7 +13,8 @@ when a new class of bug gets past the first review.
 - [ ] Never `ADD COLUMN` to `id_map`, `http_cache` or `snapshot`: old and current code insert into them positionally. Avoid SQL keywords as column names (`trigger` only works through a parser fallback).
 - [ ] Old-engine compatibility: today's engine image (db.py at accc5a7) must still run on the new schema.
 
-## Transactions and the shared DB
+## Transactions
+- [ ] `DB(path)` migrates (and writes a pre-v copy) on open. A read-only or `--dry-run` command, or one pointed at prod before its deploy, opens the file `mode=ro` or refuses an older schema; it never creates a missing file. Lesson (T16). and the shared DB
 - [ ] Every console write goes through `FeedbackStore.write_now` / `save_or_queue`. Any other write (`DB.put_id`, `cache_put`, raw `execute`) opens an implicit transaction: on a busy timeout it's left open and breaks the thread's later writes. Best-effort writes roll back on failure.
 - [ ] Network calls happen outside transactions; one short transaction after.
 - [ ] The old engine can hold the write lock for its whole Monday lifecycle loop: what does this code do after a 30 s busy timeout?
@@ -46,6 +47,7 @@ when a new class of bug gets past the first review.
 - [ ] A new path that skips a wait (catch-up, retry, backfill) evaluates time-relative guards at the logical time it stands in for (the slot), not at now, and a guard's skip that leaves no row can't be mistaken for "missed". Lesson (T15): a catch-up ran a slot the 4-day guard had skipped.
 - [ ] Schedules: compute in local wall-clock time and convert at the end; never add days to a fixed-offset aware datetime (an hour off in the week after a DST change). Tests pin the TZ (`chicago_tz`) so they pass on a UTC host.
 - [ ] A test that patches the clock or a slot still compares real ages (a slot in 2000 makes every guard vacuously true).
+- [ ] Replays and backfills judge cache freshness as of the run they stand in for (`started_at`), not now and not "any age": a row past its max age then was re-fetched by the run. Lesson (T16).
 
 ## Libraries
 - [ ] Third-party behaviour is checked in the installed source (`.venv/lib/python3.12/site-packages/...`), not assumed. Lesson: a closed discord.py client can't log in again.

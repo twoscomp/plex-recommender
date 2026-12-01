@@ -177,7 +177,15 @@ Size: lineage is about 1–2 MB per run. The response archive measured 3.5x zlib
   - `config.yaml` on nuc8-2 was last modified at 19:22 UTC on 29 Nov, before run 1. The current file is the one both runs used.
   - Run 3 (topoff) changed the caps in memory only. Replay uses cap = the recorded pick count per lane (7/8/5/5). MMR selection is greedy and the new-release slot comes first, so the first k picks equal a run with a larger cap. The recorded picks equal the added picks (25/25), so no picks were skipped.
   - The `recommended` exclusion for run 3 = run 1's 7 picks. For run 1 it's empty. (Today `run_cycle` reads the live table; T11 makes it an input.)
-  - `backfill-lineage --from-db <backup> --runs 1,3` replays each run cache-only against the backup, compares with the recorded picks, writes lineage with `lineage='backfill'`, copies the bodies it used into the archive (so runs 1 and 3 become exactly replayable), and lists gaps per run in `lineage_gaps`. Any pick the replay doesn't reproduce is kept with stored data only and marked "seed weights not recorded for this run" (M1.5). Triggers are set to `manual` (run 1) and `topoff` (run 3).
+  - `backfill-lineage --from-db <backup> --runs 1:manual,3:topoff` replays each run cache-only against the backup, compares with the recorded picks, writes lineage with `lineage='backfill'`, copies the bodies it used into the archive (so runs 1 and 3 become exactly replayable), and lists gaps per run in `lineage_gaps`. Any pick the replay doesn't reproduce is kept with stored data only and marked "seed weights not recorded for this run" (M1.5). Triggers are set to `manual` (run 1) and `topoff` (run 3).
+  - **Decided in T16** (`src/recommender/backfill.py`, after its review):
+    - Recorded picks = the run summary's pick list in order (every pick, including any `add_picks` skipped as already in Radarr/Sonarr), else `recommendation` rows. Matching means the same picks in the same order.
+    - Caps: the configured caps for manual/schedule runs (a count below the cap is a gap, above it too); a topoff's caps = its recorded counts.
+    - `today` = the snapshot's collection date (UTC), exactly as the old `run_once` (it never passed `today`).
+    - Cache rows are judged as of the run: a row older than its max age at the run's start is a miss (the run re-fetched it); a row fetched after the run finished is a gap. Miss rules: `recommendations` → TMDB 404 ([]); `details` → unknown title plus a gap; discover/trending/search or an LLM answer → that run fails with a message, nothing written. A lane whose LLM call failed or was off in the run (its summary's `llm.error`) gets no suggestions, as then.
+    - Safety: the source opens `?immutable=1` + `query_only` and a backup with a `-wal` file is refused (immutable ignores it; use `.backup`/`VACUUM INTO`). The target must be the same database (run start time, snapshot, picks), is never migrated by `--dry-run` (opened `mode=ro`) and, in real mode, must already be at the current schema unless `--migrate` (for copies). Native lineage is never overwritten (re-checked inside the write). Lineage and archive are one transaction per run; a busy target gives a per-run error line.
+    - Unreproduced picks keep stored data only and are named in the run's gaps; replayed extras are stored as ranked. `replay` of a backfilled run compares with the run summary. Exit 0 all matched, 1 any mismatch or refusal, 2 usage.
+    - Dev smoke (dry run 10 treated as live): 7/7 picks matched in order, replay identical. The real check is T17 (old-engine cache rows, summary shape and LLM prompt hash).
   - The backfill is also the **behaviour check for the T11 refactor**: new code must reproduce all 32 recorded picks exactly from the 29 Nov backup, and the 7 Dec picks from the 7 Dec backup. T17 requires that before any deploy.
 - **The 7 Dec run (P-2: engine deploy held):**
   - The 7 Dec run uses today's engine and writes no lineage. It overwrites the 29 Nov cache rows in the live DB; the 29 Nov backup is unaffected.
@@ -283,7 +291,7 @@ Worst-case text for A: header 60; per pick, heading 12 + title line (title cut a
 
 ### 2.9 Interfaces and config
 
-CLI: `replay <run_id> [--record]`, `explain <rec_id> | <run_id> <media_type> <tmdb_id> [--json]`, `backfill-lineage --from-db PATH --runs 1,3 [--dry-run]`, `archive-prune --older-than 400d`, `console`, `summaries [--dry-run|--write]`.
+CLI: `replay <run_id> [--record]`, `explain <rec_id> | <run_id> <media_type> <tmdb_id> [--json]`, `backfill-lineage --from-db PATH --runs 1:manual,3:topoff [--dry-run]`, `archive-prune --older-than 400d`, `console`, `summaries [--dry-run|--write]`.
 
 HTTP (console, LAN only): pages `/`, `/picks`, `/picks/{rec_id}`, `/runs/{id}`, `/graph`, `/scoreboard`, `/taste`, `/feedback`, `/identity`, `/rules`, `/settings`. JSON at `/api/graph?pick=|week=&widen=`, `/api/explain/{rec_id}`. POST routes only for rules, preview, identity and the feedback switch (M1.10). `/healthz`.
 

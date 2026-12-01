@@ -63,13 +63,18 @@ def run_inputs(results: list[Any]) -> dict:
 
 
 def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
-                  trigger: str | None, lineage: str = "native", gaps: list[str] | tuple = ()) -> dict[str, int]:
-    """Write the cycle's lineage in one `write_now` transaction. Returns row counts."""
+                  trigger: str | None, lineage: str = "native", gaps: list[str] | tuple = (),
+                  before=None, after=None) -> dict[str, int]:
+    """Write the cycle's lineage in one `write_now` transaction. Returns row counts.
+    `before(conn)` runs first and `after(conn)` last inside the same transaction (the backfill's
+    re-check and corrections); either may raise to roll everything back."""
     inputs = json.dumps(run_inputs(results), sort_keys=True)
     cfg_json, cfg_hash = config_json(cfg), config_hash(cfg)
 
     def write(c: sqlite3.Connection) -> dict[str, int]:
         n = {"seed": 0, "seed_user": 0, "candidate": 0, "candidate_seed": 0}
+        if before is not None:
+            before(c)
         for table in LINEAGE_TABLES:          # re-recording a run replaces it (backfill, retries)
             c.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
         c.execute("UPDATE run SET run_trigger = ?, snapshot_run_id = ?, lineage = ?, lineage_gaps = ?"
@@ -115,6 +120,8 @@ def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snaps
                                   " direction, weight) VALUES (?, ?, ?, ?, ?, ?, ?)",
                                   (run_id, r.lane, cand.media_type, cand.tmdb_id, seed_id, direction, w))
                         n["candidate_seed"] += 1
+        if after is not None:
+            after(c)
         return n
 
     return FeedbackStore(db).write_now(write)
@@ -138,3 +145,34 @@ def record_lineage(db: DB, run_id: int, results: list[Any], *, cfg: Config, snap
         return f"lineage not recorded: {type(e).__name__}: {e}"[:300]
     log.info("lineage for run %s: %s", run_id, counts)
     return None
+
+
+def summary_lanes(db, run_id: int) -> dict | None:
+    """The `lanes` dict of a run's summary JSON, or None."""
+    row = db.conn.execute("SELECT summary FROM run WHERE id = ?", (run_id,)).fetchone()
+    summary = json.loads(row["summary"]) if row and row["summary"] else {}
+    lanes = summary.get("lanes") if isinstance(summary, dict) else None
+    return lanes if isinstance(lanes, dict) and lanes else None
+
+
+def recorded_picks(db, run_id: int) -> dict[str, list[int]]:
+    """Per lane, what a run picked, in pick order: its summary's list (every pick, added or skipped as
+    already in Radarr/Sonarr), else its `recommendation` rows (added picks only). `db` has `.conn`."""
+    lanes = summary_lanes(db, run_id)
+    if lanes:
+        return {lane: [int(p["tmdb_id"]) for p in (v.get("picks") or [])] for lane, v in lanes.items()}
+    out: dict[str, list[int]] = {}
+    for r in db.conn.execute("SELECT lane, tmdb_id FROM recommendation WHERE run_id = ? ORDER BY id", (run_id,)):
+        out.setdefault(r["lane"], []).append(r["tmdb_id"])
+    return out
+
+
+def recorded_titles(db, run_id: int) -> dict[tuple[str, int], str]:
+    """(lane, tmdb_id) -> title for a run's recorded picks (summary, then recommendation rows)."""
+    out = {(r["lane"], r["tmdb_id"]): r["title"] for r in db.conn.execute(
+        "SELECT lane, tmdb_id, title FROM recommendation WHERE run_id = ?", (run_id,))}
+    for lane, v in (summary_lanes(db, run_id) or {}).items():
+        for p in v.get("picks") or []:
+            if p.get("title"):
+                out[(lane, int(p["tmdb_id"]))] = p["title"]
+    return out

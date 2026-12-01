@@ -26,7 +26,7 @@ from . import archive
 from .archive import ArchiveMiss, ArchiveTmdb
 from .config import Config
 from .db import DB
-from .lineage import ENGINE_SECTIONS
+from .lineage import ENGINE_SECTIONS, recorded_picks
 from .pipeline import run_cycle
 from .lanes import LANES
 
@@ -120,10 +120,17 @@ def replay(db: DB, run_id: int) -> ReplayResult:
         raise ReplayUnavailable(f"run {run_id}: the archive lacks a response the replay needed ({e})") from None
     out = ReplayResult(run_id=run_id, identical=True)
     replayed = {r.lane: [p.c.tmdb_id for p in r.picks] for r in results}
-    for lane in sorted(set(inputs["lanes"]) | set(replayed)):
-        recorded = [r[0] for r in db.conn.execute(
-            "SELECT tmdb_id FROM candidate WHERE run_id = ? AND lane = ? AND outcome = 'picked' ORDER BY pick_rank",
-            (run_id, lane))]
+    backfilled = _run(db, run_id)["lineage"] == "backfill"
+    # a backfilled run is compared with what the run itself recorded (its summary's picks), not with
+    # the candidate rows the backfill wrote from its own replay (that would be circular)
+    original = recorded_picks(db, run_id) if backfilled else {}
+    for lane in sorted(set(inputs["lanes"]) | set(replayed) | set(original)):
+        if backfilled:
+            recorded = original.get(lane, [])
+        else:
+            recorded = [r[0] for r in db.conn.execute(
+                "SELECT tmdb_id FROM candidate WHERE run_id = ? AND lane = ? AND outcome = 'picked' ORDER BY pick_rank",
+                (run_id, lane))]
         out.lanes[lane] = {"recorded": recorded, "replayed": replayed.get(lane, [])}
         if recorded != replayed.get(lane, []):
             out.identical = False
@@ -182,11 +189,16 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
     run = db.conn.execute("SELECT * FROM run WHERE id = ?", (run_id,)).fetchone()
     if run is None:
         raise LookupError(f"no run {run_id}")
-    # the same title can be a candidate in two lanes: prefer where it was picked, then ranked, then dropped
-    cand = db.conn.execute(
-        "SELECT * FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
-        " ORDER BY CASE outcome WHEN 'picked' THEN 0 WHEN 'ranked' THEN 1 ELSE 2 END, lane",
-        (run_id, media_type, tmdb_id)).fetchone()
+    # the same title can be a candidate in two lanes: a recommendation's own lane only (another lane's
+    # "dropped" must never sit beside its added status); else prefer picked, then ranked, then dropped
+    if rec is not None:
+        cand = db.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
+                               " AND lane = ?", (run_id, media_type, tmdb_id, rec["lane"])).fetchone()
+    else:
+        cand = db.conn.execute(
+            "SELECT * FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
+            " ORDER BY CASE outcome WHEN 'picked' THEN 0 WHEN 'ranked' THEN 1 ELSE 2 END, lane",
+            (run_id, media_type, tmdb_id)).fetchone()
     has_lineage = run["lineage"] in ("native", "backfill")
     gaps = list(json.loads(run["lineage_gaps"] or "[]")) if run["lineage"] else []
     nr = "not recorded for this run"
@@ -215,8 +227,11 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
         feats = json.loads(rec["features"] or "{}")
         if feats:
             out["gaps"] = out["gaps"] + ["feature weights not recorded for this run"]
+        lanes_seen = [r[0] for r in db.conn.execute(
+            "SELECT lane FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ? ORDER BY lane",
+            (run_id, media_type, tmdb_id))] if has_lineage else None
         out.update(title=rec["title"], lane=rec["lane"], outcome="picked", score=rec["score"],
-                   other_lanes=f"other lanes {nr}",
+                   other_lanes=lanes_seen if lanes_seen is not None else f"other lanes {nr}",
                    sources=_sources(json.loads(rec["sources"] or "[]")), pick=f"picked; pick order {nr}",
                    features=_features(feats, None) if feats else out["features"])
         if rec["year"] is not None:

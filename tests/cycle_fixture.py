@@ -208,6 +208,12 @@ def fixture_transport(calls):
             return httpx.Response(200, json={"results": fake.trending(m.group(1), int(q.get("page", 1)))})
         if path.startswith("/collection/"):
             return httpx.Response(200, json=fake.cached(path))
+        if m := re.fullmatch(r"/search/(movie|tv)", path):              # exact title match, as the LLM resolver needs
+            mt = m.group(1)
+            hits = re.fullmatch(r"(?:Film|Show) (\d+)", q.get("query", ""))
+            tid = int(hits.group(1)) if hits else -1
+            ok = tid in (MOVIE_IDS if mt == "movie" else TV_IDS)
+            return httpx.Response(200, json={"results": [result(mt, tid)] if ok else []})
         return httpx.Response(404, json={})
 
     return httpx.MockTransport(handler)

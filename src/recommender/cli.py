@@ -369,6 +369,61 @@ def cmd_explain(args) -> int:
     return 0
 
 
+def _open_backfill_target(path, dry_run: bool, migrate: bool):
+    """The target engine.db, opened so a dry run can't write and a real run never migrates by surprise."""
+    import sqlite3
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from .db import SCHEMA
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"no engine.db at {p} (the target must be the existing engine database)")
+    probe = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        version = probe.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        probe.close()
+    if dry_run:                                   # read-only: no migration, no writes, whatever the version
+        conn = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        return SimpleNamespace(conn=conn, path=str(p))
+    if version < len(SCHEMA) and not migrate:
+        raise ValueError(f"the target is at schema v{version}, not v{len(SCHEMA)}: deploy the engine first "
+                         "(it migrates), or pass --migrate on a copy")
+    return DB(p)
+
+
+def cmd_backfill_lineage(args) -> int:
+    """Lineage for runs recorded before lineage existed, replayed cache-only from a backup (M2.4)."""
+    import sqlite3
+    from pathlib import Path
+
+    from . import backfill
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+    cfg = load_config(args.config)
+    try:
+        runs = backfill.parse_runs(args.runs)
+        if Path(args.from_db).resolve() == Path(cfg.db_path).resolve():
+            raise ValueError("--from-db is the target database itself; pass a backup copy")
+        src = backfill.SourceDB(args.from_db)
+        target = _open_backfill_target(cfg.db_path, args.dry_run, args.migrate)
+    except (ValueError, FileNotFoundError, sqlite3.Error) as e:
+        print(f"backfill-lineage: {e}", file=sys.stderr)
+        return 2
+    failed = False
+    for run_id, trigger in runs:
+        try:
+            report = backfill.backfill_run(src, target, run_id, trigger, cfg, dry_run=args.dry_run)
+        except (backfill.BackfillError, sqlite3.OperationalError) as e:   # e.g. the console held the lock
+            print(json.dumps({"run_id": run_id, "error": f"{type(e).__name__}: {e}"}))
+            failed = True
+            continue
+        print(json.dumps(report))
+        failed = failed or not report["matched_all"]
+    return 1 if failed else 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="recommender")
     ap.add_argument("-c", "--config", help="config.yaml (default $RECOMMENDER_CONFIG or /data/config.yaml)")
@@ -393,6 +448,12 @@ def main(argv=None) -> int:
     ap_prune.add_argument("--older-than", required=True, metavar="DAYS")
     ap_prune.add_argument("--force", action="store_true", help="allow less than 30 days")
     ap_prune.set_defaults(fn=cmd_archive_prune)
+    bf = sub.add_parser("backfill-lineage", help="lineage for pre-lineage runs from a backup, e.g. --from-db B --runs 1:manual,3:topoff")
+    bf.add_argument("--from-db", required=True, metavar="PATH", help="a backup engine.db (opened read-only, immutable)")
+    bf.add_argument("--runs", required=True, metavar="RUN:TRIGGER,...", help="e.g. 1:manual,3:topoff")
+    bf.add_argument("--dry-run", action="store_true", help="replay and compare; write nothing")
+    bf.add_argument("--migrate", action="store_true", help="migrate an older target first (for a copy; prod migrates on deploy)")
+    bf.set_defaults(fn=cmd_backfill_lineage)
     rp = sub.add_parser("replay", help="re-run a recorded run from its archive, offline; exit 1 if picks differ")
     rp.add_argument("run_id", type=int)
     rp.set_defaults(fn=cmd_replay)

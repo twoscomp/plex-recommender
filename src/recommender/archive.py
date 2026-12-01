@@ -69,22 +69,23 @@ class Recorder:
         return {k: json.loads(zlib.decompress(self.blobs[h])) for k, h in self.keys.items()}
 
 
-def save(db: DB, run_id: int, recorder: Recorder, now: float | None = None) -> dict[str, int]:
-    """Store the run's responses in one transaction. Returns counts (keys, new blobs)."""
+def write(c: sqlite3.Connection, run_id: int, recorder: Recorder, now: float | None = None) -> dict[str, int]:
+    """Store a run's responses on an open transaction (replacing any earlier archive of the run)."""
     now = now if now is not None else time.time()
     rows = sorted(recorder.keys.items())
+    new = 0
+    c.execute("DELETE FROM run_response WHERE run_id = ?", (run_id,))
+    for h, blob in recorder.blobs.items():
+        new += c.execute("INSERT INTO response_blob (hash, body) VALUES (?, ?) ON CONFLICT (hash) DO NOTHING",
+                         (h, blob)).rowcount
+    c.executemany("INSERT INTO run_response (run_id, key, hash, archived_at) VALUES (?, ?, ?, ?)",
+                  [(run_id, key, h, now) for key, h in rows])
+    return {"keys": len(rows), "new_blobs": new}
 
-    def write(c: sqlite3.Connection) -> dict[str, int]:
-        new = 0
-        c.execute("DELETE FROM run_response WHERE run_id = ?", (run_id,))
-        for h, blob in recorder.blobs.items():
-            new += c.execute("INSERT INTO response_blob (hash, body) VALUES (?, ?) ON CONFLICT (hash) DO NOTHING",
-                             (h, blob)).rowcount
-        c.executemany("INSERT INTO run_response (run_id, key, hash, archived_at) VALUES (?, ?, ?, ?)",
-                      [(run_id, key, h, now) for key, h in rows])
-        return {"keys": len(rows), "new_blobs": new}
 
-    return FeedbackStore(db).write_now(write)
+def save(db: DB, run_id: int, recorder: Recorder, now: float | None = None) -> dict[str, int]:
+    """Store the run's responses in one transaction. Returns counts (keys, new blobs)."""
+    return FeedbackStore(db).write_now(lambda c: write(c, run_id, recorder, now))
 
 
 def record_run(db: DB, run_id: int, recorder: Recorder | None) -> str | None:

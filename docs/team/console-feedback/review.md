@@ -1,17 +1,24 @@
-# Review: T15 same-day catch-up after a missed slot (D4 (a))
+# Review: T16 backfill-lineage
 
-**Final verdict: PASS** (same reviewer, two re-checks; suite 579/579, also under TZ=UTC)
+**Final verdict: PASS** (same reviewer, two re-checks; suite 610/610)
 
 ## First review: CHANGES REQUESTED (all fixed)
-1. **[major] The catch-up could run a slot the 4-day guard had skipped** (manual run Thu 20:00 → Mon 10:00 skipped, no row → restart Mon 20:30 is more than 4 days after the manual run → second batch). **Fixed:** the guard is measured from the slot (the missed one on a catch-up). Tests: `test_catch_up_never_runs_a_slot_the_guard_skipped`, `test_catch_up_runs_when_the_slot_itself_was_clear_of_the_guard`; a mutation (guard from now) fails.
-2. **[minor] DST: slots in `now`'s fixed offset fired at 09:00 CST in the week after the fall-back** (a catch-up miss, and an existing double-run drift). **Fixed at the root:** `_next_run` and `_prev_slot` compute in local wall-clock time. Tests: fall-back and spring-forward serve simulations at 10:00 local, a failed slot run in the DST week; a mutation (fixed offset) fails both.
-Missing tests added: dry-run and collect rows in live config don't block; a 'running' row blocks; serve started exactly at the slot runs it (this used to skip the week). Kuma messages say "catch-up, ".
+1. **[major] Cache rows were used whatever their age.** A row past its max age at the run's start was re-fetched by the run (e.g. a 7 Dec seed list from 29 Nov whose re-fetch 404'd), so the backup's copy isn't what it read: spurious mismatches, or made-up seed edges. **Fixed:** `SourceDB.as_of` judges each row at the run's start (stale = miss, following the endpoint's rules); a row fetched after the run finished is a gap. The test world now runs its live runs on a simulated clock.
+2. **[major] The target was opened with `DB()`, which migrates**: `--dry-run` against prod before T17 would have put v4 on prod and written a pre-v copy; a missing path created a DB. **Fixed:** `--dry-run` opens `mode=ro`; real mode refuses an older schema unless `--migrate`; a missing file exits 2.
+3. [minor] `today` came from the local start date; the old engine used the snapshot's UTC date. **Fixed:** `today=None` (test with a 20:30 CST run).
+4. [minor] Caps for manual/schedule runs were lowered to the recorded count, hiding a cap the new code would fill. **Fixed:** configured caps plus a gap; only a topoff takes recorded counts.
+5. [minor] `matched_all` ignored order. **Fixed** (plus an order gap).
+6. [minor] Lineage and archive were separate transactions and a busy lock crashed the command. **Fixed:** `archive.write` inside the same transaction; `OperationalError` per run.
+7. [minor] An unreproduced pick also seen in another lane showed "dropped" beside "added". **Fixed:** explain uses the rec's own lane.
+8. [minor] Failed source runs were accepted. **Fixed:** refused.
+9. [minor] Replay skipped summary lanes missing from inputs. **Fixed.**
+Notes applied: native re-check inside the write (`before` hook), snapshot comparison, gap titles from the summary, `recorded_picks` in lineage.py, LLM lanes that failed in the run reproduced as none, and an early read-only dry-run suggestion carried to T17.
 
 ## Re-check: PASS
-Minor test issues fixed: `test_next_run_is_next_monday_10am` depended on the host TZ (now the shared `chicago_tz` fixture in conftest); `test_serve_four_day_guard_counts_a_topoff_run` was vacuous with a slot in 2000 (now slot = now, topoff aged 0 days skipped, 5 days run).
+Notes applied: the docstring (no "whatever their age"), a real-mode LLM-lane test asserting empty suggestions and the recorded error, one shared `summary_lanes` helper.
 
-## Second re-check: PASS, nothing new.
+## Final check: PASS, no findings.
 
-Carried: T17 rehearsal logs `_next_run(cfg)` inside the image (TZ=America/Chicago → 10:00-06:00). Checklist: three new lines (guards on catch-up paths, wall-clock schedules, vacuous clock patches).
+Carried to T17: an early read-only `--dry-run` against the real 29 Nov backup (needs owner OK), `--migrate` on the rehearsal copy, and a peak-RSS check that includes the backfill. Checklist: two new lines (cache freshness as of the run; `DB()` migrates on open).
 
-The tester's first pass: PASS (571) with a mutation check of the start-only check.
+The tester's first pass: PASS (601) with a mutation check on `recommended`; two of its tests were updated to the old engine's `today` and configured caps.
