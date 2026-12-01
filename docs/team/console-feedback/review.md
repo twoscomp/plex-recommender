@@ -1,22 +1,17 @@
-# Review: T23 picks list, why page and run page
+# Review: T24 lineage graph
 
-**Final verdict: PASS** (same reviewer, two re-checks; suite 844/844)
-
-## Tester (first pass): FAIL, 1 source bug (fixed)
-The why page didn't render `other_lanes`, `main_genre` or `genres` (the T14 note: render `explain.KEYS` as is).
+**Final verdict: PASS** (same reviewer, two re-checks; suite 868/868)
 
 ## First review: CHANGES REQUESTED (all fixed)
-1. [major] The run page listed `recommendation` rows only when no candidate was picked, so a backfill pick it couldn't reproduce (candidate rows removed) disappeared. **Fixed:** every added title not already linked is appended.
-2. [major] Some KEYS values were dropped (`pick` as a message, `year` "year unknown", lineage, the diversity penalty, plus the tester's three). **Fixed:** all rendered; a test checks every value on the HTML (old pick; ranked title in two lanes), since comparing the context dict with the CLI compared it with itself.
-3. [minor] The run page's join ignored the lane (a title picked in two lanes showed as added twice). **Fixed.**
-4. [minor] A posted digest's Discord message id showed on the run page. **Fixed:** hidden.
-5. [minor] An unknown title in a run returned 200 "unknown title". **Fixed:** 404; path ids bounded (out of range → 422, not 500).
-6. [minor] The perf data had no dry runs or previews. **Fixed:** 20 added; the not-live list is measured.
-Notes applied: paging instead of a 500-row cap ("every pick ever"); "not imported" / "not live" instead of blank cells; at phone width the reason stays visible.
+1. [major] Viewers were keyed by display name from two sources (Tautulli history `user`, Seerr `plexUsername`): one person could be two nodes and two people one. **Fixed:** keyed by Plex user id, with opaque per-response ids and one label each; no Plex ids in the JSON. (The review's premise that `user` is the friendly name was wrong: it's the Plex username; the owner's decision to use friendly names is T24b.)
+2. [major] Only the first answer per (viewer, pick) survived. **Fixed:** every answer aggregated into the edge label ("want ×2, loved").
+Minors fixed: feeds capped at 5 (newest) with `more_feeds`; "week" is the Mon–Sun Chicago calendar week; no Plex ids in labels; a stable seed order when weights weren't recorded, with each run's lineage and gaps in the response; deterministic ordering; `widen` validated (422); graph.js handles errors and empty graphs, highlights the focus pick; a seed that was an earlier pick links back; the why and run pages link to the graph. Feeds deliberately don't require `converted` (conversion is decided at the window's end).
 
-## Re-check: PASS (two minors fixed)
-The page number is bounded (422); the paged ORDER BY ends on a unique key (live: `rec.id`; not live: the candidate's full key).
+## Re-check: PASS (three minors fixed)
+Fed picks are trimmed oldest first by run (not by id as text); hidden ones are counted in `more_feeds`; MAX_ID is shared.
 
-## Second re-check: PASS.
+## Second re-check: PASS, no findings.
 
-Measured on the synthetic year (52 weekly runs, ~180k candidates incl. 20 dry runs/previews): every page 3–24 ms (limit 2 s). Carried: T30 (`pinned` in the console filters), T31 (the preview "not added" wording in explain). Checklist: one new line (bounded numeric inputs, total paging order, every field checked on the HTML).
+Supply chain: cytoscape 3.30.4, dagre 0.8.5, cytoscape-dagre 2.5.0 and htmx 2.0.4, fetched from the npm registry and checked against its sha512; licences and VERSIONS (with file sha256, checked by a test) included. The CSP stays `default-src 'self'`: Cytoscape's one inline style is pre-empted by `static/graph.css` under the id the library checks. Carried: T27 (check the graph in a real browser: no CSP violations). Checklist: one new line (people keyed by stable ids; aggregations keep every row).
+
+The tester's first pass: PASS (858) with a mutation check on the trimming.

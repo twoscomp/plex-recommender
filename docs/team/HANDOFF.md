@@ -1,11 +1,11 @@
 # Handoff: where feature work paused (2026-11-30)
 
-> **Current state (2026-12-01, after T23):**
-> - Committed to `main`, each through the gate: T1–T8, T10–T21, T23 (T23 console picks, why and run pages). All engine-side code is done; it ships together in T17 after the 7 Dec run. The T17 runbook is written (`runbook-T17.md`, 15 read-only "To confirm" items), and nothing is executed.
-> - The digest is code-complete (T18–T21). T22 [OPS] (digest goes live) needs the owner, after T9 and T17. Next code task: T24 (lineage graph).
+> **Current state (2026-12-01, after T24):**
+> - Committed to `main`, each through the gate: T1–T8, T10–T21, T23, T24 (T24 lineage graph). All engine-side code is done; it ships together in T17 after the 7 Dec run. The T17 runbook is written (`runbook-T17.md`, 15 read-only "To confirm" items); the owner skimmed it on 2026-12-01 and found it fine. That's a review, not approval to run it: every [OWNER OK] step still needs the owner's go-ahead when it's executed. Nothing is executed.
+> - The digest is code-complete (T18–T21). T22 [OPS] (digest goes live) needs the owner, after T9 and T17. Next code task: T24b (viewer names = Tautulli friendly names, the owner's decision).
 > - **Waiting on the owner:**
 >   - the T9 actions: the Discord token in nuc8-1 `.env`, the invite, the guild and channel IDs, OK for the read-only checks, and the freeze kill-switch answer;
->   - O1 (copy the 29 Nov backup off nuc8-2) and O1b (a backup right after the 7 Dec run);
+>   - O1: the owner reported on 2026-12-01 that they took the backup (assumed to be the off-node copy of the 29 Nov backup); its location is still to be confirmed for runbook-T17 C5. O1b (a backup right after the 7 Dec run) is still to do;
 >   - OK for an optional early read-only backfill dry run;
 >   - which viewer names the reasons use (plan, "Decisions for the owner"; needed before T22).
 > - Carried notes are in `tasks.md` ("From the Tn review").

@@ -13,6 +13,7 @@
 </dl>
 {% if run.gaps %}<h2>What isn't recorded</h2><ul class="gaps">{% for g in run.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
 <h2>Picks</h2>
+<p><a href="/graph?run={{ run.id }}">Lineage graph for this week</a></p>
 {% if picks %}
 <div class="scroll"><table>
   <thead><tr><th>Library</th><th>Title</th><th>Score</th><th>Added</th></tr></thead>

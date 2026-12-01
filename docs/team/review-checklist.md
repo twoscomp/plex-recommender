@@ -54,6 +54,8 @@ when a new class of bug gets past the first review.
 
 - [ ] Console pages: every numeric input (path ids, page numbers) is bounded to SQLite's range (422, never a 500); a paged ORDER BY ends on a unique key; a page showing a structured result renders every field (checked on the HTML, not on the dict the page was built from). Lesson (T23).
 
+- [ ] People are keyed by a stable id (Plex user id), never by a display name: names differ between sources (Tautulli, Seerr) and collide between people; ids never reach unauthenticated output. Aggregations keep every row (no `setdefault` dropping the second answer). Lesson (T24).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

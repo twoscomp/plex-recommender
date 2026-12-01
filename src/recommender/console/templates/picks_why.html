@@ -6,6 +6,7 @@
 {% if not_live %}<p class="notlive">Not live: this is from a {{ x.run_kind }}. Nothing was added.</p>{% endif %}
 <p class="muted">{{ library }} · <a href="/runs/{{ x.run_id }}">run {{ x.run_id }}</a> ({{ x.run_kind }}, {{ x.run_trigger }}, {{ x.run_started }}) · lineage {{ x.lineage }} · {{ x.outcome }}{% if x.drop_reason != "not dropped" %}: {{ x.drop_reason }}{% endif %}</p>
 <p class="reason">{{ x.reason }}</p>
+{% if x.rec_id %}<p><a href="/graph?rec={{ x.rec_id }}">Lineage graph</a></p>{% endif %}
 
 <h2>Score</h2>
 <p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·

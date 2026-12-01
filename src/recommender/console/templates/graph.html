@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Lineage · Recommender console{% endblock %}
+{% block content %}
+<link id="__________cytoscape_stylesheet" rel="stylesheet" href="/static/graph.css">
+<h1>Lineage</h1>
+<p class="muted">Viewers → seed titles → picks → outcomes. A pick that later became a seed links to the picks it fed.
+  {% if rec and widen != "week" %}<a href="/graph?rec={{ rec }}&widen=week">Widen to its week</a>{% endif %}
+  {% if rec and widen == "week" %}<a href="/graph?rec={{ rec }}">Back to this pick</a>{% endif %}</p>
+<p id="graph-note" class="muted"></p>
+<div id="graph" data-src="/api/graph?{% if rec %}rec={{ rec }}{% else %}run={{ run }}{% endif %}{% if widen %}&widen={{ widen }}{% endif %}"></div>
+<script src="/static/vendor/cytoscape.min.js"></script>
+<script src="/static/vendor/dagre.min.js"></script>
+<script src="/static/vendor/cytoscape-dagre.js"></script>
+<script src="/static/graph.js"></script>
+{% endblock %}

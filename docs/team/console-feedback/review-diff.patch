@@ -1,903 +1,986 @@
-diff --git a/src/recommender/console/static/console.css b/src/recommender/console/static/console.css
-index 080f151..048961c 100644
---- a/src/recommender/console/static/console.css
-+++ b/src/recommender/console/static/console.css
-@@ -2,9 +2,27 @@
- @media (prefers-color-scheme: dark) { :root { --fg: #f2f2f7; --muted: #a1a1a6; --bg: #1c1c1e; --line: #3a3a3c; --accent: #f0a050; } }
- * { box-sizing: border-box; }
- body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
--header { padding: 12px 16px; border-bottom: 1px solid var(--line); }
-+header { padding: 12px 16px; border-bottom: 1px solid var(--line); display: flex; gap: 16px; align-items: baseline; }
- .brand { color: var(--accent); font-weight: 600; text-decoration: none; }
- main { max-width: 960px; margin: 0 auto; padding: 16px; }
- .muted { color: var(--muted); }
- table { width: 100%; border-collapse: collapse; }
- th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
-+a { color: var(--accent); }
-+.scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
-+.filters { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: end; margin-bottom: 12px; }
-+.filters label { display: flex; flex-direction: column; font-size: 14px; color: var(--muted); }
-+.notlive, .badge { color: var(--accent); }
-+.badge { font-size: 12px; border: 1px solid var(--accent); border-radius: 4px; padding: 0 4px; }
-+tr.notlive td { opacity: .85; }
-+tr.top td { font-weight: 600; }
-+.gap { color: var(--muted); font-style: italic; }
-+.reason { font-size: 18px; }
-+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; }
-+.facts dt { color: var(--muted); }
-+@media (max-width: 600px) {
-+  body { font-size: 15px; }
-+  table.picks th:nth-child(4), table.picks td:nth-child(4), table.picks th:nth-child(5), table.picks td:nth-child(5) { display: none; }  /* score, sources: the reason stays */
-+  th, td { padding: 4px 6px; }
-+}
-+.pager { display: flex; gap: 16px; }
-diff --git a/src/recommender/console/templates/base.html b/src/recommender/console/templates/base.html
-index 3aa6d60..30e5539 100644
---- a/src/recommender/console/templates/base.html
-+++ b/src/recommender/console/templates/base.html
-@@ -11,6 +11,7 @@
- <body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>
-   <header>
-     <a class="brand" href="/">Recommender console</a>
-+    <nav><a href="/picks">Picks</a></nav>
-   </header>
-   <main>
-     {% block content %}{% endblock %}
-diff --git a/src/recommender/console/templates/home.html b/src/recommender/console/templates/home.html
-index bb2b7de..cb625ce 100644
---- a/src/recommender/console/templates/home.html
-+++ b/src/recommender/console/templates/home.html
-@@ -1,14 +1,14 @@
- {% extends "base.html" %}
- {% block content %}
- <h1>The twosclub Collection</h1>
--<p class="muted">Discord bot: {{ "on" if discord else "off" }}. Picks, runs and feedback pages come in later releases.</p>
-+<p class="muted">Discord bot: {{ "on" if discord else "off" }}. Browse <a href="/picks">the picks</a>; feedback pages come in later releases.</p>
- <h2>Latest runs</h2>
- {% if runs %}
- <table>
-   <thead><tr><th>Run</th><th>Kind</th><th>Status</th><th>Started</th></tr></thead>
-   <tbody>
-   {% for r in runs %}
--    <tr><td>{{ r.id }}</td><td>{{ r.kind }}</td><td>{{ r.status }}</td><td>{{ r.started }}</td></tr>
-+    <tr><td><a href="/runs/{{ r.id }}">{{ r.id }}</a></td><td>{{ r.kind }}</td><td>{{ r.status }}</td><td>{{ r.started }}</td></tr>
-   {% endfor %}
-   </tbody>
- </table>
-diff --git a/src/recommender/console/templates/picks.html b/src/recommender/console/templates/picks.html
+diff --git a/src/recommender/console/graph.py b/src/recommender/console/graph.py
 new file mode 100644
-index 0000000..3a214e1
+index 0000000..876c5c9
 --- /dev/null
-+++ b/src/recommender/console/templates/picks.html
-@@ -0,0 +1,50 @@
-+{% extends "base.html" %}
-+{% block title %}Picks · Recommender console{% endblock %}
-+{% block content %}
-+<h1>Picks</h1>
-+<form class="filters" method="get" action="/picks">
-+  <input type="hidden" name="live" value="{{ 1 if live else 0 }}">
-+  <label>Library
-+    <select name="lane">
-+      <option value="">All</option>
-+      {% for k, v in libraries.items() %}<option value="{{ k }}" {{ "selected" if k == lane }}>{{ v }}</option>{% endfor %}
-+    </select>
-+  </label>
-+  {% if live %}
-+  <label>Status
-+    <select name="status">
-+      <option value="">All</option>
-+      {% for s in statuses %}<option value="{{ s }}" {{ "selected" if s == status }}>{{ s.replace("_", " ") }}</option>{% endfor %}
-+    </select>
-+  </label>
-+  {% endif %}
-+  <button type="submit">Filter</button>
-+  {% if live %}<a href="/picks?live=0">Dry runs and previews</a>{% else %}<a href="/picks">Live picks</a>{% endif %}
-+</form>
-+{% if not live %}<p class="notlive">Not live: dry runs and previews. Nothing here was added to the server.</p>{% endif %}
-+{% if rows %}
-+<div class="scroll">
-+<table class="picks">
-+  <thead><tr><th>Week</th><th>Library</th><th>Title</th><th>Score</th><th>Sources</th><th>Reason</th><th>Status</th><th>Days since import</th></tr></thead>
-+  <tbody>
-+  {% for r in rows %}
-+    <tr class="{{ 'notlive' if r.kind != 'live' }}">
-+      <td>{{ r.week }}{% if r.kind != 'live' %} <span class="badge">{{ r.kind }}</span>{% endif %}</td>
-+      <td>{{ r.library }}</td>
-+      <td><a href="{{ r.href }}">{{ r.title }}</a>{% if r.year %} ({{ r.year }}){% endif %}</td>
-+      <td>{{ "%.3f"|format(r.score) if r.score is not none else "" }}</td>
-+      <td>{{ r.sources|join(", ") }}</td>
-+      <td>{{ r.reason }}</td>
-+      <td>{{ r.status }}</td>
-+      <td>{{ r.days if r.days is not none else ("not live" if r.kind != "live" else "not imported") }}</td>
-+    </tr>
-+  {% endfor %}
-+  </tbody>
-+</table>
-+</div>
-+<p class="pager">{% if page > 1 %}<a href="/picks?live={{ 1 if live else 0 }}&lane={{ lane }}&status={{ status }}&page={{ page - 1 }}">Newer</a>{% endif %}
-+  {% if more %}<a href="/picks?live={{ 1 if live else 0 }}&lane={{ lane }}&status={{ status }}&page={{ page + 1 }}">Older</a>{% endif %}</p>
-+{% else %}
-+<p>No picks match.</p>
-+{% endif %}
-+{% endblock %}
-diff --git a/src/recommender/console/templates/picks_why.html b/src/recommender/console/templates/picks_why.html
-new file mode 100644
-index 0000000..182cdc5
---- /dev/null
-+++ b/src/recommender/console/templates/picks_why.html
-@@ -0,0 +1,54 @@
-+{% extends "base.html" %}
-+{% block title %}Why {{ x.title }} · Recommender console{% endblock %}
-+{% macro show(v) %}{% if v is string %}<span class="gap">{{ v }}</span>{% else %}{{ v }}{% endif %}{% endmacro %}
-+{% block content %}
-+<h1>{{ x.title }} ({% if x.year is number %}{{ x.year }}{% else %}{{ show(x.year) }}{% endif %})</h1>
-+{% if not_live %}<p class="notlive">Not live: this is from a {{ x.run_kind }}. Nothing was added.</p>{% endif %}
-+<p class="muted">{{ library }} · <a href="/runs/{{ x.run_id }}">run {{ x.run_id }}</a> ({{ x.run_kind }}, {{ x.run_trigger }}, {{ x.run_started }}) · lineage {{ x.lineage }} · {{ x.outcome }}{% if x.drop_reason != "not dropped" %}: {{ x.drop_reason }}{% endif %}</p>
-+<p class="reason">{{ x.reason }}</p>
++++ b/src/recommender/console/graph.py
+@@ -0,0 +1,257 @@
++"""The lineage graph (M1.6, M2.5) as Cytoscape.js elements: `{"nodes": [...], "edges": [...], ...}`.
 +
-+<h2>Score</h2>
-+<p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·
-+  rank {% if x.rank is mapping %}{{ x.rank.rank }} of {{ x.rank.of }}{% else %}{{ show(x.rank) }}{% endif %}
-+  · {% if x.pick is mapping %}pick {{ x.pick.order }} ({{ x.pick.slot }}, diversity penalty {{ "%.4f"|format(x.pick.diversity_penalty) }}){% else %}{{ show(x.pick) }}{% endif %}</p>
-+{% if x.features is string %}<p>{{ show(x.features) }}</p>{% else %}
-+<div class="scroll"><table>
-+  <thead><tr><th>Feature</th><th>Value</th><th>Weight</th><th>Contribution</th></tr></thead>
-+  <tbody>{% for f in x.features %}
-+    <tr class="{{ 'top' if loop.first }}"><td>{{ f.feature }}</td><td>{{ "%.3f"|format(f.value) }}</td>
-+      <td>{{ f.weight if f.weight is not none else "not recorded" }}</td>
-+      <td>{{ "%.4f"|format(f.contribution) if f.contribution is not none else "" }}</td></tr>
-+  {% endfor %}</tbody>
-+</table></div>{% endif %}
++Nodes: viewers, seed titles, picks, outcomes. Edges: viewer → seed ("finished"), seed → pick ("led to",
++weighted), viewer → pick ("finished", from the console's watch events; "answered", every DM and digest
++answer of that viewer on that pick, aggregated in its label), pick → outcome (its lifecycle status), and
++pick → later pick ("feeds") when a pick later became a seed of another pick. A seed title that was an
++earlier pick links back to it (`href`).
 +
-+<h2>Genres</h2>
-+<p>{% if x.genres is string %}{{ show(x.genres) }}{% else %}{{ x.genres|join(", ") or "none" }}{% endif %}
-+  · main genre (feedback bucket): {{ show(x.main_genre) if x.main_genre is string and x.main_genre.startswith(("not ", "none")) else x.main_genre }}</p>
-+{% if x.other_lanes %}<p class="muted">Also a candidate in: {% if x.other_lanes is string %}{{ show(x.other_lanes) }}{% else %}{{ x.other_lanes|join(", ") }}{% endif %}</p>{% endif %}
++Viewers are one node per person: keyed by Plex account (seed finishers, watchers and linked responders
++all carry one), labelled once (the latest seed name, then the identity map's name, then "a Plex account
++(name unknown)"); node ids are opaque per response, so the JSON carries no Plex ids. Unlinked responders
++share one "someone (not linked)" node.
 +
-+<h2>Sources</h2>
-+{% if x.sources is string %}<p>{{ show(x.sources) }}</p>{% else %}<p>{{ x.sources|map(attribute="meaning")|join(", ") }}</p>{% endif %}
-+
-+<h2>Seed titles</h2>
-+{% if x.seeds is string %}<p>{{ show(x.seeds) }}</p>{% else %}
-+<ul class="seeds">{% for s in x.seeds %}
-+  <li><strong>{{ s.title }}</strong> · weight {{ "%.4f"|format(s.weight) }} · finished by {{ s.finished_by|join(", ") or "nobody" }}{% if s.engaged_by %} · also engaged: {{ s.engaged_by|join(", ") }}{% endif %}</li>
-+{% endfor %}</ul>{% endif %}
-+
-+<h2>Runners-up</h2>
-+{% if x.runners_up is string %}<p>{{ show(x.runners_up) }}</p>{% else %}
-+<ol>{% for r in x.runners_up %}<li value="{{ r.rank }}">{{ r.title }} ({{ "%.3f"|format(r.score) }})</li>{% endfor %}</ol>{% endif %}
-+
-+<h2>Added</h2>
-+{% if x.added is string %}<p>{{ show(x.added) }}</p>{% else %}<p>{{ x.added.status.replace("_", " ") }} · {{ x.added.added_at }}</p>{% endif %}
-+
-+<h2>Feedback</h2>
-+{% if x.feedback is string %}<p>{{ show(x.feedback) }}</p>{% else %}
-+<ul class="feedback">{% for f in x.feedback %}<li><strong>{{ f.viewer }}</strong>: {{ f.answer.replace("_", " ") }} ({{ f.source }}, {{ f.at }})</li>{% endfor %}</ul>{% endif %}
-+
-+<h2>Owner rules and feedback multipliers</h2>
-+<p>{{ show(x.rules) }} · {{ show(x.multipliers) }}</p>
-+
-+{% if x.gaps %}<h2>What isn't recorded</h2>
-+<ul class="gaps">{% for g in x.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
-+{% endblock %}
-diff --git a/src/recommender/console/templates/run.html b/src/recommender/console/templates/run.html
-new file mode 100644
-index 0000000..c99f6a4
---- /dev/null
-+++ b/src/recommender/console/templates/run.html
-@@ -0,0 +1,25 @@
-+{% extends "base.html" %}
-+{% block title %}Run {{ run.id }} · Recommender console{% endblock %}
-+{% block content %}
-+<h1>Run {{ run.id }}</h1>
-+{% if not_live %}<p class="notlive">Not live: a {{ run.kind }}. Nothing was added.</p>{% endif %}
-+<dl class="facts">
-+  <dt>Kind</dt><dd>{{ run.kind }} ({{ run.trigger }})</dd>
-+  <dt>Status</dt><dd>{{ run.status }}</dd>
-+  <dt>Started</dt><dd>{{ run.started }}</dd>
-+  <dt>Lineage</dt><dd>{{ run.lineage }}</dd>
-+  {% if run.config_hash %}<dt>Settings</dt><dd>version {{ run.config_hash }}</dd>{% endif %}
-+  {% if digest %}<dt>Digest</dt><dd>{{ digest.status }}{% if digest.detail %} · {{ digest.detail }}{% endif %}</dd>{% endif %}
-+</dl>
-+{% if run.gaps %}<h2>What isn't recorded</h2><ul class="gaps">{% for g in run.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
-+<h2>Picks</h2>
-+{% if picks %}
-+<div class="scroll"><table>
-+  <thead><tr><th>Library</th><th>Title</th><th>Score</th><th>Added</th></tr></thead>
-+  <tbody>{% for p in picks %}
-+    <tr><td>{{ p.library }}</td><td><a href="{{ p.href }}">{{ p.title }}</a>{% if p.year %} ({{ p.year }}){% endif %}</td>
-+      <td>{{ "%.3f"|format(p.score) if p.score is not none else "" }}</td><td>{{ p.added }}</td></tr>
-+  {% endfor %}</tbody>
-+</table></div>
-+{% else %}<p>No picks recorded for this run.</p>{% endif %}
-+{% endblock %}
-diff --git a/src/recommender/console/views_picks.py b/src/recommender/console/views_picks.py
-new file mode 100644
-index 0000000..6b97401
---- /dev/null
-+++ b/src/recommender/console/views_picks.py
-@@ -0,0 +1,172 @@
-+"""Console pages: the picks list, the why page and the run page (M1.2–M1.5, M1.10, M6.14). Read-only.
-+
-+- `/picks`: every pick ever. Live picks are what was actually added (`recommendation`, joined so a
-+  candidate marked `picked` that wasn't added never shows as added); dry runs and previews are their
-+  `candidate` picks, browsable under "not live" and marked so. Filters: library and status.
-+- `/picks/<rec_id>` and `/runs/<run>/why/<media_type>/<tmdb_id>`: the why page renders `explain.KEYS`
-+  as is (the same dict `recommender explain --json` prints), gaps included, responders with names.
-+- `/runs/<run>`: the run's facts, its picks with what was added, and its digest outcome. The raw
-+  `run_input.config` is never shown (it holds the DM allowlist and Discord ids).
-+Every function here returns a plain context dict; the routes only render it.
++Views: a pick (its top MAX_SEEDS seeds) or a week (every live run whose start falls in the same Mon–Sun
++America/Chicago week; each pick's top WEEK_SEEDS seeds). At most MAX_FEEDS fed picks per pick (newest
++first; `more_feeds` counts the rest). Past MAX_NODES the lowest-weight seeds go first, then fed picks;
++the view's own picks are never removed (`truncated`). The response carries each run's lineage and gaps.
 +"""
 +
 +from __future__ import annotations
 +
 +import datetime as dt
 +import json
-+from typing import Any
++from typing import Any, Literal
 +
-+from fastapi import HTTPException, Path, Query, Request
++from fastapi import HTTPException, Query, Request
++from fastapi.responses import JSONResponse
 +
 +from ..db import DB
-+from ..explain import SOURCE_WORDS, explain
 +from ..feedback.schedule import TZ
++from .views_picks import MAX_ID
 +
-+LIBRARIES = {"movie": "Movies", "tv": "TV", "anime_tv": "Anime", "anime_movie": "Anime Movies"}
-+STATUSES = ("added", "imported", "converted", "not_converted", "failed_download")
-+NOT_LIVE_KINDS = ("dry-run", "preview")
-+PAGE = 500                                           # a year of live picks is ~400 rows; older ones page on
-+MAX_ID = 2 ** 63 - 1                                 # SQLite's integer range (larger ids are a 422, not a 500)
-+
-+
-+def _day(ts: float | None) -> str:
-+    return dt.datetime.fromtimestamp(ts, TZ).strftime("%a %d %b %Y") if ts else ""
++MAX_SEEDS = 8               # a pick's own view
++WEEK_SEEDS = 3              # per pick, in a week's view
++MAX_FEEDS = 5               # later picks a pick fed, per pick
++MAX_NODES = 150
++ANON = "someone (not linked)"
++UNKNOWN = "a Plex account (name unknown)"
 +
 +
-+def _sources(raw: str | None) -> list[str]:
-+    try:
-+        return [SOURCE_WORDS.get(s, s) for s in json.loads(raw or "[]")]
-+    except ValueError:
-+        return []
++class _G:
++    def __init__(self, db: DB) -> None:
++        self.db = db
++        self.nodes: dict[str, dict[str, Any]] = {}
++        self.edges: dict[str, dict[str, Any]] = {}
++        self._viewer_ids: dict[Any, str] = {}
++        self._labels: dict[int, str] | None = None
++        self.answers: dict[tuple[str, str], list[str]] = {}
++        self.more_feeds = 0
++
++    def node(self, nid: str, label: str, kind: str, **data: Any) -> str:
++        self.nodes.setdefault(nid, {"data": {"id": nid, "label": label, "kind": kind, **data}})
++        return nid
++
++    def edge(self, src: str, dst: str, kind: str, **data: Any) -> None:
++        assert not {"id", "source", "target", "kind"} & set(data), "reserved edge keys"
++        eid = f"{kind}:{src}>{dst}"
++        self.edges.setdefault(eid, {"data": {"id": eid, "source": src, "target": dst, "kind": kind, **data}})
++
++    def viewer(self, plex_user_id: int | None, name: str | None = None) -> str:
++        """One node per person: by Plex account when known, else by name; ids opaque."""
++        key: Any = ("id", plex_user_id) if plex_user_id is not None else ("name", name or ANON)
++        if key not in self._viewer_ids:
++            vid = f"v:{len(self._viewer_ids) + 1}"
++            self._viewer_ids[key] = vid
++            label = self._label(plex_user_id) if plex_user_id is not None else (name or ANON)
++            self.node(vid, label, "viewer")
++        return self._viewer_ids[key]
++
++    def _label(self, plex_user_id: int) -> str:
++        if self._labels is None:
++            self._labels = {}
++            for r in self.db.conn.execute("SELECT plex_user_id, plex_name FROM identity WHERE plex_name IS NOT NULL"):
++                self._labels[r[0]] = r[1]
++            # the latest name a viewer's plays were recorded under wins (the name reasons use)
++            for r in self.db.conn.execute(
++                    "SELECT plex_user_id, user_name FROM seed_user WHERE plex_user_id IS NOT NULL"
++                    " ORDER BY run_id, user_name"):
++                self._labels[r[0]] = r[1]
++        return self._labels.get(plex_user_id, UNKNOWN)
++
++    def out(self, **meta: Any) -> dict[str, Any]:
++        for (vid, pid), answers in self.answers.items():
++            counts: dict[str, int] = {}
++            for a in answers:
++                counts[a] = counts.get(a, 0) + 1
++            label = ", ".join(f"{a.replace('_', ' ')} ×{n}" if n > 1 else a.replace("_", " ") for a, n in counts.items())
++            self.edge(vid, pid, "answered", answer=label, count=len(answers))
++        return {"nodes": list(self.nodes.values()), "edges": list(self.edges.values()),
++                "more_feeds": self.more_feeds, **meta}
 +
 +
-+def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True, now: float,
-+                  page: int = 1) -> dict[str, Any]:
-+    lane = lane if lane in LIBRARIES else ""
-+    status = status if status in STATUSES and live else ""
-+    rows: list[dict[str, Any]] = []
-+    if live:
-+        sql = ("SELECT rec.id, rec.run_id, rec.lane, rec.title, rec.year, rec.score, rec.sources, rec.reason,"
-+               " rec.status, rec.imported_at, r.started_at FROM recommendation rec JOIN run r ON r.id = rec.run_id"
-+               " WHERE 1 = 1")
-+        args: list[Any] = []
-+        if lane:
-+            sql += " AND rec.lane = ?"
-+            args.append(lane)
-+        if status:
-+            sql += " AND rec.status = ?"
-+            args.append(status)
-+        for r in db.conn.execute(sql + " ORDER BY r.started_at DESC, rec.lane, rec.score DESC, rec.id LIMIT ? OFFSET ?",
-+                                 (*args, PAGE + 1, (page - 1) * PAGE)):
-+            rows.append({"href": f"/picks/{r['id']}", "week": _day(r["started_at"]), "run_id": r["run_id"],
-+                         "library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
-+                         "score": r["score"], "sources": _sources(r["sources"]), "reason": r["reason"] or "",
-+                         "status": r["status"].replace("_", " "), "kind": "live",
-+                         "days": int((now - r["imported_at"]) // 86400) if r["imported_at"] else None})
-+    else:
-+        sql = ("SELECT c.run_id, c.lane, c.media_type, c.tmdb_id, c.title, c.year, c.score, c.sources, c.reason,"
-+               " r.kind, r.started_at FROM candidate c JOIN run r ON r.id = c.run_id"
-+               f" WHERE c.outcome = 'picked' AND r.kind IN ({','.join('?' * len(NOT_LIVE_KINDS))})")
-+        args = list(NOT_LIVE_KINDS)
-+        if lane:
-+            sql += " AND c.lane = ?"
-+            args.append(lane)
-+        for r in db.conn.execute(sql + " ORDER BY r.started_at DESC, c.run_id, c.lane, c.pick_rank, c.tmdb_id"
-+                                       " LIMIT ? OFFSET ?",
-+                                 (*args, PAGE + 1, (page - 1) * PAGE)):
-+            rows.append({"href": f"/runs/{r['run_id']}/why/{r['media_type']}/{r['tmdb_id']}",
-+                         "week": _day(r["started_at"]), "run_id": r["run_id"],
-+                         "library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
-+                         "score": r["score"], "sources": _sources(r["sources"]), "reason": r["reason"] or "",
-+                         "status": "not live", "kind": r["kind"], "days": None})
-+    more = len(rows) > PAGE                          # one extra row fetched: is there a next page?
-+    return {"rows": rows[:PAGE], "lane": lane, "status": status, "live": live, "libraries": LIBRARIES,
-+            "statuses": STATUSES, "page": page, "more": more}
++def _pick_node(g: _G, rec: dict[str, Any], **data: Any) -> str:
++    label = f"{rec['title']} ({rec['year']})" if rec.get("year") else rec["title"]
++    return g.node(f"p:{rec['id']}", label, "pick", href=f"/picks/{rec['id']}", lane=rec["lane"], **data)
 +
 +
-+def why_context(db: DB, *, rec_id: int | None = None, run_id: int | None = None, media_type: str | None = None,
-+                tmdb_id: int | None = None) -> dict[str, Any]:
-+    """`explain`'s dict, untouched (KEYS), plus `not_live` for dry runs and previews."""
-+    d = explain(db, rec_id=rec_id, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
-+    return {"x": d, "not_live": d["run_kind"] in NOT_LIVE_KINDS,
-+            "library": LIBRARIES.get(d["lane"], d["lane"])}
++def _add_pick(g: _G, rec: dict[str, Any], seeds_cap: int) -> None:
++    """One pick with its seeds (and who finished them), outcome, finishers, answers and feeds."""
++    db = g.db
++    pid = _pick_node(g, rec)
++    g.nodes[pid]["data"].pop("fed", None)          # one of the view's own picks: never trimmed
++    seeds = db.conn.execute(
++        "SELECT cs.seed_tmdb_id, SUM(cs.weight) AS w, MIN(s.rank) AS rank, MIN(s.title) AS title FROM candidate_seed cs"
++        " LEFT JOIN seed s ON s.run_id = cs.run_id AND s.lane = cs.lane AND s.tmdb_id = cs.seed_tmdb_id"
++        " WHERE cs.run_id = ? AND cs.lane = ? AND cs.media_type = ? AND cs.cand_tmdb_id = ?"
++        " GROUP BY cs.seed_tmdb_id ORDER BY w DESC, rank, cs.seed_tmdb_id LIMIT ?",
++        (rec["run_id"], rec["lane"], rec["media_type"], rec["tmdb_id"], seeds_cap)).fetchall()
++    for s in seeds:
++        earlier = db.conn.execute(
++            "SELECT id FROM recommendation WHERE media_type = ? AND tmdb_id = ? AND run_id < ? ORDER BY run_id LIMIT 1",
++            (rec["media_type"], s["seed_tmdb_id"], rec["run_id"])).fetchone()
++        sid = g.node(f"s:{rec['lane']}:{s['seed_tmdb_id']}", s["title"] or f"seed {s['seed_tmdb_id']}", "seed",
++                     **({"href": f"/picks/{earlier[0]}", "was_pick": True} if earlier else {}))
++        g.edge(sid, pid, "led_to", weight=round(s["w"] or 0, 5))
++        for v in db.conn.execute("SELECT plex_user_id, user_name FROM seed_user WHERE run_id = ? AND lane = ?"
++                                 " AND tmdb_id = ? AND finished = 1 ORDER BY user_name",
++                                 (rec["run_id"], rec["lane"], s["seed_tmdb_id"])):
++            g.edge(g.viewer(v["plex_user_id"], v["user_name"]), sid, "finished")
++    oid = g.node(f"o:{rec['id']}", rec["status"].replace("_", " "), "outcome")
++    g.edge(pid, oid, "outcome")
++    for w in db.conn.execute("SELECT DISTINCT plex_user_id FROM watch_event WHERE rec_id = ? ORDER BY plex_user_id",
++                             (rec["id"],)):
++        g.edge(g.viewer(w[0]), pid, "finished")
++    for f in db.conn.execute("SELECT plex_user_id, answer FROM feedback WHERE rec_id = ? ORDER BY updated_at, id",
++                             (rec["id"],)):
++        g.answers.setdefault((g.viewer(f["plex_user_id"]), pid), []).append(f["answer"])
++    # M2.5: this pick, once watched, became a seed in a later run and led to later picks (newest first)
++    fed = db.conn.execute(
++        "SELECT DISTINCT rec2.id, rec2.title, rec2.year, rec2.lane, rec2.run_id FROM seed s"
++        " JOIN candidate_seed cs ON cs.run_id = s.run_id AND cs.lane = s.lane AND cs.media_type = s.media_type"
++        " AND cs.seed_tmdb_id = s.tmdb_id JOIN recommendation rec2 ON rec2.run_id = cs.run_id"
++        " AND rec2.lane = cs.lane AND rec2.media_type = cs.media_type AND rec2.tmdb_id = cs.cand_tmdb_id"
++        " WHERE s.media_type = ? AND s.tmdb_id = ? AND s.run_id > ? ORDER BY rec2.run_id DESC, rec2.id DESC",
++        (rec["media_type"], rec["tmdb_id"], rec["run_id"])).fetchall()
++    for later in fed[:MAX_FEEDS]:
++        lid = f"p:{later['id']}"
++        own = lid in g.nodes and not g.nodes[lid]["data"].get("fed")
++        g.edge(pid, _pick_node(g, dict(later), **({} if own else {"fed": True, "run_id": later["run_id"]})), "feeds")
++    g.more_feeds += max(0, len(fed) - MAX_FEEDS)
 +
 +
-+def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
-+    run = db.conn.execute("SELECT id, kind, status, started_at, finished_at, run_trigger, lineage, lineage_gaps,"
-+                          " snapshot_run_id FROM run WHERE id = ?", (run_id,)).fetchone()
-+    if run is None:
++def _rec(db: DB, rec_id: int) -> dict[str, Any] | None:
++    r = db.conn.execute("SELECT id, run_id, lane, media_type, tmdb_id, title, year, status FROM recommendation"
++                        " WHERE id = ?", (rec_id,)).fetchone()
++    return dict(r) if r else None
++
++
++def _runs_meta(db: DB, run_ids: list[int]) -> list[dict[str, Any]]:
++    out = []
++    for rid in run_ids:
++        r = db.conn.execute("SELECT id, kind, lineage, lineage_gaps FROM run WHERE id = ?", (rid,)).fetchone()
++        try:
++            gaps = json.loads(r["lineage_gaps"] or "[]")
++        except ValueError:
++            gaps = ["lineage gaps unreadable"]
++        out.append({"run_id": r["id"], "kind": r["kind"], "lineage": r["lineage"] or "none", "gaps": gaps})
++    return out
++
++
++def pick_graph(db: DB, rec_id: int) -> dict[str, Any] | None:
++    rec = _rec(db, rec_id)
++    if rec is None:
 +        return None
-+    ri = db.conn.execute("SELECT config_hash FROM run_input WHERE run_id = ?", (run_id,)).fetchone()
-+    picks = []
-+    for c in db.conn.execute(
-+            "SELECT c.lane, c.media_type, c.tmdb_id, c.title, c.year, c.score, c.pick_rank, rec.id AS rec_id,"
-+            " rec.status AS rec_status FROM candidate c LEFT JOIN recommendation rec ON rec.run_id = c.run_id"
-+            " AND rec.lane = c.lane AND rec.media_type = c.media_type AND rec.tmdb_id = c.tmdb_id"
-+            " WHERE c.run_id = ? AND c.outcome = 'picked' ORDER BY c.lane, c.pick_rank", (run_id,)):
-+        picks.append({"library": LIBRARIES.get(c["lane"], c["lane"]), "title": c["title"], "year": c["year"],
-+                      "score": c["score"],
-+                      "added": c["rec_status"].replace("_", " ") if c["rec_status"] else
-+                      ("not live" if run["kind"] in NOT_LIVE_KINDS else "not added (see the run report)"),
-+                      "href": f"/picks/{c['rec_id']}" if c["rec_id"] else
-+                      f"/runs/{run_id}/why/{c['media_type']}/{c['tmdb_id']}"})
-+    # every title actually added is listed, also without a candidate row: a run recorded before lineage,
-+    # or a backfill pick it couldn't reproduce (its candidate rows are removed on purpose)
-+    shown = {p["href"] for p in picks}
-+    for r in db.conn.execute("SELECT id, lane, title, year, score, status FROM recommendation WHERE run_id = ?"
-+                             " ORDER BY lane, score DESC", (run_id,)):
-+        if f"/picks/{r['id']}" not in shown:
-+            picks.append({"library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
-+                          "score": r["score"], "added": r["status"].replace("_", " "), "href": f"/picks/{r['id']}"})
-+    digest = db.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'digest'",
-+                             (run_id,)).fetchone()
-+    try:
-+        gaps = json.loads(run["lineage_gaps"] or "[]")
-+    except ValueError:
-+        gaps = ["lineage gaps unreadable"]
-+    return {"run": {"id": run["id"], "kind": run["kind"], "status": run["status"],
-+                    "started": _day(run["started_at"]), "trigger": run["run_trigger"] or "none",
-+                    "lineage": run["lineage"] or "none (recorded before lineage)", "gaps": gaps,
-+                    "snapshot": run["snapshot_run_id"], "config_hash": (ri["config_hash"][:12] if ri else None)},
-+            "not_live": run["kind"] in NOT_LIVE_KINDS, "picks": picks,
-+            # a posted digest's detail is its Discord message id: not shown on this LAN page
-+            "digest": ({"status": digest["status"],
-+                        "detail": None if digest["status"] == "posted" else digest["detail"]} if digest else None)}
++    g = _G(db)
++    _add_pick(g, rec, MAX_SEEDS)
++    return _trim(g, view="pick", focus=f"p:{rec_id}", runs=_runs_meta(db, [rec["run_id"]]))
 +
 +
-+def register(app, templates, db: DB, clock) -> None:
-+    """GET routes only: these pages change nothing (M1.10)."""
++def week_runs(db: DB, run_id: int) -> list[int] | None:
++    """The live runs in the same Mon–Sun week (America/Chicago) as this run; a dry run or preview alone."""
++    r = db.conn.execute("SELECT id, kind, started_at FROM run WHERE id = ?", (run_id,)).fetchone()
++    if r is None:
++        return None
++    if r["kind"] != "run":
++        return [run_id]
++    day = dt.datetime.fromtimestamp(r["started_at"], TZ).date()
++    monday = dt.datetime.combine(day - dt.timedelta(days=day.weekday()), dt.time(), TZ)
++    start, end = monday.timestamp(), (monday + dt.timedelta(days=7)).timestamp()
++    return [x[0] for x in db.conn.execute("SELECT id FROM run WHERE kind = 'run' AND started_at >= ? AND started_at < ?"
++                                          " ORDER BY id", (start, end))]
 +
-+    @app.get("/picks")
-+    def picks(request: Request, lane: str = "", status: str = "", live: int = 1,
-+              page: int = Query(1, ge=1, le=MAX_ID // PAGE)) -> Any:
-+        ctx = picks_context(db, lane=lane, status=status, live=bool(live), now=clock(), page=page)
-+        return templates.TemplateResponse(request, "picks.html", ctx)
 +
-+    @app.get("/picks/{rec_id}")
-+    def why(request: Request, rec_id: int = Path(ge=1, le=MAX_ID)) -> Any:
-+        try:
-+            ctx = why_context(db, rec_id=rec_id)
-+        except LookupError:
-+            raise HTTPException(404, "no such pick") from None
-+        return templates.TemplateResponse(request, "picks_why.html", ctx)
++def week_graph(db: DB, run_id: int, focus: str | None = None) -> dict[str, Any] | None:
++    runs = week_runs(db, run_id)
++    if runs is None:
++        return None
++    g = _G(db)
++    for rid in runs:
++        for r in db.conn.execute("SELECT id, run_id, lane, media_type, tmdb_id, title, year, status FROM recommendation"
++                                 " WHERE run_id = ? ORDER BY lane, score DESC, id", (rid,)):
++            _add_pick(g, dict(r), WEEK_SEEDS)
++    return _trim(g, view="week", focus=focus, runs=_runs_meta(db, runs))
 +
-+    @app.get("/runs/{run_id}/why/{media_type}/{tmdb_id}")
-+    def why_in_run(request: Request, media_type: str, run_id: int = Path(ge=1, le=MAX_ID),
-+                   tmdb_id: int = Path(ge=1, le=MAX_ID)) -> Any:
-+        if media_type not in ("movie", "tv"):
-+            raise HTTPException(404, "no such title")
-+        try:
-+            ctx = why_context(db, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
-+        except LookupError:
-+            raise HTTPException(404, "no such run") from None
-+        if ctx["x"]["outcome"] == "unknown" and ctx["x"]["rec_id"] is None:
-+            raise HTTPException(404, "that title isn't in this run")
-+        return templates.TemplateResponse(request, "picks_why.html", ctx)
 +
-+    @app.get("/runs/{run_id}")
-+    def run_page(request: Request, run_id: int = Path(ge=1, le=MAX_ID)) -> Any:
-+        ctx = run_context(db, run_id)
-+        if ctx is None:
-+            raise HTTPException(404, "no such run")
-+        return templates.TemplateResponse(request, "run.html", ctx)
++def _drop(g: _G, nid: str) -> None:
++    g.nodes.pop(nid, None)
++    g.edges = {k: e for k, e in g.edges.items() if nid not in (e["data"]["source"], e["data"]["target"])}
++    g.answers = {k: v for k, v in g.answers.items() if nid not in k}
++
++
++def _trim(g: _G, *, view: str, focus: str | None, runs: list[dict[str, Any]]) -> dict[str, Any]:
++    """Past MAX_NODES: drop the lowest-weight seeds, then fed picks (oldest first), then orphaned
++    viewers. The view's own picks always stay."""
++    truncated = False
++    if len(g.nodes) > MAX_NODES:
++        truncated = True
++        weight: dict[str, float] = {}
++        for e in g.edges.values():
++            d = e["data"]
++            if d["kind"] == "led_to":
++                weight[d["source"]] = max(weight.get(d["source"], 0), d.get("weight", 0))
++        order = [sid for sid, _ in sorted(weight.items(), key=lambda kv: (kv[1], kv[0]))]
++        fed = [v["data"] for v in g.nodes.values() if v["data"].get("fed")]
++        order += [d["id"] for d in sorted(fed, key=lambda d: (d["run_id"], int(d["id"][2:])))]   # oldest first
++        for nid in order:
++            if len(g.nodes) <= MAX_NODES:
++                break
++            if g.nodes.get(nid, {}).get("data", {}).get("fed"):
++                g.more_feeds += 1                 # hidden later picks are counted, so the page says so
++            _drop(g, nid)
++            linked = {x for e in g.edges.values() for x in (e["data"]["source"], e["data"]["target"])} | \
++                     {x for k in g.answers for x in k}
++            for k in [k for k, n in g.nodes.items() if n["data"]["kind"] == "viewer" and k not in linked]:
++                g.nodes.pop(k)
++    return g.out(view=view, focus=focus, runs=runs, truncated=truncated)
++
++
++def register(app, templates, db: DB) -> None:
++    """GET only. `/api/graph?rec=<id>[&widen=week]` or `?run=<id>`; `/graph` draws it (vendored JS)."""
++
++    def _resolve(rec: int | None, run: int | None, widen: str) -> dict[str, Any]:
++        if rec is not None:
++            r = _rec(db, rec)
++            if r is None:
++                raise HTTPException(404, "no such pick")
++            return week_graph(db, r["run_id"], focus=f"p:{rec}") if widen == "week" else pick_graph(db, rec)
++        if run is not None:
++            out = week_graph(db, run)
++            if out is None:
++                raise HTTPException(404, "no such run")
++            return out
++        raise HTTPException(400, "pass rec or run")
++
++    @app.get("/api/graph")
++    def api_graph(rec: int | None = Query(None, ge=1, le=MAX_ID), run: int | None = Query(None, ge=1, le=MAX_ID),
++                  widen: Literal["", "week"] = "") -> JSONResponse:
++        return JSONResponse(_resolve(rec, run, widen))
++
++    @app.get("/graph")
++    def graph_page(request: Request, rec: int | None = Query(None, ge=1, le=MAX_ID),
++                   run: int | None = Query(None, ge=1, le=MAX_ID), widen: Literal["", "week"] = "") -> Any:
++        if rec is None and run is None:
++            raise HTTPException(400, "pass rec or run")
++        if (rec is not None and _rec(db, rec) is None) or (run is not None and week_runs(db, run) is None):
++            raise HTTPException(404, "not found")
++        return templates.TemplateResponse(request, "graph.html", {"rec": rec, "run": run, "widen": widen})
+diff --git a/src/recommender/console/static/graph.css b/src/recommender/console/static/graph.css
+new file mode 100644
+index 0000000..108c249
+--- /dev/null
++++ b/src/recommender/console/static/graph.css
+@@ -0,0 +1,4 @@
++/* The graph page. Cytoscape would inject an inline <style> (blocked by the CSP: default-src 'self');
++   this sheet carries the same rule and has the id Cytoscape checks, so it doesn't try. */
++.__________cytoscape_container { position: relative; }
++#graph { position: relative; width: 100%; height: 70vh; min-height: 360px; border: 1px solid var(--line); border-radius: 6px; }
+diff --git a/src/recommender/console/static/graph.js b/src/recommender/console/static/graph.js
+new file mode 100644
+index 0000000..88e9d5b
+--- /dev/null
++++ b/src/recommender/console/static/graph.js
+@@ -0,0 +1,43 @@
++// Draws /api/graph with Cytoscape + dagre (vendored; nothing from a CDN). Picks, and seeds that were
++// earlier picks, link to their why page. Text goes in with textContent only.
++(function () {
++  const box = document.getElementById("graph");
++  const note = document.getElementById("graph-note");
++  const say = (t) => { if (note) note.textContent = t; };
++  if (!box || typeof cytoscape === "undefined") { say("The graph library didn't load."); return; }
++  const css = getComputedStyle(document.documentElement);
++  const fg = css.getPropertyValue("--fg").trim() || "#1d1d1f";
++  const accent = css.getPropertyValue("--accent").trim() || "#b4561e";
++  const muted = css.getPropertyValue("--muted").trim() || "#6e6e73";
++  fetch(box.dataset.src, { headers: { "Accept": "application/json" } })
++    .then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
++    .then((g) => {
++      const notes = [];
++      if (!g.nodes.length) notes.push("Nothing to show: this run added no picks.");
++      if (g.truncated) notes.push("Trimmed to stay readable: the least important seeds (and older later picks) are hidden.");
++      if (g.more_feeds) notes.push(g.more_feeds + " more later picks fed by these aren't shown.");
++      (g.runs || []).forEach((r) => (r.gaps || []).forEach((x) => notes.push("Run " + r.run_id + ": " + x)));
++      say(notes.join(" "));
++      if (!g.nodes.length) return;
++      const cy = cytoscape({
++        container: box,
++        elements: { nodes: g.nodes, edges: g.edges },
++        layout: { name: typeof cytoscapeDagre !== "undefined" ? "dagre" : "breadthfirst", rankDir: "LR", nodeSep: 12, rankSep: 60 },
++        style: [
++          { selector: "node", style: { "label": "data(label)", "font-size": 11, "color": fg, "text-valign": "center",
++              "text-halign": "right", "text-margin-x": 4, "width": 12, "height": 12, "background-color": muted } },
++          { selector: 'node[kind = "pick"]', style: { "background-color": accent, "width": 16, "height": 16, "font-weight": "bold" } },
++          { selector: 'node[kind = "viewer"]', style: { "shape": "round-rectangle" } },
++          { selector: 'node[kind = "outcome"]', style: { "shape": "diamond" } },
++          { selector: "node[?was_pick]", style: { "border-width": 2, "border-color": accent } },
++          { selector: "edge", style: { "width": 1, "line-color": muted, "target-arrow-shape": "triangle",
++              "target-arrow-color": muted, "curve-style": "bezier", "opacity": 0.7 } },
++          { selector: 'edge[kind = "feeds"]', style: { "line-color": accent, "target-arrow-color": accent, "width": 2, "line-style": "dashed" } },
++          { selector: 'edge[kind = "answered"]', style: { "label": "data(answer)", "font-size": 9, "color": muted } },
++        ],
++      });
++      if (g.focus) { const f = cy.getElementById(g.focus); f.style({ "border-width": 3, "border-color": fg }); cy.center(f); }
++      cy.on("tap", "node[href]", (e) => { window.location.href = e.target.data("href"); });
++    })
++    .catch((err) => say("The graph couldn't be loaded (" + err.message + ")."));
++})();
+diff --git a/src/recommender/console/static/vendor/LICENSE.cytoscape b/src/recommender/console/static/vendor/LICENSE.cytoscape
+new file mode 100644
+index 0000000..22fcccd
+--- /dev/null
++++ b/src/recommender/console/static/vendor/LICENSE.cytoscape
+@@ -0,0 +1,19 @@
++Copyright (c) 2016-2024, The Cytoscape Consortium.
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the “Software”), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
++of the Software, and to permit persons to whom the Software is furnished to do
++so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+\ No newline at end of file
+diff --git a/src/recommender/console/static/vendor/LICENSE.cytoscape-dagre b/src/recommender/console/static/vendor/LICENSE.cytoscape-dagre
+new file mode 100644
+index 0000000..2b81900
+--- /dev/null
++++ b/src/recommender/console/static/vendor/LICENSE.cytoscape-dagre
+@@ -0,0 +1,21 @@
++
++
++Copyright (c) 2016-2018, 2020, 2022, The Cytoscape Consortium.
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the “Software”), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
++of the Software, and to permit persons to whom the Software is furnished to do
++so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+\ No newline at end of file
+diff --git a/src/recommender/console/static/vendor/LICENSE.dagre b/src/recommender/console/static/vendor/LICENSE.dagre
+new file mode 100644
+index 0000000..7d7dd94
+--- /dev/null
++++ b/src/recommender/console/static/vendor/LICENSE.dagre
+@@ -0,0 +1,19 @@
++Copyright (c) 2012-2014 Chris Pettitt
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in
++all copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++THE SOFTWARE.
+diff --git a/src/recommender/console/static/vendor/LICENSE.htmx b/src/recommender/console/static/vendor/LICENSE.htmx
+new file mode 100644
+index 0000000..d3061a3
+--- /dev/null
++++ b/src/recommender/console/static/vendor/LICENSE.htmx
+@@ -0,0 +1,13 @@
++Zero-Clause BSD
++=============
++
++Permission to use, copy, modify, and/or distribute this software for
++any purpose with or without fee is hereby granted.
++
++THE SOFTWARE IS PROVIDED “AS IS” AND THE AUTHOR DISCLAIMS ALL
++WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES
++OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE
++FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY
++DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
++AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
++OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+diff --git a/src/recommender/console/static/vendor/VERSIONS b/src/recommender/console/static/vendor/VERSIONS
+new file mode 100644
+index 0000000..2bd0672
+--- /dev/null
++++ b/src/recommender/console/static/vendor/VERSIONS
+@@ -0,0 +1,11 @@
++# Vendored browser libraries (served from /static/vendor; nothing loads from a CDN).
++# Each was fetched from the npm registry and its tarball checked against the registry's sha512 integrity.
++cytoscape@3.30.4 sha512-OxtlZwQl1WbwMmLiyPSEBuzeTIQnwZhJYYWFzZ2PhEHVFwpeaqNIkUzSiso00D98qk60l8Gwon2RP304d3BJ1A==
++dagre@0.8.5 sha512-/aTqmnRta7x7MCCpExk7HQL2O4owCT2h8NT//9I1OQ9vt29Pa0BzSAkR5lwFUcQ7491yVi/3CXU9jQ5o0Mn2Sw==
++cytoscape-dagre@2.5.0 sha512-VG2Knemmshop4kh5fpLO27rYcyUaaDkRw+6PiX4bstpB+QFt0p2oauMrsjVbUamGWQ6YNavh7x2em2uZlzV44g==
++htmx.org@2.0.4 sha512-HLxMCdfXDOJirs3vBZl/ZLoY+c7PfM4Ahr2Ad4YXh6d22T5ltbTXFFkpx9Tgb2vvmWFMbIc3LqN2ToNkZJvyYQ==
++# File sha256:
++1bb5340e549511e111b31e5684872c949ad33d40ea5dba0ad8e7d90c62c7b3b9  cytoscape.min.js
++62eb9787ccfdbdf4148d4d99d31dbf9ee4770eafee81e637d759b52aac22cd51  dagre.min.js
++bf70fe402991dcbff33e05a7e4a5271c78020bb75e85d1c80ab7538e4157112e  cytoscape-dagre.js
++e209dda5c8235479f3166defc7750e1dbcd5a5c1808b7792fc2e6733768fb447  htmx.min.js
+diff --git a/src/recommender/console/templates/graph.html b/src/recommender/console/templates/graph.html
+new file mode 100644
+index 0000000..6ecb47f
+--- /dev/null
++++ b/src/recommender/console/templates/graph.html
+@@ -0,0 +1,15 @@
++{% extends "base.html" %}
++{% block title %}Lineage · Recommender console{% endblock %}
++{% block content %}
++<link id="__________cytoscape_stylesheet" rel="stylesheet" href="/static/graph.css">
++<h1>Lineage</h1>
++<p class="muted">Viewers → seed titles → picks → outcomes. A pick that later became a seed links to the picks it fed.
++  {% if rec and widen != "week" %}<a href="/graph?rec={{ rec }}&widen=week">Widen to its week</a>{% endif %}
++  {% if rec and widen == "week" %}<a href="/graph?rec={{ rec }}">Back to this pick</a>{% endif %}</p>
++<p id="graph-note" class="muted"></p>
++<div id="graph" data-src="/api/graph?{% if rec %}rec={{ rec }}{% else %}run={{ run }}{% endif %}{% if widen %}&widen={{ widen }}{% endif %}"></div>
++<script src="/static/vendor/cytoscape.min.js"></script>
++<script src="/static/vendor/dagre.min.js"></script>
++<script src="/static/vendor/cytoscape-dagre.js"></script>
++<script src="/static/graph.js"></script>
++{% endblock %}
+diff --git a/src/recommender/console/templates/picks_why.html b/src/recommender/console/templates/picks_why.html
+index 182cdc5..a3a5104 100644
+--- a/src/recommender/console/templates/picks_why.html
++++ b/src/recommender/console/templates/picks_why.html
+@@ -6,6 +6,7 @@
+ {% if not_live %}<p class="notlive">Not live: this is from a {{ x.run_kind }}. Nothing was added.</p>{% endif %}
+ <p class="muted">{{ library }} · <a href="/runs/{{ x.run_id }}">run {{ x.run_id }}</a> ({{ x.run_kind }}, {{ x.run_trigger }}, {{ x.run_started }}) · lineage {{ x.lineage }} · {{ x.outcome }}{% if x.drop_reason != "not dropped" %}: {{ x.drop_reason }}{% endif %}</p>
+ <p class="reason">{{ x.reason }}</p>
++{% if x.rec_id %}<p><a href="/graph?rec={{ x.rec_id }}">Lineage graph</a></p>{% endif %}
+ 
+ <h2>Score</h2>
+ <p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·
+diff --git a/src/recommender/console/templates/run.html b/src/recommender/console/templates/run.html
+index c99f6a4..b49f59c 100644
+--- a/src/recommender/console/templates/run.html
++++ b/src/recommender/console/templates/run.html
+@@ -13,6 +13,7 @@
+ </dl>
+ {% if run.gaps %}<h2>What isn't recorded</h2><ul class="gaps">{% for g in run.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
+ <h2>Picks</h2>
++<p><a href="/graph?run={{ run.id }}">Lineage graph for this week</a></p>
+ {% if picks %}
+ <div class="scroll"><table>
+   <thead><tr><th>Library</th><th>Title</th><th>Score</th><th>Added</th></tr></thead>
 diff --git a/src/recommender/console/web.py b/src/recommender/console/web.py
-index 95517b1..00ff69d 100644
+index 00ff69d..7beded4 100644
 --- a/src/recommender/console/web.py
 +++ b/src/recommender/console/web.py
-@@ -205,6 +205,9 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None =
-                 for r in rows]
-         return templates.TemplateResponse(request, "home.html", {"runs": runs, "discord": health.discord_enabled})
+@@ -207,6 +207,8 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None =
  
-+    from .views_picks import register as register_picks
-+    register_picks(app, templates, db, time.time)
-+
+     from .views_picks import register as register_picks
+     register_picks(app, templates, db, time.time)
++    from .graph import register as register_graph
++    register_graph(app, templates, db)
+ 
      # Starlette: the last middleware added runs first. Host check, then headers, then CSRF.
      app.add_middleware(CsrfMiddleware, tokens=tokens)
-     app.add_middleware(SecurityHeadersMiddleware)
-diff --git a/tests/test_web_perf.py b/tests/test_web_perf.py
+diff --git a/tests/test_graph.py b/tests/test_graph.py
 new file mode 100644
-index 0000000..7dd52dd
+index 0000000..c8baed2
 --- /dev/null
-+++ b/tests/test_web_perf.py
-@@ -0,0 +1,96 @@
-+"""T23 / M1.3: every page under 2 s with a year of data (52 weekly runs with full lineage)."""
++++ b/tests/test_graph.py
+@@ -0,0 +1,471 @@
++"""T24: the lineage graph (M1.6, M2.5) as Cytoscape JSON, and its page (vendored JS, no CDN)."""
 +
-+import json
-+import random
++import re
 +import time
 +
-+from fastapi.testclient import TestClient
-+from test_web import BASE, _cfg, _secrets
-+
-+from recommender.console.main import build
-+from recommender.db import DB
-+
-+LANES = (("movie", "movie", 3), ("tv", "tv", 2), ("anime_tv", "tv", 1), ("anime_movie", "movie", 1))
-+
-+
-+def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
-+    """52 live runs × ~2,600 candidates (as measured in T12), seeds, edges, picks and feedback."""
-+    rng = random.Random(7)
-+    t0 = time.time() - 365 * 86400
-+    rec_id = run = 0
-+    c = d.conn
-+    for week in range(52):
-+        started = t0 + week * 7 * 86400
-+        run = c.execute("INSERT INTO run (started_at, finished_at, kind, status, run_trigger, lineage, lineage_gaps)"
-+                        " VALUES (?, ?, 'run', 'ok', 'schedule', 'native', '[]')", (started, started + 300)).lastrowid
-+        c.execute("INSERT INTO run_input (run_id, config, config_hash, inputs) VALUES (?, '{}', ?, ?)",
-+                  (run, f"{week:064x}", json.dumps({"v": 1})))
-+        cand, edges, seeds, seed_users = [], [], [], []
-+        for li, (lane, mt, cap) in enumerate(LANES):
-+            for s in range(25):
-+                sid = 900000 + s
-+                seeds.append((run, lane, mt, sid, f"Seed {s}", 2000, s + 1, 0.1, 0.1, 2, 3, "[]", None))
-+                for u in ("alex", "jo", "kai"):
-+                    seed_users.append((run, lane, mt, sid, 1, u, 0.5, 1, 0.3))
-+            for i in range(candidates_per_lane):
-+                tid = week * 100000 + li * 10000 + i
-+                outcome = "picked" if i < cap else "ranked" if i < 300 else "dropped"
-+                cand.append((run, lane, mt, tid, f"Title {tid}", 2020, '["seed_recs"]', outcome,
-+                             None if outcome != "dropped" else "filtered", rng.random(), rng.random(),
-+                             i + 1 if outcome != "dropped" else None,
-+                             json.dumps({"quality": rng.random(), "taste": rng.random()}) if outcome != "dropped" else None,
-+                             None, None, 0, "Because", i + 1 if outcome == "picked" else None, None, "Drama", '["Drama"]'))
-+                if outcome != "dropped":
-+                    for s in range(3):
-+                        edges.append((run, lane, mt, tid, 900000 + s, "forward", 0.01))
-+        c.executemany("INSERT INTO seed VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", seeds)
-+        c.executemany("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name, engagement,"
-+                      " finished, share) VALUES (?,?,?,?,?,?,?,?,?)", seed_users)
-+        c.executemany("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, year, sources, outcome,"
-+                      " drop_reason, score, base_score, rank, features, multipliers, mmr_penalty, new_release, reason,"
-+                      " pick_rank, slot, main_genre, genres) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", cand)
-+        c.executemany("INSERT INTO candidate_seed VALUES (?,?,?,?,?,?,?)", edges)
-+        for li, (lane, mt, cap) in enumerate(LANES):
-+            for i in range(cap):
-+                tid = week * 100000 + li * 10000 + i
-+                rec_id = c.execute(
-+                    "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason,"
-+                    " features, added_at, imported_at, status) VALUES (?, ?, ?, ?, ?, 2020, 0.5, '[]', 'Because', '{}',"
-+                    " ?, ?, 'imported')", (run, lane, mt, tid, f"Title {tid}", started, started + 86400)).lastrowid
-+                for u in range(5):
-+                    c.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, answer, created_at,"
-+                              " updated_at) VALUES ('digest', ?, ?, ?, 'want', ?, ?)", (week, rec_id, str(u), started, started))
-+    for i in range(20):                                             # dry runs and previews: full candidate sets
-+        kind = "dry-run" if i % 2 else "preview"
-+        started = t0 + i * 3 * 86400 + 3600
-+        nl = c.execute("INSERT INTO run (started_at, finished_at, kind, status, lineage, lineage_gaps) VALUES"
-+                       " (?, ?, ?, 'ok', 'native', '[]')", (started, started + 60, kind)).lastrowid
-+        rows = []
-+        for li, (lane, mt, cap) in enumerate(LANES):
-+            for j in range(candidates_per_lane):
-+                outcome = "picked" if j < cap else "ranked" if j < 300 else "dropped"
-+                rows.append((nl, lane, mt, 9_000_000 + i * 10000 + li * 1000 + j, "Preview title", outcome,
-+                             j + 1 if outcome == "picked" else None, rng.random()))
-+        c.executemany("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, outcome, pick_rank, score)"
-+                      " VALUES (?,?,?,?,?,?,?,?)", rows)
-+    c.commit()
-+    return rec_id, run
-+
-+
-+def test_pages_under_2s_synthetic_year(tmp_path):
-+    d = DB(tmp_path / "engine.db")
-+    rec_id, run = synthetic_year(d)
-+    assert d.conn.execute("SELECT COUNT(*) FROM candidate").fetchone()[0] > 180_000
-+    assert d.conn.execute("SELECT COUNT(*) FROM run WHERE kind IN ('dry-run', 'preview')").fetchone()[0] == 20
-+    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
-+    client = TestClient(app, base_url=BASE)
-+    tid = d.conn.execute("SELECT tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'ranked' LIMIT 1", (run,)).fetchone()[0]
-+    assert "Preview title" in client.get("/picks?live=0").text      # the not-live list is really exercised
-+    for path in ("/", "/picks", "/picks?lane=tv&status=imported", "/picks?live=0", "/picks?live=0&lane=tv",
-+                 f"/picks/{rec_id}",
-+                 f"/runs/{run}", f"/runs/{run}/why/movie/{tid}"):
-+        t = time.perf_counter()
-+        r = client.get(path)
-+        took = time.perf_counter() - t
-+        assert r.status_code == 200, path
-+        assert took < 2.0, (path, took)
-diff --git a/tests/test_web_picks.py b/tests/test_web_picks.py
-new file mode 100644
-index 0000000..02fe7f6
---- /dev/null
-+++ b/tests/test_web_picks.py
-@@ -0,0 +1,390 @@
-+"""T23: the picks list, why page and run page (M1.2–M1.5, M1.10, M6.14)."""
-+
-+import json
-+import time
-+
-+import pytest
 +from fastapi.testclient import TestClient
 +from test_replay import recorded_run
 +from test_web import BASE, _cfg, _secrets
 +
-+from recommender import cli
++from recommender.console import graph as gr
 +from recommender.console.main import build
-+from recommender.console.views_picks import why_context
 +from recommender.db import DB
 +
 +
-+def client_for(tmp_path, d):
++def with_recs(d, run):
++    """Record every picked candidate of the run as added (as act.add_picks would)."""
++    ids = []
++    for c in d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' ORDER BY lane, pick_rank",
++                            (run,)).fetchall():
++        ids.append(d.conn.execute(
++            "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason,"
++            " features, added_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '', '{}', ?, 'imported')",
++            (run, c["lane"], c["media_type"], c["tmdb_id"], c["title"], c["year"], c["score"] or 0.5, time.time())).lastrowid)
++    d.conn.commit()
++    return ids
++
++
++def kinds(g, what):
++    return [x["data"] for x in g[what]]
++
++
++def client(tmp_path, d):
 +    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
-+    return app, TestClient(app, base_url=BASE)
++    return TestClient(app, base_url=BASE)
 +
 +
-+def add_rec(d, run, lane, tmdb, title, status, imported_days=None, score=0.5):
-+    now = time.time()
-+    return d.conn.execute(
-+        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
-+        " added_at, imported_at, status) VALUES (?, ?, ?, ?, ?, 2024, ?, '[\"seed_recs\", \"trending\"]', ?, '{}', ?, ?, ?)",
-+        (run, lane, "tv" if "tv" in lane else "movie", tmdb, title, score, f"Because {title}", now,
-+         now - imported_days * 86400 if imported_days is not None else None, status)).lastrowid
-+
-+
-+def test_filters_library_status(tmp_path):
-+    d = DB(tmp_path / "engine.db")
-+    run = d.start_run("run")
-+    add_rec(d, run, "movie", 1, "Movie Added", "added")
-+    add_rec(d, run, "movie", 2, "Movie Imported", "imported", imported_days=3)
-+    add_rec(d, run, "tv", 3, "Show Imported", "imported", imported_days=10)
-+    add_rec(d, run, "anime_tv", 4, "Anime Converted", "converted", imported_days=40)
-+    d.conn.commit()
-+    _, c = client_for(tmp_path, d)
-+    page = c.get("/picks").text
-+    assert all(t in page for t in ("Movie Added", "Movie Imported", "Show Imported", "Anime Converted"))
-+    assert "trending this week" in page and "Because Show Imported" in page
-+    page = c.get("/picks?lane=tv&status=imported").text
-+    assert "Show Imported" in page and "Movie Imported" not in page and "Movie Added" not in page
-+    assert ">10<" in page                                          # days since import
-+    page = c.get("/picks?lane=movie&status=added").text
-+    assert "Movie Added" in page and "Movie Imported" not in page
-+    page = c.get("/picks?lane=nonsense&status=nonsense").text       # unknown filters are ignored, not errors
-+    assert "Anime Converted" in page
-+
-+
-+def test_dry_and_preview_marked_not_live(tmp_path):
-+    d, run, _ = recorded_run(tmp_path, kind="dry-run")
-+    live_run = d.start_run("run")
-+    add_rec(d, live_run, "movie", 999999, "A Live One", "added")
-+    d.conn.commit()
-+    _, c = client_for(tmp_path, d)
-+    live = c.get("/picks").text
-+    assert "A Live One" in live and "dry-run" not in live
-+    notlive = c.get("/picks?live=0").text
-+    assert "Not live" in notlive and "dry-run" in notlive and "A Live One" not in notlive
-+    p = d.conn.execute("SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1",
-+                       (run,)).fetchone()
-+    why = c.get(f"/runs/{run}/why/{p[0]}/{p[1]}")
-+    assert why.status_code == 200 and "Not live" in why.text
-+    assert "Not live" in c.get(f"/runs/{run}").text
-+
-+
-+def test_cli_json_equals_console_context(tmp_path, monkeypatch, capsys):
++def test_pick_ego_graph_nodes_edges(tmp_path):
 +    d, run, _ = recorded_run(tmp_path)
-+    p = d.conn.execute("SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1",
-+                       (run,)).fetchone()
-+    monkeypatch.setattr(cli, "load_config", lambda path: _cfg(tmp_path))
-+    assert cli.main(["explain", "--run", str(run), "--title-id", f"{p[0]}:{p[1]}", "--json"]) == 0
-+    printed = json.loads(capsys.readouterr().out)
-+    ctx = why_context(d, run_id=run, media_type=p[0], tmdb_id=p[1])
-+    assert json.loads(json.dumps(ctx["x"])) == printed              # the page renders exactly the CLI's dict
-+
-+
-+def test_why_page_lists_responders(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    c = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()
-+    rid = add_rec(d, run, c["lane"], c["tmdb_id"], c["title"], "imported", imported_days=2)
-+    d.conn.execute("UPDATE recommendation SET media_type = ? WHERE id = ?", (c["media_type"], rid))
++    recs = with_recs(d, run)
++    rid = next(r for r in recs if d.conn.execute(
++        "SELECT 1 FROM candidate_seed cs JOIN recommendation rec ON rec.tmdb_id = cs.cand_tmdb_id AND rec.lane = cs.lane"
++        " WHERE rec.id = ? AND cs.run_id = ?", (r, run)).fetchone())
 +    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (5, 'Sam', '111', 'seerr')")
 +    now = time.time()
-+    for src, did, plex, ans in (("dm", "111", 5, "loved"), ("digest", "222", None, "want")):
-+        d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, media_type, tmdb_id, discord_user_id, plex_user_id,"
-+                       " answer, created_at, updated_at) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
-+                       (src, rid, c["media_type"], c["tmdb_id"], did, plex, ans, now, now))
++    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, rec_id, state)"
++                   " SELECT 5, media_type, tmdb_id, 0, ?, id, 'new' FROM recommendation WHERE id = ?", (now, rid))
++    for did, plex, ans in (("111", 5, "loved"), ("222", None, "want")):
++        d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer, created_at,"
++                       " updated_at) VALUES ('dm', 1, ?, ?, ?, ?, ?, ?)", (rid, did, plex, ans, now, now))
 +    d.conn.commit()
-+    _, client = client_for(tmp_path, d)
-+    page = client.get(f"/picks/{rid}").text
-+    assert "<strong>Sam</strong>: loved (dm" in page and "someone (not linked)</strong>: want (digest" in page
-+    assert "Seed titles" in page and "finished by" in page and "Runners-up" in page
-+    assert client.get("/picks/987654").status_code == 404
++    g = gr.pick_graph(d, rid)
++    nodes = {n["id"]: n for n in kinds(g, "nodes")}
++    edges = kinds(g, "edges")
++    pick = f"p:{rid}"
++    assert nodes[pick]["kind"] == "pick" and nodes[pick]["href"] == f"/picks/{rid}"
++    seeds = [e for e in edges if e["kind"] == "led_to" and e["target"] == pick]
++    assert 1 <= len(seeds) <= gr.MAX_SEEDS and all(nodes[e["source"]]["kind"] == "seed" for e in seeds)
++    assert any(e["kind"] == "finished" and nodes[e["source"]]["kind"] == "viewer" and e["target"] == seeds[0]["source"]
++               for e in edges)                                       # viewers who finished the top seed
++    assert any(e["kind"] == "outcome" and nodes[e["target"]]["label"] == "imported" for e in edges)
++    label = {n["id"]: n["label"] for n in nodes.values()}
++    watchers = [label[e["source"]] for e in edges if e["kind"] == "finished" and e["target"] == pick]
++    assert watchers == ["Sam"]                                       # Sam (plex 5) finished the pick
++    answered = {(label[e["source"]], e["answer"]) for e in edges if e["kind"] == "answered"}
++    assert answered == {("Sam", "loved"), (gr.ANON, "want")}
++    assert all(not v["id"][2:].isdigit() or int(v["id"][2:]) < 100 for v in nodes.values() if v["kind"] == "viewer")
++    assert g["view"] == "pick" and g["focus"] == pick and not g["truncated"]
 +
 +
-+def test_old_pick_shows_gaps_never_blanks(tmp_path):
-+    d = DB(tmp_path / "engine.db")
-+    run = d.start_run("run")
-+    rid = add_rec(d, run, "movie", 7, "Old Pick", "imported", imported_days=5)
-+    d.conn.commit()
-+    _, c = client_for(tmp_path, d)
-+    page = c.get(f"/picks/{rid}").text
-+    assert "seed weights not recorded for this run" in page and "What isn't recorded" in page
-+    assert "None" not in page
-+    run_page = c.get(f"/runs/{run}").text
-+    assert "Old Pick" in run_page and "recorded before lineage" in run_page
-+
-+
-+def test_run_page_never_shows_the_raw_config_and_joins_what_was_added(tmp_path):
++def test_feeds_edge_pick_to_later_seed(tmp_path):
++    """M2.5: a pick that later became a seed links to the later picks it led to."""
 +    d, run, _ = recorded_run(tmp_path)
-+    cfg = json.loads(d.conn.execute("SELECT config FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
-+    cfg.setdefault("discord", {})["dm_allowlist"] = [424242424242]
-+    d.conn.execute("UPDATE run_input SET config = ? WHERE run_id = ?", (json.dumps(cfg), run))
-+    picked = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' ORDER BY lane, pick_rank",
-+                            (run,)).fetchall()
-+    rid = add_rec(d, run, picked[0]["lane"], picked[0]["tmdb_id"], picked[0]["title"], "imported", imported_days=1)
-+    d.conn.execute("UPDATE recommendation SET media_type = ? WHERE id = ?", (picked[0]["media_type"], rid))
-+    d.conn.commit()
-+    _, c = client_for(tmp_path, d)
-+    page = c.get(f"/runs/{run}").text
-+    assert "424242424242" not in page and "dm_allowlist" not in page and "allowlist" not in page
-+    assert f'href="/picks/{rid}"' in page and "imported" in page
-+    assert "not added (see the run report)" in page                 # picked by the cycle, but no add recorded
-+    assert c.get("/runs/999999").status_code == 404
-+
-+
-+def test_only_allowed_post_routes(tmp_path):
-+    """M1.10: the console changes only owner rules, the identity map and the feedback switch."""
-+    allowed = ("/rules", "/identity", "/feedback-switch")
-+    app, _ = client_for(tmp_path, DB(tmp_path / "engine.db"))
-+    for route in app.routes:
-+        methods = getattr(route, "methods", set()) or set()
-+        if methods - {"GET", "HEAD"}:
-+            assert route.path.startswith(allowed), (route.path, methods)
-+
-+
-+def test_pages_are_usable_at_phone_width(tmp_path):
-+    d = DB(tmp_path / "engine.db")
-+    run = d.start_run("run")
-+    add_rec(d, run, "movie", 1, "M", "added")
-+    d.conn.commit()
-+    _, c = client_for(tmp_path, d)
-+    page = c.get("/picks").text
-+    assert 'name="viewport" content="width=device-width' in page and 'class="scroll"' in page
-+    css = c.get("/static/console.css").text
-+    assert "@media (max-width: 600px)" in css and "overflow-x: auto" in css
-+
-+
-+# ---- tester additions (T23 first pass) ----
-+
-+def _picked(d, run, n=0):
-+    return d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' ORDER BY lane, pick_rank",
-+                          (run,)).fetchall()[n]
-+
-+
-+def test_titles_reasons_and_viewer_names_are_html_escaped(tmp_path):
-+    d = DB(tmp_path / "engine.db")
-+    run = d.start_run("run")
-+    rid = add_rec(d, run, "movie", 7, "<script>alert(1)</script>", "added")
-+    d.conn.execute("UPDATE recommendation SET reason = '<img src=x onerror=boom>' WHERE id = ?", (rid,))
-+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (5, '<b>Eve</b>', '1', 'seerr')")
-+    now = time.time()
-+    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, media_type, tmdb_id, discord_user_id, plex_user_id,"
-+                   " answer, created_at, updated_at) VALUES ('dm', 1, ?, 'movie', 7, '1', 5, 'loved', ?, ?)", (rid, now, now))
-+    d.conn.commit()
-+    _, c = client_for(tmp_path, d)
-+    for url in ("/picks", f"/picks/{rid}", f"/runs/{run}"):
-+        page = c.get(url).text
-+        assert "<script>alert" not in page and "<img src=x" not in page and "<b>Eve" not in page, url
-+    assert "&lt;script&gt;" in c.get("/picks").text
-+    assert "&lt;b&gt;Eve&lt;/b&gt;" in c.get(f"/picks/{rid}").text
-+
-+
-+def test_why_page_renders_every_explain_key(tmp_path):
-+    """No field of the contract may be silently dropped by the template (T14 note)."""
-+    from recommender.explain import KEYS
-+    d, run, _ = recorded_run(tmp_path)
-+    p = _picked(d, run)
-+    ctx = why_context(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
-+    assert tuple(ctx["x"]) == KEYS and all(v is not None and v != "" for k, v in ctx["x"].items() if k != "rec_id")
-+    src = (__import__("pathlib").Path(__file__).parent.parent / "src/recommender/console/templates/picks_why.html").read_text()
-+    # lane/media_type/tmdb_id/rec_id/lineage are shown via the library label, URL and the run page
-+    shown_elsewhere = {"lane", "media_type", "tmdb_id", "rec_id", "lineage"}
-+    missing = [k for k in KEYS if k not in shown_elsewhere and f"x.{k}" not in src]
-+    assert not missing, f"template never renders: {missing}"
-+
-+
-+def test_why_page_for_dropped_and_ranked_candidates(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    _, c = client_for(tmp_path, d)
-+    seen = set()
-+    for r in d.conn.execute("SELECT media_type, tmdb_id, outcome, title FROM candidate WHERE run_id = ?"
-+                            " AND outcome != 'picked'", (run,)).fetchall():
-+        if r["outcome"] in seen:
-+            continue
-+        seen.add(r["outcome"])
-+        resp = c.get(f"/runs/{run}/why/{r['media_type']}/{r['tmdb_id']}")
-+        assert resp.status_code == 200 and "None" not in resp.text, r["outcome"]
-+        assert "Not live" not in resp.text
-+    assert seen, "fixture has no non-picked candidate"
-+    assert c.get(f"/runs/{run}/why/movie/123456789").status_code in (200, 404)   # unknown title: no 500
-+    assert c.get(f"/runs/{run}/why/book/1").status_code == 404
-+
-+
-+def test_preview_run_is_not_live(tmp_path):
-+    d, run, _ = recorded_run(tmp_path, kind="preview")
-+    _, c = client_for(tmp_path, d)
-+    assert "preview" in c.get("/picks?live=0").text and "No picks" not in c.get("/picks?live=0").text
-+    page = c.get(f"/runs/{run}").text
-+    assert "Not live" in page and "not live" in page and "not added (see the run report)" not in page
-+    p = _picked(d, run)
-+    assert "Not live" in c.get(f"/runs/{run}/why/{p['media_type']}/{p['tmdb_id']}").text
-+    assert "Not live" not in c.get("/picks").text and "No picks" in c.get("/picks").text
-+
-+
-+def test_filters_combine_with_live_zero(tmp_path):
-+    d, run, _ = recorded_run(tmp_path, kind="dry-run")
-+    lanes = {r["lane"] for r in d.conn.execute(
-+        "SELECT lane FROM candidate WHERE run_id = ? AND outcome = 'picked'", (run,))}
-+    _, c = client_for(tmp_path, d)
-+    lane = sorted(lanes)[0]
-+    titles = {r["title"]: r["lane"] for r in d.conn.execute(
-+        "SELECT title, lane FROM candidate WHERE run_id = ? AND outcome = 'picked'", (run,))}
-+    page = c.get(f"/picks?live=0&lane={lane}").text
-+    for t, ln in titles.items():
-+        assert (t.replace("&", "&amp;") in page or t in page) == (ln == lane) or "'" in t, (t, ln)
-+    # a status filter is meaningless for non-live picks and must not hide them
-+    assert "not live" in c.get("/picks?live=0&status=imported").text
-+    assert "No picks" not in c.get("/picks?live=0&status=imported").text
-+
-+
-+def test_every_pick_reachable_through_paging(tmp_path):
-+    from recommender.console.views_picks import PAGE, picks_context
-+    d = DB(tmp_path / "engine.db")
-+    run = d.start_run("run")
-+    for i in range(PAGE + 5):
-+        add_rec(d, run, "movie", i + 1, f"T{i}", "added")
-+    d.conn.commit()
-+    first = picks_context(d, now=time.time())
-+    second = picks_context(d, now=time.time(), page=2)
-+    assert len(first["rows"]) == PAGE and first["more"] and len(second["rows"]) == 5 and not second["more"]
-+    assert {r["title"] for r in first["rows"]} | {r["title"] for r in second["rows"]} == {f"T{i}" for i in range(PAGE + 5)}
-+    _, c = client_for(tmp_path, d)
-+    assert "page=2" in c.get("/picks").text and "Older" in c.get("/picks").text
-+    assert "Newer" in c.get("/picks?page=2").text
-+    d2 = DB(tmp_path / "small.db")
-+    add_rec(d2, d2.start_run("run"), "movie", 1, "Only", "added")
-+    d2.conn.commit()
-+    assert not picks_context(d2, now=time.time())["more"]
-+
-+
-+def test_run_page_shows_digest_followup_without_discord_ids(tmp_path):
-+    d = DB(tmp_path / "engine.db")
-+    run = d.start_run("run")
-+    d.conn.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'digest', 'posted',"
-+                   " 'message 1180000000000000000', ?)", (run, time.time()))
-+    other = d.start_run("run")
-+    d.conn.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'digest', 'failed',"
-+                   " 'post refused (Forbidden 403); retried hourly', ?)", (other, time.time()))
-+    d.conn.commit()
-+    _, c = client_for(tmp_path, d)
-+    page = c.get(f"/runs/{run}").text
-+    assert "posted" in page and "1180000000000000000" not in page   # the message id stays off the page
-+    assert "post refused (Forbidden 403)" in c.get(f"/runs/{other}").text
-+
-+
-+def test_head_requests_work_and_posts_are_refused(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    _, c = client_for(tmp_path, d)
-+    for url in ("/picks", f"/runs/{run}"):
-+        assert c.head(url).status_code < 500                        # never a crash
-+    assert c.post("/picks").status_code in (403, 404, 405)
-+    assert c.post(f"/runs/{run}").status_code in (403, 404, 405)
-+
-+
-+def test_run_page_shows_only_the_settings_hash_prefix(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    h = d.conn.execute("SELECT config_hash FROM run_input WHERE run_id = ?", (run,)).fetchone()[0]
-+    _, c = client_for(tmp_path, d)
-+    page = c.get(f"/runs/{run}").text
-+    assert h[:12] in page and h[:13] not in page
-+
-+
-+
-+# --- T23 review fixes -----------------------------------------------------------------------------
-+def test_backfilled_run_lists_every_added_title(tmp_path):
-+    """A backfill pick it couldn't reproduce has no candidate row, but it was added: it's listed."""
-+    d, run, _ = recorded_run(tmp_path)
-+    picked = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()
-+    rid = add_rec(d, run, picked["lane"], 123456789, "Unreproduced Pick", "imported", imported_days=3)
-+    d.conn.commit()
-+    _, c = client_for(tmp_path, d)
-+    page = c.get(f"/runs/{run}").text
-+    assert "Unreproduced Pick" in page and f'href="/picks/{rid}"' in page and picked["title"] in page
-+
-+
-+def test_title_picked_in_two_lanes_is_added_in_one(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    c0 = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' AND lane = 'movie' LIMIT 1",
-+                        (run,)).fetchone()
-+    d.conn.execute("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, outcome, pick_rank) VALUES"
-+                   " (?, 'anime_movie', 'movie', ?, ?, 'picked', 9)", (run, c0["tmdb_id"], c0["title"]))
-+    rid = add_rec(d, run, "movie", c0["tmdb_id"], c0["title"], "imported", imported_days=1)
-+    d.conn.commit()
-+    _, c = client_for(tmp_path, d)
-+    page = c.get(f"/runs/{run}").text
-+    assert page.count(f'href="/picks/{rid}"') == 1 and "not added (see the run report)" in page
-+
-+
-+def test_unknown_title_in_a_run_is_404(tmp_path):
-+    d, run, _ = recorded_run(tmp_path)
-+    _, c = client_for(tmp_path, d)
-+    assert c.get(f"/runs/{run}/why/movie/1").status_code == 404
-+    assert c.get("/picks/99999999999999999999").status_code == 422          # out of range: not a 500
-+    assert c.get("/picks?page=20000000000000000").status_code == 422
-+    assert c.get("/picks?page=0").status_code == 422
-+
-+
-+def _assert_every_key_shown(page, x):
-+    """Every explain.KEYS value (or message string) appears on the page."""
-+    import html
-+    text = html.unescape(page)
-+    for key in ("title", "reason", "run_kind", "run_trigger", "run_started", "lineage", "outcome"):
-+        assert str(x[key]) in text, key
-+    for key in ("year", "score", "rank", "pick", "features", "sources", "seeds", "runners_up", "added", "feedback",
-+                "rules", "multipliers", "main_genre", "genres", "other_lanes", "drop_reason"):
-+        v = x[key]
-+        if isinstance(v, str):
-+            if key == "drop_reason" and v == "not dropped":
-+                continue
-+            assert v in text, (key, v)
-+    for g in x["gaps"]:
-+        assert g in text, g
-+
-+
-+def test_why_page_shows_every_key_for_an_old_pick(tmp_path):
-+    from recommender.explain import explain
-+    d = DB(tmp_path / "engine.db")
-+    run = d.start_run("run")
-+    rid = d.conn.execute(
++    rid = with_recs(d, run)[0]
++    rec = d.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rid,)).fetchone()
++    run2 = d.start_run("run")
++    d.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, ?, ?, ?, ?, 1)",
++                   (run2, rec["lane"], rec["media_type"], rec["tmdb_id"], rec["title"]))
++    d.conn.execute("INSERT INTO candidate_seed VALUES (?, ?, ?, 777001, ?, 'forward', 0.2)",
++                   (run2, rec["lane"], rec["media_type"], rec["tmdb_id"]))
++    later = d.conn.execute(
 +        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
-+        " added_at, status) VALUES (?, 'movie', 'movie', 5, 'Yearless', NULL, 0.5, '[]', NULL, '{}', ?, 'added')",
-+        (run, time.time())).lastrowid
++        " added_at, status) VALUES (?, ?, ?, 777001, 'The Later Pick', 2025, 0.6, '[]', '', '{}', ?, 'added')",
++        (run2, rec["lane"], rec["media_type"], time.time())).lastrowid
 +    d.conn.commit()
-+    _, c = client_for(tmp_path, d)
-+    x = explain(d, rec_id=rid)
-+    assert x["year"] == "year unknown" and x["pick"].startswith("picked; pick order")
-+    _assert_every_key_shown(c.get(f"/picks/{rid}").text, x)
++    g = gr.pick_graph(d, rid)
++    feeds = [e for e in kinds(g, "edges") if e["kind"] == "feeds"]
++    assert [(e["source"], e["target"]) for e in feeds] == [(f"p:{rid}", f"p:{later}")]
++    assert any(n["id"] == f"p:{later}" and n["label"].startswith("The Later Pick") for n in kinds(g, "nodes"))
++    assert not [e for e in kinds(gr.pick_graph(d, later), "edges") if e["kind"] == "feeds"]   # no feeds backwards
 +
 +
-+def test_why_page_shows_every_key_for_a_ranked_title_in_two_lanes(tmp_path):
-+    from recommender.explain import explain
++def test_default_view_size_cap(tmp_path):
++    """Today's scale (7 picks, top 3 seeds each) is readable untrimmed; a huge graph is trimmed to MAX_NODES."""
 +    d, run, _ = recorded_run(tmp_path)
-+    r = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'ranked' LIMIT 1", (run,)).fetchone()
-+    d.conn.execute("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, outcome, drop_reason) VALUES"
-+                   " (?, 'zz_lane', ?, ?, ?, 'dropped', 'filtered')", (run, r["media_type"], r["tmdb_id"], r["title"]))
-+    d.conn.commit()
-+    _, c = client_for(tmp_path, d)
-+    x = explain(d, run_id=run, media_type=r["media_type"], tmdb_id=r["tmdb_id"])
-+    assert x["pick"].startswith("not picked: ranked") and x["other_lanes"] == ["zz_lane"]
-+    page = c.get(f"/runs/{run}/why/{r['media_type']}/{r['tmdb_id']}").text
-+    _assert_every_key_shown(page, x)
-+    assert "zz_lane" in page
++    with_recs(d, run)
++    week = gr.week_graph(d, run)
++    picks = [n for n in kinds(week, "nodes") if n["kind"] == "pick"]
++    per_pick = {}
++    for e in kinds(week, "edges"):
++        if e["kind"] == "led_to":
++            per_pick[e["target"]] = per_pick.get(e["target"], 0) + 1
++    assert len(picks) == 7 and max(per_pick.values()) <= gr.WEEK_SEEDS and not week["truncated"]
++    assert len(week["nodes"]) <= gr.MAX_NODES
++    big = DB(tmp_path / "big.db")                                   # 40 picks × 3 seeds × 4 viewers each: too many
++    r = big.start_run("run")
++    for p in range(40):
++        big.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                         " added_at, status) VALUES (?, 'movie', 'movie', ?, ?, 0.5, '[]', '{}', 0, 'added')", (r, 1000 + p, f"P{p}"))
++        for s in range(3):
++            sid = 5000 + p * 10 + s
++            big.conn.execute("INSERT INTO candidate_seed VALUES (?, 'movie', 'movie', ?, ?, 'forward', ?)",
++                             (r, 1000 + p, sid, 0.01 * (s + 1)))
++            big.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, 'movie', 'movie', ?, ?, 1)",
++                             (r, sid, f"S{sid}"))
++            for v in range(4):
++                big.conn.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, user_name, finished)"
++                                 " VALUES (?, 'movie', 'movie', ?, ?, 1)", (r, sid, f"viewer{p}-{s}-{v}"))
++    big.conn.commit()
++    g = gr.week_graph(big, r)
++    assert g["truncated"] and len(g["nodes"]) <= gr.MAX_NODES
++    assert len([n for n in kinds(g, "nodes") if n["kind"] == "pick"]) == 40          # picks are never trimmed
++    linked = {x for e in kinds(g, "edges") for x in (e["source"], e["target"])}
++    assert all(n["id"] in linked for n in kinds(g, "nodes") if n["kind"] == "viewer")   # no orphan viewers
 +
 +
-+def test_preview_runs_are_marked_not_live(tmp_path):
-+    d, run, _ = recorded_run(tmp_path, kind="dry-run")
-+    d.conn.execute("UPDATE run SET kind = 'preview' WHERE id = ?", (run,))
-+    d.conn.commit()
-+    _, c = client_for(tmp_path, d)
-+    assert "preview" in c.get("/picks?live=0").text
-+    p = d.conn.execute("SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()
-+    assert "Not live" in c.get(f"/runs/{run}/why/{p[0]}/{p[1]}").text and "Not live" in c.get(f"/runs/{run}").text
++def test_widen_to_week(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    recs = with_recs(d, run)
++    c = client(tmp_path, d)
++    one = c.get(f"/api/graph?rec={recs[0]}").json()
++    week = c.get(f"/api/graph?rec={recs[0]}&widen=week").json()
++    assert one["view"] == "pick" and len([n for n in one["nodes"] if n["data"]["kind"] == "pick"]) >= 1
++    assert week["view"] == "week" and [r["run_id"] for r in week["runs"]] == [run] and week["focus"] == f"p:{recs[0]}"
++    assert {f"p:{r}" for r in recs} <= {n["data"]["id"] for n in week["nodes"]}
++    assert c.get(f"/api/graph?run={run}").json()["view"] == "week"
++    page = c.get(f"/graph?rec={recs[0]}").text
++    assert f"/graph?rec={recs[0]}&amp;widen=week" in page or f"/graph?rec={recs[0]}&widen=week" in page
 +
 +
-+
-+def test_paging_order_is_total_even_with_equal_scores(tmp_path):
-+    """Equal scores in one run and lane: the order still has a unique final key, so no pick is lost
-+    or shown twice across pages."""
-+    from recommender.console.views_picks import PAGE, picks_context
++def test_graph_errors(tmp_path):
 +    d = DB(tmp_path / "engine.db")
-+    run = d.start_run("run")
-+    for i in range(PAGE + 20):
-+        add_rec(d, run, "movie", i + 1, f"T{i}", "added", score=0.5)   # all equal
++    c = client(tmp_path, d)
++    assert c.get("/api/graph").status_code == 400
++    assert c.get("/api/graph?rec=99").status_code == 404 and c.get("/api/graph?run=99").status_code == 404
++    assert c.get("/graph?rec=99").status_code == 404
++    assert c.get("/api/graph?rec=99999999999999999999").status_code == 422
++
++
++def test_nothing_loads_from_a_cdn(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    recs = with_recs(d, run)
++    c = client(tmp_path, d)
++    page = c.get(f"/graph?rec={recs[0]}").text
++    srcs = re.findall(r'<script[^>]+src="([^"]+)"', page)
++    assert srcs and all(s.startswith("/static/") for s in srcs), srcs
++    assert "//" not in "".join(srcs) and "cdn" not in page.lower()
++    for f in ("vendor/cytoscape.min.js", "vendor/dagre.min.js", "vendor/cytoscape-dagre.js", "vendor/htmx.min.js",
++              "graph.js", "vendor/LICENSE.cytoscape", "vendor/LICENSE.htmx", "vendor/VERSIONS"):
++        assert c.get(f"/static/{f}").status_code == 200, f
++    js = c.get("/static/graph.js").text
++    assert "http" not in js                                          # no remote fetches from the graph script
++
++
++
++def test_graph_page_works_under_the_csp(tmp_path):
++    """The CSP (default-src 'self') blocks inline styles; Cytoscape skips its own when this id exists."""
++    d, run, _ = recorded_run(tmp_path)
++    recs = with_recs(d, run)
++    c = client(tmp_path, d)
++    r = c.get(f"/graph?rec={recs[0]}")
++    assert "default-src 'self'" in r.headers["content-security-policy"]
++    assert 'id="__________cytoscape_stylesheet" rel="stylesheet" href="/static/graph.css"' in r.text
++    assert "<style" not in r.text and " style=" not in r.text                 # nothing inline
++    assert ".__________cytoscape_container { position: relative; }" in c.get("/static/graph.css").text
++    vendor = (gr.__file__.rsplit("/", 1)[0]) + "/static/vendor/cytoscape.min.js"
++    assert '"__________cytoscape_stylesheet"' in open(vendor).read()            # the id the library checks
++
++
++def _closed(g):
++    ids = {n["data"]["id"] for n in g["nodes"]}
++    assert len(ids) == len(g["nodes"])
++    eids = [e["data"]["id"] for e in g["edges"]]
++    assert len(eids) == len(set(eids))                                   # stable ids, no duplicate edges
++    for e in g["edges"]:
++        assert e["data"]["source"] in ids and e["data"]["target"] in ids, e
++
++
++def test_pick_without_lineage_is_valid(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    r = d.start_run("run")
++    rid = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                         " added_at, status) VALUES (?, 'movie', 'movie', 9, 'Lone', 0.5, '[]', '{}', 0, 'added')", (r,)).lastrowid
 +    d.conn.commit()
-+    seen = [r["title"] for p in (1, 2) for r in picks_context(d, now=time.time(), page=p)["rows"]]
-+    assert len(seen) == len(set(seen)) == PAGE + 20
++    g = gr.pick_graph(d, rid)
++    assert {n["data"]["kind"] for n in g["nodes"]} == {"pick", "outcome"} and len(g["edges"]) == 1
++    _closed(g)
++
++
++def test_edges_closed_and_no_duplicates(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    with_recs(d, run)
++    _closed(gr.week_graph(d, run))
++
++
++def test_week_with_zero_recommendations_and_unknown_widen(tmp_path):
++    d, run, _ = recorded_run(tmp_path)                                  # a run, but no recommendation rows
++    assert gr.week_graph(d, run)["nodes"] == []
++    recs = with_recs(d, run)
++    c = client(tmp_path, d)
++    assert c.get(f"/api/graph?rec={recs[0]}&widen=bogus").status_code == 422
++    assert c.get("/api/graph?rec=0").status_code == 422
++
++
++def test_html_in_viewer_names_stays_data(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    rid = with_recs(d, run)[0]
++    evil = "<script>alert(1)</script>"
++    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (7, ?, '9', 'seerr')", (evil,))
++    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, rec_id, state)"
++                   " SELECT 7, media_type, tmdb_id, 0, 1, id, 'new' FROM recommendation WHERE id = ?", (rid,))
++    d.conn.commit()
++    c = client(tmp_path, d)
++    r = c.get(f"/api/graph?rec={rid}")
++    assert r.headers["content-type"].startswith("application/json")
++    assert any(n["data"]["label"] == evil for n in r.json()["nodes"])
++    assert evil not in c.get(f"/graph?rec={rid}").text
++    js = c.get("/static/graph.js").text
++    assert "innerHTML" not in js and "document.write" not in js
++
++
++def test_feeds_across_several_later_runs(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    rid = with_recs(d, run)[0]
++    rec = d.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rid,)).fetchone()
++    laters = []
++    for i in range(3):
++        r2 = d.start_run("run")
++        d.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, ?, ?, ?, 'x', 1)",
++                       (r2, rec["lane"], rec["media_type"], rec["tmdb_id"]))
++        d.conn.execute("INSERT INTO candidate_seed VALUES (?, ?, ?, ?, ?, 'forward', 0.2)",
++                       (r2, rec["lane"], rec["media_type"], 888000 + i, rec["tmdb_id"]))
++        laters.append(d.conn.execute(
++            "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features, added_at, status)"
++            " VALUES (?, ?, ?, ?, 'L', 0.6, '[]', '{}', 0, 'added')", (r2, rec["lane"], rec["media_type"], 888000 + i)).lastrowid)
++    d.conn.commit()
++    g = gr.pick_graph(d, rid)
++    assert sorted(e["data"]["target"] for e in g["edges"] if e["data"]["kind"] == "feeds") == sorted(f"p:{x}" for x in laters)
++    _closed(g)
++
++
++def test_trimmed_graph_edges_closed(tmp_path):
++    """After trimming, no edge references a dropped seed or viewer (and orphan viewers are gone)."""
++    big = DB(tmp_path / "big.db")
++    r = big.start_run("run")
++    for p in range(40):
++        big.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                         " added_at, status) VALUES (?, 'movie', 'movie', ?, ?, 0.5, '[]', '{}', 0, 'added')", (r, 1000 + p, f"P{p}"))
++        for s in range(3):
++            sid = 5000 + p * 10 + s
++            big.conn.execute("INSERT INTO candidate_seed VALUES (?, 'movie', 'movie', ?, ?, 'forward', ?)", (r, 1000 + p, sid, 0.01 * (s + 1)))
++            big.conn.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, user_name, finished)"
++                             " VALUES (?, 'movie', 'movie', ?, ?, 1)", (r, sid, f"u{sid}"))
++    big.conn.commit()
++    g = gr.week_graph(big, r)
++    assert g["truncated"]
++    _closed(g)
++    linked = {x for e in g["edges"] for x in (e["data"]["source"], e["data"]["target"])}
++    assert all(n["data"]["id"] in linked for n in g["nodes"] if n["data"]["kind"] == "viewer")
++
++
++def test_vendor_hashes_match_versions(tmp_path):
++    import hashlib
++    from pathlib import Path
++    vdir = Path(gr.__file__).parent / "static" / "vendor"
++    listed = dict(reversed(l.split()) for l in (vdir / "VERSIONS").read_text().splitlines()
++                  if re.match(r"^[0-9a-f]{64}\s", l))
++    assert set(listed) == {"cytoscape.min.js", "dagre.min.js", "cytoscape-dagre.js", "htmx.min.js"}
++    for name, h in listed.items():
++        assert hashlib.sha256((vdir / name).read_bytes()).hexdigest() == h, name
++
++
++
++# --- T24 review fixes -----------------------------------------------------------------------------
++def _seeded_pick(d, run):
++    """A pick with a seed finished by Plex account 5, recorded under Tautulli's name "Sam"."""
++    rid = with_recs(d, run)[0]
++    rec = d.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rid,)).fetchone()
++    d.conn.execute("DELETE FROM candidate_seed WHERE run_id = ? AND lane = ? AND cand_tmdb_id = ?", (run, rec["lane"], rec["tmdb_id"]))
++    d.conn.execute("INSERT INTO candidate_seed VALUES (?, ?, ?, ?, 880001, 'forward', 0.3)",
++                   (run, rec["lane"], rec["media_type"], rec["tmdb_id"]))
++    d.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, ?, ?, 880001, 'Seed S', 1)",
++                   (run, rec["lane"], rec["media_type"]))
++    d.conn.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name, finished)"
++                   " VALUES (?, ?, ?, 880001, 5, 'Sam', 1)", (run, rec["lane"], rec["media_type"]))
++    d.conn.commit()
++    return rid, rec
++
++
++def test_one_person_one_node_and_two_people_never_merged(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    rid, rec = _seeded_pick(d, run)
++    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (5, 'samk', '1', 'seerr')")
++    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (6, 'Sam', '2', 'seerr')")
++    now = time.time()
++    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, rec_id, state)"
++                   " VALUES (5, ?, ?, 0, ?, ?, 'new')", (rec["media_type"], rec["tmdb_id"], now, rid))
++    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer, created_at,"
++                   " updated_at) VALUES ('dm', 1, ?, '2', 6, 'meh', ?, ?)", (rid, now, now))
++    d.conn.commit()
++    g = gr.pick_graph(d, rid)
++    viewers = [n["data"] for n in g["nodes"] if n["data"]["kind"] == "viewer"]
++    pid = f"p:{rid}"
++    finished_seed = next(e["data"]["source"] for e in g["edges"] if e["data"]["kind"] == "finished"
++                         and e["data"]["target"].startswith("s:"))
++    finished_pick = next(e["data"]["source"] for e in g["edges"] if e["data"]["kind"] == "finished"
++                         and e["data"]["target"] == pid)
++    assert finished_seed == finished_pick                            # Sam (Tautulli) and samk (Seerr): one person
++    answerer = next(e["data"]["source"] for e in g["edges"] if e["data"]["kind"] == "answered")
++    assert answerer != finished_pick and len(viewers) == 2           # Plex account 6 is someone else
++    assert "Plex account" not in json_text(g)
++    assert all(re.fullmatch(r"v:\d+", v["id"]) for v in viewers) and "plex_user_id" not in json_text(g)
++
++
++def json_text(g):
++    import json
++    return json.dumps(g)
++
++
++def test_every_answer_is_kept(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    rid = with_recs(d, run)[0]
++    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (5, 'Sam', '1', 'seerr')")
++    now = time.time()
++    rows = [("digest", "10", None, "want"), ("digest", "11", None, "want"), ("digest", "12", None, "loved"),
++            ("dm", "1", 5, "loved"), ("digest", "1", 5, "seen")]
++    for i, (src, did, plex, ans) in enumerate(rows):
++        d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer, created_at,"
++                       " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (src, 100 + i, rid, did, plex, ans, now + i, now + i))
++    d.conn.commit()
++    g = gr.pick_graph(d, rid)
++    label = {n["data"]["id"]: n["data"]["label"] for n in g["nodes"]}
++    answered = {label[e["data"]["source"]]: (e["data"]["answer"], e["data"]["count"])
++                for e in g["edges"] if e["data"]["kind"] == "answered"}
++    assert answered == {gr.ANON: ("want ×2, loved", 3), "Sam": ("loved, seen", 2)}
++
++
++def test_feeds_capped_and_never_over_the_node_limit(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    rid = with_recs(d, run)[0]
++    rec = d.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rid,)).fetchone()
++    for k in range(gr.MAX_FEEDS + 4):                               # a pick that stays a seed for months
++        r2 = d.start_run("run")
++        d.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, ?, ?, ?, 'x', 1)",
++                       (r2, rec["lane"], rec["media_type"], rec["tmdb_id"]))
++        d.conn.execute("INSERT INTO candidate_seed VALUES (?, ?, ?, ?, ?, 'forward', 0.1)",
++                       (r2, rec["lane"], rec["media_type"], 990000 + k, rec["tmdb_id"]))
++        d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                       " added_at, status) VALUES (?, ?, ?, ?, ?, 0.5, '[]', '{}', 0, 'added')",
++                       (r2, rec["lane"], rec["media_type"], 990000 + k, f"Later {k}"))
++    d.conn.commit()
++    g = gr.pick_graph(d, rid)
++    feeds = [e for e in g["edges"] if e["data"]["kind"] == "feeds"]
++    assert len(feeds) == gr.MAX_FEEDS and g["more_feeds"] == 4
++    labels = {n["data"]["label"] for n in g["nodes"]}
++    assert "Later 8" in labels and "Later 0" not in labels         # the newest ones are kept
++
++
++def test_feeds_never_cross_media_types(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    rid = with_recs(d, run)[0]
++    rec = d.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rid,)).fetchone()
++    other = "tv" if rec["media_type"] == "movie" else "movie"
++    lane = "tv" if other == "tv" else "movie"
++    r2 = d.start_run("run")
++    d.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, ?, ?, ?, 'same id', 1)",
++                   (r2, lane, other, rec["tmdb_id"]))
++    d.conn.execute("INSERT INTO candidate_seed VALUES (?, ?, ?, 991000, ?, 'forward', 0.1)", (r2, lane, other, rec["tmdb_id"]))
++    d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                   " added_at, status) VALUES (?, ?, ?, 991000, 'Other type', 0.5, '[]', '{}', 0, 'added')", (r2, lane, other))
++    d.conn.commit()
++    assert not [e for e in gr.pick_graph(d, rid)["edges"] if e["data"]["kind"] == "feeds"]
++
++
++def test_week_means_the_calendar_week(tmp_path):
++    """A topoff the day after the Monday run is in the same week; the next week's run isn't."""
++    d = DB(tmp_path / "engine.db")
++    mon = __import__("datetime").datetime(2026, 11, 30, 10, 0, tzinfo=gr.TZ).timestamp()
++    ids = []
++    for when, title in ((mon, "Monday pick"), (mon + 86400, "Topoff pick"), (mon + 7 * 86400, "Next week")):
++        r = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, 'run', 'ok')", (when,)).lastrowid
++        d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                       " added_at, status) VALUES (?, 'movie', 'movie', ?, ?, 0.5, '[]', '{}', 0, 'added')", (r, r, title))
++        ids.append(r)
++    d.conn.commit()
++    labels = {n["data"]["label"] for n in gr.week_graph(d, ids[1])["nodes"] if n["data"]["kind"] == "pick"}
++    assert labels == {"Monday pick", "Topoff pick"}
++
++
++def test_seed_that_was_an_earlier_pick_links_back(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    rid, rec = _seeded_pick(d, run)
++    early = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (1, 'run', 'ok')").lastrowid
++    d.conn.execute("UPDATE run SET id = 0 WHERE id = ?", (early,))
++    old = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                         " added_at, status) VALUES (0, ?, ?, 880001, 'Seed S', 0.5, '[]', '{}', 0, 'converted')",
++                         (rec["lane"], rec["media_type"])).lastrowid
++    d.conn.commit()
++    seed = next(n["data"] for n in gr.pick_graph(d, rid)["nodes"] if n["data"]["kind"] == "seed")
++    assert seed["href"] == f"/picks/{old}" and seed["was_pick"]
++
++
++def test_runs_meta_carries_lineage_gaps(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    r = d.conn.execute("INSERT INTO run (started_at, kind, status, lineage, lineage_gaps) VALUES (1, 'run', 'ok',"
++                       " 'backfill', '[\"seed weights not recorded for this run\"]')").lastrowid
++    rid = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                         " added_at, status) VALUES (?, 'movie', 'movie', 1, 'T', 0.5, '[]', '{}', 0, 'added')", (r,)).lastrowid
++    d.conn.commit()
++    assert gr.pick_graph(d, rid)["runs"] == [{"run_id": r, "kind": "run", "lineage": "backfill",
++                                              "gaps": ["seed weights not recorded for this run"]}]
++
++
++def test_graph_is_linked_from_the_why_and_run_pages(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    rid = with_recs(d, run)[0]
++    c = client(tmp_path, d)
++    assert f'href="/graph?rec={rid}"' in c.get(f"/picks/{rid}").text
++    assert f'href="/graph?run={run}"' in c.get(f"/runs/{run}").text
++
++
++def test_graph_js_handles_errors_and_empty_graphs():
++    js = open(gr.__file__.rsplit("/", 1)[0] + "/static/graph.js").read()
++    assert "r.ok" in js and ".catch(" in js and "Nothing to show" in js and "innerHTML" not in js
++    assert "wheelSensitivity" not in js
++
++
++
++def test_trimming_drops_fed_picks_oldest_first_and_keeps_own_picks(tmp_path, monkeypatch):
++    """Past the node limit, fed picks go after seeds, oldest run first (ids crossing a digit
++    boundary sort numerically), the view's own picks all stay, the graph stays closed, and the
++    hidden ones are counted."""
++    d = DB(tmp_path / "engine.db")
++    base = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (1000, 'run', 'ok')").lastrowid
++    own = [d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                          " added_at, status) VALUES (?, 'movie', 'movie', ?, ?, 0.5, '[]', '{}', 0, 'added')",
++                          (base, 100 + i, f"Own {i}")).lastrowid for i in range(3)]
++    d.conn.execute("UPDATE sqlite_sequence SET seq = 995 WHERE name = 'recommendation'")   # later ids cross 999 → 1000
++    fed_ids = []
++    for k in range(5):                                               # each own pick feeds a later run's pick
++        r2 = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, 'run', 'ok')",
++                            (1000 + (k + 1) * 7 * 86400,)).lastrowid           # later weeks: not the view's own
++        for i in range(3):
++            d.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, rank) VALUES (?, 'movie', 'movie', ?, 'x', 1)",
++                           (r2, 100 + i))
++            d.conn.execute("INSERT INTO candidate_seed VALUES (?, 'movie', 'movie', ?, ?, 'forward', 0.1)", (r2, 5000 + k * 10 + i, 100 + i))
++            fed_ids.append(d.conn.execute(
++                "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features, added_at,"
++                " status) VALUES (?, 'movie', 'movie', ?, ?, 0.5, '[]', '{}', 0, 'added')", (r2, 5000 + k * 10 + i, f"Fed {k}.{i}")).lastrowid)
++    d.conn.commit()
++    assert min(fed_ids) < 1000 <= max(fed_ids)
++    monkeypatch.setattr(gr, "MAX_NODES", 12)                         # 3 own + 3 outcomes + 15 fed: too many
++    g = gr.week_graph(d, base)
++    ids = {n["data"]["id"] for n in g["nodes"]}
++    assert {f"p:{i}" for i in own} <= ids and len(g["nodes"]) <= 12 and g["truncated"]
++    kept = [n["data"] for n in g["nodes"] if n["data"].get("fed")]
++    dropped_runs = {d.conn.execute("SELECT run_id FROM recommendation WHERE id = ?", (f,)).fetchone()[0]
++                    for f in fed_ids if f"p:{f}" not in ids}
++    assert kept and dropped_runs and max(dropped_runs) <= min(k["run_id"] for k in kept)   # oldest runs went first
++    linked = {x for e in g["edges"] for x in (e["data"]["source"], e["data"]["target"])}
++    assert linked <= ids                                            # closed: no edge to a dropped node
++    assert g["more_feeds"] >= 15 - len(kept)
+diff --git a/tests/test_web_perf.py b/tests/test_web_perf.py
+index 7dd52dd..09dbf3f 100644
+--- a/tests/test_web_perf.py
++++ b/tests/test_web_perf.py
+@@ -88,7 +88,8 @@ def test_pages_under_2s_synthetic_year(tmp_path):
+     assert "Preview title" in client.get("/picks?live=0").text      # the not-live list is really exercised
+     for path in ("/", "/picks", "/picks?lane=tv&status=imported", "/picks?live=0", "/picks?live=0&lane=tv",
+                  f"/picks/{rec_id}",
+-                 f"/runs/{run}", f"/runs/{run}/why/movie/{tid}"):
++                 f"/runs/{run}", f"/runs/{run}/why/movie/{tid}", f"/api/graph?rec={rec_id}",
++                 f"/api/graph?rec={rec_id}&widen=week", f"/api/graph?run={run}", f"/graph?rec={rec_id}"):
+         t = time.perf_counter()
+         r = client.get(path)
+         took = time.perf_counter() - t

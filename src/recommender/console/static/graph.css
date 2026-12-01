@@ -1,0 +1,4 @@
+/* The graph page. Cytoscape would inject an inline <style> (blocked by the CSP: default-src 'self');
+   this sheet carries the same rule and has the id Cytoscape checks, so it doesn't try. */
+.__________cytoscape_container { position: relative; }
+#graph { position: relative; width: 100%; height: 70vh; min-height: 360px; border: 1px solid var(--line); border-radius: 6px; }
