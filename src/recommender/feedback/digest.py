@@ -63,6 +63,7 @@ import aiohttp
 import discord
 
 from ..config import Config
+from ..clients.plex import external_ids
 from ..console.bot import BotHolder
 from ..console.health import DIGEST_FAILED_KEY, clear_digest_failed, mark_digest_failed
 from ..db import DB
@@ -83,7 +84,12 @@ OVERDUE_S = 3600              # M6.1: posted within the hour of the run finishin
 GIVE_UP_S = 24 * 3600         # a digest still `posting` a day after its claim is `failed`
 UNKNOWN_CHANNEL = 10003
 UNKNOWN_MESSAGE = 10008
-EDITS_GIVE_UP_S = 30 * 86400    # status edits continue until 30 days after closing (M6.7); then stop
+MACHINE_KEY = "plex_machine_id"
+FULL_CHECK_KEY = "digest_status_full_at"
+FULL_CHECK_S = 86400           # the daily full listing: catches late finds and titles removed since
+MASS_MISS_HOLD_S = 86400       # most links missing at once: removal waits a day (see status_check)
+MOVIE_ROLES, SHOW_ROLES = ("movies", "anime_movies"), ("tv", "anime")
+EDITS_GIVE_UP_S = 30 * 86400    # an edit failing continuously this long stops (status edits have no age limit)
 EDIT_ALERT_S = 15 * 60         # an edit failing this long is visible on /healthz
 EDIT_EVERY_S = 60             # at most one edit per digest per minute (M6.11: within 5 min)
 UNSAVED = "Sorry, that didn't save. Please try again in a minute."
@@ -244,9 +250,10 @@ class _Answers:
 
     def _edit_failed(self, d: sqlite3.Row, now: float, what: str, *, refused: bool) -> None:
         """Still owed: retried a minute later (unknown outcomes) or hourly (refusals). `edit_failed_at`
-        makes a lasting failure visible on /healthz; past EDITS_GIVE_UP_S after closing it stops."""
-        if now > d["closes_at"] + EDITS_GIVE_UP_S:
-            self._edits_stopped(d, f"edits gave up 30 days after closing ({what})")
+        makes a lasting failure visible on /healthz; after EDITS_GIVE_UP_S of *continuous* failure it
+        stops (measured from the first failure, not from closing: old digests get status edits too)."""
+        if d["edit_failed_at"] is not None and now - d["edit_failed_at"] > EDITS_GIVE_UP_S:
+            self._edits_stopped(d, f"edits gave up after 30 days of failing ({what})")
             return
         self.store.write_now(lambda c: c.execute(
             "UPDATE digest SET last_edit_at = ?, edit_failed_at = COALESCE(edit_failed_at, ?), error = ?,"
@@ -320,10 +327,141 @@ def _text_view(text: str) -> discord.ui.LayoutView:
     return view
 
 
-class DigestService(_Answers):
+class _Status:
+    """T21 (M6.7), every 15 min:
+    - Picks not yet settled (`coming`, `removed`, `not_coming`) are matched by TMDB id against Plex's
+      newest items (the full listing once a day), for as long as the engine can still change them
+      (`follow_s`: past the download grace period and the digest's closing): found → `playable` with
+      its ratingKey ("Watch on Plex"); a `coming` pick whose rec is `failed_download` → `not_coming`
+      ("Not coming after all"). A re-added title or a late download turns playable again.
+    - Playable picks are checked by ratingKey with no time limit (never a broken link): a key Plex
+      no longer has on two passes in a row (a glitch can't remove links) → `removed` ("No longer on
+      Plex"), unless the title is found again under a new key, which the link follows.
+    - The server's machineIdentifier is re-read daily; if it changed (a reinstall), every digest with
+      a playable pick is re-edited.
+    Each change marks the digest dirty; the edit loop applies it (closed digests too: counts stay frozen)."""
+
+    def follow_s(self) -> float:
+        return max(self.cfg.discord.digest_close_days + 30, self.cfg.lifecycle.download_grace_days + 14) * 86400.0
+
+    def _unsettled(self, now: float) -> list[sqlite3.Row]:
+        return self.db.conn.execute(
+            "SELECT dp.digest_id, dp.rec_id, dp.status, dp.rating_key, rec.media_type, rec.tmdb_id,"
+            " rec.status AS rec_status FROM digest_pick dp JOIN digest d ON d.id = dp.digest_id"
+            " JOIN recommendation rec ON rec.id = dp.rec_id WHERE d.state IN ('posted', 'closed')"
+            " AND d.posted_at >= ? AND dp.status IN ('coming', 'removed', 'not_coming')",
+            (now - self.follow_s(),)).fetchall()
+
+    def _playable(self) -> list[sqlite3.Row]:
+        return self.db.conn.execute(
+            "SELECT dp.digest_id, dp.rec_id, dp.rating_key, dp.missing_since, rec.media_type, rec.tmdb_id"
+            " FROM digest_pick dp JOIN digest d ON d.id = dp.digest_id JOIN recommendation rec ON rec.id = dp.rec_id"
+            " WHERE d.state IN ('posted', 'closed') AND dp.status = 'playable'"
+            " AND (d.error IS NULL OR d.error NOT LIKE 'edits stopped:%')").fetchall()
+
+    def _listings(self, full: bool) -> dict[tuple[str, int], str]:
+        """{(media_type, tmdb_id): ratingKey} from the movie and show sections; duplicates keep the newest."""
+        found: dict[tuple[str, int], tuple[float, str]] = {}
+        for section, role in self.cfg.plex_sections.items():
+            mt = "movie" if role in MOVIE_ROLES else "tv" if role in SHOW_ROLES else None
+            if mt is None:
+                continue
+            for it in (self.plex.section_items(section) if full else self.plex.recently_added(section)):
+                tmdb = external_ids(it).get("tmdb")
+                if tmdb and tmdb.isdigit() and it.get("ratingKey"):
+                    added = float(it.get("addedAt") or 0)
+                    key = (mt, int(tmdb))
+                    if key not in found or added > found[key][0]:
+                        found[key] = (added, str(it["ratingKey"]))
+        return {k: v[1] for k, v in found.items()}
+
+    def _machine(self, refresh: bool) -> tuple[str | None, list[int]]:
+        """(a new machineIdentifier to store, digests to re-edit). Read when none is cached or `refresh`;
+        the caller stores it in the same transaction as the re-edit marks, so a failure in between
+        can't lose them."""
+        current = kv_get(self.db.conn, MACHINE_KEY)
+        if current is not None and not refresh:
+            return None, []
+        machine = self.plex.identity()
+        if not (isinstance(machine, str) and re.fullmatch(r"[0-9a-f]{40}", machine)):
+            log.warning("digest status: Plex /identity gave an unexpected machineIdentifier; links unchanged")
+            return None, []
+        if machine == current:
+            return None, []
+        redo = [] if current is None else [r[0] for r in self.db.conn.execute(
+            "SELECT DISTINCT digest_id FROM digest_pick WHERE status = 'playable'")]
+        return machine, redo
+
+    def status_check(self, now: float) -> dict[str, int]:
+        """One status pass (a worker thread: Plex calls are blocking). Returns counts of changes."""
+        out = {"playable": 0, "not_coming": 0, "removed": 0}
+        unsettled, playable = self._unsettled(now), self._playable()
+        if self.plex is None or not (unsettled or playable):
+            return out
+        last_full = float(kv_get(self.db.conn, FULL_CHECK_KEY) or 0)
+        full = now - last_full >= FULL_CHECK_S
+        new_machine, redo = self._machine(refresh=full)
+        found = self._listings(full) if unsettled or playable else {}
+        keys = [p["rating_key"] for p in playable if p["rating_key"]]
+        alive = self.plex.existing_keys(keys) if playable else set()
+        gone = [p for p in playable if p["rating_key"] not in alive and (p["media_type"], p["tmdb_id"]) not in found]
+        # most links "missing" at once may be a Plex failure, not a deletion spree: still recorded, but
+        # removed only after MASS_MISS_HOLD_S (a glitch shorter than that removes nothing; a real mass
+        # deletion clears within a day instead of holding dead links for weeks)
+        suspicious = len(playable) >= 3 and len(gone) > len(playable) // 2
+        if suspicious:
+            log.warning("digest status: %d of %d playable titles look missing at once; removal held for 24 h",
+                        len(gone), len(playable))
+        changes: list[tuple[int, int, str, str | None]] = []
+        missing: list[tuple[int, int, float | None]] = []           # (digest, rec, missing_since or None = clear)
+        for p in unsettled:
+            key = (p["media_type"], p["tmdb_id"])
+            if key in found:
+                changes.append((p["digest_id"], p["rec_id"], "playable", found[key]))
+            elif p["status"] == "coming" and p["rec_status"] == "failed_download":
+                changes.append((p["digest_id"], p["rec_id"], "not_coming", None))
+        for p in playable:
+            key = (p["media_type"], p["tmdb_id"])
+            if key in found and found[key] != p["rating_key"]:      # re-added under a new key: follow it
+                changes.append((p["digest_id"], p["rec_id"], "playable", found[key]))
+            elif p["rating_key"] in alive or key in found:
+                if p["missing_since"] is not None:
+                    missing.append((p["digest_id"], p["rec_id"], None))
+            elif p["missing_since"] is None:
+                missing.append((p["digest_id"], p["rec_id"], now))   # first miss: confirm on the next pass
+            elif not suspicious or now - p["missing_since"] >= MASS_MISS_HOLD_S:
+                changes.append((p["digest_id"], p["rec_id"], "removed", None))
+
+        def write(c: sqlite3.Connection) -> None:
+            for did, rid, status, rk in changes:
+                c.execute("UPDATE digest_pick SET status = ?, rating_key = ?, missing_since = NULL"
+                          " WHERE digest_id = ? AND rec_id = ?", (status, rk, did, rid))
+            for did, rid, since in missing:
+                c.execute("UPDATE digest_pick SET missing_since = ? WHERE digest_id = ? AND rec_id = ?", (since, did, rid))
+            for did in {ch[0] for ch in changes} | set(redo):
+                c.execute("UPDATE digest SET dirty = dirty + 1 WHERE id = ? AND state IN ('posted', 'closed')", (did,))
+            if full:
+                kv_set(c, FULL_CHECK_KEY, str(now))
+            if new_machine:
+                kv_set(c, MACHINE_KEY, new_machine)
+        if changes or missing or redo or full or new_machine:       # nothing new: no write transaction
+            self.store.write_now(write)
+        for _, _, status, _ in changes:
+            out[status] = out.get(status, 0) + 1
+        return out
+
+    async def status_pass(self) -> dict[str, int]:
+        out = await asyncio.to_thread(self.status_check, self.clock())
+        if any(out.values()):
+            log.info("digest status: %s", out)
+        return out
+
+
+class DigestService(_Answers, _Status):
     def __init__(self, *, db: DB, store: FeedbackStore, cfg: Config, holder: BotHolder,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, plex=None):
         self.db, self.store, self.cfg, self.holder, self.clock = db, store, cfg, holder, clock
+        self.plex = plex                          # clients.plex.Plex, for the playable status (T21)
         self.late_answers_skipped = 0             # answers replayed after closing (the counts stay frozen)
 
     # --- reads (worker threads) -------------------------------------------------------------------
@@ -348,6 +486,7 @@ class DigestService(_Answers):
         """The digest as it should look now (posting and, from T20, every edit)."""
         d = self.db.conn.execute("SELECT d.*, r.started_at, r.run_trigger FROM digest d JOIN run r ON r.id = d.run_id"
                                  " WHERE d.id = ?", (digest_id,)).fetchone()
+        machine = kv_get(self.db.conn, MACHINE_KEY)
         picks = []
         for p in self.db.conn.execute(
                 "SELECT dp.*, rec.lane, rec.title, rec.year, rec.score, rec.status AS rec_status"
@@ -356,9 +495,12 @@ class DigestService(_Answers):
             counts = {r[0]: r[1] for r in self.db.conn.execute(
                 "SELECT answer, COUNT(*) FROM feedback WHERE source = 'digest' AND ref_id = ? AND rec_id = ?"
                 " GROUP BY answer", (digest_id, p["rec_id"]))}
-            status = {"coming": "on_its_way", "playable": "playable", "not_coming": "not_coming"}.get(p["status"], "on_its_way")
+            status = {"coming": "on_its_way", "playable": "playable", "not_coming": "not_coming",
+                      "removed": "removed"}.get(p["status"], "on_its_way")
+            plex = (machine, p["rating_key"]) if status == "playable" and machine and p["rating_key"] else None
             picks.append(DigestPick(rec_id=p["rec_id"], lane=p["lane"], title=p["title"] or "?", year=p["year"],
-                                    score=p["score"], reason=p["reason"] or "", status=status, counts=counts))
+                                    score=p["score"], reason=p["reason"] or "", status=status, plex=plex,
+                                    counts=counts))
         return DigestContent(digest_id=digest_id,
                              run_date=dt.datetime.fromtimestamp(d["started_at"], TZ).date(),
                              scheduled=d["run_trigger"] == "schedule", picks=picks,

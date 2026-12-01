@@ -1,27 +1,32 @@
-Task: T20    Date: 2026-11-30    Result: PASS
-Suite: 772/772  (command: uv run pytest -q)
+Task: T21    Date: 2026-11-30    Result: PASS
+Suite: 806/806  (command: uv run pytest -q)
 
-New/changed tests (tests/test_digest.py), added by the tester on top of the 18 from the build:
-- test_pick_from_another_digest_is_refused — mixed digest/rec ids in select and change get a private "isn't active", nothing stored (M6.8 control validation)
-- test_confirmation_for_a_late_answerer_shows_only_their_own — confirmation after other users answered shows no names or counts (M6.9 privacy)
-- test_closed_digest_view_has_no_action_row_and_status_edits_continue — closed view has no ActionRow; a closed digest marked dirty is still edited (M6.12, needed by T21)
-- test_two_digests_edit_in_the_same_pass — both edited, both end clean (M6.10)
-- test_not_ready_bot_still_closes_in_the_db_and_edits_later — closing is stored while the bot is down, edited when it returns, not counted twice (M6.12)
-- test_change_button_after_the_digest_was_deleted — a deleted digest refuses the change and stores nothing
-- test_not_found_other_than_unknown_message_is_a_plain_failure — NotFound with code 10003 is retried, never marked deleted (error classification)
-- test_answering_does_not_touch_a_deleted_digests_dirty — a deleted digest refuses answers
+New/changed tests (tests/test_digest.py). The builder added 13 (T21 section); the tester added 8 more:
+- test_anime_show_matched_in_anime_section_and_other_roles_ignored: a tv pick matches in an `anime` section; a `music` section is never listed.
+- test_anime_movie_role_matches_movies: the `anime_movies` role counts as a movie section.
+- test_no_open_picks_no_plex_calls: no picks means no Plex calls (not even identity).
+- test_full_listing_timestamp_advances_only_after_a_good_full_pass: a failed full pass leaves `digest_status_full_at` unset, so it is retried; a recent-only pass leaves it alone.
+- test_playable_stays_playable_when_rec_later_fails_download: characterises the code's choice (the link stays, since the title is on Plex).
+- test_removed_pick_is_final_even_if_it_returns: characterises that a `removed` pick is not followed again (see Notes).
+- test_malformed_machine_id_drops_the_link: a bad kv machine id gives no "Watch on Plex" and no injected URL.
+- test_two_digests_sharing_a_title_both_update: one rec in two digests turns playable in both.
+Builder's tests cover: test_playable_link_within_hour, test_failed_download_not_coming, test_no_link_before_playable, test_status_updates_after_close_counts_frozen, removal only on a complete listing, re-added title follows the new key, 30-day cutoff, Plex down propagates, Plex client calls, console wiring.
 
-Mutation check: making `_edited` clear dirty unconditionally makes test_answer_during_an_edit_keeps_it_dirty fail (the only failure); source restored afterwards (suite 772 green).
+Mutation check: with `complete` removed from the removal condition (scratch copy, src untouched), test_removed_from_plex_drops_the_link_only_on_a_complete_listing fails. Good.
 
 Failures: none.
 
-Observations (not failures):
-- On a bad or inactive control, handle_change replies with a new private followup (NOT_THIS) rather than editing the old confirmation. It is still private and stores nothing; tests assert that behaviour.
-
 Untested criteria (and why):
-- Real Discord rendering of the confirmation and change buttons (client behaviour; T22 checks on desktop and phone).
-- The 30 s loop cadence itself (the supervisor wiring is checked by test_console_wires_answers_and_the_edit_loop; edit_pass is tested directly).
+- Live Plex (real GUID formats, deep link opens in the app): no network in tests; belongs to T22.
+- `recently_added` returns only the first 50 by addedAt: the sort/size params are asserted, the cut-off is the server's.
+
+Notes for the reviewer / owner (not failures):
+- A `removed` pick is final: if Maintainerr deletes a title and it is re-added later, the digest never goes back to playable (the status filter is coming/playable). Acceptable if intended; a one-line change if not.
+- A playable pick whose rec turns `failed_download` stays playable (only `coming` is checked). Reasonable.
+- A `coming` pick that is absent while the rec is `failed_download` becomes not_coming even if a later full listing would find it; not reversible (not_coming is not in the filter).
 
 ## Re-run after review fixes (main session)
-Result: PASS. Suite: see below. Covered: lasting edit failures (403, Unknown Channel 10003, 5xx) stay owed, never `deleted`, are retried (refusals hourly), show on /healthz after 15 min and clear once fixed; malformed edits stop with a reason (run_followup `edits_stopped`, the report) and no lasting alert; edits give up 30 days after closing; a failed closing edit lands later; one bad digest doesn't stall the others; an answer closing between the check and the write isn't stored (and the viewer is told); a queued answer is really queued, replays once, and a replay after closing is skipped; answers on a `posting` digest are kept and shown once adopted; failed or deleted digests give a note; closing takes no write lock when nothing is due.
-Suite: 786 passed, 2 warnings in 48.52s
+Result: PASS. Suite 814/814. Status tracking reworked. Unsettled picks (coming, removed, not_coming) are followed by TMDB id for `follow_s` = max(close + 30, grace + 14) days. Playable picks are checked by ratingKey every pass with no time limit, and removed after two consecutive misses. Covered: failed_download at day 35 → not_coming; a link four months old removed when deleted; removed → playable when re-added; not_coming → playable on a late download; a listing without Guids removes nothing; a changed machine id re-edits links; duplicates keep the newest; a quiet pass writes nothing; `existing_keys` (chunking, 404, dedup); the recent window is 100.
+
+## Re-run after the second review (main session)
+Result: PASS. Suite 818/818. Edits give up only after 30 days of continuous failure (an old digest's one-off 503 is retried); a whole-chunk 404 falls back to per-key checks; most links "missing" at once isn't counted; a changed machine id and its re-edit marks are written together (a failed listing in between loses neither).

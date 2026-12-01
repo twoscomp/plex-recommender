@@ -35,7 +35,8 @@ LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a p
                 "kids_refresh": 13 * 3600,   # two 6-hourly refreshes missed: the kids list is going stale
                 "dm_send": 30 * 60,          # DMs stuck (only when the bot token is set)
                 "digest_post": 30 * 60,      # a digest pass failing every time (only with the bot token)
-                "digest_edit": 30 * 60}      # the edit pass itself failing (DB-level); Discord errors use the sticky
+                "digest_edit": 30 * 60,      # the edit pass itself failing (DB-level); Discord errors use the sticky
+                "digest_status": 3 * 3600}   # Plex unreachable for hours: statuses and links go stale
 
 
 def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:

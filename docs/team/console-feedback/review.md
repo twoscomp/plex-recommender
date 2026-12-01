@@ -1,20 +1,23 @@
-# Review: T20 digest answers, edits and closing
+# Review: T21 playable status and Watch on Plex
 
-**Final verdict: PASS** (same reviewer, two re-checks; suite 787/787)
+**Final verdict: PASS** (same reviewer, three re-checks; suite 819/819)
 
 ## First review: CHANGES REQUESTED (all fixed)
-1. **[major] Lasting edit failures were invisible and endless:** every per-digest error was caught, so `/healthz` stayed green while counts and the closing edit never landed (a post with live selects answering "closed"), retried every minute forever. **Fixed:** edits classified like posts (Unknown Message → deleted; refused → hourly; unknown → a minute later; malformed → stopped); `edit_failed_at` raises the sticky after 15 min and clears on success; edits stop 30 days after closing; the reason is recorded once in run_followup and the report; `content()` is inside the per-digest try.
-2. [minor] The open/closed check ran outside the write. **Fixed:** re-checked inside the transaction (direct writes tell the viewer; queued replays after closing are skipped and counted).
-3. [minor] Answers on a `posting` digest (post already live) were dropped. **Fixed:** stored and shown once adopted; failed or deleted digests give a note.
-4. [minor] `_close_due` took a write lock every 30 s. **Fixed:** read first.
-5. [minor] One bad digest stalled all edits. **Fixed:** per-digest isolation.
+1. **[blocker] "Not coming after all" never appeared:** picks were followed for 30 days after posting, but lifecycle marks `failed_download` only after its 30-day grace period on a weekly run (day ~35). **Fixed:** unsettled picks are followed for `follow_s` = max(close + 30, grace + 14) days.
+2. **[major] Links outlived the follow window:** unwatched picks are deleted around day 60 and their links would stay dead; inside the window a deletion took up to a day to catch. **Fixed:** playable picks are checked by ratingKey every pass with no time limit (`Plex.existing_keys`), removed after two consecutive misses.
+3. **[major] `removed` and `not_coming` were terminal.** **Fixed:** they turn playable again when the title is found (re-added, or a late download).
+Minors fixed: the machine id is re-read daily and validated (a change re-edits links); removal no longer uses a listing-completeness heuristic (Guid-less listings can't remove anything); duplicates keep the newest item; a quiet pass writes nothing; the recent window is 100.
 
-## Re-check: PASS (three minors fixed)
-Stopped edits are terminal (never retried by later answers or status bumps; reported once); the /healthz text covers edit failures ("digest: not posted, failed, or edits failing (see the console)"); late replays are counted.
+## Re-check: CHANGES REQUESTED (fixed)
+1. [major] Edits on digests older than 44 days stopped after one transient failure (the give-up was measured from closing). **Fixed:** give up after 30 days of *continuous* failure.
+2. [major] `existing_keys` relied on unverified Plex batch behaviour. **Fixed:** a multi-key 404 is re-asked one key at a time.
+3. [minor] The new machine id and its re-edit marks were separate transactions. **Fixed:** one transaction.
 
-## Second re-check: PASS
-Cosmetic notes applied: the report line is no longer doubled; the run_followup assertion now checks status and time are unchanged.
+## Re-check 2: CHANGES REQUESTED (fixed)
+[major] The mass-miss guard had no time limit (dead links held for weeks after a real mass deletion). **Fixed:** misses are recorded; removal waits 24 h when most links go missing at once.
 
-Carried: T22 (Components V2 on the followup replacing the thinking message; the done-when reworded to "within 5 min, at most one edit per 60 s"). Checklist: two new lines (lasting failures in catch-all loops; open/closed re-checks inside the write, including replays).
+## Re-check 3: PASS, no findings.
 
-The tester's first pass: PASS (772) with a mutation check on the dirty counter.
+Carried: T17 (v4 freezes at first deploy; the digest columns added through T21), T22 (the TVDB-only TV match). Checklist: one new line (windows derived from upstream timing; unbounded checks for "never broken"; time-bounded holds).
+
+The tester's first pass: PASS (806) with a mutation check; its three "final state" characterisations were deliberately reversed by the review fixes.

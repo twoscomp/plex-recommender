@@ -50,6 +50,8 @@ when a new class of bug gets past the first review.
 - [ ] A loop that catches per-item errors still makes a *lasting* failure visible (a sticky or a health condition with an age), gives it an end (terminal reason recorded once), and isolates items (one bad item never stalls the rest). Lesson (T20): Discord edit refusals were swallowed forever with /healthz green.
 - [ ] "Open/closed" checks that guard a write are repeated inside the write's transaction, including for writes replayed from a retry queue. Lesson (T20).
 
+- [ ] A follow/observe window is derived from when the upstream state can actually change (e.g. the engine's grace period plus its weekly cadence), not a round number; "never broken" promises are checked with no time limit; and a safety hold against bulk changes has a time bound. Lesson (T21).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

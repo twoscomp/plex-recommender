@@ -1100,15 +1100,37 @@ def test_malformed_edit_stops_with_a_reason(env):
     assert len(env.world.edits) == 0 and sticky(env) is None        # stopped; no endless alert
 
 
-def test_edits_give_up_30_days_after_closing(env):
+def test_edits_give_up_after_30_days_of_continuous_failure(env):
     did, recs, rid = posted(env)
     svc = env.service()
+    answer(env, svc, ALEX, did, recs[0], "want")
     env.world.edit_error = http_error(discord.Forbidden, 403)
-    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 31 * 86400
-    asyncio.run(svc.edit_pass())                                    # closes, then the closing edit fails
+    asyncio.run(svc.edit_pass())                                    # the first failure
+    assert digest_rows(env.d)[0]["error"].startswith("edit failed")
+    env.clock["t"] += 31 * 86400                                    # still failing a month later
+    asyncio.run(svc.edit_pass())
     row = digest_rows(env.d)[0]
-    assert row["state"] == "closed" and row["dirty"] == 0 and "gave up" in row["error"]
+    assert row["dirty"] == 0 and "after 30 days of failing" in row["error"]
     assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "edits_stopped"
+
+
+def test_an_old_digests_status_edit_survives_one_transient_failure(env):
+    """Day 120: a removal edit hits one 503. It's retried and lands, not stopped (an old digest's
+    status edits have no age limit)."""
+    did, recs, _ = posted(env)
+    svc = env.service()
+    env.clock["t"] += 120 * 86400
+    asyncio.run(svc.edit_pass())                                    # closes it
+    env.d.conn.execute("UPDATE digest SET dirty = dirty + 1 WHERE id = ?", (did,))   # a status change
+    env.d.conn.commit()
+    env.world.edit_error = http_error(discord.DiscordServerError, 503)
+    env.clock["t"] += 61
+    asyncio.run(svc.edit_pass())
+    row = digest_rows(env.d)[0]
+    assert row["dirty"] > 0 and not row["error"].startswith("edits stopped")
+    env.world.edit_error = None
+    env.clock["t"] += 61
+    assert asyncio.run(svc.edit_pass()) == 1 and digest_rows(env.d)[0]["error"] is None
 
 
 def test_failed_closing_edit_lands_later(env):
@@ -1258,3 +1280,553 @@ def test_stopped_edits_are_terminal_and_reported_once(env):
     assert text.count("Digest edits stopped") == 1 and "stopped: edits stopped" not in text
     assert first[0] == "edits_stopped"
     assert tuple(env.d.conn.execute("SELECT status, at FROM run_followup WHERE run_id = ?", (rid,)).fetchone()) == first
+
+
+# --- T21: playable status and Watch on Plex --------------------------------------------------------
+MACHINE = "ab" * 20
+
+
+class FakePlex:
+    def __init__(self):
+        self.library = {"1": [], "2": []}                          # section 1 movies, section 2 tv
+        self.calls = []
+        self.fail = None
+
+    def identity(self):
+        self.calls.append("identity")
+        return MACHINE
+
+    def _items(self, section):
+        if self.fail:
+            raise self.fail
+        return [{"ratingKey": rk, "Guid": [{"id": f"tmdb://{tid}"}]} for tid, rk in self.library[section]]
+
+    def recently_added(self, section, size=100):
+        self.calls.append(("recent", section))
+        return self._items(section)[-size:]
+
+    def existing_keys(self, keys):
+        self.calls.append(("keys", tuple(keys)))
+        if self.fail:
+            raise self.fail
+        have = {rk for sec in self.library.values() for _, rk in sec}
+        return {k for k in keys if k in have}
+
+    def section_items(self, section):
+        self.calls.append(("all", section))
+        return self._items(section)
+
+
+def status_env(env):
+    plex = FakePlex()
+
+    def service(**over):
+        c = cfg(env.tmp, **over)
+        c.plex_sections = {"1": "movies", "2": "tv"}
+        return DigestService(db=env.d, store=FeedbackStore(env.d), cfg=c, holder=Holder(env.world),
+                             clock=lambda: env.clock["t"], plex=plex)
+    return plex, service
+
+
+def pick_rows(env):
+    return [tuple(r) for r in env.d.conn.execute("SELECT rec_id, status, rating_key FROM digest_pick ORDER BY position")]
+
+
+def tmdb_of(env, rec_id):
+    return env.d.conn.execute("SELECT media_type, tmdb_id FROM recommendation WHERE id = ?", (rec_id,)).fetchone()
+
+
+def test_no_link_before_playable(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    svc = service()
+    asyncio.run(svc.status_pass())
+    assert [s for _, s, _ in pick_rows(env)] == ["coming"] * 3
+    t = text_of(build_digest_view(svc, did))
+    assert "Watch on Plex" not in t and t.count("On its way") == 3
+
+
+def build_digest_view(svc, did):
+    from recommender.feedback.digest_render import build_digest
+    return build_digest(svc.content(did))
+
+
+def test_playable_link_within_hour(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    svc = service()
+    asyncio.run(svc.status_pass())                                  # the first check: not there yet
+    mt, tid = tmdb_of(env, recs[0])
+    plex.library["1" if mt == "movie" else "2"].append((tid, "4242"))
+    env.clock["t"] += 900                                           # the next 15-minute check
+    out = asyncio.run(svc.status_pass())
+    assert out["playable"] == 1 and pick_rows(env)[0] == (recs[0], "playable", "4242")
+    assert env.d.conn.execute("SELECT dirty FROM digest WHERE id = ?", (did,)).fetchone()[0] > 0
+    asyncio.run(svc.edit_pass())                                    # within ~90 s: the edit lands
+    t = text_of(env.world.edits[-1][2])
+    assert f"[Watch on Plex](https://app.plex.tv/desktop/#!/server/{MACHINE}/details?key=%2Flibrary%2Fmetadata%2F4242)" in t
+    assert plex.calls.count("identity") == 1                         # cached in kv after the first time
+    asyncio.run(svc.status_pass())
+    assert plex.calls.count("identity") == 1
+
+
+def test_show_matched_in_its_tv_section(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    mt, tid = tmdb_of(env, recs[1])
+    assert mt == "tv"
+    plex.library["1"].append((tid, "999"))                          # same TMDB id in the movie section: not it
+    asyncio.run(service().status_pass())
+    assert pick_rows(env)[1][1] == "coming"
+    plex.library["2"].append((tid, "777"))
+    env.clock["t"] += 900
+    asyncio.run(service().status_pass())
+    assert pick_rows(env)[1] == (recs[1], "playable", "777")
+
+
+def test_failed_download_not_coming(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id = ?", (recs[2],))
+    env.d.conn.commit()
+    out = asyncio.run(service().status_pass())
+    assert out["not_coming"] == 1 and pick_rows(env)[2][1] == "not_coming"
+    asyncio.run(service().edit_pass())
+    assert "Not coming after all" in text_of(env.world.edits[-1][2])
+
+
+def test_status_updates_after_close_counts_frozen(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    svc = service()
+    answer(env, svc, ALEX, did, recs[0], "want")
+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 1
+    asyncio.run(svc.edit_pass())                                    # closed, counts frozen at want 1
+    answer(env, svc, SAM, did, recs[0], "seen")                       # refused
+    mt, tid = tmdb_of(env, recs[0])
+    plex.library["1" if mt == "movie" else "2"].append((tid, "55"))
+    env.clock["t"] += 900
+    asyncio.run(svc.status_pass())
+    env.clock["t"] += 61
+    asyncio.run(svc.edit_pass())
+    t = text_of(env.world.edits[-1][2])
+    assert "Watch on Plex" in t and "want 1" in t and "seen" not in t and "Responses closed" in t
+    assert digest_rows(env.d)[0]["state"] == "closed"
+
+
+def test_removed_from_plex_after_two_misses_drops_the_link(env):
+    """A playable title's key missing on two passes in a row (one glitch can't do it) → "No longer on
+    Plex", and never a broken link."""
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    svc = service()
+    mt, tid = tmdb_of(env, recs[0])
+    sec = "1" if mt == "movie" else "2"
+    plex.library[sec].append((tid, "4242"))
+    asyncio.run(svc.status_pass())
+    assert pick_rows(env)[0][1] == "playable"
+    plex.library[sec] = []                                          # Maintainerr deleted it
+    env.clock["t"] += 900
+    asyncio.run(svc.status_pass())
+    assert pick_rows(env)[0][1] == "playable"                       # first miss: not yet
+    plex.library[sec] = [(tid, "4242")]                             # it was a glitch: back
+    env.clock["t"] += 900
+    asyncio.run(svc.status_pass())
+    plex.library[sec] = []
+    env.clock["t"] += 900
+    asyncio.run(svc.status_pass())
+    assert pick_rows(env)[0][1] == "playable"                       # the miss counter was reset
+    env.clock["t"] += 900
+    out = asyncio.run(svc.status_pass())
+    assert out["removed"] == 1 and pick_rows(env)[0][1] == "removed"
+    asyncio.run(svc.edit_pass())
+    t = text_of(env.world.edits[-1][2])
+    assert "No longer on Plex" in t and "Watch on Plex" not in t
+
+
+def test_playable_links_checked_with_no_time_limit(env):
+    """Unwatched picks are deleted around day 60: a link months old must not stay broken."""
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    mt, tid = tmdb_of(env, recs[0])
+    sec = "1" if mt == "movie" else "2"
+    plex.library[sec].append((tid, "4242"))
+    asyncio.run(service().status_pass())
+    env.clock["t"] += 120 * 86400                                   # four months later
+    plex.library[sec] = []
+    asyncio.run(service().status_pass())
+    env.clock["t"] += 900
+    asyncio.run(service().status_pass())
+    assert pick_rows(env)[0][1] == "removed"
+
+
+def test_failed_download_at_a_realistic_age_still_shows_not_coming(env):
+    """lifecycle marks failed_download after the 30-day grace period, on a weekly run (day ~35)."""
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    env.clock["t"] += 35 * 86400
+    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id = ?", (recs[2],))
+    env.d.conn.commit()
+    asyncio.run(service().status_pass())
+    assert pick_rows(env)[2][1] == "not_coming"
+
+
+def test_not_coming_turns_playable_when_a_late_download_lands(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id = ?", (recs[0],))
+    env.d.conn.commit()
+    asyncio.run(service().status_pass())
+    assert pick_rows(env)[0][1] == "not_coming"
+    mt, tid = tmdb_of(env, recs[0])
+    plex.library["1" if mt == "movie" else "2"].append((tid, "77"))
+    env.clock["t"] += 900
+    asyncio.run(service().status_pass())
+    assert pick_rows(env)[0] == (recs[0], "playable", "77")
+
+
+def test_quiet_pass_writes_nothing(env, monkeypatch):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    svc = service()
+    asyncio.run(svc.status_pass())                                  # the daily full pass (writes its stamp)
+    calls = []
+    monkeypatch.setattr(svc.store, "write_now", lambda fn, **k: calls.append(fn))
+    env.clock["t"] += 900
+    asyncio.run(svc.status_pass())
+    assert calls == []
+
+
+def test_listing_without_guids_removes_nothing(env):
+    """Plex ignoring includeGuids (or a migration) must not mark playable titles removed: they're
+    checked by ratingKey, which doesn't depend on Guids."""
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    mt, tid = tmdb_of(env, recs[0])
+    sec = "1" if mt == "movie" else "2"
+    plex.library[sec].append((tid, "4242"))
+    asyncio.run(service().status_pass())
+    real = plex._items
+    plex._items = lambda section: [{"ratingKey": rk} for _, rk in plex.library[section]]   # no Guids
+    for _ in range(3):
+        env.clock["t"] += 86400
+        asyncio.run(service().status_pass())
+    plex._items = real
+    assert pick_rows(env)[0] == (recs[0], "playable", "4242")
+
+
+def test_changed_machine_id_updates_every_link(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    svc = service()
+    mt, tid = tmdb_of(env, recs[0])
+    plex.library["1" if mt == "movie" else "2"].append((tid, "4242"))
+    asyncio.run(svc.status_pass())
+    asyncio.run(svc.edit_pass())
+    new = "cd" * 20
+    plex.identity = lambda: new                                     # Plex reinstalled
+    env.clock["t"] += 86400                                         # the daily refresh
+    asyncio.run(svc.status_pass())
+    env.clock["t"] += 61
+    asyncio.run(svc.edit_pass())
+    assert f"/server/{new}/" in text_of(env.world.edits[-1][2])
+
+
+def test_duplicate_tmdb_ids_keep_the_newest_item(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    mt, tid = tmdb_of(env, recs[0])
+    sec = "1" if mt == "movie" else "2"
+    plex._items = lambda section: ([{"ratingKey": "old", "addedAt": 100, "Guid": [{"id": f"tmdb://{tid}"}]},
+                                    {"ratingKey": "new", "addedAt": 200, "Guid": [{"id": f"tmdb://{tid}"}]}]
+                                   if section == sec else [])
+    plex.existing_keys = lambda keys: set(keys)
+    asyncio.run(service().status_pass())
+    assert pick_rows(env)[0] == (recs[0], "playable", "new")
+
+
+def test_re_added_title_follows_its_new_rating_key(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    mt, tid = tmdb_of(env, recs[0])
+    sec = "1" if mt == "movie" else "2"
+    plex.library[sec].append((tid, "100"))
+    asyncio.run(service().status_pass())
+    plex.library[sec] = [(tid, "200")]
+    env.clock["t"] += 900
+    asyncio.run(service().status_pass())
+    assert pick_rows(env)[0] == (recs[0], "playable", "200")
+
+
+def test_unsettled_picks_followed_only_while_they_can_change(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    svc = service()
+    env.clock["t"] += svc.follow_s() + 86400                        # past the grace period and closing
+    mt, tid = tmdb_of(env, recs[0])
+    plex.library["1" if mt == "movie" else "2"].append((tid, "1"))
+    asyncio.run(svc.status_pass())
+    assert pick_rows(env)[0][1] == "coming" and plex.calls == []     # not even asked
+    assert svc.follow_s() >= (30 + 14) * 86400                       # covers the 30-day grace + a weekly run
+
+
+def test_plex_down_raises_for_the_loop_and_changes_nothing(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    plex.fail = ConnectionError("plex down")
+    with pytest.raises(ConnectionError):
+        asyncio.run(service().status_pass())                       # the supervisor logs it; LOOP_MAX_AGE alerts
+    assert [s for _, s, _ in pick_rows(env)] == ["coming"] * 3
+
+
+def test_plex_client_listing_calls():
+    import httpx
+
+    from recommender.clients.plex import Plex
+    seen = []
+
+    def handler(req):
+        seen.append((req.url.path, dict(req.url.params)))
+        if req.url.path == "/identity":
+            return httpx.Response(200, json={"MediaContainer": {"machineIdentifier": MACHINE}})
+        return httpx.Response(200, json={"MediaContainer": {"Metadata": [{"ratingKey": "1"}]}})
+    p = Plex("http://plex", "tok", transport=httpx.MockTransport(handler), retries=0)
+    assert p.identity() == MACHINE
+    assert p.recently_added("2") == [{"ratingKey": "1"}]
+    path, params = seen[-1]
+    assert path == "/library/sections/2/all" and params["sort"] == "addedAt:desc" and params["includeGuids"] == "1"
+    assert params["X-Plex-Container-Size"] == "100" and params["X-Plex-Container-Start"] == "0"
+
+
+def test_console_wires_the_status_loop(tmp_path):
+    from recommender.config import ConsoleSecrets
+    from recommender.console import main
+    secrets = ConsoleSecrets.model_validate({"seerr_api_key": "x", "tautulli_api_key": "x", "plex_token": "x",
+                                            "tmdb_api_key": "x", "discord_bot_token": "t"})
+    app, supervisor, _ = main.build(cfg(tmp_path), secrets, DB(tmp_path / "engine.db"))
+    assert "digest_status" in supervisor.states() and app.state.digests.plex is not None
+
+
+def test_anime_show_matched_in_anime_section_and_other_roles_ignored(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    mt, tid = tmdb_of(env, recs[1])
+    assert mt == "tv"
+    plex.library["3"] = [(tid, "31")]
+    plex.library["4"] = [(tid, "41")]
+    svc = service()
+    svc.cfg.plex_sections = {"1": "movies", "3": "anime", "4": "music"}
+    asyncio.run(svc.status_pass())
+    assert pick_rows(env)[1] == (recs[1], "playable", "31")
+    assert ("all", "4") not in plex.calls and ("recent", "4") not in plex.calls     # not a movie or show library
+
+
+def test_anime_movie_role_matches_movies(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    mt, tid = tmdb_of(env, recs[0])
+    svc = service()
+    svc.cfg.plex_sections = {"5": "anime_movies", "2": "tv"}
+    plex.library["5"] = [(tid, "51")]
+    asyncio.run(svc.status_pass())
+    expect = "playable" if mt == "movie" else "coming"
+    assert pick_rows(env)[0][1] == expect
+
+
+def test_no_open_picks_no_plex_calls(env):
+    plex, service = status_env(env)
+    out = asyncio.run(service().status_pass())
+    assert out == {"playable": 0, "not_coming": 0, "removed": 0} and plex.calls == []
+
+
+def test_full_listing_timestamp_advances_only_after_a_good_full_pass(env):
+    from recommender.feedback.digest import FULL_CHECK_KEY
+    from recommender.feedback.store import kv_get
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    plex.fail = ConnectionError("down")
+    with pytest.raises(ConnectionError):
+        asyncio.run(service().status_pass())
+    assert kv_get(env.d.conn, FULL_CHECK_KEY) is None               # a failed full pass is retried next time
+    plex.fail = None
+    asyncio.run(service().status_pass())
+    first = kv_get(env.d.conn, FULL_CHECK_KEY)
+    assert first is not None
+    env.clock["t"] += 900
+    asyncio.run(service().status_pass())                            # a recent-only pass leaves it alone
+    assert kv_get(env.d.conn, FULL_CHECK_KEY) == first
+    assert plex.calls.count(("all", "1")) == 2   # failed + good full; none after
+
+
+def test_playable_stays_playable_when_rec_later_fails_download(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    mt, tid = tmdb_of(env, recs[0])
+    plex.library["1" if mt == "movie" else "2"].append((tid, "9"))
+    asyncio.run(service().status_pass())
+    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id = ?", (recs[0],))
+    env.d.conn.commit()
+    env.clock["t"] += 900
+    asyncio.run(service().status_pass())
+    assert pick_rows(env)[0] == (recs[0], "playable", "9")          # it is on Plex: the link stays
+
+
+def test_removed_pick_turns_playable_when_it_returns(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    mt, tid = tmdb_of(env, recs[0])
+    sec = "1" if mt == "movie" else "2"
+    plex.library[sec].append((tid, "9"))
+    asyncio.run(service().status_pass())
+    plex.library[sec] = []
+    for _ in range(2):
+        env.clock["t"] += 900
+        asyncio.run(service().status_pass())
+    assert pick_rows(env)[0][1] == "removed"
+    plex.library[sec] = [(tid, "10")]                               # re-requested and back
+    env.clock["t"] += 900
+    asyncio.run(service().status_pass())
+    assert pick_rows(env)[0] == (recs[0], "playable", "10")
+
+
+def test_malformed_machine_id_drops_the_link(env):
+    from recommender.feedback.store import kv_set
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    mt, tid = tmdb_of(env, recs[0])
+    plex.library["1" if mt == "movie" else "2"].append((tid, "9"))
+    kv_set(env.d.conn, "plex_machine_id", "not a machine id\"](http://evil)")
+    kv_set(env.d.conn, "digest_status_full_at", str(env.clock["t"]))   # no daily refresh due today
+    env.d.conn.commit()
+    svc = service()
+    asyncio.run(svc.status_pass())
+    t = text_of(build_digest_view(svc, did))
+    assert "Watch on Plex" not in t and "evil" not in t
+
+
+def test_two_digests_sharing_a_title_both_update(env):
+    did, recs, _ = posted(env)
+    first = pick_rows(env)
+    rid2 = add_run(env.d, picks=0, finished=MON + 700)
+    cols = [r[1] for r in env.d.conn.execute("PRAGMA table_info(digest)") if r[1] not in ("id", "run_id")]
+    env.d.conn.execute(f"INSERT INTO digest (run_id, {', '.join(cols)}) SELECT ?, {', '.join(cols)} FROM digest WHERE id = ?", (rid2, did))
+    new = env.d.conn.execute("SELECT MAX(id) FROM digest").fetchone()[0]
+    env.d.conn.execute("INSERT INTO digest_pick (digest_id, rec_id, position, reason, status) "
+                       "SELECT ?, rec_id, position, reason, 'coming' FROM digest_pick WHERE digest_id = ?", (new, did))
+    env.d.conn.commit()
+    plex, service = status_env(env)
+    mt, tid = tmdb_of(env, recs[0])
+    plex.library["1" if mt == "movie" else "2"].append((tid, "8"))
+    asyncio.run(service().status_pass())
+    n = env.d.conn.execute("SELECT COUNT(*) FROM digest_pick WHERE rec_id = ? AND status = 'playable'", (recs[0],)).fetchone()[0]
+    assert n == 2 and first
+
+
+
+def test_existing_keys_client_call():
+    import httpx
+
+    from recommender.clients.plex import Plex
+    seen = []
+
+    def handler(req):
+        seen.append(req.url.path)
+        if req.url.path.endswith("/404only"):
+            return httpx.Response(404)
+        keys = req.url.path.rsplit("/", 1)[-1].split(",")
+        return httpx.Response(200, json={"MediaContainer": {"Metadata": [{"ratingKey": k} for k in keys if k != "2"]}})
+    p = Plex("http://plex", "tok", transport=httpx.MockTransport(handler), retries=0)
+    assert p.existing_keys(["1", "2", "3", "x", "1"]) == {"1", "3"}  # non-digit keys dropped, deduplicated
+    assert seen == ["/library/metadata/1,2,3"]
+    assert p.existing_keys([str(i) for i in range(250)], chunk=100) == {str(i) for i in range(250)} - {"2"}
+
+
+
+def test_whole_chunk_404_checks_keys_one_by_one():
+    """If Plex 404s a whole batch because one key is gone, only that key is reported missing."""
+    import httpx
+
+    from recommender.clients.plex import Plex
+    present = {"1", "3", "4"}
+    calls = []
+
+    def handler(req):
+        keys = req.url.path.rsplit("/", 1)[-1].split(",")
+        calls.append(keys)
+        if not set(keys) <= present:
+            return httpx.Response(404)
+        return httpx.Response(200, json={"MediaContainer": {"Metadata": [{"ratingKey": k} for k in keys]}})
+    p = Plex("http://plex", "tok", transport=httpx.MockTransport(handler), retries=0)
+    assert p.existing_keys(["1", "2", "3", "4"]) == {"1", "3", "4"}
+    assert calls[0] == ["1", "2", "3", "4"] and calls[1:] == [["1"], ["2"], ["3"], ["4"]]
+
+
+def _all_playable(env, plex, service, recs):
+    for r in recs:
+        mt, tid = tmdb_of(env, r)
+        plex.library["1" if mt == "movie" else "2"].append((tid, f"k{r}"))
+    asyncio.run(service().status_pass())
+    assert [s for _, s, _ in pick_rows(env)] == ["playable"] * len(recs)
+
+
+def test_mass_miss_shorter_than_a_day_removes_nothing(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    _all_playable(env, plex, service, recs)
+    saved = {k: list(v) for k, v in plex.library.items()}
+    plex.library = {"1": [], "2": []}                               # everything "vanishes" (a Plex failure)
+    for _ in range(8):                                              # two hours of passes
+        env.clock["t"] += 900
+        asyncio.run(service().status_pass())
+    assert [s for _, s, _ in pick_rows(env)] == ["playable"] * 3
+    plex.library = saved                                            # back
+    env.clock["t"] += 900
+    asyncio.run(service().status_pass())
+    assert all(r[0] is None for r in env.d.conn.execute("SELECT missing_since FROM digest_pick"))
+    assert [s for _, s, _ in pick_rows(env)] == ["playable"] * 3
+
+
+def test_mass_deletion_clears_within_a_day(env):
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    svc = service()
+    _all_playable(env, plex, service, recs)
+    asyncio.run(svc.edit_pass())
+    plex.library = {"1": [], "2": []}                               # the owner deleted them all
+    env.clock["t"] += 900
+    asyncio.run(svc.status_pass())
+    env.clock["t"] += 12 * 3600
+    asyncio.run(svc.status_pass())
+    assert [s for _, s, _ in pick_rows(env)] == ["playable"] * 3      # held: under a day
+    env.clock["t"] += 12 * 3600 + 60
+    out = asyncio.run(svc.status_pass())
+    assert out["removed"] == 3 and [s for _, s, _ in pick_rows(env)] == ["removed"] * 3
+    env.clock["t"] += 61
+    asyncio.run(svc.edit_pass())
+    t = text_of(env.world.edits[-1][2])
+    assert t.count("No longer on Plex") == 3 and "Watch on Plex" not in t
+
+
+def test_changed_machine_id_survives_a_failed_listing(env):
+    """The new id and the re-edit marks are written together: a listing failing after the identity
+    read leaves both for the next pass."""
+    did, recs, _ = posted(env)
+    plex, service = status_env(env)
+    svc = service()
+    mt, tid = tmdb_of(env, recs[0])
+    plex.library["1" if mt == "movie" else "2"].append((tid, "4242"))
+    asyncio.run(svc.status_pass())
+    asyncio.run(svc.edit_pass())
+    new = "cd" * 20
+    plex.identity = lambda: new
+    env.clock["t"] += 86400
+    plex.fail = ConnectionError("rescanning")
+    with pytest.raises(ConnectionError):
+        asyncio.run(svc.status_pass())
+    assert env.d.conn.execute("SELECT value FROM kv WHERE key = 'plex_machine_id'").fetchone()[0] == MACHINE
+    plex.fail = None
+    env.clock["t"] += 900
+    asyncio.run(svc.status_pass())
+    env.clock["t"] += 61
+    asyncio.run(svc.edit_pass())
+    assert f"/server/{new}/" in text_of(env.world.edits[-1][2])

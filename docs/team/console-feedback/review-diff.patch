@@ -1,1016 +1,942 @@
+diff --git a/src/recommender/clients/plex.py b/src/recommender/clients/plex.py
+index c45759c..48ea7dc 100644
+--- a/src/recommender/clients/plex.py
++++ b/src/recommender/clients/plex.py
+@@ -30,6 +30,44 @@ class Plex(BaseClient):
+                         includeGuids=1)["MediaContainer"].get("Metadata", [])
+ 
+ 
++    def identity(self) -> str:
++        """This server's machineIdentifier (the Watch on Plex link needs it)."""
++        return self.get("/identity")["MediaContainer"]["machineIdentifier"]
++
++    def recently_added(self, section_id: str, size: int = 100) -> list[dict]:
++        """A section's newest top-level items (movies or shows), with Guids. Not `/recentlyAdded`, which
++        returns episodes for TV sections, whose Guids aren't the show's TMDB id."""
++        return self.get(f"/library/sections/{section_id}/all", sort="addedAt:desc", includeGuids=1,
++                        **{"X-Plex-Container-Start": 0, "X-Plex-Container-Size": size})["MediaContainer"].get("Metadata", [])
++
++
++    def existing_keys(self, rating_keys: list[str], chunk: int = 100) -> set[str]:
++        """Which of these ratingKeys this server still has, via `/library/metadata/<k1>,<k2>,...`.
++        Whether Plex answers a batch holding one missing key with the others or with a 404 for the
++        whole batch isn't relied on: a batch of several keys that 404s is asked again one key at a
++        time (it only costs anything when something is gone). A single key's 404 means it's gone."""
++        out: set[str] = set()
++        keys = [k for k in dict.fromkeys(str(k) for k in rating_keys) if k.isdigit()]
++        for i in range(0, len(keys), chunk):
++            batch = keys[i:i + chunk]
++            items = self._metadata_or_none(batch)
++            if items is None and len(batch) > 1:
++                for k in batch:
++                    one = self._metadata_or_none([k])
++                    out |= {str(it.get("ratingKey")) for it in (one or [])}
++                continue
++            out |= {str(it.get("ratingKey")) for it in (items or [])}
++        return out
++
++    def _metadata_or_none(self, keys: list[str]) -> list[dict] | None:
++        try:
++            return self.get("/library/metadata/" + ",".join(keys))["MediaContainer"].get("Metadata", [])
++        except ApiError as e:
++            if e.status != 404:
++                raise
++            return None
++
++
+ class PlexProvider(BaseClient):
+     """Plex's online metadata service. Resolves plex:// GUIDs even for items no longer in the library."""
+ 
 diff --git a/src/recommender/console/health.py b/src/recommender/console/health.py
-index 1366b37..ac0ebee 100644
+index ac0ebee..b87ea72 100644
 --- a/src/recommender/console/health.py
 +++ b/src/recommender/console/health.py
-@@ -7,8 +7,8 @@ for the length of an outage and clears by itself when it's over (G3: one alert p
- - the Discord gateway has been down for more than 15 minutes, or the bot can't log in;
- - the Tautulli poller (T6) hasn't completed a pass for 30 minutes, or the kids list hasn't
-   reloaded for 13 hours, or the DM sender has failed for 30 minutes;
--- the digest isn't posted when due, is stuck on a refusal, or the latest one failed (a kv sticky the
--  digest loop recomputes every pass, T19);
-+- the digest isn't posted when due, is stuck on a refusal, its edits have failed for 15+ min, or the
-+  latest one failed (a kv sticky the digest loop recomputes every pass, T19/T20);
- - the identity sync hasn't succeeded for 3 hours, holds links for users missing from Seerr, or
-   can't read some users' Seerr settings;
- - feedback writes are stuck or were lost (`FeedbackStore.problems`).
-@@ -34,7 +34,8 @@ DIGEST_FAILED_KEY = "health_digest_failed"
- LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a problem
+@@ -35,7 +35,8 @@ LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a p
                  "kids_refresh": 13 * 3600,   # two 6-hourly refreshes missed: the kids list is going stale
                  "dm_send": 30 * 60,          # DMs stuck (only when the bot token is set)
--                "digest_post": 30 * 60}      # a digest pass failing every time (only with the bot token)
-+                "digest_post": 30 * 60,      # a digest pass failing every time (only with the bot token)
-+                "digest_edit": 30 * 60}      # the edit pass itself failing (DB-level); Discord errors use the sticky
+                 "digest_post": 30 * 60,      # a digest pass failing every time (only with the bot token)
+-                "digest_edit": 30 * 60}      # the edit pass itself failing (DB-level); Discord errors use the sticky
++                "digest_edit": 30 * 60,      # the edit pass itself failing (DB-level); Discord errors use the sticky
++                "digest_status": 3 * 3600}   # Plex unreachable for hours: statuses and links go stale
  
  
  def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:
-@@ -100,7 +101,7 @@ class Health:
-         if self.bot is not None:
-             problems += self.bot.problems()
-         if self._kv(DIGEST_FAILED_KEY):                    # details stay in run_followup and the report:
--            problems.append("digest: not posted or failed (see the run report)")   # /healthz carries no ids
-+            problems.append("digest: not posted, failed, or edits failing (see the console)")   # no ids here
-         problems += self._loop_problems()
-         problems += self._identity_problems()
-         if self.store is not None:
 diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
-index 40a4ddc..90e4348 100644
+index 90e4348..be8d2ed 100644
 --- a/src/recommender/console/main.py
 +++ b/src/recommender/console/main.py
 @@ -2,7 +2,7 @@
  
  The Discord client runs on this loop too (off without a token). Background loops:
  feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
--dm_expire (T8) and digest_post (T19), with a bot token.
-+dm_expire (T8), digest_post (T19) and digest_edit (T20), with a bot token.
+-dm_expire (T8), digest_post (T19) and digest_edit (T20), with a bot token.
++dm_expire (T8), digest_post (T19), digest_edit (T20) and digest_status (T21), with a bot token.
  Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
  """
  
-@@ -74,6 +74,9 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
+@@ -72,9 +72,11 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
+         supervisor.every("dm_expire", 3600, dms.expire_pass, initial_delay=300)
+         app.state.dms = dms
          # digest_enabled and digest_channel_id gate every post (a no-op pass otherwise)
-         digests = DigestService(db=db, store=store, cfg=cfg, holder=holder)
+-        digests = DigestService(db=db, store=store, cfg=cfg, holder=holder)
++        digests = DigestService(db=db, store=store, cfg=cfg, holder=holder,
++                                plex=Plex(cfg.urls.plex, secrets.plex_token))
          supervisor.every("digest_post", 60, digests.post_pass, initial_delay=120)
-+        supervisor.every("digest_edit", 30, digests.edit_pass, initial_delay=150)
-+        holder.handlers["dg"] = digests.handle_select
-+        holder.handlers["dgc"] = digests.handle_change
+         supervisor.every("digest_edit", 30, digests.edit_pass, initial_delay=150)
++        supervisor.every("digest_status", 900, digests.status_pass, initial_delay=180)
+         holder.handlers["dg"] = digests.handle_select
+         holder.handlers["dgc"] = digests.handle_change
          app.state.digests = digests
-     return app, supervisor, health
- 
 diff --git a/src/recommender/db.py b/src/recommender/db.py
-index 14c0ded..38d9cbc 100644
+index 38d9cbc..87607c5 100644
 --- a/src/recommender/db.py
 +++ b/src/recommender/db.py
-@@ -287,6 +287,7 @@ SCHEMA = [
-     ALTER TABLE digest ADD COLUMN attempted_at REAL;       -- start of the current send epoch (T19)
-     ALTER TABLE digest ADD COLUMN claimed_at REAL;         -- when the digest row was claimed (T19)
+@@ -289,6 +289,7 @@ SCHEMA = [
      ALTER TABLE digest ADD COLUMN retry_after REAL;        -- a refusal or unreadable history: not before (T19)
-+    ALTER TABLE digest ADD COLUMN edit_failed_at REAL;     -- first failure of the owed edit since the last success (T20)
+     ALTER TABLE digest ADD COLUMN edit_failed_at REAL;     -- first failure of the owed edit since the last success (T20)
      ALTER TABLE digest_pick ADD COLUMN reason TEXT;        -- the display reason, fixed at post time (T19)
++    ALTER TABLE digest_pick ADD COLUMN missing_since REAL; -- a playable title's key first missing from Plex (T21)
      """,
  ]
+ 
 diff --git a/src/recommender/feedback/digest.py b/src/recommender/feedback/digest.py
-index 3a4dbb4..5dd6e35 100644
+index 5dd6e35..3a32e12 100644
 --- a/src/recommender/feedback/digest.py
 +++ b/src/recommender/feedback/digest.py
-@@ -1,4 +1,19 @@
--"""The weekly digest: exactly one post per qualifying run (M6.1, M6.3, G1, G3; plan §2.6). T19: posting.
-+"""The weekly digest (plan §2.6): posting (T19), answers, edits and closing (T20).
-+
-+T20, answers (M6.8–M6.13): the select `dg:<digest>:<rec>` (and the private change buttons
-+`dgc:<digest>:<rec>:<answer>`) is deferred privately at once, then the answer is stored, one per
-+person per pick (the latest replaces the earlier one), with the Plex account if this Discord user is
-+linked (else anonymously), and the digest is marked dirty. The private confirmation shows the title,
-+the answer, change buttons and the closing date, never anyone else's answers. The `digest_edit` loop
-+applies dirty edits at most once per 60 s per digest (counts within 5 min), and at `closes_at` closes
-+the post: state `closed`, controls removed, counts frozen (answers after that aren't stored and get a
-+private "responses closed" note; the check is repeated inside the write). Answers on a digest still
-+`posting` (its post may already be live) are stored and shown once it's adopted. Edit errors: Unknown
-+Message → `deleted`; a refusal (403, a missing channel) is retried hourly, other failures a minute
-+later, and an edit failing for 15 min shows on /healthz; a malformed edit, or edits still failing 30
-+days after closing, stop with a recorded reason (run_followup, the report).
-+
-+T19, posting: exactly one post per qualifying run (M6.1, M6.3, G1, G3).
- 
- Qualifying run: `kind='run'`, `status='ok'`, `run_trigger IN ('schedule','manual')` (never
- `!= 'topoff'`: a run whose lineage failed twice has NULL), at least one pick added, finished after
-@@ -37,6 +52,7 @@ import asyncio
- import datetime as dt
- import json
- import logging
-+import re
- import sqlite3
- import time
- from dataclasses import dataclass
-@@ -51,9 +67,11 @@ from ..console.bot import BotHolder
- from ..console.health import DIGEST_FAILED_KEY, clear_digest_failed, mark_digest_failed
- from ..db import DB
- from ..reasons import display_reason, pick_reason
--from .digest_render import DigestContent, DigestPick, build_digest, escaped_len
-+from .digest_render import (ANSWER_LABEL, DigestContent, DigestPick, build_confirmation, build_digest,
-+                            closed_text, escaped_len)
- from .schedule import TZ
--from .store import FeedbackStore, kv_get, kv_set
-+from .identity import has_flag
-+from .store import FeedbackStore, kv_get, kv_set, save_answer
- 
- log = logging.getLogger(__name__)
- 
-@@ -64,6 +82,12 @@ REFUSAL_RETRY_S = 3600        # a fixable refusal (permission, channel, ban) is
- OVERDUE_S = 3600              # M6.1: posted within the hour of the run finishing
- GIVE_UP_S = 24 * 3600         # a digest still `posting` a day after its claim is `failed`
- UNKNOWN_CHANNEL = 10003
-+UNKNOWN_MESSAGE = 10008
-+EDITS_GIVE_UP_S = 30 * 86400    # status edits continue until 30 days after closing (M6.7); then stop
-+EDIT_ALERT_S = 15 * 60         # an edit failing this long is visible on /healthz
-+EDIT_EVERY_S = 60             # at most one edit per digest per minute (M6.11: within 5 min)
-+UNSAVED = "Sorry, that didn't save. Please try again in a minute."
-+NOT_THIS = "That control isn't active any more."
- STATUS_FROM_REC = {"failed_download": "not_coming"}
- 
- 
-@@ -109,10 +133,198 @@ def _custom_ids(components) -> list[str]:
-     return out
- 
- 
--class DigestService:
-+# --- T20: answers, edits and closing --------------------------------------------------------------
-+
-+class _Answers:
-+    """Mixed into DigestService (kept apart for reading)."""
-+
-+    def _linked_plex(self, discord_id: str) -> int | None:
-+        """The Plex account of a linked Discord user, or None (unlinked, or flagged as "not me")."""
-+        row = self.db.conn.execute("SELECT plex_user_id, flagged FROM identity WHERE discord_user_id = ?",
-+                                   (discord_id,)).fetchone()
-+        return row["plex_user_id"] if row and not has_flag(row["flagged"], "not_me") else None
-+
-+    def _pick(self, digest_id: int, rec_id: int) -> sqlite3.Row | None:
-+        return self.db.conn.execute(
-+            "SELECT d.state, d.closes_at, rec.title, rec.media_type, rec.tmdb_id FROM digest d"
-+            " JOIN digest_pick dp ON dp.digest_id = d.id JOIN recommendation rec ON rec.id = dp.rec_id"
-+            " WHERE d.id = ? AND dp.rec_id = ?", (digest_id, rec_id)).fetchone()
-+
-+    async def handle_select(self, interaction: discord.Interaction, rest: str) -> None:
-+        """The post's "Your take…" select: a private confirmation, never a channel message."""
-+        await interaction.response.defer(ephemeral=True, thinking=True)   # first: within 3 s
-+        values = (interaction.data or {}).get("values") or []
-+        await self._answer(interaction, rest, values[0] if values else "", edit=False)
-+
-+    async def handle_change(self, interaction: discord.Interaction, rest: str) -> None:
-+        """A change button on the private confirmation: edits that confirmation in place."""
-+        await interaction.response.defer()                                  # an update of the ephemeral message
-+        did, _, answer = rest.rpartition(":")
-+        await self._answer(interaction, did, answer, edit=True)
-+
-+    async def _answer(self, interaction: discord.Interaction, rest: str, answer: str, *, edit: bool) -> None:
-+        m = re.fullmatch(r"([0-9]{1,18}):([0-9]{1,18})", rest)
-+        if not m or answer not in ANSWER_LABEL:
-+            await self._say(interaction, NOT_THIS, edit=edit)
-+            return
-+        digest_id, rec_id = int(m.group(1)), int(m.group(2))
-+        pick = await asyncio.to_thread(self._pick, digest_id, rec_id)
-+        if pick is None or pick["state"] not in ("posting", "posted", "closed"):
-+            if pick is not None:
-+                log.info("digest %s: an answer on a %s digest wasn't stored", digest_id, pick["state"])
-+            await self._say(interaction, NOT_THIS, edit=edit)
-+            return
-+        now = self.clock()
-+        closes_on = dt.datetime.fromtimestamp(pick["closes_at"], TZ).date()
-+        if pick["state"] == "closed" or now >= pick["closes_at"]:            # M6.12: not stored
-+            await self._say(interaction, closed_text(closes_on), edit=edit)
-+            return
-+        discord_id = str(interaction.user.id)
-+        plex = await asyncio.to_thread(self._linked_plex, discord_id)
-+
-+        stored = {"ok": None}
-+
-+        def write(c: sqlite3.Connection) -> None:          # idempotent: safe to replay from the retry queue
-+            # re-checked inside the transaction: the digest may have closed since the click was read,
-+            # and frozen counts must stay frozen (a replay after closing is skipped)
-+            open_ = c.execute("SELECT 1 FROM digest WHERE id = ? AND state IN ('posting', 'posted') AND closes_at > ?",
-+                              (digest_id, now)).fetchone()
-+            stored["ok"] = bool(open_)
-+            if not open_:
-+                self.late_answers_skipped += 1           # counted: the viewer may have been confirmed (queued)
-+                log.warning("digest %s: an answer arriving after closing wasn't stored", digest_id)
-+                return
-+            save_answer(c, source="digest", ref_id=digest_id, rec_id=rec_id, discord_user_id=discord_id,
-+                        plex_user_id=plex, answer=answer, now=now, media_type=pick["media_type"],
-+                        tmdb_id=pick["tmdb_id"])
-+            c.execute("UPDATE digest SET dirty = dirty + 1 WHERE id = ?", (digest_id,))
-+        res = await asyncio.to_thread(self.store.save_or_queue, f"digest answer {digest_id}:{rec_id}", write)
-+        if not res.saved:
-+            await interaction.followup.send(UNSAVED, ephemeral=True)
-+            return
-+        if res.written and stored["ok"] is False:            # it closed between the check and the write
-+            await self._say(interaction, closed_text(closes_on), edit=edit)
-+            return
-+        view = build_confirmation(digest_id, rec_id, pick["title"], answer, closes_on, linked=plex is not None)
-+        if edit:
-+            await interaction.edit_original_response(view=view)
-+        else:
-+            await interaction.followup.send(view=view, ephemeral=True)
-+
-+    async def _say(self, interaction: discord.Interaction, text: str, *, edit: bool) -> None:
-+        if edit:
-+            await interaction.edit_original_response(view=_text_view(text))
-+        else:
-+            await interaction.followup.send(text, ephemeral=True)
-+
-+    # --- the edit loop ------------------------------------------------------------------------------
-+    def _close_due(self, now: float) -> int:
-+        """Close digests whose time has come: state `closed` and dirty, so the edit removes the controls.
-+        Read first: no write lock unless something is due (the engine may hold it on a Monday)."""
-+        if not self.db.conn.execute("SELECT 1 FROM digest WHERE state = 'posted' AND closes_at <= ? LIMIT 1",
-+                                    (now,)).fetchone():
-+            return 0
-+        return self.store.write_now(lambda c: c.execute(
-+            "UPDATE digest SET state = 'closed', dirty = dirty + 1 WHERE state = 'posted' AND closes_at <= ?",
-+            (now,)).rowcount)
-+
-+    def _due_edits(self, now: float) -> list[sqlite3.Row]:
-+        return self.db.conn.execute(
-+            "SELECT * FROM digest WHERE state IN ('posted', 'closed') AND dirty > 0 AND message_id IS NOT NULL"
-+            " AND (last_edit_at IS NULL OR last_edit_at <= ?) AND (retry_after IS NULL OR retry_after <= ?)"
-+            " AND (error IS NULL OR error NOT LIKE 'edits stopped:%')"      # stopped is terminal (T20 review)
-+            " ORDER BY id", (now - EDIT_EVERY_S, now)).fetchall()
-+
-+    def _edited(self, digest_id: int, seen: int, now: float) -> None:
-+        """After a successful edit: clean only if nothing changed meanwhile (`dirty` counts changes, so an
-+        answer during the edit leaves it dirty, and a crash before this keeps it dirty)."""
-+        self.store.write_now(lambda c: c.execute(
-+            "UPDATE digest SET dirty = CASE WHEN dirty = ? THEN 0 ELSE dirty END, last_edit_at = ?,"
-+            " edit_failed_at = NULL, retry_after = NULL, error = NULL WHERE id = ?", (seen, now, digest_id)))
-+
-+    def _edit_failed(self, d: sqlite3.Row, now: float, what: str, *, refused: bool) -> None:
-+        """Still owed: retried a minute later (unknown outcomes) or hourly (refusals). `edit_failed_at`
-+        makes a lasting failure visible on /healthz; past EDITS_GIVE_UP_S after closing it stops."""
-+        if now > d["closes_at"] + EDITS_GIVE_UP_S:
-+            self._edits_stopped(d, f"edits gave up 30 days after closing ({what})")
-+            return
-+        self.store.write_now(lambda c: c.execute(
-+            "UPDATE digest SET last_edit_at = ?, edit_failed_at = COALESCE(edit_failed_at, ?), error = ?,"
-+            " retry_after = ? WHERE id = ?", (now, now, f"edit failed: {what}",
-+                                              now + REFUSAL_RETRY_S if refused else None, d["id"])))
-+
-+    def _edits_stopped(self, d: sqlite3.Row, reason: str) -> None:
-+        """A terminal edit failure: recorded and reported once; the digest is never edited again (later
-+        answers or status changes don't retry it), and no alert lasts."""
-+        now = self.clock()
-+        reason = f"edits stopped: {reason}"
-+
-+        def write(c: sqlite3.Connection) -> None:
-+            c.execute("UPDATE digest SET dirty = 0, edit_failed_at = NULL, retry_after = NULL, error = ? WHERE id = ?",
-+                      (reason, d["id"]))
-+            c.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'digest', 'edits_stopped',"
-+                      " ?, ?) ON CONFLICT (run_id, kind) DO UPDATE SET status = excluded.status, detail = excluded.detail,"
-+                      " at = excluded.at", (d["run_id"], reason, now))
-+        self.store.write_now(write)
-+        self._append_report(d["run_id"], f"Digest {reason}")      # "Digest edits stopped: <why>"
-+
-+    async def edit_pass(self) -> int:
-+        """Apply due edits (counts, closing; T21 adds statuses). Returns how many were edited."""
-+        now = self.clock()
-+        await asyncio.to_thread(self._close_due, now)
-+        client = self.holder.ready_client()
-+        if client is None:
-+            return 0
-+        done = 0
-+        for d in await asyncio.to_thread(self._due_edits, now):
-+            seen = d["dirty"]                       # read before the content: later answers count as new
-+            try:
-+                content = await asyncio.to_thread(self.content, d["id"])
-+                view = build_digest(content)
-+                msg = client.get_partial_messageable(int(d["channel_id"])).get_partial_message(int(d["message_id"]))
-+                await msg.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
-+            except Exception as e:  # noqa: BLE001 - classified; one digest never stalls the others
-+                what = f"{type(e).__name__}" + (f" {e.status}" if isinstance(e, discord.HTTPException) else "")
-+                if isinstance(e, discord.NotFound) and getattr(e, "code", None) == UNKNOWN_MESSAGE:
-+                    await asyncio.to_thread(self._mark_deleted, d["id"], d["run_id"])   # deleted: never repost
-+                    continue
-+                kind = _classify(e, repeat=False)
-+                if kind == "malformed":             # it won't get better by retrying
-+                    await asyncio.to_thread(self._edits_stopped, d, f"edit rejected ({what})")
-+                else:
-+                    await asyncio.to_thread(self._edit_failed, d, now, what, refused=kind == "refused")
-+                log.warning("digest %s edit failed (%s, %s)", d["id"], what, kind)
-+                continue
-+            await asyncio.to_thread(self._edited, d["id"], seen, now)
-+            done += 1
-+        return done
-+
-+    def _mark_deleted(self, digest_id: int, run_id: int) -> None:
-+        now = self.clock()
-+
-+        def write(c: sqlite3.Connection) -> bool:
-+            if c.execute("UPDATE digest SET state = 'deleted', dirty = 0, error = 'the post was deleted'"
-+                         " WHERE id = ? AND state IN ('posted', 'closed')", (digest_id,)).rowcount == 0:
-+                return False
-+            c.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'digest', 'deleted', ?, ?)"
-+                      " ON CONFLICT (run_id, kind) DO UPDATE SET status = excluded.status, detail = excluded.detail,"
-+                      " at = excluded.at", (run_id, "the post was deleted; not reposted", now))
-+            return True
-+        if self.store.write_now(write):
-+            self._append_report(run_id, "Digest deleted: the post was deleted; not reposted")
-+
-+
-+def _text_view(text: str) -> discord.ui.LayoutView:
-+    view = discord.ui.LayoutView(timeout=None)
-+    view.add_item(discord.ui.TextDisplay(text))
-+    return view
-+
-+
-+class DigestService(_Answers):
-     def __init__(self, *, db: DB, store: FeedbackStore, cfg: Config, holder: BotHolder,
-                  clock: Callable[[], float] = time.time):
-         self.db, self.store, self.cfg, self.holder, self.clock = db, store, cfg, holder, clock
-+        self.late_answers_skipped = 0             # answers replayed after closing (the counts stay frozen)
- 
-     # --- reads (worker threads) -------------------------------------------------------------------
-     def _launch(self, now: float) -> float:
-@@ -192,6 +404,7 @@ class DigestService:
-                 error: str | None = None) -> None:
-         def write(c: sqlite3.Connection) -> bool:
-             if state == "posted":
-+                # dirty is kept: answers stored while it was `posting` (its post already live) get an edit
-                 cur = c.execute("UPDATE digest SET state = 'posted', message_id = ?, posted_at = ?, error = NULL,"
-                                 " retry_after = NULL WHERE id = ? AND state = 'posting'", (message_id, now, digest_id))
-             else:
-@@ -243,6 +456,11 @@ class DigestService:
-             (now - OVERDUE_S, LAUNCH_KEY)).fetchone()
-         if unclaimed:
-             return f"run {unclaimed[0]}: not posted within the hour"
-+        stuck = c.execute("SELECT run_id, error FROM digest WHERE state IN ('posted', 'closed') AND dirty > 0"
-+                          " AND edit_failed_at IS NOT NULL AND edit_failed_at < ? ORDER BY run_id LIMIT 1",
-+                          (now - EDIT_ALERT_S,)).fetchone()
-+        if stuck:
-+            return f"run {stuck[0]}: {stuck[1]}"
-         # `deleted` isn't an outcome here: a posted-then-deleted digest neither raises nor clears the alert
-         latest = c.execute("SELECT state, run_id, error FROM digest WHERE state IN ('posted', 'failed', 'closed')"
-                            " ORDER BY run_id DESC LIMIT 1").fetchone()
-diff --git a/src/recommender/feedback/digest_render.py b/src/recommender/feedback/digest_render.py
-index 154cc98..cf0b104 100644
---- a/src/recommender/feedback/digest_render.py
-+++ b/src/recommender/feedback/digest_render.py
-@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
- 
+@@ -63,6 +63,7 @@ import aiohttp
  import discord
  
--from ..console.bot import DigestSelect
-+from ..console.bot import DigestChangeButton, DigestSelect
+ from ..config import Config
++from ..clients.plex import external_ids
+ from ..console.bot import BotHolder
+ from ..console.health import DIGEST_FAILED_KEY, clear_digest_failed, mark_digest_failed
+ from ..db import DB
+@@ -83,7 +84,12 @@ OVERDUE_S = 3600              # M6.1: posted within the hour of the run finishin
+ GIVE_UP_S = 24 * 3600         # a digest still `posting` a day after its claim is `failed`
+ UNKNOWN_CHANNEL = 10003
+ UNKNOWN_MESSAGE = 10008
+-EDITS_GIVE_UP_S = 30 * 86400    # status edits continue until 30 days after closing (M6.7); then stop
++MACHINE_KEY = "plex_machine_id"
++FULL_CHECK_KEY = "digest_status_full_at"
++FULL_CHECK_S = 86400           # the daily full listing: catches late finds and titles removed since
++MASS_MISS_HOLD_S = 86400       # most links missing at once: removal waits a day (see status_check)
++MOVIE_ROLES, SHOW_ROLES = ("movies", "anime_movies"), ("tv", "anime")
++EDITS_GIVE_UP_S = 30 * 86400    # an edit failing continuously this long stops (status edits have no age limit)
+ EDIT_ALERT_S = 15 * 60         # an edit failing this long is visible on /healthz
+ EDIT_EVERY_S = 60             # at most one edit per digest per minute (M6.11: within 5 min)
+ UNSAVED = "Sorry, that didn't save. Please try again in a minute."
+@@ -244,9 +250,10 @@ class _Answers:
  
- MAX_PICKS = 8
- MAX_TEXT = 4000
-@@ -179,3 +179,35 @@ def build_digest(c: DigestContent) -> discord.ui.LayoutView:
- def text_length(view: discord.ui.LayoutView) -> int:
-     """Characters across all Text Displays (Discord's 4,000 limit counts these)."""
-     return view.content_length()
+     def _edit_failed(self, d: sqlite3.Row, now: float, what: str, *, refused: bool) -> None:
+         """Still owed: retried a minute later (unknown outcomes) or hourly (refusals). `edit_failed_at`
+-        makes a lasting failure visible on /healthz; past EDITS_GIVE_UP_S after closing it stops."""
+-        if now > d["closes_at"] + EDITS_GIVE_UP_S:
+-            self._edits_stopped(d, f"edits gave up 30 days after closing ({what})")
++        makes a lasting failure visible on /healthz; after EDITS_GIVE_UP_S of *continuous* failure it
++        stops (measured from the first failure, not from closing: old digests get status edits too)."""
++        if d["edit_failed_at"] is not None and now - d["edit_failed_at"] > EDITS_GIVE_UP_S:
++            self._edits_stopped(d, f"edits gave up after 30 days of failing ({what})")
+             return
+         self.store.write_now(lambda c: c.execute(
+             "UPDATE digest SET last_edit_at = ?, edit_failed_at = COALESCE(edit_failed_at, ?), error = ?,"
+@@ -320,10 +327,141 @@ def _text_view(text: str) -> discord.ui.LayoutView:
+     return view
+ 
+ 
+-class DigestService(_Answers):
++class _Status:
++    """T21 (M6.7), every 15 min:
++    - Picks not yet settled (`coming`, `removed`, `not_coming`) are matched by TMDB id against Plex's
++      newest items (the full listing once a day), for as long as the engine can still change them
++      (`follow_s`: past the download grace period and the digest's closing): found → `playable` with
++      its ratingKey ("Watch on Plex"); a `coming` pick whose rec is `failed_download` → `not_coming`
++      ("Not coming after all"). A re-added title or a late download turns playable again.
++    - Playable picks are checked by ratingKey with no time limit (never a broken link): a key Plex
++      no longer has on two passes in a row (a glitch can't remove links) → `removed` ("No longer on
++      Plex"), unless the title is found again under a new key, which the link follows.
++    - The server's machineIdentifier is re-read daily; if it changed (a reinstall), every digest with
++      a playable pick is re-edited.
++    Each change marks the digest dirty; the edit loop applies it (closed digests too: counts stay frozen)."""
++
++    def follow_s(self) -> float:
++        return max(self.cfg.discord.digest_close_days + 30, self.cfg.lifecycle.download_grace_days + 14) * 86400.0
++
++    def _unsettled(self, now: float) -> list[sqlite3.Row]:
++        return self.db.conn.execute(
++            "SELECT dp.digest_id, dp.rec_id, dp.status, dp.rating_key, rec.media_type, rec.tmdb_id,"
++            " rec.status AS rec_status FROM digest_pick dp JOIN digest d ON d.id = dp.digest_id"
++            " JOIN recommendation rec ON rec.id = dp.rec_id WHERE d.state IN ('posted', 'closed')"
++            " AND d.posted_at >= ? AND dp.status IN ('coming', 'removed', 'not_coming')",
++            (now - self.follow_s(),)).fetchall()
++
++    def _playable(self) -> list[sqlite3.Row]:
++        return self.db.conn.execute(
++            "SELECT dp.digest_id, dp.rec_id, dp.rating_key, dp.missing_since, rec.media_type, rec.tmdb_id"
++            " FROM digest_pick dp JOIN digest d ON d.id = dp.digest_id JOIN recommendation rec ON rec.id = dp.rec_id"
++            " WHERE d.state IN ('posted', 'closed') AND dp.status = 'playable'"
++            " AND (d.error IS NULL OR d.error NOT LIKE 'edits stopped:%')").fetchall()
++
++    def _listings(self, full: bool) -> dict[tuple[str, int], str]:
++        """{(media_type, tmdb_id): ratingKey} from the movie and show sections; duplicates keep the newest."""
++        found: dict[tuple[str, int], tuple[float, str]] = {}
++        for section, role in self.cfg.plex_sections.items():
++            mt = "movie" if role in MOVIE_ROLES else "tv" if role in SHOW_ROLES else None
++            if mt is None:
++                continue
++            for it in (self.plex.section_items(section) if full else self.plex.recently_added(section)):
++                tmdb = external_ids(it).get("tmdb")
++                if tmdb and tmdb.isdigit() and it.get("ratingKey"):
++                    added = float(it.get("addedAt") or 0)
++                    key = (mt, int(tmdb))
++                    if key not in found or added > found[key][0]:
++                        found[key] = (added, str(it["ratingKey"]))
++        return {k: v[1] for k, v in found.items()}
++
++    def _machine(self, refresh: bool) -> tuple[str | None, list[int]]:
++        """(a new machineIdentifier to store, digests to re-edit). Read when none is cached or `refresh`;
++        the caller stores it in the same transaction as the re-edit marks, so a failure in between
++        can't lose them."""
++        current = kv_get(self.db.conn, MACHINE_KEY)
++        if current is not None and not refresh:
++            return None, []
++        machine = self.plex.identity()
++        if not (isinstance(machine, str) and re.fullmatch(r"[0-9a-f]{40}", machine)):
++            log.warning("digest status: Plex /identity gave an unexpected machineIdentifier; links unchanged")
++            return None, []
++        if machine == current:
++            return None, []
++        redo = [] if current is None else [r[0] for r in self.db.conn.execute(
++            "SELECT DISTINCT digest_id FROM digest_pick WHERE status = 'playable'")]
++        return machine, redo
++
++    def status_check(self, now: float) -> dict[str, int]:
++        """One status pass (a worker thread: Plex calls are blocking). Returns counts of changes."""
++        out = {"playable": 0, "not_coming": 0, "removed": 0}
++        unsettled, playable = self._unsettled(now), self._playable()
++        if self.plex is None or not (unsettled or playable):
++            return out
++        last_full = float(kv_get(self.db.conn, FULL_CHECK_KEY) or 0)
++        full = now - last_full >= FULL_CHECK_S
++        new_machine, redo = self._machine(refresh=full)
++        found = self._listings(full) if unsettled or playable else {}
++        keys = [p["rating_key"] for p in playable if p["rating_key"]]
++        alive = self.plex.existing_keys(keys) if playable else set()
++        gone = [p for p in playable if p["rating_key"] not in alive and (p["media_type"], p["tmdb_id"]) not in found]
++        # most links "missing" at once may be a Plex failure, not a deletion spree: still recorded, but
++        # removed only after MASS_MISS_HOLD_S (a glitch shorter than that removes nothing; a real mass
++        # deletion clears within a day instead of holding dead links for weeks)
++        suspicious = len(playable) >= 3 and len(gone) > len(playable) // 2
++        if suspicious:
++            log.warning("digest status: %d of %d playable titles look missing at once; removal held for 24 h",
++                        len(gone), len(playable))
++        changes: list[tuple[int, int, str, str | None]] = []
++        missing: list[tuple[int, int, float | None]] = []           # (digest, rec, missing_since or None = clear)
++        for p in unsettled:
++            key = (p["media_type"], p["tmdb_id"])
++            if key in found:
++                changes.append((p["digest_id"], p["rec_id"], "playable", found[key]))
++            elif p["status"] == "coming" and p["rec_status"] == "failed_download":
++                changes.append((p["digest_id"], p["rec_id"], "not_coming", None))
++        for p in playable:
++            key = (p["media_type"], p["tmdb_id"])
++            if key in found and found[key] != p["rating_key"]:      # re-added under a new key: follow it
++                changes.append((p["digest_id"], p["rec_id"], "playable", found[key]))
++            elif p["rating_key"] in alive or key in found:
++                if p["missing_since"] is not None:
++                    missing.append((p["digest_id"], p["rec_id"], None))
++            elif p["missing_since"] is None:
++                missing.append((p["digest_id"], p["rec_id"], now))   # first miss: confirm on the next pass
++            elif not suspicious or now - p["missing_since"] >= MASS_MISS_HOLD_S:
++                changes.append((p["digest_id"], p["rec_id"], "removed", None))
++
++        def write(c: sqlite3.Connection) -> None:
++            for did, rid, status, rk in changes:
++                c.execute("UPDATE digest_pick SET status = ?, rating_key = ?, missing_since = NULL"
++                          " WHERE digest_id = ? AND rec_id = ?", (status, rk, did, rid))
++            for did, rid, since in missing:
++                c.execute("UPDATE digest_pick SET missing_since = ? WHERE digest_id = ? AND rec_id = ?", (since, did, rid))
++            for did in {ch[0] for ch in changes} | set(redo):
++                c.execute("UPDATE digest SET dirty = dirty + 1 WHERE id = ? AND state IN ('posted', 'closed')", (did,))
++            if full:
++                kv_set(c, FULL_CHECK_KEY, str(now))
++            if new_machine:
++                kv_set(c, MACHINE_KEY, new_machine)
++        if changes or missing or redo or full or new_machine:       # nothing new: no write transaction
++            self.store.write_now(write)
++        for _, _, status, _ in changes:
++            out[status] = out.get(status, 0) + 1
++        return out
++
++    async def status_pass(self) -> dict[str, int]:
++        out = await asyncio.to_thread(self.status_check, self.clock())
++        if any(out.values()):
++            log.info("digest status: %s", out)
++        return out
 +
 +
-+# --- the private confirmation (M6.10) --------------------------------------------------------------
-+ANSWER_LABEL = {key: label for key, label, _ in ANSWERS}
-+UNLINKED_NOTE = ("-# Your answer is counted anonymously: this Discord account isn't linked to a Plex account. "
-+                 "To link it, save your Discord ID in Seerr (your profile, Settings, Notifications, Discord), "
-+                 "or ask the server owner.")
-+
-+
-+def confirmation_text(title: str, answer: str, closes_on: dt.date, *, linked: bool) -> str:
-+    """Only the responder sees this: the title, their answer, until when it can change. Never who
-+    else answered or how (M6.10)."""
-+    lines = [f"**{safe_cut(title or '?', TITLE_MAX)}** · your answer: **{ANSWER_LABEL.get(answer, answer)}**",
-+             f"You can change it until {_day(closes_on)}."]
-+    if not linked:
-+        lines.append(UNLINKED_NOTE)
-+    return "\n".join(lines)
-+
-+
-+def build_confirmation(digest_id: int, rec_id: int, title: str, answer: str, closes_on: dt.date, *,
-+                       linked: bool) -> discord.ui.LayoutView:
-+    view = discord.ui.LayoutView(timeout=None)
-+    view.add_item(discord.ui.TextDisplay(confirmation_text(title, answer, closes_on, linked=linked)))
-+    view.add_item(discord.ui.ActionRow(*[
-+        DigestChangeButton(f"{digest_id}:{rec_id}:{key}", label=label,
-+                           style=discord.ButtonStyle.primary if key == answer else discord.ButtonStyle.secondary)
-+        for key, label, _ in ANSWERS]))
-+    return view
-+
-+
-+def closed_text(closes_on: dt.date) -> str:
-+    return f"Responses for this digest closed on {_day(closes_on)}, so that answer wasn't saved."
++class DigestService(_Answers, _Status):
+     def __init__(self, *, db: DB, store: FeedbackStore, cfg: Config, holder: BotHolder,
+-                 clock: Callable[[], float] = time.time):
++                 clock: Callable[[], float] = time.time, plex=None):
+         self.db, self.store, self.cfg, self.holder, self.clock = db, store, cfg, holder, clock
++        self.plex = plex                          # clients.plex.Plex, for the playable status (T21)
+         self.late_answers_skipped = 0             # answers replayed after closing (the counts stay frozen)
+ 
+     # --- reads (worker threads) -------------------------------------------------------------------
+@@ -348,6 +486,7 @@ class DigestService(_Answers):
+         """The digest as it should look now (posting and, from T20, every edit)."""
+         d = self.db.conn.execute("SELECT d.*, r.started_at, r.run_trigger FROM digest d JOIN run r ON r.id = d.run_id"
+                                  " WHERE d.id = ?", (digest_id,)).fetchone()
++        machine = kv_get(self.db.conn, MACHINE_KEY)
+         picks = []
+         for p in self.db.conn.execute(
+                 "SELECT dp.*, rec.lane, rec.title, rec.year, rec.score, rec.status AS rec_status"
+@@ -356,9 +495,12 @@ class DigestService(_Answers):
+             counts = {r[0]: r[1] for r in self.db.conn.execute(
+                 "SELECT answer, COUNT(*) FROM feedback WHERE source = 'digest' AND ref_id = ? AND rec_id = ?"
+                 " GROUP BY answer", (digest_id, p["rec_id"]))}
+-            status = {"coming": "on_its_way", "playable": "playable", "not_coming": "not_coming"}.get(p["status"], "on_its_way")
++            status = {"coming": "on_its_way", "playable": "playable", "not_coming": "not_coming",
++                      "removed": "removed"}.get(p["status"], "on_its_way")
++            plex = (machine, p["rating_key"]) if status == "playable" and machine and p["rating_key"] else None
+             picks.append(DigestPick(rec_id=p["rec_id"], lane=p["lane"], title=p["title"] or "?", year=p["year"],
+-                                    score=p["score"], reason=p["reason"] or "", status=status, counts=counts))
++                                    score=p["score"], reason=p["reason"] or "", status=status, plex=plex,
++                                    counts=counts))
+         return DigestContent(digest_id=digest_id,
+                              run_date=dt.datetime.fromtimestamp(d["started_at"], TZ).date(),
+                              scheduled=d["run_trigger"] == "schedule", picks=picks,
+diff --git a/src/recommender/feedback/digest_render.py b/src/recommender/feedback/digest_render.py
+index cf0b104..b2af7e7 100644
+--- a/src/recommender/feedback/digest_render.py
++++ b/src/recommender/feedback/digest_render.py
+@@ -27,7 +27,8 @@ TITLE_MAX = 90
+ REASON_MAX = 80
+ GROUPS = (("movie", "Movies"), ("tv", "TV"), ("anime_tv", "Anime"), ("anime_movie", "Anime Movies"))
+ ANSWERS = (("seen", "Seen it", "seen"), ("want", "Want it", "want"), ("not_for_me", "Not for me", "not for me"))
+-STATUS_TEXT = {"on_its_way": "On its way", "not_coming": "Not coming after all"}
++STATUS_TEXT = {"on_its_way": "On its way", "not_coming": "Not coming after all",
++               "removed": "No longer on Plex"}          # removed: was playable, now gone (never a broken link)
+ _MACHINE = re.compile(r"[0-9a-f]{40}\Z")
+ _RATING_KEY = re.compile(r"[0-9]{1,12}\Z")
+ 
+@@ -40,7 +41,7 @@ class DigestPick:
+     year: int | None
+     score: float
+     reason: str                                   # the display reason (reasons.py), plain text
+-    status: str = "on_its_way"                    # on_its_way | playable | not_coming
++    status: str = "on_its_way"                    # on_its_way | playable | not_coming | removed
+     plex: tuple[str, str] | None = None           # (machineIdentifier, ratingKey) once playable
+     counts: dict[str, int] = field(default_factory=dict)
+ 
+@@ -111,7 +112,7 @@ def counts_text(counts: dict[str, int]) -> str:
+ 
+ def status_line(p: DigestPick) -> str:
+     url = plex_url(p.plex) if p.status == "playable" else None
+-    status = f"[Watch on Plex]({url})" if url else STATUS_TEXT["not_coming" if p.status == "not_coming" else "on_its_way"]
++    status = f"[Watch on Plex]({url})" if url else STATUS_TEXT.get(p.status, STATUS_TEXT["on_its_way"])
+     c = counts_text(p.counts)
+     return f"{status} · {c}" if c else status
+ 
 diff --git a/tests/test_digest.py b/tests/test_digest.py
-index 4a0800a..288dba7 100644
+index 288dba7..c864c4d 100644
 --- a/tests/test_digest.py
 +++ b/tests/test_digest.py
-@@ -48,6 +48,8 @@ class World:
-         self.create_then_fail = False  # the message is created, but the caller sees a timeout
-         self.history_error = None
-         self.deleted_nonces = set()
-+        self.edits = []
-+        self.edit_error = None
- 
-     async def send(self, view=None, nonce=None, allowed_mentions=None):
-         assert allowed_mentions is not None and allowed_mentions.to_dict() == discord.AllowedMentions.none().to_dict()
-@@ -76,6 +78,12 @@ class World:
-         for m in msgs[:limit] if limit is not None else msgs:
-             yield SimpleNamespace(id=m["id"], author=SimpleNamespace(id=m.get("author", BOT)), components=_ns(m["components"]))
- 
-+    async def edit(self, cid, mid, view, allowed_mentions):
-+        assert allowed_mentions is not None and allowed_mentions.to_dict() == discord.AllowedMentions.none().to_dict()
-+        if self.edit_error:
-+            raise self.edit_error
-+        self.edits.append((cid, mid, view, self.clock()))
-+
-     def delete(self, nonce):
-         """Someone deletes the digest: later sends with its nonce get NotFound (Unknown Message)."""
-         self.messages = [m for m in self.messages if m["nonce"] != nonce]
-@@ -94,8 +102,12 @@ class Holder:
- 
-         async def fetch_channel(cid):
-             raise http_error(discord.NotFound, 404, "Unknown Channel", code=10003)
-+        def get_partial_messageable(cid):
-+            return SimpleNamespace(get_partial_message=lambda mid: SimpleNamespace(
-+                edit=lambda view=None, allowed_mentions=None: w.edit(cid, mid, view, allowed_mentions)))
-         return SimpleNamespace(user=SimpleNamespace(id=BOT), fetch_channel=fetch_channel,
--                               get_channel=lambda cid: channel if cid == int(CHANNEL) else None)
-+                               get_channel=lambda cid: channel if cid == int(CHANNEL) else None,
-+                               get_partial_messageable=get_partial_messageable)
+@@ -1100,17 +1100,39 @@ def test_malformed_edit_stops_with_a_reason(env):
+     assert len(env.world.edits) == 0 and sticky(env) is None        # stopped; no endless alert
  
  
- def cfg(tmp_path, **discord_over):
-@@ -694,3 +706,555 @@ def test_unchanged_health_writes_nothing(env, monkeypatch):
-     monkeypatch.setattr(svc.store, "write_now", lambda fn, **k: calls.append(fn))
-     svc.refresh_health(env.clock["t"])
-     assert calls == []
-+
-+
-+
-+# --- T20: answers, edits and closing ---------------------------------------------------------------
-+from recommender.feedback.digest_render import UNLINKED_NOTE  # noqa: E402
-+
-+ALEX, SAM, KAI = 111111111111111111, 222222222222222222, 333333333333333333
-+
-+
-+class Interaction:
-+    def __init__(self, user, values=None):
-+        self.user = SimpleNamespace(id=user)
-+        self.data = {"values": values} if values is not None else {}
-+        self.deferred = None
-+        self.private = []                                           # followup sends: (text, view, ephemeral)
-+        self.edited = []
-+        outer = self
-+
-+        class Response:
-+            async def defer(self, ephemeral=False, thinking=False):
-+                outer.deferred = (ephemeral, thinking)
-+        self.response = Response()
-+
-+        class Followup:
-+            async def send(self, content=None, view=None, ephemeral=False):
-+                outer.private.append((content, view, ephemeral))
-+        self.followup = Followup()
-+
-+    async def edit_original_response(self, view=None):
-+        self.edited.append(view)
-+
-+
-+def posted(env, picks=3):
-+    rid = add_run(env.d, picks=picks)
-+    run_pass(env.service())
-+    d = digest_rows(env.d)[0]
-+    recs = [r[0] for r in env.d.conn.execute("SELECT rec_id FROM digest_pick WHERE digest_id = ? ORDER BY position", (d["id"],))]
-+    return d["id"], recs, rid
-+
-+
-+def link(env, discord_id, plex_id, name, flagged=None):
-+    env.d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, flagged) VALUES (?, ?, ?, 'seerr', ?)",
-+                       (plex_id, name, str(discord_id), flagged))
-+    env.d.conn.commit()
-+
-+
-+def answer(env, svc, user, did, rec, value):
-+    i = Interaction(user, [value])
-+    asyncio.run(svc.handle_select(i, f"{did}:{rec}"))
-+    return i
-+
-+
-+def text_of(view):
-+    return "\n".join(x.content for x in view.walk_children() if isinstance(x, discord.ui.TextDisplay))
-+
-+
-+def feedback_rows(env):
-+    return [tuple(r) for r in env.d.conn.execute(
-+        "SELECT ref_id, rec_id, discord_user_id, plex_user_id, answer FROM feedback WHERE source = 'digest' ORDER BY id")]
-+
-+
-+def test_select_answer_stores_and_confirms(env):
-+    did, recs, _ = posted(env)
-+    link(env, ALEX, 7, "alex")
-+    i = answer(env, env.service(), ALEX, did, recs[0], "want")
-+    assert i.deferred == (True, True)                               # private, within 3 s
-+    assert feedback_rows(env) == [(did, recs[0], str(ALEX), 7, "want")]
-+    (content, view, ephemeral), = i.private
-+    assert ephemeral and content is None
-+    t = text_of(view)
-+    assert "your answer: **Want it**" in t and "Mon 21 Dec" in t and UNLINKED_NOTE not in t
-+    from recommender.console.bot import DigestChangeButton
-+    buttons = [x for x in view.walk_children() if isinstance(x, DigestChangeButton)]
-+    assert [b.item.custom_id for b in buttons] == [f"dgc:{did}:{recs[0]}:{k}" for k in ("seen", "want", "not_for_me")]
-+    assert [b.item.style for b in buttons][1] == discord.ButtonStyle.primary      # the current answer stands out
-+    assert env.d.conn.execute("SELECT dirty FROM digest WHERE id = ?", (did,)).fetchone()[0] >= 1
-+    assert env.world.sends == [f"dg{digest_rows(env.d)[0]['run_id']}"]   # no channel message from answering
-+
-+
-+def test_latest_answer_replaces(env):
-+    did, recs, _ = posted(env)
-+    svc = env.service()
+-def test_edits_give_up_30_days_after_closing(env):
++def test_edits_give_up_after_30_days_of_continuous_failure(env):
+     did, recs, rid = posted(env)
+     svc = env.service()
 +    answer(env, svc, ALEX, did, recs[0], "want")
-+    env.clock["t"] += 10
-+    answer(env, svc, ALEX, did, recs[0], "seen")
-+    assert [r[4] for r in feedback_rows(env)] == ["seen"]
-+    c = svc.content(did)
-+    assert c.picks[0].counts == {"seen": 1}
-+
-+
-+def test_change_button_edits_the_private_confirmation(env):
-+    did, recs, _ = posted(env)
-+    svc = env.service()
-+    answer(env, svc, ALEX, did, recs[0], "want")
-+    i = Interaction(ALEX)
-+    asyncio.run(svc.handle_change(i, f"{did}:{recs[0]}:not_for_me"))
-+    assert i.deferred == (False, False) and i.private == [] and len(i.edited) == 1
-+    assert "**Not for me**" in text_of(i.edited[0]) and [r[4] for r in feedback_rows(env)] == ["not_for_me"]
-+
-+
-+def test_confirmation_ephemeral_no_other_answers(env):
-+    did, recs, _ = posted(env)
-+    link(env, SAM, 8, "sam")
-+    svc = env.service()
-+    answer(env, svc, SAM, did, recs[0], "seen")
-+    answer(env, svc, KAI, did, recs[0], "not_for_me")
-+    i = answer(env, svc, ALEX, did, recs[0], "want")
-+    t = text_of(i.private[0][1])
-+    for leak in ("sam", "Sam", str(SAM), "Seen", "seen 1", "Not for me", "not for me"):
-+        assert leak not in t
-+    assert all(e for _, _, e in i.private)
-+
-+
-+def test_unlinked_note(env):
-+    did, recs, _ = posted(env)
-+    i = answer(env, env.service(), KAI, did, recs[1], "seen")
-+    assert UNLINKED_NOTE in text_of(i.private[0][1])
-+
-+
-+def test_linked_vs_anonymous_storage(env):
-+    did, recs, _ = posted(env)
-+    link(env, ALEX, 7, "alex")
-+    link(env, SAM, 8, "sam", flagged="not_me")                      # flagged: counted, but anonymously
-+    svc = env.service()
-+    for user in (ALEX, SAM, KAI):
-+        answer(env, svc, user, did, recs[0], "want")
-+    assert {(r[2], r[3]) for r in feedback_rows(env)} == {(str(ALEX), 7), (str(SAM), None), (str(KAI), None)}
-+    assert svc.content(did).picks[0].counts == {"want": 3}          # counts include unlinked responders
-+
-+
-+def test_dirty_edit_within_60s(env):
-+    did, recs, _ = posted(env)
-+    svc = env.service()
-+    answer(env, svc, ALEX, did, recs[0], "want")
-+    assert asyncio.run(svc.edit_pass()) == 1
-+    (_, mid, view, _), = env.world.edits
-+    assert "want 1" in text_of(view)
-+    env.clock["t"] += 20
-+    answer(env, svc, SAM, did, recs[0], "seen")
-+    assert asyncio.run(svc.edit_pass()) == 0                         # at most one edit a minute
-+    env.clock["t"] += 41
-+    assert asyncio.run(svc.edit_pass()) == 1                         # within 61 s of the answer
-+    assert "seen 1 · want 1" in text_of(env.world.edits[-1][2])
-+    assert asyncio.run(svc.edit_pass()) == 0                         # nothing new: no edit
-+
-+
-+def test_edit_failure_retried_and_deleted_post_never_reposted(env):
-+    did, recs, rid = posted(env)
-+    svc = env.service()
-+    answer(env, svc, ALEX, did, recs[0], "want")
-+    env.world.edit_error = http_error(discord.DiscordServerError, 503)
+     env.world.edit_error = http_error(discord.Forbidden, 403)
+-    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 31 * 86400
+-    asyncio.run(svc.edit_pass())                                    # closes, then the closing edit fails
++    asyncio.run(svc.edit_pass())                                    # the first failure
++    assert digest_rows(env.d)[0]["error"].startswith("edit failed")
++    env.clock["t"] += 31 * 86400                                    # still failing a month later
 +    asyncio.run(svc.edit_pass())
-+    assert env.d.conn.execute("SELECT dirty FROM digest WHERE id = ?", (did,)).fetchone()[0] >= 1   # retried later
-+    env.world.edit_error = http_error(discord.NotFound, 404, "Unknown Message", code=10008)
+     row = digest_rows(env.d)[0]
+-    assert row["state"] == "closed" and row["dirty"] == 0 and "gave up" in row["error"]
++    assert row["dirty"] == 0 and "after 30 days of failing" in row["error"]
+     assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "edits_stopped"
+ 
+ 
++def test_an_old_digests_status_edit_survives_one_transient_failure(env):
++    """Day 120: a removal edit hits one 503. It's retried and lands, not stopped (an old digest's
++    status edits have no age limit)."""
++    did, recs, _ = posted(env)
++    svc = env.service()
++    env.clock["t"] += 120 * 86400
++    asyncio.run(svc.edit_pass())                                    # closes it
++    env.d.conn.execute("UPDATE digest SET dirty = dirty + 1 WHERE id = ?", (did,))   # a status change
++    env.d.conn.commit()
++    env.world.edit_error = http_error(discord.DiscordServerError, 503)
 +    env.clock["t"] += 61
 +    asyncio.run(svc.edit_pass())
-+    assert digest_rows(env.d)[0]["state"] == "deleted"
-+    assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "deleted"
-+    env.clock["t"] += 3600
-+    run_pass(env.service())
-+    assert len(env.world.sends) == 1                                 # never reposted
++    row = digest_rows(env.d)[0]
++    assert row["dirty"] > 0 and not row["error"].startswith("edits stopped")
++    env.world.edit_error = None
++    env.clock["t"] += 61
++    assert asyncio.run(svc.edit_pass()) == 1 and digest_rows(env.d)[0]["error"] is None
 +
 +
-+def test_close_removes_controls_freezes_counts(env):
+ def test_failed_closing_edit_lands_later(env):
+     did, recs, _ = posted(env)
+     svc = env.service()
+@@ -1258,3 +1280,553 @@ def test_stopped_edits_are_terminal_and_reported_once(env):
+     assert text.count("Digest edits stopped") == 1 and "stopped: edits stopped" not in text
+     assert first[0] == "edits_stopped"
+     assert tuple(env.d.conn.execute("SELECT status, at FROM run_followup WHERE run_id = ?", (rid,)).fetchone()) == first
++
++
++# --- T21: playable status and Watch on Plex --------------------------------------------------------
++MACHINE = "ab" * 20
++
++
++class FakePlex:
++    def __init__(self):
++        self.library = {"1": [], "2": []}                          # section 1 movies, section 2 tv
++        self.calls = []
++        self.fail = None
++
++    def identity(self):
++        self.calls.append("identity")
++        return MACHINE
++
++    def _items(self, section):
++        if self.fail:
++            raise self.fail
++        return [{"ratingKey": rk, "Guid": [{"id": f"tmdb://{tid}"}]} for tid, rk in self.library[section]]
++
++    def recently_added(self, section, size=100):
++        self.calls.append(("recent", section))
++        return self._items(section)[-size:]
++
++    def existing_keys(self, keys):
++        self.calls.append(("keys", tuple(keys)))
++        if self.fail:
++            raise self.fail
++        have = {rk for sec in self.library.values() for _, rk in sec}
++        return {k for k in keys if k in have}
++
++    def section_items(self, section):
++        self.calls.append(("all", section))
++        return self._items(section)
++
++
++def status_env(env):
++    plex = FakePlex()
++
++    def service(**over):
++        c = cfg(env.tmp, **over)
++        c.plex_sections = {"1": "movies", "2": "tv"}
++        return DigestService(db=env.d, store=FeedbackStore(env.d), cfg=c, holder=Holder(env.world),
++                             clock=lambda: env.clock["t"], plex=plex)
++    return plex, service
++
++
++def pick_rows(env):
++    return [tuple(r) for r in env.d.conn.execute("SELECT rec_id, status, rating_key FROM digest_pick ORDER BY position")]
++
++
++def tmdb_of(env, rec_id):
++    return env.d.conn.execute("SELECT media_type, tmdb_id FROM recommendation WHERE id = ?", (rec_id,)).fetchone()
++
++
++def test_no_link_before_playable(env):
 +    did, recs, _ = posted(env)
-+    svc = env.service()
++    plex, service = status_env(env)
++    svc = service()
++    asyncio.run(svc.status_pass())
++    assert [s for _, s, _ in pick_rows(env)] == ["coming"] * 3
++    t = text_of(build_digest_view(svc, did))
++    assert "Watch on Plex" not in t and t.count("On its way") == 3
++
++
++def build_digest_view(svc, did):
++    from recommender.feedback.digest_render import build_digest
++    return build_digest(svc.content(did))
++
++
++def test_playable_link_within_hour(env):
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    svc = service()
++    asyncio.run(svc.status_pass())                                  # the first check: not there yet
++    mt, tid = tmdb_of(env, recs[0])
++    plex.library["1" if mt == "movie" else "2"].append((tid, "4242"))
++    env.clock["t"] += 900                                           # the next 15-minute check
++    out = asyncio.run(svc.status_pass())
++    assert out["playable"] == 1 and pick_rows(env)[0] == (recs[0], "playable", "4242")
++    assert env.d.conn.execute("SELECT dirty FROM digest WHERE id = ?", (did,)).fetchone()[0] > 0
++    asyncio.run(svc.edit_pass())                                    # within ~90 s: the edit lands
++    t = text_of(env.world.edits[-1][2])
++    assert f"[Watch on Plex](https://app.plex.tv/desktop/#!/server/{MACHINE}/details?key=%2Flibrary%2Fmetadata%2F4242)" in t
++    assert plex.calls.count("identity") == 1                         # cached in kv after the first time
++    asyncio.run(svc.status_pass())
++    assert plex.calls.count("identity") == 1
++
++
++def test_show_matched_in_its_tv_section(env):
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    mt, tid = tmdb_of(env, recs[1])
++    assert mt == "tv"
++    plex.library["1"].append((tid, "999"))                          # same TMDB id in the movie section: not it
++    asyncio.run(service().status_pass())
++    assert pick_rows(env)[1][1] == "coming"
++    plex.library["2"].append((tid, "777"))
++    env.clock["t"] += 900
++    asyncio.run(service().status_pass())
++    assert pick_rows(env)[1] == (recs[1], "playable", "777")
++
++
++def test_failed_download_not_coming(env):
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id = ?", (recs[2],))
++    env.d.conn.commit()
++    out = asyncio.run(service().status_pass())
++    assert out["not_coming"] == 1 and pick_rows(env)[2][1] == "not_coming"
++    asyncio.run(service().edit_pass())
++    assert "Not coming after all" in text_of(env.world.edits[-1][2])
++
++
++def test_status_updates_after_close_counts_frozen(env):
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    svc = service()
 +    answer(env, svc, ALEX, did, recs[0], "want")
 +    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 1
++    asyncio.run(svc.edit_pass())                                    # closed, counts frozen at want 1
++    answer(env, svc, SAM, did, recs[0], "seen")                       # refused
++    mt, tid = tmdb_of(env, recs[0])
++    plex.library["1" if mt == "movie" else "2"].append((tid, "55"))
++    env.clock["t"] += 900
++    asyncio.run(svc.status_pass())
++    env.clock["t"] += 61
 +    asyncio.run(svc.edit_pass())
++    t = text_of(env.world.edits[-1][2])
++    assert "Watch on Plex" in t and "want 1" in t and "seen" not in t and "Responses closed" in t
 +    assert digest_rows(env.d)[0]["state"] == "closed"
-+    view = env.world.edits[-1][2]
-+    assert not [x for x in view.walk_children() if isinstance(x, discord.ui.Select)]
-+    assert "Responses closed Mon 21 Dec" in text_of(view) and "want 1" in text_of(view)
-+    answer(env, svc, SAM, did, recs[0], "seen")                       # too late: not stored
-+    assert svc.content(did).picks[0].counts == {"want": 1}
 +
 +
-+def test_answer_after_close_rejected(env):
++def test_removed_from_plex_after_two_misses_drops_the_link(env):
++    """A playable title's key missing on two passes in a row (one glitch can't do it) → "No longer on
++    Plex", and never a broken link."""
 +    did, recs, _ = posted(env)
-+    svc = env.service()
-+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 5          # past closing, before the loop closed it
-+    i = answer(env, svc, ALEX, did, recs[0], "want")
-+    assert feedback_rows(env) == [] and "closed on Mon 21 Dec" in i.private[0][0] and i.private[0][2]
-+    i = Interaction(ALEX)
-+    asyncio.run(svc.handle_change(i, f"{did}:{recs[0]}:seen"))        # an old private picker
-+    assert feedback_rows(env) == [] and "closed" in text_of(i.edited[0])
++    plex, service = status_env(env)
++    svc = service()
++    mt, tid = tmdb_of(env, recs[0])
++    sec = "1" if mt == "movie" else "2"
++    plex.library[sec].append((tid, "4242"))
++    asyncio.run(svc.status_pass())
++    assert pick_rows(env)[0][1] == "playable"
++    plex.library[sec] = []                                          # Maintainerr deleted it
++    env.clock["t"] += 900
++    asyncio.run(svc.status_pass())
++    assert pick_rows(env)[0][1] == "playable"                       # first miss: not yet
++    plex.library[sec] = [(tid, "4242")]                             # it was a glitch: back
++    env.clock["t"] += 900
++    asyncio.run(svc.status_pass())
++    plex.library[sec] = []
++    env.clock["t"] += 900
++    asyncio.run(svc.status_pass())
++    assert pick_rows(env)[0][1] == "playable"                       # the miss counter was reset
++    env.clock["t"] += 900
++    out = asyncio.run(svc.status_pass())
++    assert out["removed"] == 1 and pick_rows(env)[0][1] == "removed"
++    asyncio.run(svc.edit_pass())
++    t = text_of(env.world.edits[-1][2])
++    assert "No longer on Plex" in t and "Watch on Plex" not in t
 +
 +
-+@pytest.mark.parametrize("rest,value", [("x:y", "want"), ("99:1", "want"), ("{did}:999999", "want"), ("{did}:{rec}", "love")])
-+def test_bad_controls_get_a_private_note(env, rest, value):
++def test_playable_links_checked_with_no_time_limit(env):
++    """Unwatched picks are deleted around day 60: a link months old must not stay broken."""
 +    did, recs, _ = posted(env)
-+    i = Interaction(ALEX, [value])
-+    asyncio.run(env.service().handle_select(i, rest.format(did=did, rec=recs[0])))
-+    assert feedback_rows(env) == [] and i.private[0][2] and "isn't active" in i.private[0][0]
++    plex, service = status_env(env)
++    mt, tid = tmdb_of(env, recs[0])
++    sec = "1" if mt == "movie" else "2"
++    plex.library[sec].append((tid, "4242"))
++    asyncio.run(service().status_pass())
++    env.clock["t"] += 120 * 86400                                   # four months later
++    plex.library[sec] = []
++    asyncio.run(service().status_pass())
++    env.clock["t"] += 900
++    asyncio.run(service().status_pass())
++    assert pick_rows(env)[0][1] == "removed"
 +
 +
-+def test_unsaved_answer_is_never_confirmed(env, monkeypatch):
++def test_failed_download_at_a_realistic_age_still_shows_not_coming(env):
++    """lifecycle marks failed_download after the 30-day grace period, on a weekly run (day ~35)."""
 +    did, recs, _ = posted(env)
-+    svc = env.service()
-+    monkeypatch.setattr(svc.store, "save_or_queue", lambda label, fn: SimpleNamespace(saved=False))
-+    i = answer(env, svc, ALEX, did, recs[0], "want")
-+    assert "didn't save" in i.private[0][0]
++    plex, service = status_env(env)
++    env.clock["t"] += 35 * 86400
++    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id = ?", (recs[2],))
++    env.d.conn.commit()
++    asyncio.run(service().status_pass())
++    assert pick_rows(env)[2][1] == "not_coming"
 +
 +
-+def test_console_wires_answers_and_the_edit_loop(tmp_path):
++def test_not_coming_turns_playable_when_a_late_download_lands(env):
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id = ?", (recs[0],))
++    env.d.conn.commit()
++    asyncio.run(service().status_pass())
++    assert pick_rows(env)[0][1] == "not_coming"
++    mt, tid = tmdb_of(env, recs[0])
++    plex.library["1" if mt == "movie" else "2"].append((tid, "77"))
++    env.clock["t"] += 900
++    asyncio.run(service().status_pass())
++    assert pick_rows(env)[0] == (recs[0], "playable", "77")
++
++
++def test_quiet_pass_writes_nothing(env, monkeypatch):
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    svc = service()
++    asyncio.run(svc.status_pass())                                  # the daily full pass (writes its stamp)
++    calls = []
++    monkeypatch.setattr(svc.store, "write_now", lambda fn, **k: calls.append(fn))
++    env.clock["t"] += 900
++    asyncio.run(svc.status_pass())
++    assert calls == []
++
++
++def test_listing_without_guids_removes_nothing(env):
++    """Plex ignoring includeGuids (or a migration) must not mark playable titles removed: they're
++    checked by ratingKey, which doesn't depend on Guids."""
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    mt, tid = tmdb_of(env, recs[0])
++    sec = "1" if mt == "movie" else "2"
++    plex.library[sec].append((tid, "4242"))
++    asyncio.run(service().status_pass())
++    real = plex._items
++    plex._items = lambda section: [{"ratingKey": rk} for _, rk in plex.library[section]]   # no Guids
++    for _ in range(3):
++        env.clock["t"] += 86400
++        asyncio.run(service().status_pass())
++    plex._items = real
++    assert pick_rows(env)[0] == (recs[0], "playable", "4242")
++
++
++def test_changed_machine_id_updates_every_link(env):
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    svc = service()
++    mt, tid = tmdb_of(env, recs[0])
++    plex.library["1" if mt == "movie" else "2"].append((tid, "4242"))
++    asyncio.run(svc.status_pass())
++    asyncio.run(svc.edit_pass())
++    new = "cd" * 20
++    plex.identity = lambda: new                                     # Plex reinstalled
++    env.clock["t"] += 86400                                         # the daily refresh
++    asyncio.run(svc.status_pass())
++    env.clock["t"] += 61
++    asyncio.run(svc.edit_pass())
++    assert f"/server/{new}/" in text_of(env.world.edits[-1][2])
++
++
++def test_duplicate_tmdb_ids_keep_the_newest_item(env):
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    mt, tid = tmdb_of(env, recs[0])
++    sec = "1" if mt == "movie" else "2"
++    plex._items = lambda section: ([{"ratingKey": "old", "addedAt": 100, "Guid": [{"id": f"tmdb://{tid}"}]},
++                                    {"ratingKey": "new", "addedAt": 200, "Guid": [{"id": f"tmdb://{tid}"}]}]
++                                   if section == sec else [])
++    plex.existing_keys = lambda keys: set(keys)
++    asyncio.run(service().status_pass())
++    assert pick_rows(env)[0] == (recs[0], "playable", "new")
++
++
++def test_re_added_title_follows_its_new_rating_key(env):
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    mt, tid = tmdb_of(env, recs[0])
++    sec = "1" if mt == "movie" else "2"
++    plex.library[sec].append((tid, "100"))
++    asyncio.run(service().status_pass())
++    plex.library[sec] = [(tid, "200")]
++    env.clock["t"] += 900
++    asyncio.run(service().status_pass())
++    assert pick_rows(env)[0] == (recs[0], "playable", "200")
++
++
++def test_unsettled_picks_followed_only_while_they_can_change(env):
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    svc = service()
++    env.clock["t"] += svc.follow_s() + 86400                        # past the grace period and closing
++    mt, tid = tmdb_of(env, recs[0])
++    plex.library["1" if mt == "movie" else "2"].append((tid, "1"))
++    asyncio.run(svc.status_pass())
++    assert pick_rows(env)[0][1] == "coming" and plex.calls == []     # not even asked
++    assert svc.follow_s() >= (30 + 14) * 86400                       # covers the 30-day grace + a weekly run
++
++
++def test_plex_down_raises_for_the_loop_and_changes_nothing(env):
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    plex.fail = ConnectionError("plex down")
++    with pytest.raises(ConnectionError):
++        asyncio.run(service().status_pass())                       # the supervisor logs it; LOOP_MAX_AGE alerts
++    assert [s for _, s, _ in pick_rows(env)] == ["coming"] * 3
++
++
++def test_plex_client_listing_calls():
++    import httpx
++
++    from recommender.clients.plex import Plex
++    seen = []
++
++    def handler(req):
++        seen.append((req.url.path, dict(req.url.params)))
++        if req.url.path == "/identity":
++            return httpx.Response(200, json={"MediaContainer": {"machineIdentifier": MACHINE}})
++        return httpx.Response(200, json={"MediaContainer": {"Metadata": [{"ratingKey": "1"}]}})
++    p = Plex("http://plex", "tok", transport=httpx.MockTransport(handler), retries=0)
++    assert p.identity() == MACHINE
++    assert p.recently_added("2") == [{"ratingKey": "1"}]
++    path, params = seen[-1]
++    assert path == "/library/sections/2/all" and params["sort"] == "addedAt:desc" and params["includeGuids"] == "1"
++    assert params["X-Plex-Container-Size"] == "100" and params["X-Plex-Container-Start"] == "0"
++
++
++def test_console_wires_the_status_loop(tmp_path):
 +    from recommender.config import ConsoleSecrets
 +    from recommender.console import main
 +    secrets = ConsoleSecrets.model_validate({"seerr_api_key": "x", "tautulli_api_key": "x", "plex_token": "x",
 +                                            "tmdb_api_key": "x", "discord_bot_token": "t"})
 +    app, supervisor, _ = main.build(cfg(tmp_path), secrets, DB(tmp_path / "engine.db"))
-+    assert "digest_edit" in supervisor.states()
-+    assert set(app.state.bot.handlers) >= {"dm", "dg", "dgc"}
++    assert "digest_status" in supervisor.states() and app.state.digests.plex is not None
 +
 +
-+
-+def test_answer_during_an_edit_keeps_it_dirty(env, monkeypatch):
-+    """`dirty` counts changes: an answer that lands while an edit is in flight gets its own edit."""
++def test_anime_show_matched_in_anime_section_and_other_roles_ignored(env):
 +    did, recs, _ = posted(env)
-+    svc = env.service()
-+    answer(env, svc, ALEX, did, recs[0], "want")
-+    real = svc.content
-+
-+    def content_then_answer(digest_id):
-+        out = real(digest_id)
-+        answer(env, svc, SAM, did, recs[0], "seen")                   # arrives mid-edit
-+        return out
-+    monkeypatch.setattr(svc, "content", content_then_answer)
-+    asyncio.run(svc.edit_pass())
-+    assert env.d.conn.execute("SELECT dirty FROM digest WHERE id = ?", (did,)).fetchone()[0] > 0
-+    monkeypatch.setattr(svc, "content", real)
-+    env.clock["t"] += 61
-+    asyncio.run(svc.edit_pass())
-+    assert "seen 1 · want 1" in text_of(env.world.edits[-1][2])
++    plex, service = status_env(env)
++    mt, tid = tmdb_of(env, recs[1])
++    assert mt == "tv"
++    plex.library["3"] = [(tid, "31")]
++    plex.library["4"] = [(tid, "41")]
++    svc = service()
++    svc.cfg.plex_sections = {"1": "movies", "3": "anime", "4": "music"}
++    asyncio.run(svc.status_pass())
++    assert pick_rows(env)[1] == (recs[1], "playable", "31")
++    assert ("all", "4") not in plex.calls and ("recent", "4") not in plex.calls     # not a movie or show library
 +
 +
-+def test_crash_before_recording_the_edit_keeps_closing_owed(env, monkeypatch):
-+    """The process dies after closing is decided but before the edit is recorded: it's still owed."""
++def test_anime_movie_role_matches_movies(env):
 +    did, recs, _ = posted(env)
-+    svc = env.service()
-+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 1
-+    monkeypatch.setattr(svc, "_edited", lambda *a: (_ for _ in ()).throw(SystemExit("crash")))
-+    with pytest.raises(SystemExit):
-+        asyncio.run(svc.edit_pass())
-+    row = digest_rows(env.d)[0]
-+    assert row["state"] == "closed" and row["dirty"] > 0               # the closing edit is retried
++    plex, service = status_env(env)
++    mt, tid = tmdb_of(env, recs[0])
++    svc = service()
++    svc.cfg.plex_sections = {"5": "anime_movies", "2": "tv"}
++    plex.library["5"] = [(tid, "51")]
++    asyncio.run(svc.status_pass())
++    expect = "playable" if mt == "movie" else "coming"
++    assert pick_rows(env)[0][1] == expect
 +
 +
-+# --- T20 tester additions ---------------------------------------------------------------------------
-+def second_digest(env):
-+    """A second run's digest (a later Monday). Returns (digest_id, rec_ids)."""
-+    rid = add_run(env.d, finished=MON + 7 * 86400 + 600)
-+    env.clock["t"] = MON + 7 * 86400 + 900
-+    run_pass(env.service())
-+    d = [r for r in digest_rows(env.d) if r["run_id"] == rid][0]
-+    recs = [r[0] for r in env.d.conn.execute("SELECT rec_id FROM digest_pick WHERE digest_id = ? ORDER BY position", (d["id"],))]
-+    return d["id"], recs
++def test_no_open_picks_no_plex_calls(env):
++    plex, service = status_env(env)
++    out = asyncio.run(service().status_pass())
++    assert out == {"playable": 0, "not_coming": 0, "removed": 0} and plex.calls == []
 +
 +
-+def test_pick_from_another_digest_is_refused(env):
-+    did1, recs1, _ = posted(env)
-+    did2, recs2 = second_digest(env)
-+    i = answer(env, env.service(), ALEX, did1, recs2[0], "want")      # mixed ids: rec belongs to digest 2
-+    assert feedback_rows(env) == [] and "isn't active" in i.private[0][0]
-+    i = Interaction(ALEX)
-+    asyncio.run(env.service().handle_change(i, f"{did2}:{recs1[0]}:want"))
-+    assert feedback_rows(env) == [] and i.private == [] and "isn't active" in text_of(i.edited[0])   # edits the reply
-+
-+
-+def test_confirmation_for_a_late_answerer_shows_only_their_own(env):
++def test_full_listing_timestamp_advances_only_after_a_good_full_pass(env):
++    from recommender.feedback.digest import FULL_CHECK_KEY
++    from recommender.feedback.store import kv_get
 +    did, recs, _ = posted(env)
-+    link(env, ALEX, 7, "alex")
-+    svc = env.service()
-+    for user, v in ((SAM, "seen"), (KAI, "not_for_me")):
-+        answer(env, svc, user, did, recs[0], v)
-+    i = answer(env, svc, ALEX, did, recs[0], "want")
-+    t = text_of(i.private[0][1])
-+    assert "alex" not in t and str(ALEX) not in t and "2" not in t.replace("Mon 21 Dec", "").replace(str(recs[0]), "")
++    plex, service = status_env(env)
++    plex.fail = ConnectionError("down")
++    with pytest.raises(ConnectionError):
++        asyncio.run(service().status_pass())
++    assert kv_get(env.d.conn, FULL_CHECK_KEY) is None               # a failed full pass is retried next time
++    plex.fail = None
++    asyncio.run(service().status_pass())
++    first = kv_get(env.d.conn, FULL_CHECK_KEY)
++    assert first is not None
++    env.clock["t"] += 900
++    asyncio.run(service().status_pass())                            # a recent-only pass leaves it alone
++    assert kv_get(env.d.conn, FULL_CHECK_KEY) == first
++    assert plex.calls.count(("all", "1")) == 2   # failed + good full; none after
 +
 +
-+def test_closed_digest_view_has_no_action_row_and_status_edits_continue(env):
++def test_playable_stays_playable_when_rec_later_fails_download(env):
 +    did, recs, _ = posted(env)
-+    svc = env.service()
-+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 1
-+    asyncio.run(svc.edit_pass())
-+    assert digest_rows(env.d)[0]["state"] == "closed"
-+    assert not [x for x in env.world.edits[-1][2].walk_children() if isinstance(x, discord.ui.ActionRow)]
-+    env.d.conn.execute("UPDATE recommendation SET status = 'playable' WHERE id = ?", (recs[0],))
-+    env.d.conn.execute("UPDATE digest SET dirty = dirty + 1 WHERE id = ?", (did,))     # what T21 will do
++    plex, service = status_env(env)
++    mt, tid = tmdb_of(env, recs[0])
++    plex.library["1" if mt == "movie" else "2"].append((tid, "9"))
++    asyncio.run(service().status_pass())
++    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id = ?", (recs[0],))
 +    env.d.conn.commit()
-+    env.clock["t"] += 61
-+    assert asyncio.run(svc.edit_pass()) == 1                          # a closed digest is still editable
-+    assert not [x for x in env.world.edits[-1][2].walk_children() if isinstance(x, discord.ui.ActionRow)]
++    env.clock["t"] += 900
++    asyncio.run(service().status_pass())
++    assert pick_rows(env)[0] == (recs[0], "playable", "9")          # it is on Plex: the link stays
 +
 +
-+def test_two_digests_edit_in_the_same_pass(env):
-+    did1, recs1, _ = posted(env)
-+    did2, recs2 = second_digest(env)
-+    svc = env.service()
-+    answer(env, svc, ALEX, did1, recs1[0], "want")
-+    answer(env, svc, ALEX, did2, recs2[0], "seen")
-+    env.clock["t"] += 61
-+    assert asyncio.run(svc.edit_pass()) == 2
-+    assert {e[1] for e in env.world.edits[-2:]} == {r["message_id"] and int(r["message_id"]) for r in digest_rows(env.d)}
-+    assert [r["dirty"] for r in digest_rows(env.d)] == [0, 0]
-+
-+
-+def test_not_ready_bot_still_closes_in_the_db_and_edits_later(env):
++def test_removed_pick_turns_playable_when_it_returns(env):
 +    did, recs, _ = posted(env)
-+    svc = env.service()
-+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 1
-+    env.world.ready = False
-+    assert asyncio.run(svc.edit_pass()) == 0
-+    row = digest_rows(env.d)[0]
-+    assert row["state"] == "closed" and row["dirty"] > 0 and env.world.edits == []
-+    env.world.ready = True
-+    assert asyncio.run(svc.edit_pass()) == 1
-+    assert digest_rows(env.d)[0]["dirty"] == 0
-+    assert asyncio.run(svc.edit_pass()) == 0                          # closing isn't counted twice
++    plex, service = status_env(env)
++    mt, tid = tmdb_of(env, recs[0])
++    sec = "1" if mt == "movie" else "2"
++    plex.library[sec].append((tid, "9"))
++    asyncio.run(service().status_pass())
++    plex.library[sec] = []
++    for _ in range(2):
++        env.clock["t"] += 900
++        asyncio.run(service().status_pass())
++    assert pick_rows(env)[0][1] == "removed"
++    plex.library[sec] = [(tid, "10")]                               # re-requested and back
++    env.clock["t"] += 900
++    asyncio.run(service().status_pass())
++    assert pick_rows(env)[0] == (recs[0], "playable", "10")
 +
 +
-+def test_change_button_after_the_digest_was_deleted(env):
++def test_malformed_machine_id_drops_the_link(env):
++    from recommender.feedback.store import kv_set
 +    did, recs, _ = posted(env)
-+    svc = env.service()
-+    answer(env, svc, ALEX, did, recs[0], "want")
-+    env.world.edit_error = http_error(discord.NotFound, 404, "Unknown Message", code=10008)
-+    asyncio.run(svc.edit_pass())
-+    assert digest_rows(env.d)[0]["state"] == "deleted"
-+    i = Interaction(ALEX)
-+    asyncio.run(svc.handle_change(i, f"{did}:{recs[0]}:seen"))
-+    assert [r[4] for r in feedback_rows(env)] == ["want"] and i.private == [] and "isn't active" in text_of(i.edited[0])
-+
-+
-+def test_not_found_other_than_unknown_message_is_a_plain_failure(env):
-+    did, recs, _ = posted(env)
-+    svc = env.service()
-+    answer(env, svc, ALEX, did, recs[0], "want")
-+    env.world.edit_error = http_error(discord.NotFound, 404, "Unknown Channel", code=10003)
-+    asyncio.run(svc.edit_pass())
-+    row = digest_rows(env.d)[0]
-+    assert row["state"] == "posted" and row["dirty"] > 0 and row["last_edit_at"] is not None
-+
-+
-+def test_answering_does_not_touch_a_deleted_digests_dirty(env):
-+    did, recs, _ = posted(env)
-+    env.d.conn.execute("UPDATE digest SET state = 'deleted' WHERE id = ?", (did,))
++    plex, service = status_env(env)
++    mt, tid = tmdb_of(env, recs[0])
++    plex.library["1" if mt == "movie" else "2"].append((tid, "9"))
++    kv_set(env.d.conn, "plex_machine_id", "not a machine id\"](http://evil)")
++    kv_set(env.d.conn, "digest_status_full_at", str(env.clock["t"]))   # no daily refresh due today
 +    env.d.conn.commit()
-+    i = answer(env, env.service(), ALEX, did, recs[0], "want")
-+    assert feedback_rows(env) == [] and "isn't active" in i.private[0][0]
++    svc = service()
++    asyncio.run(svc.status_pass())
++    t = text_of(build_digest_view(svc, did))
++    assert "Watch on Plex" not in t and "evil" not in t
 +
 +
-+
-+# --- T20 review fixes -----------------------------------------------------------------------------
-+@pytest.mark.parametrize("exc,refused", [(http_error(discord.Forbidden, 403, "Missing Permissions"), True),
-+                                         (http_error(discord.NotFound, 404, "Unknown Channel", code=10003), True),
-+                                         (http_error(discord.DiscordServerError, 503), False)])
-+def test_lasting_edit_failure_is_visible_and_never_deleted(env, exc, refused):
++def test_two_digests_sharing_a_title_both_update(env):
 +    did, recs, _ = posted(env)
-+    svc = env.service()
-+    answer(env, svc, ALEX, did, recs[0], "want")
-+    env.world.edit_error = exc
-+    asyncio.run(svc.edit_pass())
-+    row = digest_rows(env.d)[0]
-+    assert row["state"] == "posted" and row["dirty"] > 0 and row["edit_failed_at"] == env.clock["t"]
-+    assert (row["retry_after"] is not None) == refused              # refusals hourly, others a minute later
-+    run_pass(svc)
-+    assert sticky(env) is None                                      # one failure isn't an outage yet
-+    env.clock["t"] += 16 * 60
-+    asyncio.run(svc.edit_pass())
-+    run_pass(svc)
-+    assert sticky(env)                                              # failing for 15+ min: on /healthz
-+    env.world.edit_error = None                                     # fixed
-+    env.clock["t"] += 3600
-+    asyncio.run(svc.edit_pass())
-+    run_pass(svc)
-+    row = digest_rows(env.d)[0]
-+    assert row["dirty"] == 0 and row["edit_failed_at"] is None and sticky(env) is None
-+    assert "want 1" in text_of(env.world.edits[-1][2])
-+
-+
-+def test_malformed_edit_stops_with_a_reason(env):
-+    did, recs, rid = posted(env)
-+    svc = env.service()
-+    answer(env, svc, ALEX, did, recs[0], "want")
-+    env.world.edit_error = http_error(discord.HTTPException, 400, "Invalid Form Body")
-+    asyncio.run(svc.edit_pass())
-+    row = digest_rows(env.d)[0]
-+    assert row["dirty"] == 0 and row["error"].startswith("edits stopped: edit rejected")
-+    assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "edits_stopped"
-+    env.clock["t"] += 3600
-+    asyncio.run(svc.edit_pass())
-+    run_pass(svc)
-+    assert len(env.world.edits) == 0 and sticky(env) is None        # stopped; no endless alert
-+
-+
-+def test_edits_give_up_30_days_after_closing(env):
-+    did, recs, rid = posted(env)
-+    svc = env.service()
-+    env.world.edit_error = http_error(discord.Forbidden, 403)
-+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 31 * 86400
-+    asyncio.run(svc.edit_pass())                                    # closes, then the closing edit fails
-+    row = digest_rows(env.d)[0]
-+    assert row["state"] == "closed" and row["dirty"] == 0 and "gave up" in row["error"]
-+    assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "edits_stopped"
-+
-+
-+def test_failed_closing_edit_lands_later(env):
-+    did, recs, _ = posted(env)
-+    svc = env.service()
-+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 1
-+    env.world.edit_error = http_error(discord.DiscordServerError, 502)
-+    asyncio.run(svc.edit_pass())
-+    assert env.world.edits == []
-+    env.world.edit_error = None
-+    env.clock["t"] += 61
-+    asyncio.run(svc.edit_pass())
-+    view = env.world.edits[-1][2]
-+    assert not [x for x in view.walk_children() if isinstance(x, discord.ui.Select)] and "Responses closed" in text_of(view)
-+
-+
-+def test_one_bad_digest_doesnt_stall_the_others(env, monkeypatch):
-+    did1, _, _ = posted(env)
-+    did2, recs2 = second_digest(env)
-+    svc = env.service()
-+    answer(env, svc, ALEX, did1, posted_recs(env, did1)[0], "want")
-+    answer(env, svc, ALEX, did2, recs2[0], "want")
-+    real = svc.content
-+    monkeypatch.setattr(svc, "content", lambda d: (_ for _ in ()).throw(TypeError("bad row")) if d == did1 else real(d))
-+    assert asyncio.run(svc.edit_pass()) == 1                         # digest 2 still edited
-+    assert [r for r in digest_rows(env.d) if r["id"] == did1][0]["edit_failed_at"] is not None
-+
-+
-+def test_answer_closing_between_check_and_write_isnt_stored(env, monkeypatch):
-+    did, recs, _ = posted(env)
-+    svc = env.service()
-+    real = svc._pick
-+
-+    def pick_then_close(digest_id, rec_id):
-+        out = real(digest_id, rec_id)
-+        env.d.conn.execute("UPDATE digest SET state = 'closed' WHERE id = ?", (digest_id,))   # the loop closes it
-+        env.d.conn.commit()
-+        return out
-+    monkeypatch.setattr(svc, "_pick", pick_then_close)
-+    i = answer(env, svc, ALEX, did, recs[0], "want")
-+    assert feedback_rows(env) == [] and "closed on" in i.private[0][0]   # told the truth, counts stay frozen
-+
-+
-+def test_queued_answer_replays_once_and_respects_closing(env):
-+    """The DB is busy: the answer is queued (the viewer is confirmed) and lands on replay; a replay
-+    after closing is skipped, so frozen counts stay frozen."""
-+    import sqlite3
-+
-+    did, recs, _ = posted(env)
-+    svc = env.service()
-+    holder = sqlite3.connect(env.tmp / "engine.db")
-+    holder.execute("BEGIN IMMEDIATE")
-+    from recommender import db as dbmod
-+    try:
-+        dbmod.BUSY_TIMEOUT_S, old = 0.1, dbmod.BUSY_TIMEOUT_S
-+        i = answer(env, svc, ALEX, did, recs[0], "want")
-+    finally:
-+        dbmod.BUSY_TIMEOUT_S = old
-+        holder.rollback()
-+        holder.close()
-+    assert i.private and i.private[0][1] is not None                 # confirmed (queued counts as saved)
-+    assert feedback_rows(env) == [] and svc.store.pending() == 1      # really queued, not written
-+    svc.store.flush()
-+    svc.store.flush()                                                # a second replay changes nothing
-+    assert [r[4] for r in feedback_rows(env)] == ["want"] and svc.content(did).picks[0].counts == {"want": 1}
-+
-+
-+def test_answer_on_a_posting_digest_is_kept_and_shown_once_adopted(env):
-+    add_run(env.d)
-+    env.world.create_then_fail = True                               # the post is live; the row says posting
-+    run_pass(env.service())
-+    did = digest_rows(env.d)[0]["id"]
-+    rec = env.d.conn.execute("SELECT rec_id FROM digest_pick WHERE digest_id = ? ORDER BY position", (did,)).fetchone()[0]
-+    svc = env.service()
-+    i = answer(env, svc, ALEX, did, rec, "want")
-+    assert feedback_rows(env) and i.private[0][1] is not None
-+    env.clock["t"] += 30
-+    run_pass(svc)                                                    # adopted
-+    env.clock["t"] += 61
-+    asyncio.run(svc.edit_pass())
-+    assert "want 1" in text_of(env.world.edits[-1][2])
-+
-+
-+@pytest.mark.parametrize("state", ["failed", "deleted"])
-+def test_answer_on_a_failed_or_deleted_digest_gets_a_note(env, state):
-+    did, recs, _ = posted(env)
-+    env.d.conn.execute("UPDATE digest SET state = ? WHERE id = ?", (state, did))
++    first = pick_rows(env)
++    rid2 = add_run(env.d, picks=0, finished=MON + 700)
++    cols = [r[1] for r in env.d.conn.execute("PRAGMA table_info(digest)") if r[1] not in ("id", "run_id")]
++    env.d.conn.execute(f"INSERT INTO digest (run_id, {', '.join(cols)}) SELECT ?, {', '.join(cols)} FROM digest WHERE id = ?", (rid2, did))
++    new = env.d.conn.execute("SELECT MAX(id) FROM digest").fetchone()[0]
++    env.d.conn.execute("INSERT INTO digest_pick (digest_id, rec_id, position, reason, status) "
++                       "SELECT ?, rec_id, position, reason, 'coming' FROM digest_pick WHERE digest_id = ?", (new, did))
 +    env.d.conn.commit()
-+    i = answer(env, env.service(), ALEX, did, recs[0], "want")
-+    assert feedback_rows(env) == [] and "isn't active" in i.private[0][0]
++    plex, service = status_env(env)
++    mt, tid = tmdb_of(env, recs[0])
++    plex.library["1" if mt == "movie" else "2"].append((tid, "8"))
++    asyncio.run(service().status_pass())
++    n = env.d.conn.execute("SELECT COUNT(*) FROM digest_pick WHERE rec_id = ? AND status = 'playable'", (recs[0],)).fetchone()[0]
++    assert n == 2 and first
 +
 +
-+def test_closing_check_takes_no_write_lock_when_nothing_is_due(env, monkeypatch):
-+    posted(env)
-+    svc = env.service()
++
++def test_existing_keys_client_call():
++    import httpx
++
++    from recommender.clients.plex import Plex
++    seen = []
++
++    def handler(req):
++        seen.append(req.url.path)
++        if req.url.path.endswith("/404only"):
++            return httpx.Response(404)
++        keys = req.url.path.rsplit("/", 1)[-1].split(",")
++        return httpx.Response(200, json={"MediaContainer": {"Metadata": [{"ratingKey": k} for k in keys if k != "2"]}})
++    p = Plex("http://plex", "tok", transport=httpx.MockTransport(handler), retries=0)
++    assert p.existing_keys(["1", "2", "3", "x", "1"]) == {"1", "3"}  # non-digit keys dropped, deduplicated
++    assert seen == ["/library/metadata/1,2,3"]
++    assert p.existing_keys([str(i) for i in range(250)], chunk=100) == {str(i) for i in range(250)} - {"2"}
++
++
++
++def test_whole_chunk_404_checks_keys_one_by_one():
++    """If Plex 404s a whole batch because one key is gone, only that key is reported missing."""
++    import httpx
++
++    from recommender.clients.plex import Plex
++    present = {"1", "3", "4"}
 +    calls = []
-+    monkeypatch.setattr(svc.store, "write_now", lambda fn, **k: calls.append(fn))
-+    assert svc._close_due(env.clock["t"]) == 0 and calls == []
++
++    def handler(req):
++        keys = req.url.path.rsplit("/", 1)[-1].split(",")
++        calls.append(keys)
++        if not set(keys) <= present:
++            return httpx.Response(404)
++        return httpx.Response(200, json={"MediaContainer": {"Metadata": [{"ratingKey": k} for k in keys]}})
++    p = Plex("http://plex", "tok", transport=httpx.MockTransport(handler), retries=0)
++    assert p.existing_keys(["1", "2", "3", "4"]) == {"1", "3", "4"}
++    assert calls[0] == ["1", "2", "3", "4"] and calls[1:] == [["1"], ["2"], ["3"], ["4"]]
 +
 +
-+def posted_recs(env, did):
-+    return [r[0] for r in env.d.conn.execute("SELECT rec_id FROM digest_pick WHERE digest_id = ? ORDER BY position", (did,))]
++def _all_playable(env, plex, service, recs):
++    for r in recs:
++        mt, tid = tmdb_of(env, r)
++        plex.library["1" if mt == "movie" else "2"].append((tid, f"k{r}"))
++    asyncio.run(service().status_pass())
++    assert [s for _, s, _ in pick_rows(env)] == ["playable"] * len(recs)
 +
 +
-+def test_queued_answer_replayed_after_closing_is_skipped(env):
-+    import sqlite3
-+
-+    from recommender import db as dbmod
++def test_mass_miss_shorter_than_a_day_removes_nothing(env):
 +    did, recs, _ = posted(env)
-+    svc = env.service()
-+    holder = sqlite3.connect(env.tmp / "engine.db")
-+    holder.execute("BEGIN IMMEDIATE")
-+    try:
-+        dbmod.BUSY_TIMEOUT_S, old = 0.1, dbmod.BUSY_TIMEOUT_S
-+        answer(env, svc, ALEX, did, recs[0], "want")
-+    finally:
-+        dbmod.BUSY_TIMEOUT_S = old
-+        holder.rollback()
-+        holder.close()
-+    assert svc.store.pending() == 1
-+    env.d.conn.execute("UPDATE digest SET state = 'closed' WHERE id = ?", (did,))     # it closed meanwhile
-+    env.d.conn.commit()
-+    svc.store.flush()
-+    assert feedback_rows(env) == [] and svc.store.pending() == 0      # skipped: the frozen counts hold
-+    assert svc.late_answers_skipped == 1                              # and counted
++    plex, service = status_env(env)
++    _all_playable(env, plex, service, recs)
++    saved = {k: list(v) for k, v in plex.library.items()}
++    plex.library = {"1": [], "2": []}                               # everything "vanishes" (a Plex failure)
++    for _ in range(8):                                              # two hours of passes
++        env.clock["t"] += 900
++        asyncio.run(service().status_pass())
++    assert [s for _, s, _ in pick_rows(env)] == ["playable"] * 3
++    plex.library = saved                                            # back
++    env.clock["t"] += 900
++    asyncio.run(service().status_pass())
++    assert all(r[0] is None for r in env.d.conn.execute("SELECT missing_since FROM digest_pick"))
++    assert [s for _, s, _ in pick_rows(env)] == ["playable"] * 3
 +
 +
-+
-+def test_stopped_edits_are_terminal_and_reported_once(env):
-+    report = env.tmp / "reports" / "run.md"
-+    report.parent.mkdir()
-+    report.write_text("# Run\n")
-+    rid = add_run(env.d, report=report)
-+    run_pass(env.service())
-+    did = digest_rows(env.d)[0]["id"]
-+    recs = posted_recs(env, did)
-+    svc = env.service()
-+    answer(env, svc, ALEX, did, recs[0], "want")
-+    env.world.edit_error = http_error(discord.HTTPException, 400, "Invalid Form Body")
++def test_mass_deletion_clears_within_a_day(env):
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    svc = service()
++    _all_playable(env, plex, service, recs)
 +    asyncio.run(svc.edit_pass())
-+    first = tuple(env.d.conn.execute("SELECT status, at FROM run_followup WHERE run_id = ?", (rid,)).fetchone())
-+    for user in (SAM, KAI):                                         # more answers, more passes
-+        env.clock["t"] += 120
-+        answer(env, svc, user, did, recs[0], "seen")
-+        asyncio.run(svc.edit_pass())
-+    text = report.read_text()
-+    assert text.count("Digest edits stopped") == 1 and "stopped: edits stopped" not in text
-+    assert first[0] == "edits_stopped"
-+    assert tuple(env.d.conn.execute("SELECT status, at FROM run_followup WHERE run_id = ?", (rid,)).fetchone()) == first
-diff --git a/tests/test_health.py b/tests/test_health.py
-index 9884c2c..dbe4a0c 100644
---- a/tests/test_health.py
-+++ b/tests/test_health.py
-@@ -79,7 +79,7 @@ def test_digest_failure_sticky_until_success(clock):
-         clock.t += 3600
-         _fresh_identity(h, clock)
-         ok, body = h.check()
--        assert not ok and body["problems"] == ["digest: not posted or failed (see the run report)"]
-+        assert not ok and body["problems"] == ["digest: not posted, failed, or edits failing (see the console)"]
-     s.write_now(clear_digest_failed)
-     assert h.check()[0] is True
- 
-@@ -150,7 +150,7 @@ def test_digest_failure_and_gateway_clear_independently(clock):
-     assert not ok and len(body["problems"]) == 2
-     st.up()
-     ok, body = h.check()
--    assert not ok and body["problems"] == ["digest: not posted or failed (see the run report)"]
-+    assert not ok and body["problems"] == ["digest: not posted, failed, or edits failing (see the console)"]
-     st.down()
-     s.write_now(clear_digest_failed)
-     ok, body = h.check()
++    plex.library = {"1": [], "2": []}                               # the owner deleted them all
++    env.clock["t"] += 900
++    asyncio.run(svc.status_pass())
++    env.clock["t"] += 12 * 3600
++    asyncio.run(svc.status_pass())
++    assert [s for _, s, _ in pick_rows(env)] == ["playable"] * 3      # held: under a day
++    env.clock["t"] += 12 * 3600 + 60
++    out = asyncio.run(svc.status_pass())
++    assert out["removed"] == 3 and [s for _, s, _ in pick_rows(env)] == ["removed"] * 3
++    env.clock["t"] += 61
++    asyncio.run(svc.edit_pass())
++    t = text_of(env.world.edits[-1][2])
++    assert t.count("No longer on Plex") == 3 and "Watch on Plex" not in t
++
++
++def test_changed_machine_id_survives_a_failed_listing(env):
++    """The new id and the re-edit marks are written together: a listing failing after the identity
++    read leaves both for the next pass."""
++    did, recs, _ = posted(env)
++    plex, service = status_env(env)
++    svc = service()
++    mt, tid = tmdb_of(env, recs[0])
++    plex.library["1" if mt == "movie" else "2"].append((tid, "4242"))
++    asyncio.run(svc.status_pass())
++    asyncio.run(svc.edit_pass())
++    new = "cd" * 20
++    plex.identity = lambda: new
++    env.clock["t"] += 86400
++    plex.fail = ConnectionError("rescanning")
++    with pytest.raises(ConnectionError):
++        asyncio.run(svc.status_pass())
++    assert env.d.conn.execute("SELECT value FROM kv WHERE key = 'plex_machine_id'").fetchone()[0] == MACHINE
++    plex.fail = None
++    env.clock["t"] += 900
++    asyncio.run(svc.status_pass())
++    env.clock["t"] += 61
++    asyncio.run(svc.edit_pass())
++    assert f"/server/{new}/" in text_of(env.world.edits[-1][2])

@@ -27,7 +27,8 @@ TITLE_MAX = 90
 REASON_MAX = 80
 GROUPS = (("movie", "Movies"), ("tv", "TV"), ("anime_tv", "Anime"), ("anime_movie", "Anime Movies"))
 ANSWERS = (("seen", "Seen it", "seen"), ("want", "Want it", "want"), ("not_for_me", "Not for me", "not for me"))
-STATUS_TEXT = {"on_its_way": "On its way", "not_coming": "Not coming after all"}
+STATUS_TEXT = {"on_its_way": "On its way", "not_coming": "Not coming after all",
+               "removed": "No longer on Plex"}          # removed: was playable, now gone (never a broken link)
 _MACHINE = re.compile(r"[0-9a-f]{40}\Z")
 _RATING_KEY = re.compile(r"[0-9]{1,12}\Z")
 
@@ -40,7 +41,7 @@ class DigestPick:
     year: int | None
     score: float
     reason: str                                   # the display reason (reasons.py), plain text
-    status: str = "on_its_way"                    # on_its_way | playable | not_coming
+    status: str = "on_its_way"                    # on_its_way | playable | not_coming | removed
     plex: tuple[str, str] | None = None           # (machineIdentifier, ratingKey) once playable
     counts: dict[str, int] = field(default_factory=dict)
 
@@ -111,7 +112,7 @@ def counts_text(counts: dict[str, int]) -> str:
 
 def status_line(p: DigestPick) -> str:
     url = plex_url(p.plex) if p.status == "playable" else None
-    status = f"[Watch on Plex]({url})" if url else STATUS_TEXT["not_coming" if p.status == "not_coming" else "on_its_way"]
+    status = f"[Watch on Plex]({url})" if url else STATUS_TEXT.get(p.status, STATUS_TEXT["on_its_way"])
     c = counts_text(p.counts)
     return f"{status} · {c}" if c else status
 
