@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Picks · Recommender console{% endblock %}
+{% block content %}
+<h1>Picks</h1>
+<form class="filters" method="get" action="/picks">
+  <input type="hidden" name="live" value="{{ 1 if live else 0 }}">
+  <label>Library
+    <select name="lane">
+      <option value="">All</option>
+      {% for k, v in libraries.items() %}<option value="{{ k }}" {{ "selected" if k == lane }}>{{ v }}</option>{% endfor %}
+    </select>
+  </label>
+  {% if live %}
+  <label>Status
+    <select name="status">
+      <option value="">All</option>
+      {% for s in statuses %}<option value="{{ s }}" {{ "selected" if s == status }}>{{ s.replace("_", " ") }}</option>{% endfor %}
+    </select>
+  </label>
+  {% endif %}
+  <button type="submit">Filter</button>
+  {% if live %}<a href="/picks?live=0">Dry runs and previews</a>{% else %}<a href="/picks">Live picks</a>{% endif %}
+</form>
+{% if not live %}<p class="notlive">Not live: dry runs and previews. Nothing here was added to the server.</p>{% endif %}
+{% if rows %}
+<div class="scroll">
+<table class="picks">
+  <thead><tr><th>Week</th><th>Library</th><th>Title</th><th>Score</th><th>Sources</th><th>Reason</th><th>Status</th><th>Days since import</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr class="{{ 'notlive' if r.kind != 'live' }}">
+      <td>{{ r.week }}{% if r.kind != 'live' %} <span class="badge">{{ r.kind }}</span>{% endif %}</td>
+      <td>{{ r.library }}</td>
+      <td><a href="{{ r.href }}">{{ r.title }}</a>{% if r.year %} ({{ r.year }}){% endif %}</td>
+      <td>{{ "%.3f"|format(r.score) if r.score is not none else "" }}</td>
+      <td>{{ r.sources|join(", ") }}</td>
+      <td>{{ r.reason }}</td>
+      <td>{{ r.status }}</td>
+      <td>{{ r.days if r.days is not none else ("not live" if r.kind != "live" else "not imported") }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="pager">{% if page > 1 %}<a href="/picks?live={{ 1 if live else 0 }}&lane={{ lane }}&status={{ status }}&page={{ page - 1 }}">Newer</a>{% endif %}
+  {% if more %}<a href="/picks?live={{ 1 if live else 0 }}&lane={{ lane }}&status={{ status }}&page={{ page + 1 }}">Older</a>{% endif %}</p>
+{% else %}
+<p>No picks match.</p>
+{% endif %}
+{% endblock %}

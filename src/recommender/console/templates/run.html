@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Run {{ run.id }} · Recommender console{% endblock %}
+{% block content %}
+<h1>Run {{ run.id }}</h1>
+{% if not_live %}<p class="notlive">Not live: a {{ run.kind }}. Nothing was added.</p>{% endif %}
+<dl class="facts">
+  <dt>Kind</dt><dd>{{ run.kind }} ({{ run.trigger }})</dd>
+  <dt>Status</dt><dd>{{ run.status }}</dd>
+  <dt>Started</dt><dd>{{ run.started }}</dd>
+  <dt>Lineage</dt><dd>{{ run.lineage }}</dd>
+  {% if run.config_hash %}<dt>Settings</dt><dd>version {{ run.config_hash }}</dd>{% endif %}
+  {% if digest %}<dt>Digest</dt><dd>{{ digest.status }}{% if digest.detail %} · {{ digest.detail }}{% endif %}</dd>{% endif %}
+</dl>
+{% if run.gaps %}<h2>What isn't recorded</h2><ul class="gaps">{% for g in run.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
+<h2>Picks</h2>
+{% if picks %}
+<div class="scroll"><table>
+  <thead><tr><th>Library</th><th>Title</th><th>Score</th><th>Added</th></tr></thead>
+  <tbody>{% for p in picks %}
+    <tr><td>{{ p.library }}</td><td><a href="{{ p.href }}">{{ p.title }}</a>{% if p.year %} ({{ p.year }}){% endif %}</td>
+      <td>{{ "%.3f"|format(p.score) if p.score is not none else "" }}</td><td>{{ p.added }}</td></tr>
+  {% endfor %}</tbody>
+</table></div>
+{% else %}<p>No picks recorded for this run.</p>{% endif %}
+{% endblock %}

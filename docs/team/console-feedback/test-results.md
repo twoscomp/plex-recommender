@@ -1,32 +1,32 @@
-Task: T21    Date: 2026-11-30    Result: PASS
-Suite: 806/806  (command: uv run pytest -q)
+Task: T23    Date: 2026-11-30    Result: FAIL
+Suite: 837/838  (command: uv run pytest -q)
 
-New/changed tests (tests/test_digest.py). The builder added 13 (T21 section); the tester added 8 more:
-- test_anime_show_matched_in_anime_section_and_other_roles_ignored: a tv pick matches in an `anime` section; a `music` section is never listed.
-- test_anime_movie_role_matches_movies: the `anime_movies` role counts as a movie section.
-- test_no_open_picks_no_plex_calls: no picks means no Plex calls (not even identity).
-- test_full_listing_timestamp_advances_only_after_a_good_full_pass: a failed full pass leaves `digest_status_full_at` unset, so it is retried; a recent-only pass leaves it alone.
-- test_playable_stays_playable_when_rec_later_fails_download: characterises the code's choice (the link stays, since the title is on Plex).
-- test_removed_pick_is_final_even_if_it_returns: characterises that a `removed` pick is not followed again (see Notes).
-- test_malformed_machine_id_drops_the_link: a bad kv machine id gives no "Watch on Plex" and no injected URL.
-- test_two_digests_sharing_a_title_both_update: one rec in two digests turns playable in both.
-Builder's tests cover: test_playable_link_within_hour, test_failed_download_not_coming, test_no_link_before_playable, test_status_updates_after_close_counts_frozen, removal only on a complete listing, re-added title follows the new key, 30-day cutoff, Plex down propagates, Plex client calls, console wiring.
+New/changed tests (all in tests/test_web_picks.py; the builder's 8 tests plus tests/test_web_perf.py pass unchanged):
+- test_titles_reasons_and_viewer_names_are_html_escaped: `<script>`/`<img>` in a title, reason and viewer name is escaped on /picks, /picks/{id} and /runs/{id}.
+- test_why_page_renders_every_explain_key: the context is exactly KEYS with no blank values, and the template must reference every KEYS field (T14 note). FAILS, see below.
+- test_why_page_for_dropped_and_ranked_candidates: why pages for a ranked and a dropped candidate return 200 with no "None"; an unknown media type returns 404.
+- test_preview_run_is_not_live: a preview run is listed only under live=0, and its run and why pages say "Not live" (no "not added" text).
+- test_filters_combine_with_live_zero: lane filters live=0 candidates; the status filter is ignored for non-live picks.
+- test_500_row_cap_is_announced: PAGE+5 rows gives exactly PAGE rows, truncated=True, and the cap appears in the page.
+- test_run_page_backfilled_run_with_gaps: lineage gaps are shown and escaped; unreadable lineage_gaps JSON does not 500.
+- test_run_page_shows_digest_followup: the digest status and detail are shown.
+- test_head_requests_work_and_posts_are_refused: HEAD never crashes (it returns 405: Starlette does not serve HEAD for GET routes, same as the other pages); POST to /picks and /runs/{id} returns 403/404/405.
+- test_run_page_shows_only_the_settings_hash_prefix: 12 characters of the hash are shown, not 13.
 
-Mutation check: with `complete` removed from the removal condition (scratch copy, src untouched), test_removed_from_plex_drops_the_link_only_on_a_complete_listing fails. Good.
-
-Failures: none.
+Failures:
+- tests/test_web_picks.py::test_why_page_renders_every_explain_key: the template never renders `other_lanes`, `main_genre` or `genres`
+  (src/recommender/console/templates/picks_why.html). The fixture has real data for them (main_genre "Animation",
+  genres [Animation, Comedy, Adventure]), so the page silently drops contract fields. This breaks the T14 note
+  ("render explain.KEYS as is"). `lane`, `media_type`, `tmdb_id`, `rec_id` and `lineage` are shown elsewhere
+  (library label, URLs, run page) and are exempted in the test. Fix: render those three fields, with the string
+  gap message when they are strings, or drop them from the contract on purpose and update the test.
 
 Untested criteria (and why):
-- Live Plex (real GUID formats, deep link opens in the app): no network in tests; belongs to T22.
-- `recently_added` returns only the first 50 by addedAt: the sort/size params are asserted, the cut-off is the server's.
-
-Notes for the reviewer / owner (not failures):
-- A `removed` pick is final: if Maintainerr deletes a title and it is re-added later, the digest never goes back to playable (the status filter is coming/playable). Acceptable if intended; a one-line change if not.
-- A playable pick whose rec turns `failed_download` stays playable (only `coming` is checked). Reasonable.
-- A `coming` pick that is absent while the rec is `failed_download` becomes not_coming even if a later full listing would find it; not reversible (not_coming is not in the filter).
+- Mutation check (render run_input.config on the run page): not run. It needs a change to src/ or the templates, which I may not make. The
+  no-raw-config test asserts on page text (the seeded allowlist ID and the words "allowlist"/"dm_allowlist"), so any
+  rendering of the config would trip it. The reviewer or main session can confirm by hand.
+- HEAD returns 405 rather than 200. Not treated as a bug (it matches the existing pages), only noted.
 
 ## Re-run after review fixes (main session)
-Result: PASS. Suite 814/814. Status tracking reworked. Unsettled picks (coming, removed, not_coming) are followed by TMDB id for `follow_s` = max(close + 30, grace + 14) days. Playable picks are checked by ratingKey every pass with no time limit, and removed after two consecutive misses. Covered: failed_download at day 35 → not_coming; a link four months old removed when deleted; removed → playable when re-added; not_coming → playable on a late download; a listing without Guids removes nothing; a changed machine id re-edits links; duplicates keep the newest; a quiet pass writes nothing; `existing_keys` (chunking, 404, dedup); the recent window is 100.
-
-## Re-run after the second review (main session)
-Result: PASS. Suite 818/818. Edits give up only after 30 days of continuous failure (an old digest's one-off 503 is retried); a whole-chunk 404 falls back to per-key checks; most links "missing" at once isn't counted; a changed machine id and its re-edit marks are written together (a failed listing in between loses neither).
+Result: PASS. The why page now renders every KEYS value (genres, main genre, other lanes, the pick message, "year unknown", lineage, diversity penalty), checked on the HTML for an old pick and for a ranked title in two lanes. Also covered: a backfilled run lists an unreproduced added title; a title picked in two lanes shows as added once (the join includes the lane); a posted digest's message id isn't shown; an unknown title in a run is a 404 and out-of-range ids a 422; paging reaches every pick; previews are marked not live; the perf data includes 20 dry runs and previews (the not-live list exercised).
+Suite: 843 passed, 2 warnings in 55.44s

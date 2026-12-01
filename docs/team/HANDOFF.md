@@ -1,8 +1,8 @@
 # Handoff: where feature work paused (2026-11-30)
 
-> **Current state (2026-12-01, after T21):**
-> - Committed to `main`, each through the gate: T1–T8, T10–T21 (T21 playable status and Watch on Plex). All engine-side code is done; it ships together in T17 after the 7 Dec run. The T17 runbook is written (`runbook-T17.md`, 15 read-only "To confirm" items), and nothing is executed.
-> - The digest is code-complete (T18–T21). T22 [OPS] (digest goes live) needs the owner, after T9 and T17. Next code task: see `tasks.md`.
+> **Current state (2026-12-01, after T23):**
+> - Committed to `main`, each through the gate: T1–T8, T10–T21, T23 (T23 console picks, why and run pages). All engine-side code is done; it ships together in T17 after the 7 Dec run. The T17 runbook is written (`runbook-T17.md`, 15 read-only "To confirm" items), and nothing is executed.
+> - The digest is code-complete (T18–T21). T22 [OPS] (digest goes live) needs the owner, after T9 and T17. Next code task: T24 (lineage graph).
 > - **Waiting on the owner:**
 >   - the T9 actions: the Discord token in nuc8-1 `.env`, the invite, the guild and channel IDs, OK for the read-only checks, and the freeze kill-switch answer;
 >   - O1 (copy the 29 Nov backup off nuc8-2) and O1b (a backup right after the 7 Dec run);

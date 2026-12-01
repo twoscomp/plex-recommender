@@ -11,6 +11,7 @@
 <body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>
   <header>
     <a class="brand" href="/">Recommender console</a>
+    <nav><a href="/picks">Picks</a></nav>
   </header>
   <main>
     {% block content %}{% endblock %}

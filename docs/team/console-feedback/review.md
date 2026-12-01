@@ -1,23 +1,22 @@
-# Review: T21 playable status and Watch on Plex
+# Review: T23 picks list, why page and run page
 
-**Final verdict: PASS** (same reviewer, three re-checks; suite 819/819)
+**Final verdict: PASS** (same reviewer, two re-checks; suite 844/844)
+
+## Tester (first pass): FAIL, 1 source bug (fixed)
+The why page didn't render `other_lanes`, `main_genre` or `genres` (the T14 note: render `explain.KEYS` as is).
 
 ## First review: CHANGES REQUESTED (all fixed)
-1. **[blocker] "Not coming after all" never appeared:** picks were followed for 30 days after posting, but lifecycle marks `failed_download` only after its 30-day grace period on a weekly run (day ~35). **Fixed:** unsettled picks are followed for `follow_s` = max(close + 30, grace + 14) days.
-2. **[major] Links outlived the follow window:** unwatched picks are deleted around day 60 and their links would stay dead; inside the window a deletion took up to a day to catch. **Fixed:** playable picks are checked by ratingKey every pass with no time limit (`Plex.existing_keys`), removed after two consecutive misses.
-3. **[major] `removed` and `not_coming` were terminal.** **Fixed:** they turn playable again when the title is found (re-added, or a late download).
-Minors fixed: the machine id is re-read daily and validated (a change re-edits links); removal no longer uses a listing-completeness heuristic (Guid-less listings can't remove anything); duplicates keep the newest item; a quiet pass writes nothing; the recent window is 100.
+1. [major] The run page listed `recommendation` rows only when no candidate was picked, so a backfill pick it couldn't reproduce (candidate rows removed) disappeared. **Fixed:** every added title not already linked is appended.
+2. [major] Some KEYS values were dropped (`pick` as a message, `year` "year unknown", lineage, the diversity penalty, plus the tester's three). **Fixed:** all rendered; a test checks every value on the HTML (old pick; ranked title in two lanes), since comparing the context dict with the CLI compared it with itself.
+3. [minor] The run page's join ignored the lane (a title picked in two lanes showed as added twice). **Fixed.**
+4. [minor] A posted digest's Discord message id showed on the run page. **Fixed:** hidden.
+5. [minor] An unknown title in a run returned 200 "unknown title". **Fixed:** 404; path ids bounded (out of range → 422, not 500).
+6. [minor] The perf data had no dry runs or previews. **Fixed:** 20 added; the not-live list is measured.
+Notes applied: paging instead of a 500-row cap ("every pick ever"); "not imported" / "not live" instead of blank cells; at phone width the reason stays visible.
 
-## Re-check: CHANGES REQUESTED (fixed)
-1. [major] Edits on digests older than 44 days stopped after one transient failure (the give-up was measured from closing). **Fixed:** give up after 30 days of *continuous* failure.
-2. [major] `existing_keys` relied on unverified Plex batch behaviour. **Fixed:** a multi-key 404 is re-asked one key at a time.
-3. [minor] The new machine id and its re-edit marks were separate transactions. **Fixed:** one transaction.
+## Re-check: PASS (two minors fixed)
+The page number is bounded (422); the paged ORDER BY ends on a unique key (live: `rec.id`; not live: the candidate's full key).
 
-## Re-check 2: CHANGES REQUESTED (fixed)
-[major] The mass-miss guard had no time limit (dead links held for weeks after a real mass deletion). **Fixed:** misses are recorded; removal waits 24 h when most links go missing at once.
+## Second re-check: PASS.
 
-## Re-check 3: PASS, no findings.
-
-Carried: T17 (v4 freezes at first deploy; the digest columns added through T21), T22 (the TVDB-only TV match). Checklist: one new line (windows derived from upstream timing; unbounded checks for "never broken"; time-bounded holds).
-
-The tester's first pass: PASS (806) with a mutation check; its three "final state" characterisations were deliberately reversed by the review fixes.
+Measured on the synthetic year (52 weekly runs, ~180k candidates incl. 20 dry runs/previews): every page 3–24 ms (limit 2 s). Carried: T30 (`pinned` in the console filters), T31 (the preview "not added" wording in explain). Checklist: one new line (bounded numeric inputs, total paging order, every field checked on the HTML).

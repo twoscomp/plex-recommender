@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}Why {{ x.title }} · Recommender console{% endblock %}
+{% macro show(v) %}{% if v is string %}<span class="gap">{{ v }}</span>{% else %}{{ v }}{% endif %}{% endmacro %}
+{% block content %}
+<h1>{{ x.title }} ({% if x.year is number %}{{ x.year }}{% else %}{{ show(x.year) }}{% endif %})</h1>
+{% if not_live %}<p class="notlive">Not live: this is from a {{ x.run_kind }}. Nothing was added.</p>{% endif %}
+<p class="muted">{{ library }} · <a href="/runs/{{ x.run_id }}">run {{ x.run_id }}</a> ({{ x.run_kind }}, {{ x.run_trigger }}, {{ x.run_started }}) · lineage {{ x.lineage }} · {{ x.outcome }}{% if x.drop_reason != "not dropped" %}: {{ x.drop_reason }}{% endif %}</p>
+<p class="reason">{{ x.reason }}</p>
+
+<h2>Score</h2>
+<p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·
+  rank {% if x.rank is mapping %}{{ x.rank.rank }} of {{ x.rank.of }}{% else %}{{ show(x.rank) }}{% endif %}
+  · {% if x.pick is mapping %}pick {{ x.pick.order }} ({{ x.pick.slot }}, diversity penalty {{ "%.4f"|format(x.pick.diversity_penalty) }}){% else %}{{ show(x.pick) }}{% endif %}</p>
+{% if x.features is string %}<p>{{ show(x.features) }}</p>{% else %}
+<div class="scroll"><table>
+  <thead><tr><th>Feature</th><th>Value</th><th>Weight</th><th>Contribution</th></tr></thead>
+  <tbody>{% for f in x.features %}
+    <tr class="{{ 'top' if loop.first }}"><td>{{ f.feature }}</td><td>{{ "%.3f"|format(f.value) }}</td>
+      <td>{{ f.weight if f.weight is not none else "not recorded" }}</td>
+      <td>{{ "%.4f"|format(f.contribution) if f.contribution is not none else "" }}</td></tr>
+  {% endfor %}</tbody>
+</table></div>{% endif %}
+
+<h2>Genres</h2>
+<p>{% if x.genres is string %}{{ show(x.genres) }}{% else %}{{ x.genres|join(", ") or "none" }}{% endif %}
+  · main genre (feedback bucket): {{ show(x.main_genre) if x.main_genre is string and x.main_genre.startswith(("not ", "none")) else x.main_genre }}</p>
+{% if x.other_lanes %}<p class="muted">Also a candidate in: {% if x.other_lanes is string %}{{ show(x.other_lanes) }}{% else %}{{ x.other_lanes|join(", ") }}{% endif %}</p>{% endif %}
+
+<h2>Sources</h2>
+{% if x.sources is string %}<p>{{ show(x.sources) }}</p>{% else %}<p>{{ x.sources|map(attribute="meaning")|join(", ") }}</p>{% endif %}
+
+<h2>Seed titles</h2>
+{% if x.seeds is string %}<p>{{ show(x.seeds) }}</p>{% else %}
+<ul class="seeds">{% for s in x.seeds %}
+  <li><strong>{{ s.title }}</strong> · weight {{ "%.4f"|format(s.weight) }} · finished by {{ s.finished_by|join(", ") or "nobody" }}{% if s.engaged_by %} · also engaged: {{ s.engaged_by|join(", ") }}{% endif %}</li>
+{% endfor %}</ul>{% endif %}
+
+<h2>Runners-up</h2>
+{% if x.runners_up is string %}<p>{{ show(x.runners_up) }}</p>{% else %}
+<ol>{% for r in x.runners_up %}<li value="{{ r.rank }}">{{ r.title }} ({{ "%.3f"|format(r.score) }})</li>{% endfor %}</ol>{% endif %}
+
+<h2>Added</h2>
+{% if x.added is string %}<p>{{ show(x.added) }}</p>{% else %}<p>{{ x.added.status.replace("_", " ") }} · {{ x.added.added_at }}</p>{% endif %}
+
+<h2>Feedback</h2>
+{% if x.feedback is string %}<p>{{ show(x.feedback) }}</p>{% else %}
+<ul class="feedback">{% for f in x.feedback %}<li><strong>{{ f.viewer }}</strong>: {{ f.answer.replace("_", " ") }} ({{ f.source }}, {{ f.at }})</li>{% endfor %}</ul>{% endif %}
+
+<h2>Owner rules and feedback multipliers</h2>
+<p>{{ show(x.rules) }} · {{ show(x.multipliers) }}</p>
+
+{% if x.gaps %}<h2>What isn't recorded</h2>
+<ul class="gaps">{% for g in x.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
+{% endblock %}

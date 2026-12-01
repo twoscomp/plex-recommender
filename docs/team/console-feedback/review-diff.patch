@@ -1,942 +1,903 @@
-diff --git a/src/recommender/clients/plex.py b/src/recommender/clients/plex.py
-index c45759c..48ea7dc 100644
---- a/src/recommender/clients/plex.py
-+++ b/src/recommender/clients/plex.py
-@@ -30,6 +30,44 @@ class Plex(BaseClient):
-                         includeGuids=1)["MediaContainer"].get("Metadata", [])
- 
- 
-+    def identity(self) -> str:
-+        """This server's machineIdentifier (the Watch on Plex link needs it)."""
-+        return self.get("/identity")["MediaContainer"]["machineIdentifier"]
+diff --git a/src/recommender/console/static/console.css b/src/recommender/console/static/console.css
+index 080f151..048961c 100644
+--- a/src/recommender/console/static/console.css
++++ b/src/recommender/console/static/console.css
+@@ -2,9 +2,27 @@
+ @media (prefers-color-scheme: dark) { :root { --fg: #f2f2f7; --muted: #a1a1a6; --bg: #1c1c1e; --line: #3a3a3c; --accent: #f0a050; } }
+ * { box-sizing: border-box; }
+ body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
+-header { padding: 12px 16px; border-bottom: 1px solid var(--line); }
++header { padding: 12px 16px; border-bottom: 1px solid var(--line); display: flex; gap: 16px; align-items: baseline; }
+ .brand { color: var(--accent); font-weight: 600; text-decoration: none; }
+ main { max-width: 960px; margin: 0 auto; padding: 16px; }
+ .muted { color: var(--muted); }
+ table { width: 100%; border-collapse: collapse; }
+ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
++a { color: var(--accent); }
++.scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
++.filters { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: end; margin-bottom: 12px; }
++.filters label { display: flex; flex-direction: column; font-size: 14px; color: var(--muted); }
++.notlive, .badge { color: var(--accent); }
++.badge { font-size: 12px; border: 1px solid var(--accent); border-radius: 4px; padding: 0 4px; }
++tr.notlive td { opacity: .85; }
++tr.top td { font-weight: 600; }
++.gap { color: var(--muted); font-style: italic; }
++.reason { font-size: 18px; }
++.facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; }
++.facts dt { color: var(--muted); }
++@media (max-width: 600px) {
++  body { font-size: 15px; }
++  table.picks th:nth-child(4), table.picks td:nth-child(4), table.picks th:nth-child(5), table.picks td:nth-child(5) { display: none; }  /* score, sources: the reason stays */
++  th, td { padding: 4px 6px; }
++}
++.pager { display: flex; gap: 16px; }
+diff --git a/src/recommender/console/templates/base.html b/src/recommender/console/templates/base.html
+index 3aa6d60..30e5539 100644
+--- a/src/recommender/console/templates/base.html
++++ b/src/recommender/console/templates/base.html
+@@ -11,6 +11,7 @@
+ <body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>
+   <header>
+     <a class="brand" href="/">Recommender console</a>
++    <nav><a href="/picks">Picks</a></nav>
+   </header>
+   <main>
+     {% block content %}{% endblock %}
+diff --git a/src/recommender/console/templates/home.html b/src/recommender/console/templates/home.html
+index bb2b7de..cb625ce 100644
+--- a/src/recommender/console/templates/home.html
++++ b/src/recommender/console/templates/home.html
+@@ -1,14 +1,14 @@
+ {% extends "base.html" %}
+ {% block content %}
+ <h1>The twosclub Collection</h1>
+-<p class="muted">Discord bot: {{ "on" if discord else "off" }}. Picks, runs and feedback pages come in later releases.</p>
++<p class="muted">Discord bot: {{ "on" if discord else "off" }}. Browse <a href="/picks">the picks</a>; feedback pages come in later releases.</p>
+ <h2>Latest runs</h2>
+ {% if runs %}
+ <table>
+   <thead><tr><th>Run</th><th>Kind</th><th>Status</th><th>Started</th></tr></thead>
+   <tbody>
+   {% for r in runs %}
+-    <tr><td>{{ r.id }}</td><td>{{ r.kind }}</td><td>{{ r.status }}</td><td>{{ r.started }}</td></tr>
++    <tr><td><a href="/runs/{{ r.id }}">{{ r.id }}</a></td><td>{{ r.kind }}</td><td>{{ r.status }}</td><td>{{ r.started }}</td></tr>
+   {% endfor %}
+   </tbody>
+ </table>
+diff --git a/src/recommender/console/templates/picks.html b/src/recommender/console/templates/picks.html
+new file mode 100644
+index 0000000..3a214e1
+--- /dev/null
++++ b/src/recommender/console/templates/picks.html
+@@ -0,0 +1,50 @@
++{% extends "base.html" %}
++{% block title %}Picks · Recommender console{% endblock %}
++{% block content %}
++<h1>Picks</h1>
++<form class="filters" method="get" action="/picks">
++  <input type="hidden" name="live" value="{{ 1 if live else 0 }}">
++  <label>Library
++    <select name="lane">
++      <option value="">All</option>
++      {% for k, v in libraries.items() %}<option value="{{ k }}" {{ "selected" if k == lane }}>{{ v }}</option>{% endfor %}
++    </select>
++  </label>
++  {% if live %}
++  <label>Status
++    <select name="status">
++      <option value="">All</option>
++      {% for s in statuses %}<option value="{{ s }}" {{ "selected" if s == status }}>{{ s.replace("_", " ") }}</option>{% endfor %}
++    </select>
++  </label>
++  {% endif %}
++  <button type="submit">Filter</button>
++  {% if live %}<a href="/picks?live=0">Dry runs and previews</a>{% else %}<a href="/picks">Live picks</a>{% endif %}
++</form>
++{% if not live %}<p class="notlive">Not live: dry runs and previews. Nothing here was added to the server.</p>{% endif %}
++{% if rows %}
++<div class="scroll">
++<table class="picks">
++  <thead><tr><th>Week</th><th>Library</th><th>Title</th><th>Score</th><th>Sources</th><th>Reason</th><th>Status</th><th>Days since import</th></tr></thead>
++  <tbody>
++  {% for r in rows %}
++    <tr class="{{ 'notlive' if r.kind != 'live' }}">
++      <td>{{ r.week }}{% if r.kind != 'live' %} <span class="badge">{{ r.kind }}</span>{% endif %}</td>
++      <td>{{ r.library }}</td>
++      <td><a href="{{ r.href }}">{{ r.title }}</a>{% if r.year %} ({{ r.year }}){% endif %}</td>
++      <td>{{ "%.3f"|format(r.score) if r.score is not none else "" }}</td>
++      <td>{{ r.sources|join(", ") }}</td>
++      <td>{{ r.reason }}</td>
++      <td>{{ r.status }}</td>
++      <td>{{ r.days if r.days is not none else ("not live" if r.kind != "live" else "not imported") }}</td>
++    </tr>
++  {% endfor %}
++  </tbody>
++</table>
++</div>
++<p class="pager">{% if page > 1 %}<a href="/picks?live={{ 1 if live else 0 }}&lane={{ lane }}&status={{ status }}&page={{ page - 1 }}">Newer</a>{% endif %}
++  {% if more %}<a href="/picks?live={{ 1 if live else 0 }}&lane={{ lane }}&status={{ status }}&page={{ page + 1 }}">Older</a>{% endif %}</p>
++{% else %}
++<p>No picks match.</p>
++{% endif %}
++{% endblock %}
+diff --git a/src/recommender/console/templates/picks_why.html b/src/recommender/console/templates/picks_why.html
+new file mode 100644
+index 0000000..182cdc5
+--- /dev/null
++++ b/src/recommender/console/templates/picks_why.html
+@@ -0,0 +1,54 @@
++{% extends "base.html" %}
++{% block title %}Why {{ x.title }} · Recommender console{% endblock %}
++{% macro show(v) %}{% if v is string %}<span class="gap">{{ v }}</span>{% else %}{{ v }}{% endif %}{% endmacro %}
++{% block content %}
++<h1>{{ x.title }} ({% if x.year is number %}{{ x.year }}{% else %}{{ show(x.year) }}{% endif %})</h1>
++{% if not_live %}<p class="notlive">Not live: this is from a {{ x.run_kind }}. Nothing was added.</p>{% endif %}
++<p class="muted">{{ library }} · <a href="/runs/{{ x.run_id }}">run {{ x.run_id }}</a> ({{ x.run_kind }}, {{ x.run_trigger }}, {{ x.run_started }}) · lineage {{ x.lineage }} · {{ x.outcome }}{% if x.drop_reason != "not dropped" %}: {{ x.drop_reason }}{% endif %}</p>
++<p class="reason">{{ x.reason }}</p>
 +
-+    def recently_added(self, section_id: str, size: int = 100) -> list[dict]:
-+        """A section's newest top-level items (movies or shows), with Guids. Not `/recentlyAdded`, which
-+        returns episodes for TV sections, whose Guids aren't the show's TMDB id."""
-+        return self.get(f"/library/sections/{section_id}/all", sort="addedAt:desc", includeGuids=1,
-+                        **{"X-Plex-Container-Start": 0, "X-Plex-Container-Size": size})["MediaContainer"].get("Metadata", [])
++<h2>Score</h2>
++<p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·
++  rank {% if x.rank is mapping %}{{ x.rank.rank }} of {{ x.rank.of }}{% else %}{{ show(x.rank) }}{% endif %}
++  · {% if x.pick is mapping %}pick {{ x.pick.order }} ({{ x.pick.slot }}, diversity penalty {{ "%.4f"|format(x.pick.diversity_penalty) }}){% else %}{{ show(x.pick) }}{% endif %}</p>
++{% if x.features is string %}<p>{{ show(x.features) }}</p>{% else %}
++<div class="scroll"><table>
++  <thead><tr><th>Feature</th><th>Value</th><th>Weight</th><th>Contribution</th></tr></thead>
++  <tbody>{% for f in x.features %}
++    <tr class="{{ 'top' if loop.first }}"><td>{{ f.feature }}</td><td>{{ "%.3f"|format(f.value) }}</td>
++      <td>{{ f.weight if f.weight is not none else "not recorded" }}</td>
++      <td>{{ "%.4f"|format(f.contribution) if f.contribution is not none else "" }}</td></tr>
++  {% endfor %}</tbody>
++</table></div>{% endif %}
++
++<h2>Genres</h2>
++<p>{% if x.genres is string %}{{ show(x.genres) }}{% else %}{{ x.genres|join(", ") or "none" }}{% endif %}
++  · main genre (feedback bucket): {{ show(x.main_genre) if x.main_genre is string and x.main_genre.startswith(("not ", "none")) else x.main_genre }}</p>
++{% if x.other_lanes %}<p class="muted">Also a candidate in: {% if x.other_lanes is string %}{{ show(x.other_lanes) }}{% else %}{{ x.other_lanes|join(", ") }}{% endif %}</p>{% endif %}
++
++<h2>Sources</h2>
++{% if x.sources is string %}<p>{{ show(x.sources) }}</p>{% else %}<p>{{ x.sources|map(attribute="meaning")|join(", ") }}</p>{% endif %}
++
++<h2>Seed titles</h2>
++{% if x.seeds is string %}<p>{{ show(x.seeds) }}</p>{% else %}
++<ul class="seeds">{% for s in x.seeds %}
++  <li><strong>{{ s.title }}</strong> · weight {{ "%.4f"|format(s.weight) }} · finished by {{ s.finished_by|join(", ") or "nobody" }}{% if s.engaged_by %} · also engaged: {{ s.engaged_by|join(", ") }}{% endif %}</li>
++{% endfor %}</ul>{% endif %}
++
++<h2>Runners-up</h2>
++{% if x.runners_up is string %}<p>{{ show(x.runners_up) }}</p>{% else %}
++<ol>{% for r in x.runners_up %}<li value="{{ r.rank }}">{{ r.title }} ({{ "%.3f"|format(r.score) }})</li>{% endfor %}</ol>{% endif %}
++
++<h2>Added</h2>
++{% if x.added is string %}<p>{{ show(x.added) }}</p>{% else %}<p>{{ x.added.status.replace("_", " ") }} · {{ x.added.added_at }}</p>{% endif %}
++
++<h2>Feedback</h2>
++{% if x.feedback is string %}<p>{{ show(x.feedback) }}</p>{% else %}
++<ul class="feedback">{% for f in x.feedback %}<li><strong>{{ f.viewer }}</strong>: {{ f.answer.replace("_", " ") }} ({{ f.source }}, {{ f.at }})</li>{% endfor %}</ul>{% endif %}
++
++<h2>Owner rules and feedback multipliers</h2>
++<p>{{ show(x.rules) }} · {{ show(x.multipliers) }}</p>
++
++{% if x.gaps %}<h2>What isn't recorded</h2>
++<ul class="gaps">{% for g in x.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
++{% endblock %}
+diff --git a/src/recommender/console/templates/run.html b/src/recommender/console/templates/run.html
+new file mode 100644
+index 0000000..c99f6a4
+--- /dev/null
++++ b/src/recommender/console/templates/run.html
+@@ -0,0 +1,25 @@
++{% extends "base.html" %}
++{% block title %}Run {{ run.id }} · Recommender console{% endblock %}
++{% block content %}
++<h1>Run {{ run.id }}</h1>
++{% if not_live %}<p class="notlive">Not live: a {{ run.kind }}. Nothing was added.</p>{% endif %}
++<dl class="facts">
++  <dt>Kind</dt><dd>{{ run.kind }} ({{ run.trigger }})</dd>
++  <dt>Status</dt><dd>{{ run.status }}</dd>
++  <dt>Started</dt><dd>{{ run.started }}</dd>
++  <dt>Lineage</dt><dd>{{ run.lineage }}</dd>
++  {% if run.config_hash %}<dt>Settings</dt><dd>version {{ run.config_hash }}</dd>{% endif %}
++  {% if digest %}<dt>Digest</dt><dd>{{ digest.status }}{% if digest.detail %} · {{ digest.detail }}{% endif %}</dd>{% endif %}
++</dl>
++{% if run.gaps %}<h2>What isn't recorded</h2><ul class="gaps">{% for g in run.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
++<h2>Picks</h2>
++{% if picks %}
++<div class="scroll"><table>
++  <thead><tr><th>Library</th><th>Title</th><th>Score</th><th>Added</th></tr></thead>
++  <tbody>{% for p in picks %}
++    <tr><td>{{ p.library }}</td><td><a href="{{ p.href }}">{{ p.title }}</a>{% if p.year %} ({{ p.year }}){% endif %}</td>
++      <td>{{ "%.3f"|format(p.score) if p.score is not none else "" }}</td><td>{{ p.added }}</td></tr>
++  {% endfor %}</tbody>
++</table></div>
++{% else %}<p>No picks recorded for this run.</p>{% endif %}
++{% endblock %}
+diff --git a/src/recommender/console/views_picks.py b/src/recommender/console/views_picks.py
+new file mode 100644
+index 0000000..6b97401
+--- /dev/null
++++ b/src/recommender/console/views_picks.py
+@@ -0,0 +1,172 @@
++"""Console pages: the picks list, the why page and the run page (M1.2–M1.5, M1.10, M6.14). Read-only.
++
++- `/picks`: every pick ever. Live picks are what was actually added (`recommendation`, joined so a
++  candidate marked `picked` that wasn't added never shows as added); dry runs and previews are their
++  `candidate` picks, browsable under "not live" and marked so. Filters: library and status.
++- `/picks/<rec_id>` and `/runs/<run>/why/<media_type>/<tmdb_id>`: the why page renders `explain.KEYS`
++  as is (the same dict `recommender explain --json` prints), gaps included, responders with names.
++- `/runs/<run>`: the run's facts, its picks with what was added, and its digest outcome. The raw
++  `run_input.config` is never shown (it holds the DM allowlist and Discord ids).
++Every function here returns a plain context dict; the routes only render it.
++"""
++
++from __future__ import annotations
++
++import datetime as dt
++import json
++from typing import Any
++
++from fastapi import HTTPException, Path, Query, Request
++
++from ..db import DB
++from ..explain import SOURCE_WORDS, explain
++from ..feedback.schedule import TZ
++
++LIBRARIES = {"movie": "Movies", "tv": "TV", "anime_tv": "Anime", "anime_movie": "Anime Movies"}
++STATUSES = ("added", "imported", "converted", "not_converted", "failed_download")
++NOT_LIVE_KINDS = ("dry-run", "preview")
++PAGE = 500                                           # a year of live picks is ~400 rows; older ones page on
++MAX_ID = 2 ** 63 - 1                                 # SQLite's integer range (larger ids are a 422, not a 500)
 +
 +
-+    def existing_keys(self, rating_keys: list[str], chunk: int = 100) -> set[str]:
-+        """Which of these ratingKeys this server still has, via `/library/metadata/<k1>,<k2>,...`.
-+        Whether Plex answers a batch holding one missing key with the others or with a 404 for the
-+        whole batch isn't relied on: a batch of several keys that 404s is asked again one key at a
-+        time (it only costs anything when something is gone). A single key's 404 means it's gone."""
-+        out: set[str] = set()
-+        keys = [k for k in dict.fromkeys(str(k) for k in rating_keys) if k.isdigit()]
-+        for i in range(0, len(keys), chunk):
-+            batch = keys[i:i + chunk]
-+            items = self._metadata_or_none(batch)
-+            if items is None and len(batch) > 1:
-+                for k in batch:
-+                    one = self._metadata_or_none([k])
-+                    out |= {str(it.get("ratingKey")) for it in (one or [])}
-+                continue
-+            out |= {str(it.get("ratingKey")) for it in (items or [])}
-+        return out
++def _day(ts: float | None) -> str:
++    return dt.datetime.fromtimestamp(ts, TZ).strftime("%a %d %b %Y") if ts else ""
 +
-+    def _metadata_or_none(self, keys: list[str]) -> list[dict] | None:
++
++def _sources(raw: str | None) -> list[str]:
++    try:
++        return [SOURCE_WORDS.get(s, s) for s in json.loads(raw or "[]")]
++    except ValueError:
++        return []
++
++
++def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True, now: float,
++                  page: int = 1) -> dict[str, Any]:
++    lane = lane if lane in LIBRARIES else ""
++    status = status if status in STATUSES and live else ""
++    rows: list[dict[str, Any]] = []
++    if live:
++        sql = ("SELECT rec.id, rec.run_id, rec.lane, rec.title, rec.year, rec.score, rec.sources, rec.reason,"
++               " rec.status, rec.imported_at, r.started_at FROM recommendation rec JOIN run r ON r.id = rec.run_id"
++               " WHERE 1 = 1")
++        args: list[Any] = []
++        if lane:
++            sql += " AND rec.lane = ?"
++            args.append(lane)
++        if status:
++            sql += " AND rec.status = ?"
++            args.append(status)
++        for r in db.conn.execute(sql + " ORDER BY r.started_at DESC, rec.lane, rec.score DESC, rec.id LIMIT ? OFFSET ?",
++                                 (*args, PAGE + 1, (page - 1) * PAGE)):
++            rows.append({"href": f"/picks/{r['id']}", "week": _day(r["started_at"]), "run_id": r["run_id"],
++                         "library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
++                         "score": r["score"], "sources": _sources(r["sources"]), "reason": r["reason"] or "",
++                         "status": r["status"].replace("_", " "), "kind": "live",
++                         "days": int((now - r["imported_at"]) // 86400) if r["imported_at"] else None})
++    else:
++        sql = ("SELECT c.run_id, c.lane, c.media_type, c.tmdb_id, c.title, c.year, c.score, c.sources, c.reason,"
++               " r.kind, r.started_at FROM candidate c JOIN run r ON r.id = c.run_id"
++               f" WHERE c.outcome = 'picked' AND r.kind IN ({','.join('?' * len(NOT_LIVE_KINDS))})")
++        args = list(NOT_LIVE_KINDS)
++        if lane:
++            sql += " AND c.lane = ?"
++            args.append(lane)
++        for r in db.conn.execute(sql + " ORDER BY r.started_at DESC, c.run_id, c.lane, c.pick_rank, c.tmdb_id"
++                                       " LIMIT ? OFFSET ?",
++                                 (*args, PAGE + 1, (page - 1) * PAGE)):
++            rows.append({"href": f"/runs/{r['run_id']}/why/{r['media_type']}/{r['tmdb_id']}",
++                         "week": _day(r["started_at"]), "run_id": r["run_id"],
++                         "library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
++                         "score": r["score"], "sources": _sources(r["sources"]), "reason": r["reason"] or "",
++                         "status": "not live", "kind": r["kind"], "days": None})
++    more = len(rows) > PAGE                          # one extra row fetched: is there a next page?
++    return {"rows": rows[:PAGE], "lane": lane, "status": status, "live": live, "libraries": LIBRARIES,
++            "statuses": STATUSES, "page": page, "more": more}
++
++
++def why_context(db: DB, *, rec_id: int | None = None, run_id: int | None = None, media_type: str | None = None,
++                tmdb_id: int | None = None) -> dict[str, Any]:
++    """`explain`'s dict, untouched (KEYS), plus `not_live` for dry runs and previews."""
++    d = explain(db, rec_id=rec_id, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
++    return {"x": d, "not_live": d["run_kind"] in NOT_LIVE_KINDS,
++            "library": LIBRARIES.get(d["lane"], d["lane"])}
++
++
++def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
++    run = db.conn.execute("SELECT id, kind, status, started_at, finished_at, run_trigger, lineage, lineage_gaps,"
++                          " snapshot_run_id FROM run WHERE id = ?", (run_id,)).fetchone()
++    if run is None:
++        return None
++    ri = db.conn.execute("SELECT config_hash FROM run_input WHERE run_id = ?", (run_id,)).fetchone()
++    picks = []
++    for c in db.conn.execute(
++            "SELECT c.lane, c.media_type, c.tmdb_id, c.title, c.year, c.score, c.pick_rank, rec.id AS rec_id,"
++            " rec.status AS rec_status FROM candidate c LEFT JOIN recommendation rec ON rec.run_id = c.run_id"
++            " AND rec.lane = c.lane AND rec.media_type = c.media_type AND rec.tmdb_id = c.tmdb_id"
++            " WHERE c.run_id = ? AND c.outcome = 'picked' ORDER BY c.lane, c.pick_rank", (run_id,)):
++        picks.append({"library": LIBRARIES.get(c["lane"], c["lane"]), "title": c["title"], "year": c["year"],
++                      "score": c["score"],
++                      "added": c["rec_status"].replace("_", " ") if c["rec_status"] else
++                      ("not live" if run["kind"] in NOT_LIVE_KINDS else "not added (see the run report)"),
++                      "href": f"/picks/{c['rec_id']}" if c["rec_id"] else
++                      f"/runs/{run_id}/why/{c['media_type']}/{c['tmdb_id']}"})
++    # every title actually added is listed, also without a candidate row: a run recorded before lineage,
++    # or a backfill pick it couldn't reproduce (its candidate rows are removed on purpose)
++    shown = {p["href"] for p in picks}
++    for r in db.conn.execute("SELECT id, lane, title, year, score, status FROM recommendation WHERE run_id = ?"
++                             " ORDER BY lane, score DESC", (run_id,)):
++        if f"/picks/{r['id']}" not in shown:
++            picks.append({"library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
++                          "score": r["score"], "added": r["status"].replace("_", " "), "href": f"/picks/{r['id']}"})
++    digest = db.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'digest'",
++                             (run_id,)).fetchone()
++    try:
++        gaps = json.loads(run["lineage_gaps"] or "[]")
++    except ValueError:
++        gaps = ["lineage gaps unreadable"]
++    return {"run": {"id": run["id"], "kind": run["kind"], "status": run["status"],
++                    "started": _day(run["started_at"]), "trigger": run["run_trigger"] or "none",
++                    "lineage": run["lineage"] or "none (recorded before lineage)", "gaps": gaps,
++                    "snapshot": run["snapshot_run_id"], "config_hash": (ri["config_hash"][:12] if ri else None)},
++            "not_live": run["kind"] in NOT_LIVE_KINDS, "picks": picks,
++            # a posted digest's detail is its Discord message id: not shown on this LAN page
++            "digest": ({"status": digest["status"],
++                        "detail": None if digest["status"] == "posted" else digest["detail"]} if digest else None)}
++
++
++def register(app, templates, db: DB, clock) -> None:
++    """GET routes only: these pages change nothing (M1.10)."""
++
++    @app.get("/picks")
++    def picks(request: Request, lane: str = "", status: str = "", live: int = 1,
++              page: int = Query(1, ge=1, le=MAX_ID // PAGE)) -> Any:
++        ctx = picks_context(db, lane=lane, status=status, live=bool(live), now=clock(), page=page)
++        return templates.TemplateResponse(request, "picks.html", ctx)
++
++    @app.get("/picks/{rec_id}")
++    def why(request: Request, rec_id: int = Path(ge=1, le=MAX_ID)) -> Any:
 +        try:
-+            return self.get("/library/metadata/" + ",".join(keys))["MediaContainer"].get("Metadata", [])
-+        except ApiError as e:
-+            if e.status != 404:
-+                raise
-+            return None
++            ctx = why_context(db, rec_id=rec_id)
++        except LookupError:
++            raise HTTPException(404, "no such pick") from None
++        return templates.TemplateResponse(request, "picks_why.html", ctx)
++
++    @app.get("/runs/{run_id}/why/{media_type}/{tmdb_id}")
++    def why_in_run(request: Request, media_type: str, run_id: int = Path(ge=1, le=MAX_ID),
++                   tmdb_id: int = Path(ge=1, le=MAX_ID)) -> Any:
++        if media_type not in ("movie", "tv"):
++            raise HTTPException(404, "no such title")
++        try:
++            ctx = why_context(db, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
++        except LookupError:
++            raise HTTPException(404, "no such run") from None
++        if ctx["x"]["outcome"] == "unknown" and ctx["x"]["rec_id"] is None:
++            raise HTTPException(404, "that title isn't in this run")
++        return templates.TemplateResponse(request, "picks_why.html", ctx)
++
++    @app.get("/runs/{run_id}")
++    def run_page(request: Request, run_id: int = Path(ge=1, le=MAX_ID)) -> Any:
++        ctx = run_context(db, run_id)
++        if ctx is None:
++            raise HTTPException(404, "no such run")
++        return templates.TemplateResponse(request, "run.html", ctx)
+diff --git a/src/recommender/console/web.py b/src/recommender/console/web.py
+index 95517b1..00ff69d 100644
+--- a/src/recommender/console/web.py
++++ b/src/recommender/console/web.py
+@@ -205,6 +205,9 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None =
+                 for r in rows]
+         return templates.TemplateResponse(request, "home.html", {"runs": runs, "discord": health.discord_enabled})
+ 
++    from .views_picks import register as register_picks
++    register_picks(app, templates, db, time.time)
++
+     # Starlette: the last middleware added runs first. Host check, then headers, then CSRF.
+     app.add_middleware(CsrfMiddleware, tokens=tokens)
+     app.add_middleware(SecurityHeadersMiddleware)
+diff --git a/tests/test_web_perf.py b/tests/test_web_perf.py
+new file mode 100644
+index 0000000..7dd52dd
+--- /dev/null
++++ b/tests/test_web_perf.py
+@@ -0,0 +1,96 @@
++"""T23 / M1.3: every page under 2 s with a year of data (52 weekly runs with full lineage)."""
++
++import json
++import random
++import time
++
++from fastapi.testclient import TestClient
++from test_web import BASE, _cfg, _secrets
++
++from recommender.console.main import build
++from recommender.db import DB
++
++LANES = (("movie", "movie", 3), ("tv", "tv", 2), ("anime_tv", "tv", 1), ("anime_movie", "movie", 1))
 +
 +
- class PlexProvider(BaseClient):
-     """Plex's online metadata service. Resolves plex:// GUIDs even for items no longer in the library."""
- 
-diff --git a/src/recommender/console/health.py b/src/recommender/console/health.py
-index ac0ebee..b87ea72 100644
---- a/src/recommender/console/health.py
-+++ b/src/recommender/console/health.py
-@@ -35,7 +35,8 @@ LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a p
-                 "kids_refresh": 13 * 3600,   # two 6-hourly refreshes missed: the kids list is going stale
-                 "dm_send": 30 * 60,          # DMs stuck (only when the bot token is set)
-                 "digest_post": 30 * 60,      # a digest pass failing every time (only with the bot token)
--                "digest_edit": 30 * 60}      # the edit pass itself failing (DB-level); Discord errors use the sticky
-+                "digest_edit": 30 * 60,      # the edit pass itself failing (DB-level); Discord errors use the sticky
-+                "digest_status": 3 * 3600}   # Plex unreachable for hours: statuses and links go stale
- 
- 
- def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:
-diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
-index 90e4348..be8d2ed 100644
---- a/src/recommender/console/main.py
-+++ b/src/recommender/console/main.py
-@@ -2,7 +2,7 @@
- 
- The Discord client runs on this loop too (off without a token). Background loops:
- feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
--dm_expire (T8), digest_post (T19) and digest_edit (T20), with a bot token.
-+dm_expire (T8), digest_post (T19), digest_edit (T20) and digest_status (T21), with a bot token.
- Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
- """
- 
-@@ -72,9 +72,11 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
-         supervisor.every("dm_expire", 3600, dms.expire_pass, initial_delay=300)
-         app.state.dms = dms
-         # digest_enabled and digest_channel_id gate every post (a no-op pass otherwise)
--        digests = DigestService(db=db, store=store, cfg=cfg, holder=holder)
-+        digests = DigestService(db=db, store=store, cfg=cfg, holder=holder,
-+                                plex=Plex(cfg.urls.plex, secrets.plex_token))
-         supervisor.every("digest_post", 60, digests.post_pass, initial_delay=120)
-         supervisor.every("digest_edit", 30, digests.edit_pass, initial_delay=150)
-+        supervisor.every("digest_status", 900, digests.status_pass, initial_delay=180)
-         holder.handlers["dg"] = digests.handle_select
-         holder.handlers["dgc"] = digests.handle_change
-         app.state.digests = digests
-diff --git a/src/recommender/db.py b/src/recommender/db.py
-index 38d9cbc..87607c5 100644
---- a/src/recommender/db.py
-+++ b/src/recommender/db.py
-@@ -289,6 +289,7 @@ SCHEMA = [
-     ALTER TABLE digest ADD COLUMN retry_after REAL;        -- a refusal or unreadable history: not before (T19)
-     ALTER TABLE digest ADD COLUMN edit_failed_at REAL;     -- first failure of the owed edit since the last success (T20)
-     ALTER TABLE digest_pick ADD COLUMN reason TEXT;        -- the display reason, fixed at post time (T19)
-+    ALTER TABLE digest_pick ADD COLUMN missing_since REAL; -- a playable title's key first missing from Plex (T21)
-     """,
- ]
- 
-diff --git a/src/recommender/feedback/digest.py b/src/recommender/feedback/digest.py
-index 5dd6e35..3a32e12 100644
---- a/src/recommender/feedback/digest.py
-+++ b/src/recommender/feedback/digest.py
-@@ -63,6 +63,7 @@ import aiohttp
- import discord
- 
- from ..config import Config
-+from ..clients.plex import external_ids
- from ..console.bot import BotHolder
- from ..console.health import DIGEST_FAILED_KEY, clear_digest_failed, mark_digest_failed
- from ..db import DB
-@@ -83,7 +84,12 @@ OVERDUE_S = 3600              # M6.1: posted within the hour of the run finishin
- GIVE_UP_S = 24 * 3600         # a digest still `posting` a day after its claim is `failed`
- UNKNOWN_CHANNEL = 10003
- UNKNOWN_MESSAGE = 10008
--EDITS_GIVE_UP_S = 30 * 86400    # status edits continue until 30 days after closing (M6.7); then stop
-+MACHINE_KEY = "plex_machine_id"
-+FULL_CHECK_KEY = "digest_status_full_at"
-+FULL_CHECK_S = 86400           # the daily full listing: catches late finds and titles removed since
-+MASS_MISS_HOLD_S = 86400       # most links missing at once: removal waits a day (see status_check)
-+MOVIE_ROLES, SHOW_ROLES = ("movies", "anime_movies"), ("tv", "anime")
-+EDITS_GIVE_UP_S = 30 * 86400    # an edit failing continuously this long stops (status edits have no age limit)
- EDIT_ALERT_S = 15 * 60         # an edit failing this long is visible on /healthz
- EDIT_EVERY_S = 60             # at most one edit per digest per minute (M6.11: within 5 min)
- UNSAVED = "Sorry, that didn't save. Please try again in a minute."
-@@ -244,9 +250,10 @@ class _Answers:
- 
-     def _edit_failed(self, d: sqlite3.Row, now: float, what: str, *, refused: bool) -> None:
-         """Still owed: retried a minute later (unknown outcomes) or hourly (refusals). `edit_failed_at`
--        makes a lasting failure visible on /healthz; past EDITS_GIVE_UP_S after closing it stops."""
--        if now > d["closes_at"] + EDITS_GIVE_UP_S:
--            self._edits_stopped(d, f"edits gave up 30 days after closing ({what})")
-+        makes a lasting failure visible on /healthz; after EDITS_GIVE_UP_S of *continuous* failure it
-+        stops (measured from the first failure, not from closing: old digests get status edits too)."""
-+        if d["edit_failed_at"] is not None and now - d["edit_failed_at"] > EDITS_GIVE_UP_S:
-+            self._edits_stopped(d, f"edits gave up after 30 days of failing ({what})")
-             return
-         self.store.write_now(lambda c: c.execute(
-             "UPDATE digest SET last_edit_at = ?, edit_failed_at = COALESCE(edit_failed_at, ?), error = ?,"
-@@ -320,10 +327,141 @@ def _text_view(text: str) -> discord.ui.LayoutView:
-     return view
- 
- 
--class DigestService(_Answers):
-+class _Status:
-+    """T21 (M6.7), every 15 min:
-+    - Picks not yet settled (`coming`, `removed`, `not_coming`) are matched by TMDB id against Plex's
-+      newest items (the full listing once a day), for as long as the engine can still change them
-+      (`follow_s`: past the download grace period and the digest's closing): found → `playable` with
-+      its ratingKey ("Watch on Plex"); a `coming` pick whose rec is `failed_download` → `not_coming`
-+      ("Not coming after all"). A re-added title or a late download turns playable again.
-+    - Playable picks are checked by ratingKey with no time limit (never a broken link): a key Plex
-+      no longer has on two passes in a row (a glitch can't remove links) → `removed` ("No longer on
-+      Plex"), unless the title is found again under a new key, which the link follows.
-+    - The server's machineIdentifier is re-read daily; if it changed (a reinstall), every digest with
-+      a playable pick is re-edited.
-+    Each change marks the digest dirty; the edit loop applies it (closed digests too: counts stay frozen)."""
++def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
++    """52 live runs × ~2,600 candidates (as measured in T12), seeds, edges, picks and feedback."""
++    rng = random.Random(7)
++    t0 = time.time() - 365 * 86400
++    rec_id = run = 0
++    c = d.conn
++    for week in range(52):
++        started = t0 + week * 7 * 86400
++        run = c.execute("INSERT INTO run (started_at, finished_at, kind, status, run_trigger, lineage, lineage_gaps)"
++                        " VALUES (?, ?, 'run', 'ok', 'schedule', 'native', '[]')", (started, started + 300)).lastrowid
++        c.execute("INSERT INTO run_input (run_id, config, config_hash, inputs) VALUES (?, '{}', ?, ?)",
++                  (run, f"{week:064x}", json.dumps({"v": 1})))
++        cand, edges, seeds, seed_users = [], [], [], []
++        for li, (lane, mt, cap) in enumerate(LANES):
++            for s in range(25):
++                sid = 900000 + s
++                seeds.append((run, lane, mt, sid, f"Seed {s}", 2000, s + 1, 0.1, 0.1, 2, 3, "[]", None))
++                for u in ("alex", "jo", "kai"):
++                    seed_users.append((run, lane, mt, sid, 1, u, 0.5, 1, 0.3))
++            for i in range(candidates_per_lane):
++                tid = week * 100000 + li * 10000 + i
++                outcome = "picked" if i < cap else "ranked" if i < 300 else "dropped"
++                cand.append((run, lane, mt, tid, f"Title {tid}", 2020, '["seed_recs"]', outcome,
++                             None if outcome != "dropped" else "filtered", rng.random(), rng.random(),
++                             i + 1 if outcome != "dropped" else None,
++                             json.dumps({"quality": rng.random(), "taste": rng.random()}) if outcome != "dropped" else None,
++                             None, None, 0, "Because", i + 1 if outcome == "picked" else None, None, "Drama", '["Drama"]'))
++                if outcome != "dropped":
++                    for s in range(3):
++                        edges.append((run, lane, mt, tid, 900000 + s, "forward", 0.01))
++        c.executemany("INSERT INTO seed VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", seeds)
++        c.executemany("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name, engagement,"
++                      " finished, share) VALUES (?,?,?,?,?,?,?,?,?)", seed_users)
++        c.executemany("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, year, sources, outcome,"
++                      " drop_reason, score, base_score, rank, features, multipliers, mmr_penalty, new_release, reason,"
++                      " pick_rank, slot, main_genre, genres) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", cand)
++        c.executemany("INSERT INTO candidate_seed VALUES (?,?,?,?,?,?,?)", edges)
++        for li, (lane, mt, cap) in enumerate(LANES):
++            for i in range(cap):
++                tid = week * 100000 + li * 10000 + i
++                rec_id = c.execute(
++                    "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason,"
++                    " features, added_at, imported_at, status) VALUES (?, ?, ?, ?, ?, 2020, 0.5, '[]', 'Because', '{}',"
++                    " ?, ?, 'imported')", (run, lane, mt, tid, f"Title {tid}", started, started + 86400)).lastrowid
++                for u in range(5):
++                    c.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, answer, created_at,"
++                              " updated_at) VALUES ('digest', ?, ?, ?, 'want', ?, ?)", (week, rec_id, str(u), started, started))
++    for i in range(20):                                             # dry runs and previews: full candidate sets
++        kind = "dry-run" if i % 2 else "preview"
++        started = t0 + i * 3 * 86400 + 3600
++        nl = c.execute("INSERT INTO run (started_at, finished_at, kind, status, lineage, lineage_gaps) VALUES"
++                       " (?, ?, ?, 'ok', 'native', '[]')", (started, started + 60, kind)).lastrowid
++        rows = []
++        for li, (lane, mt, cap) in enumerate(LANES):
++            for j in range(candidates_per_lane):
++                outcome = "picked" if j < cap else "ranked" if j < 300 else "dropped"
++                rows.append((nl, lane, mt, 9_000_000 + i * 10000 + li * 1000 + j, "Preview title", outcome,
++                             j + 1 if outcome == "picked" else None, rng.random()))
++        c.executemany("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, outcome, pick_rank, score)"
++                      " VALUES (?,?,?,?,?,?,?,?)", rows)
++    c.commit()
++    return rec_id, run
 +
-+    def follow_s(self) -> float:
-+        return max(self.cfg.discord.digest_close_days + 30, self.cfg.lifecycle.download_grace_days + 14) * 86400.0
 +
-+    def _unsettled(self, now: float) -> list[sqlite3.Row]:
-+        return self.db.conn.execute(
-+            "SELECT dp.digest_id, dp.rec_id, dp.status, dp.rating_key, rec.media_type, rec.tmdb_id,"
-+            " rec.status AS rec_status FROM digest_pick dp JOIN digest d ON d.id = dp.digest_id"
-+            " JOIN recommendation rec ON rec.id = dp.rec_id WHERE d.state IN ('posted', 'closed')"
-+            " AND d.posted_at >= ? AND dp.status IN ('coming', 'removed', 'not_coming')",
-+            (now - self.follow_s(),)).fetchall()
++def test_pages_under_2s_synthetic_year(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    rec_id, run = synthetic_year(d)
++    assert d.conn.execute("SELECT COUNT(*) FROM candidate").fetchone()[0] > 180_000
++    assert d.conn.execute("SELECT COUNT(*) FROM run WHERE kind IN ('dry-run', 'preview')").fetchone()[0] == 20
++    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
++    client = TestClient(app, base_url=BASE)
++    tid = d.conn.execute("SELECT tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'ranked' LIMIT 1", (run,)).fetchone()[0]
++    assert "Preview title" in client.get("/picks?live=0").text      # the not-live list is really exercised
++    for path in ("/", "/picks", "/picks?lane=tv&status=imported", "/picks?live=0", "/picks?live=0&lane=tv",
++                 f"/picks/{rec_id}",
++                 f"/runs/{run}", f"/runs/{run}/why/movie/{tid}"):
++        t = time.perf_counter()
++        r = client.get(path)
++        took = time.perf_counter() - t
++        assert r.status_code == 200, path
++        assert took < 2.0, (path, took)
+diff --git a/tests/test_web_picks.py b/tests/test_web_picks.py
+new file mode 100644
+index 0000000..02fe7f6
+--- /dev/null
++++ b/tests/test_web_picks.py
+@@ -0,0 +1,390 @@
++"""T23: the picks list, why page and run page (M1.2–M1.5, M1.10, M6.14)."""
 +
-+    def _playable(self) -> list[sqlite3.Row]:
-+        return self.db.conn.execute(
-+            "SELECT dp.digest_id, dp.rec_id, dp.rating_key, dp.missing_since, rec.media_type, rec.tmdb_id"
-+            " FROM digest_pick dp JOIN digest d ON d.id = dp.digest_id JOIN recommendation rec ON rec.id = dp.rec_id"
-+            " WHERE d.state IN ('posted', 'closed') AND dp.status = 'playable'"
-+            " AND (d.error IS NULL OR d.error NOT LIKE 'edits stopped:%')").fetchall()
++import json
++import time
 +
-+    def _listings(self, full: bool) -> dict[tuple[str, int], str]:
-+        """{(media_type, tmdb_id): ratingKey} from the movie and show sections; duplicates keep the newest."""
-+        found: dict[tuple[str, int], tuple[float, str]] = {}
-+        for section, role in self.cfg.plex_sections.items():
-+            mt = "movie" if role in MOVIE_ROLES else "tv" if role in SHOW_ROLES else None
-+            if mt is None:
++import pytest
++from fastapi.testclient import TestClient
++from test_replay import recorded_run
++from test_web import BASE, _cfg, _secrets
++
++from recommender import cli
++from recommender.console.main import build
++from recommender.console.views_picks import why_context
++from recommender.db import DB
++
++
++def client_for(tmp_path, d):
++    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
++    return app, TestClient(app, base_url=BASE)
++
++
++def add_rec(d, run, lane, tmdb, title, status, imported_days=None, score=0.5):
++    now = time.time()
++    return d.conn.execute(
++        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
++        " added_at, imported_at, status) VALUES (?, ?, ?, ?, ?, 2024, ?, '[\"seed_recs\", \"trending\"]', ?, '{}', ?, ?, ?)",
++        (run, lane, "tv" if "tv" in lane else "movie", tmdb, title, score, f"Because {title}", now,
++         now - imported_days * 86400 if imported_days is not None else None, status)).lastrowid
++
++
++def test_filters_library_status(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    add_rec(d, run, "movie", 1, "Movie Added", "added")
++    add_rec(d, run, "movie", 2, "Movie Imported", "imported", imported_days=3)
++    add_rec(d, run, "tv", 3, "Show Imported", "imported", imported_days=10)
++    add_rec(d, run, "anime_tv", 4, "Anime Converted", "converted", imported_days=40)
++    d.conn.commit()
++    _, c = client_for(tmp_path, d)
++    page = c.get("/picks").text
++    assert all(t in page for t in ("Movie Added", "Movie Imported", "Show Imported", "Anime Converted"))
++    assert "trending this week" in page and "Because Show Imported" in page
++    page = c.get("/picks?lane=tv&status=imported").text
++    assert "Show Imported" in page and "Movie Imported" not in page and "Movie Added" not in page
++    assert ">10<" in page                                          # days since import
++    page = c.get("/picks?lane=movie&status=added").text
++    assert "Movie Added" in page and "Movie Imported" not in page
++    page = c.get("/picks?lane=nonsense&status=nonsense").text       # unknown filters are ignored, not errors
++    assert "Anime Converted" in page
++
++
++def test_dry_and_preview_marked_not_live(tmp_path):
++    d, run, _ = recorded_run(tmp_path, kind="dry-run")
++    live_run = d.start_run("run")
++    add_rec(d, live_run, "movie", 999999, "A Live One", "added")
++    d.conn.commit()
++    _, c = client_for(tmp_path, d)
++    live = c.get("/picks").text
++    assert "A Live One" in live and "dry-run" not in live
++    notlive = c.get("/picks?live=0").text
++    assert "Not live" in notlive and "dry-run" in notlive and "A Live One" not in notlive
++    p = d.conn.execute("SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1",
++                       (run,)).fetchone()
++    why = c.get(f"/runs/{run}/why/{p[0]}/{p[1]}")
++    assert why.status_code == 200 and "Not live" in why.text
++    assert "Not live" in c.get(f"/runs/{run}").text
++
++
++def test_cli_json_equals_console_context(tmp_path, monkeypatch, capsys):
++    d, run, _ = recorded_run(tmp_path)
++    p = d.conn.execute("SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1",
++                       (run,)).fetchone()
++    monkeypatch.setattr(cli, "load_config", lambda path: _cfg(tmp_path))
++    assert cli.main(["explain", "--run", str(run), "--title-id", f"{p[0]}:{p[1]}", "--json"]) == 0
++    printed = json.loads(capsys.readouterr().out)
++    ctx = why_context(d, run_id=run, media_type=p[0], tmdb_id=p[1])
++    assert json.loads(json.dumps(ctx["x"])) == printed              # the page renders exactly the CLI's dict
++
++
++def test_why_page_lists_responders(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    c = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()
++    rid = add_rec(d, run, c["lane"], c["tmdb_id"], c["title"], "imported", imported_days=2)
++    d.conn.execute("UPDATE recommendation SET media_type = ? WHERE id = ?", (c["media_type"], rid))
++    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (5, 'Sam', '111', 'seerr')")
++    now = time.time()
++    for src, did, plex, ans in (("dm", "111", 5, "loved"), ("digest", "222", None, "want")):
++        d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, media_type, tmdb_id, discord_user_id, plex_user_id,"
++                       " answer, created_at, updated_at) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
++                       (src, rid, c["media_type"], c["tmdb_id"], did, plex, ans, now, now))
++    d.conn.commit()
++    _, client = client_for(tmp_path, d)
++    page = client.get(f"/picks/{rid}").text
++    assert "<strong>Sam</strong>: loved (dm" in page and "someone (not linked)</strong>: want (digest" in page
++    assert "Seed titles" in page and "finished by" in page and "Runners-up" in page
++    assert client.get("/picks/987654").status_code == 404
++
++
++def test_old_pick_shows_gaps_never_blanks(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    rid = add_rec(d, run, "movie", 7, "Old Pick", "imported", imported_days=5)
++    d.conn.commit()
++    _, c = client_for(tmp_path, d)
++    page = c.get(f"/picks/{rid}").text
++    assert "seed weights not recorded for this run" in page and "What isn't recorded" in page
++    assert "None" not in page
++    run_page = c.get(f"/runs/{run}").text
++    assert "Old Pick" in run_page and "recorded before lineage" in run_page
++
++
++def test_run_page_never_shows_the_raw_config_and_joins_what_was_added(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    cfg = json.loads(d.conn.execute("SELECT config FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
++    cfg.setdefault("discord", {})["dm_allowlist"] = [424242424242]
++    d.conn.execute("UPDATE run_input SET config = ? WHERE run_id = ?", (json.dumps(cfg), run))
++    picked = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' ORDER BY lane, pick_rank",
++                            (run,)).fetchall()
++    rid = add_rec(d, run, picked[0]["lane"], picked[0]["tmdb_id"], picked[0]["title"], "imported", imported_days=1)
++    d.conn.execute("UPDATE recommendation SET media_type = ? WHERE id = ?", (picked[0]["media_type"], rid))
++    d.conn.commit()
++    _, c = client_for(tmp_path, d)
++    page = c.get(f"/runs/{run}").text
++    assert "424242424242" not in page and "dm_allowlist" not in page and "allowlist" not in page
++    assert f'href="/picks/{rid}"' in page and "imported" in page
++    assert "not added (see the run report)" in page                 # picked by the cycle, but no add recorded
++    assert c.get("/runs/999999").status_code == 404
++
++
++def test_only_allowed_post_routes(tmp_path):
++    """M1.10: the console changes only owner rules, the identity map and the feedback switch."""
++    allowed = ("/rules", "/identity", "/feedback-switch")
++    app, _ = client_for(tmp_path, DB(tmp_path / "engine.db"))
++    for route in app.routes:
++        methods = getattr(route, "methods", set()) or set()
++        if methods - {"GET", "HEAD"}:
++            assert route.path.startswith(allowed), (route.path, methods)
++
++
++def test_pages_are_usable_at_phone_width(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    add_rec(d, run, "movie", 1, "M", "added")
++    d.conn.commit()
++    _, c = client_for(tmp_path, d)
++    page = c.get("/picks").text
++    assert 'name="viewport" content="width=device-width' in page and 'class="scroll"' in page
++    css = c.get("/static/console.css").text
++    assert "@media (max-width: 600px)" in css and "overflow-x: auto" in css
++
++
++# ---- tester additions (T23 first pass) ----
++
++def _picked(d, run, n=0):
++    return d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' ORDER BY lane, pick_rank",
++                          (run,)).fetchall()[n]
++
++
++def test_titles_reasons_and_viewer_names_are_html_escaped(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    rid = add_rec(d, run, "movie", 7, "<script>alert(1)</script>", "added")
++    d.conn.execute("UPDATE recommendation SET reason = '<img src=x onerror=boom>' WHERE id = ?", (rid,))
++    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (5, '<b>Eve</b>', '1', 'seerr')")
++    now = time.time()
++    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, media_type, tmdb_id, discord_user_id, plex_user_id,"
++                   " answer, created_at, updated_at) VALUES ('dm', 1, ?, 'movie', 7, '1', 5, 'loved', ?, ?)", (rid, now, now))
++    d.conn.commit()
++    _, c = client_for(tmp_path, d)
++    for url in ("/picks", f"/picks/{rid}", f"/runs/{run}"):
++        page = c.get(url).text
++        assert "<script>alert" not in page and "<img src=x" not in page and "<b>Eve" not in page, url
++    assert "&lt;script&gt;" in c.get("/picks").text
++    assert "&lt;b&gt;Eve&lt;/b&gt;" in c.get(f"/picks/{rid}").text
++
++
++def test_why_page_renders_every_explain_key(tmp_path):
++    """No field of the contract may be silently dropped by the template (T14 note)."""
++    from recommender.explain import KEYS
++    d, run, _ = recorded_run(tmp_path)
++    p = _picked(d, run)
++    ctx = why_context(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
++    assert tuple(ctx["x"]) == KEYS and all(v is not None and v != "" for k, v in ctx["x"].items() if k != "rec_id")
++    src = (__import__("pathlib").Path(__file__).parent.parent / "src/recommender/console/templates/picks_why.html").read_text()
++    # lane/media_type/tmdb_id/rec_id/lineage are shown via the library label, URL and the run page
++    shown_elsewhere = {"lane", "media_type", "tmdb_id", "rec_id", "lineage"}
++    missing = [k for k in KEYS if k not in shown_elsewhere and f"x.{k}" not in src]
++    assert not missing, f"template never renders: {missing}"
++
++
++def test_why_page_for_dropped_and_ranked_candidates(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    _, c = client_for(tmp_path, d)
++    seen = set()
++    for r in d.conn.execute("SELECT media_type, tmdb_id, outcome, title FROM candidate WHERE run_id = ?"
++                            " AND outcome != 'picked'", (run,)).fetchall():
++        if r["outcome"] in seen:
++            continue
++        seen.add(r["outcome"])
++        resp = c.get(f"/runs/{run}/why/{r['media_type']}/{r['tmdb_id']}")
++        assert resp.status_code == 200 and "None" not in resp.text, r["outcome"]
++        assert "Not live" not in resp.text
++    assert seen, "fixture has no non-picked candidate"
++    assert c.get(f"/runs/{run}/why/movie/123456789").status_code in (200, 404)   # unknown title: no 500
++    assert c.get(f"/runs/{run}/why/book/1").status_code == 404
++
++
++def test_preview_run_is_not_live(tmp_path):
++    d, run, _ = recorded_run(tmp_path, kind="preview")
++    _, c = client_for(tmp_path, d)
++    assert "preview" in c.get("/picks?live=0").text and "No picks" not in c.get("/picks?live=0").text
++    page = c.get(f"/runs/{run}").text
++    assert "Not live" in page and "not live" in page and "not added (see the run report)" not in page
++    p = _picked(d, run)
++    assert "Not live" in c.get(f"/runs/{run}/why/{p['media_type']}/{p['tmdb_id']}").text
++    assert "Not live" not in c.get("/picks").text and "No picks" in c.get("/picks").text
++
++
++def test_filters_combine_with_live_zero(tmp_path):
++    d, run, _ = recorded_run(tmp_path, kind="dry-run")
++    lanes = {r["lane"] for r in d.conn.execute(
++        "SELECT lane FROM candidate WHERE run_id = ? AND outcome = 'picked'", (run,))}
++    _, c = client_for(tmp_path, d)
++    lane = sorted(lanes)[0]
++    titles = {r["title"]: r["lane"] for r in d.conn.execute(
++        "SELECT title, lane FROM candidate WHERE run_id = ? AND outcome = 'picked'", (run,))}
++    page = c.get(f"/picks?live=0&lane={lane}").text
++    for t, ln in titles.items():
++        assert (t.replace("&", "&amp;") in page or t in page) == (ln == lane) or "'" in t, (t, ln)
++    # a status filter is meaningless for non-live picks and must not hide them
++    assert "not live" in c.get("/picks?live=0&status=imported").text
++    assert "No picks" not in c.get("/picks?live=0&status=imported").text
++
++
++def test_every_pick_reachable_through_paging(tmp_path):
++    from recommender.console.views_picks import PAGE, picks_context
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    for i in range(PAGE + 5):
++        add_rec(d, run, "movie", i + 1, f"T{i}", "added")
++    d.conn.commit()
++    first = picks_context(d, now=time.time())
++    second = picks_context(d, now=time.time(), page=2)
++    assert len(first["rows"]) == PAGE and first["more"] and len(second["rows"]) == 5 and not second["more"]
++    assert {r["title"] for r in first["rows"]} | {r["title"] for r in second["rows"]} == {f"T{i}" for i in range(PAGE + 5)}
++    _, c = client_for(tmp_path, d)
++    assert "page=2" in c.get("/picks").text and "Older" in c.get("/picks").text
++    assert "Newer" in c.get("/picks?page=2").text
++    d2 = DB(tmp_path / "small.db")
++    add_rec(d2, d2.start_run("run"), "movie", 1, "Only", "added")
++    d2.conn.commit()
++    assert not picks_context(d2, now=time.time())["more"]
++
++
++def test_run_page_shows_digest_followup_without_discord_ids(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    d.conn.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'digest', 'posted',"
++                   " 'message 1180000000000000000', ?)", (run, time.time()))
++    other = d.start_run("run")
++    d.conn.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'digest', 'failed',"
++                   " 'post refused (Forbidden 403); retried hourly', ?)", (other, time.time()))
++    d.conn.commit()
++    _, c = client_for(tmp_path, d)
++    page = c.get(f"/runs/{run}").text
++    assert "posted" in page and "1180000000000000000" not in page   # the message id stays off the page
++    assert "post refused (Forbidden 403)" in c.get(f"/runs/{other}").text
++
++
++def test_head_requests_work_and_posts_are_refused(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    _, c = client_for(tmp_path, d)
++    for url in ("/picks", f"/runs/{run}"):
++        assert c.head(url).status_code < 500                        # never a crash
++    assert c.post("/picks").status_code in (403, 404, 405)
++    assert c.post(f"/runs/{run}").status_code in (403, 404, 405)
++
++
++def test_run_page_shows_only_the_settings_hash_prefix(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    h = d.conn.execute("SELECT config_hash FROM run_input WHERE run_id = ?", (run,)).fetchone()[0]
++    _, c = client_for(tmp_path, d)
++    page = c.get(f"/runs/{run}").text
++    assert h[:12] in page and h[:13] not in page
++
++
++
++# --- T23 review fixes -----------------------------------------------------------------------------
++def test_backfilled_run_lists_every_added_title(tmp_path):
++    """A backfill pick it couldn't reproduce has no candidate row, but it was added: it's listed."""
++    d, run, _ = recorded_run(tmp_path)
++    picked = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()
++    rid = add_rec(d, run, picked["lane"], 123456789, "Unreproduced Pick", "imported", imported_days=3)
++    d.conn.commit()
++    _, c = client_for(tmp_path, d)
++    page = c.get(f"/runs/{run}").text
++    assert "Unreproduced Pick" in page and f'href="/picks/{rid}"' in page and picked["title"] in page
++
++
++def test_title_picked_in_two_lanes_is_added_in_one(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    c0 = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' AND lane = 'movie' LIMIT 1",
++                        (run,)).fetchone()
++    d.conn.execute("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, outcome, pick_rank) VALUES"
++                   " (?, 'anime_movie', 'movie', ?, ?, 'picked', 9)", (run, c0["tmdb_id"], c0["title"]))
++    rid = add_rec(d, run, "movie", c0["tmdb_id"], c0["title"], "imported", imported_days=1)
++    d.conn.commit()
++    _, c = client_for(tmp_path, d)
++    page = c.get(f"/runs/{run}").text
++    assert page.count(f'href="/picks/{rid}"') == 1 and "not added (see the run report)" in page
++
++
++def test_unknown_title_in_a_run_is_404(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    _, c = client_for(tmp_path, d)
++    assert c.get(f"/runs/{run}/why/movie/1").status_code == 404
++    assert c.get("/picks/99999999999999999999").status_code == 422          # out of range: not a 500
++    assert c.get("/picks?page=20000000000000000").status_code == 422
++    assert c.get("/picks?page=0").status_code == 422
++
++
++def _assert_every_key_shown(page, x):
++    """Every explain.KEYS value (or message string) appears on the page."""
++    import html
++    text = html.unescape(page)
++    for key in ("title", "reason", "run_kind", "run_trigger", "run_started", "lineage", "outcome"):
++        assert str(x[key]) in text, key
++    for key in ("year", "score", "rank", "pick", "features", "sources", "seeds", "runners_up", "added", "feedback",
++                "rules", "multipliers", "main_genre", "genres", "other_lanes", "drop_reason"):
++        v = x[key]
++        if isinstance(v, str):
++            if key == "drop_reason" and v == "not dropped":
 +                continue
-+            for it in (self.plex.section_items(section) if full else self.plex.recently_added(section)):
-+                tmdb = external_ids(it).get("tmdb")
-+                if tmdb and tmdb.isdigit() and it.get("ratingKey"):
-+                    added = float(it.get("addedAt") or 0)
-+                    key = (mt, int(tmdb))
-+                    if key not in found or added > found[key][0]:
-+                        found[key] = (added, str(it["ratingKey"]))
-+        return {k: v[1] for k, v in found.items()}
-+
-+    def _machine(self, refresh: bool) -> tuple[str | None, list[int]]:
-+        """(a new machineIdentifier to store, digests to re-edit). Read when none is cached or `refresh`;
-+        the caller stores it in the same transaction as the re-edit marks, so a failure in between
-+        can't lose them."""
-+        current = kv_get(self.db.conn, MACHINE_KEY)
-+        if current is not None and not refresh:
-+            return None, []
-+        machine = self.plex.identity()
-+        if not (isinstance(machine, str) and re.fullmatch(r"[0-9a-f]{40}", machine)):
-+            log.warning("digest status: Plex /identity gave an unexpected machineIdentifier; links unchanged")
-+            return None, []
-+        if machine == current:
-+            return None, []
-+        redo = [] if current is None else [r[0] for r in self.db.conn.execute(
-+            "SELECT DISTINCT digest_id FROM digest_pick WHERE status = 'playable'")]
-+        return machine, redo
-+
-+    def status_check(self, now: float) -> dict[str, int]:
-+        """One status pass (a worker thread: Plex calls are blocking). Returns counts of changes."""
-+        out = {"playable": 0, "not_coming": 0, "removed": 0}
-+        unsettled, playable = self._unsettled(now), self._playable()
-+        if self.plex is None or not (unsettled or playable):
-+            return out
-+        last_full = float(kv_get(self.db.conn, FULL_CHECK_KEY) or 0)
-+        full = now - last_full >= FULL_CHECK_S
-+        new_machine, redo = self._machine(refresh=full)
-+        found = self._listings(full) if unsettled or playable else {}
-+        keys = [p["rating_key"] for p in playable if p["rating_key"]]
-+        alive = self.plex.existing_keys(keys) if playable else set()
-+        gone = [p for p in playable if p["rating_key"] not in alive and (p["media_type"], p["tmdb_id"]) not in found]
-+        # most links "missing" at once may be a Plex failure, not a deletion spree: still recorded, but
-+        # removed only after MASS_MISS_HOLD_S (a glitch shorter than that removes nothing; a real mass
-+        # deletion clears within a day instead of holding dead links for weeks)
-+        suspicious = len(playable) >= 3 and len(gone) > len(playable) // 2
-+        if suspicious:
-+            log.warning("digest status: %d of %d playable titles look missing at once; removal held for 24 h",
-+                        len(gone), len(playable))
-+        changes: list[tuple[int, int, str, str | None]] = []
-+        missing: list[tuple[int, int, float | None]] = []           # (digest, rec, missing_since or None = clear)
-+        for p in unsettled:
-+            key = (p["media_type"], p["tmdb_id"])
-+            if key in found:
-+                changes.append((p["digest_id"], p["rec_id"], "playable", found[key]))
-+            elif p["status"] == "coming" and p["rec_status"] == "failed_download":
-+                changes.append((p["digest_id"], p["rec_id"], "not_coming", None))
-+        for p in playable:
-+            key = (p["media_type"], p["tmdb_id"])
-+            if key in found and found[key] != p["rating_key"]:      # re-added under a new key: follow it
-+                changes.append((p["digest_id"], p["rec_id"], "playable", found[key]))
-+            elif p["rating_key"] in alive or key in found:
-+                if p["missing_since"] is not None:
-+                    missing.append((p["digest_id"], p["rec_id"], None))
-+            elif p["missing_since"] is None:
-+                missing.append((p["digest_id"], p["rec_id"], now))   # first miss: confirm on the next pass
-+            elif not suspicious or now - p["missing_since"] >= MASS_MISS_HOLD_S:
-+                changes.append((p["digest_id"], p["rec_id"], "removed", None))
-+
-+        def write(c: sqlite3.Connection) -> None:
-+            for did, rid, status, rk in changes:
-+                c.execute("UPDATE digest_pick SET status = ?, rating_key = ?, missing_since = NULL"
-+                          " WHERE digest_id = ? AND rec_id = ?", (status, rk, did, rid))
-+            for did, rid, since in missing:
-+                c.execute("UPDATE digest_pick SET missing_since = ? WHERE digest_id = ? AND rec_id = ?", (since, did, rid))
-+            for did in {ch[0] for ch in changes} | set(redo):
-+                c.execute("UPDATE digest SET dirty = dirty + 1 WHERE id = ? AND state IN ('posted', 'closed')", (did,))
-+            if full:
-+                kv_set(c, FULL_CHECK_KEY, str(now))
-+            if new_machine:
-+                kv_set(c, MACHINE_KEY, new_machine)
-+        if changes or missing or redo or full or new_machine:       # nothing new: no write transaction
-+            self.store.write_now(write)
-+        for _, _, status, _ in changes:
-+            out[status] = out.get(status, 0) + 1
-+        return out
-+
-+    async def status_pass(self) -> dict[str, int]:
-+        out = await asyncio.to_thread(self.status_check, self.clock())
-+        if any(out.values()):
-+            log.info("digest status: %s", out)
-+        return out
-+
-+
-+class DigestService(_Answers, _Status):
-     def __init__(self, *, db: DB, store: FeedbackStore, cfg: Config, holder: BotHolder,
--                 clock: Callable[[], float] = time.time):
-+                 clock: Callable[[], float] = time.time, plex=None):
-         self.db, self.store, self.cfg, self.holder, self.clock = db, store, cfg, holder, clock
-+        self.plex = plex                          # clients.plex.Plex, for the playable status (T21)
-         self.late_answers_skipped = 0             # answers replayed after closing (the counts stay frozen)
- 
-     # --- reads (worker threads) -------------------------------------------------------------------
-@@ -348,6 +486,7 @@ class DigestService(_Answers):
-         """The digest as it should look now (posting and, from T20, every edit)."""
-         d = self.db.conn.execute("SELECT d.*, r.started_at, r.run_trigger FROM digest d JOIN run r ON r.id = d.run_id"
-                                  " WHERE d.id = ?", (digest_id,)).fetchone()
-+        machine = kv_get(self.db.conn, MACHINE_KEY)
-         picks = []
-         for p in self.db.conn.execute(
-                 "SELECT dp.*, rec.lane, rec.title, rec.year, rec.score, rec.status AS rec_status"
-@@ -356,9 +495,12 @@ class DigestService(_Answers):
-             counts = {r[0]: r[1] for r in self.db.conn.execute(
-                 "SELECT answer, COUNT(*) FROM feedback WHERE source = 'digest' AND ref_id = ? AND rec_id = ?"
-                 " GROUP BY answer", (digest_id, p["rec_id"]))}
--            status = {"coming": "on_its_way", "playable": "playable", "not_coming": "not_coming"}.get(p["status"], "on_its_way")
-+            status = {"coming": "on_its_way", "playable": "playable", "not_coming": "not_coming",
-+                      "removed": "removed"}.get(p["status"], "on_its_way")
-+            plex = (machine, p["rating_key"]) if status == "playable" and machine and p["rating_key"] else None
-             picks.append(DigestPick(rec_id=p["rec_id"], lane=p["lane"], title=p["title"] or "?", year=p["year"],
--                                    score=p["score"], reason=p["reason"] or "", status=status, counts=counts))
-+                                    score=p["score"], reason=p["reason"] or "", status=status, plex=plex,
-+                                    counts=counts))
-         return DigestContent(digest_id=digest_id,
-                              run_date=dt.datetime.fromtimestamp(d["started_at"], TZ).date(),
-                              scheduled=d["run_trigger"] == "schedule", picks=picks,
-diff --git a/src/recommender/feedback/digest_render.py b/src/recommender/feedback/digest_render.py
-index cf0b104..b2af7e7 100644
---- a/src/recommender/feedback/digest_render.py
-+++ b/src/recommender/feedback/digest_render.py
-@@ -27,7 +27,8 @@ TITLE_MAX = 90
- REASON_MAX = 80
- GROUPS = (("movie", "Movies"), ("tv", "TV"), ("anime_tv", "Anime"), ("anime_movie", "Anime Movies"))
- ANSWERS = (("seen", "Seen it", "seen"), ("want", "Want it", "want"), ("not_for_me", "Not for me", "not for me"))
--STATUS_TEXT = {"on_its_way": "On its way", "not_coming": "Not coming after all"}
-+STATUS_TEXT = {"on_its_way": "On its way", "not_coming": "Not coming after all",
-+               "removed": "No longer on Plex"}          # removed: was playable, now gone (never a broken link)
- _MACHINE = re.compile(r"[0-9a-f]{40}\Z")
- _RATING_KEY = re.compile(r"[0-9]{1,12}\Z")
- 
-@@ -40,7 +41,7 @@ class DigestPick:
-     year: int | None
-     score: float
-     reason: str                                   # the display reason (reasons.py), plain text
--    status: str = "on_its_way"                    # on_its_way | playable | not_coming
-+    status: str = "on_its_way"                    # on_its_way | playable | not_coming | removed
-     plex: tuple[str, str] | None = None           # (machineIdentifier, ratingKey) once playable
-     counts: dict[str, int] = field(default_factory=dict)
- 
-@@ -111,7 +112,7 @@ def counts_text(counts: dict[str, int]) -> str:
- 
- def status_line(p: DigestPick) -> str:
-     url = plex_url(p.plex) if p.status == "playable" else None
--    status = f"[Watch on Plex]({url})" if url else STATUS_TEXT["not_coming" if p.status == "not_coming" else "on_its_way"]
-+    status = f"[Watch on Plex]({url})" if url else STATUS_TEXT.get(p.status, STATUS_TEXT["on_its_way"])
-     c = counts_text(p.counts)
-     return f"{status} · {c}" if c else status
- 
-diff --git a/tests/test_digest.py b/tests/test_digest.py
-index 288dba7..c864c4d 100644
---- a/tests/test_digest.py
-+++ b/tests/test_digest.py
-@@ -1100,17 +1100,39 @@ def test_malformed_edit_stops_with_a_reason(env):
-     assert len(env.world.edits) == 0 and sticky(env) is None        # stopped; no endless alert
- 
- 
--def test_edits_give_up_30_days_after_closing(env):
-+def test_edits_give_up_after_30_days_of_continuous_failure(env):
-     did, recs, rid = posted(env)
-     svc = env.service()
-+    answer(env, svc, ALEX, did, recs[0], "want")
-     env.world.edit_error = http_error(discord.Forbidden, 403)
--    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 31 * 86400
--    asyncio.run(svc.edit_pass())                                    # closes, then the closing edit fails
-+    asyncio.run(svc.edit_pass())                                    # the first failure
-+    assert digest_rows(env.d)[0]["error"].startswith("edit failed")
-+    env.clock["t"] += 31 * 86400                                    # still failing a month later
-+    asyncio.run(svc.edit_pass())
-     row = digest_rows(env.d)[0]
--    assert row["state"] == "closed" and row["dirty"] == 0 and "gave up" in row["error"]
-+    assert row["dirty"] == 0 and "after 30 days of failing" in row["error"]
-     assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "edits_stopped"
- 
- 
-+def test_an_old_digests_status_edit_survives_one_transient_failure(env):
-+    """Day 120: a removal edit hits one 503. It's retried and lands, not stopped (an old digest's
-+    status edits have no age limit)."""
-+    did, recs, _ = posted(env)
-+    svc = env.service()
-+    env.clock["t"] += 120 * 86400
-+    asyncio.run(svc.edit_pass())                                    # closes it
-+    env.d.conn.execute("UPDATE digest SET dirty = dirty + 1 WHERE id = ?", (did,))   # a status change
-+    env.d.conn.commit()
-+    env.world.edit_error = http_error(discord.DiscordServerError, 503)
-+    env.clock["t"] += 61
-+    asyncio.run(svc.edit_pass())
-+    row = digest_rows(env.d)[0]
-+    assert row["dirty"] > 0 and not row["error"].startswith("edits stopped")
-+    env.world.edit_error = None
-+    env.clock["t"] += 61
-+    assert asyncio.run(svc.edit_pass()) == 1 and digest_rows(env.d)[0]["error"] is None
-+
-+
- def test_failed_closing_edit_lands_later(env):
-     did, recs, _ = posted(env)
-     svc = env.service()
-@@ -1258,3 +1280,553 @@ def test_stopped_edits_are_terminal_and_reported_once(env):
-     assert text.count("Digest edits stopped") == 1 and "stopped: edits stopped" not in text
-     assert first[0] == "edits_stopped"
-     assert tuple(env.d.conn.execute("SELECT status, at FROM run_followup WHERE run_id = ?", (rid,)).fetchone()) == first
-+
-+
-+# --- T21: playable status and Watch on Plex --------------------------------------------------------
-+MACHINE = "ab" * 20
-+
-+
-+class FakePlex:
-+    def __init__(self):
-+        self.library = {"1": [], "2": []}                          # section 1 movies, section 2 tv
-+        self.calls = []
-+        self.fail = None
-+
-+    def identity(self):
-+        self.calls.append("identity")
-+        return MACHINE
-+
-+    def _items(self, section):
-+        if self.fail:
-+            raise self.fail
-+        return [{"ratingKey": rk, "Guid": [{"id": f"tmdb://{tid}"}]} for tid, rk in self.library[section]]
-+
-+    def recently_added(self, section, size=100):
-+        self.calls.append(("recent", section))
-+        return self._items(section)[-size:]
-+
-+    def existing_keys(self, keys):
-+        self.calls.append(("keys", tuple(keys)))
-+        if self.fail:
-+            raise self.fail
-+        have = {rk for sec in self.library.values() for _, rk in sec}
-+        return {k for k in keys if k in have}
-+
-+    def section_items(self, section):
-+        self.calls.append(("all", section))
-+        return self._items(section)
-+
-+
-+def status_env(env):
-+    plex = FakePlex()
-+
-+    def service(**over):
-+        c = cfg(env.tmp, **over)
-+        c.plex_sections = {"1": "movies", "2": "tv"}
-+        return DigestService(db=env.d, store=FeedbackStore(env.d), cfg=c, holder=Holder(env.world),
-+                             clock=lambda: env.clock["t"], plex=plex)
-+    return plex, service
-+
-+
-+def pick_rows(env):
-+    return [tuple(r) for r in env.d.conn.execute("SELECT rec_id, status, rating_key FROM digest_pick ORDER BY position")]
-+
-+
-+def tmdb_of(env, rec_id):
-+    return env.d.conn.execute("SELECT media_type, tmdb_id FROM recommendation WHERE id = ?", (rec_id,)).fetchone()
-+
-+
-+def test_no_link_before_playable(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    svc = service()
-+    asyncio.run(svc.status_pass())
-+    assert [s for _, s, _ in pick_rows(env)] == ["coming"] * 3
-+    t = text_of(build_digest_view(svc, did))
-+    assert "Watch on Plex" not in t and t.count("On its way") == 3
-+
-+
-+def build_digest_view(svc, did):
-+    from recommender.feedback.digest_render import build_digest
-+    return build_digest(svc.content(did))
-+
-+
-+def test_playable_link_within_hour(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    svc = service()
-+    asyncio.run(svc.status_pass())                                  # the first check: not there yet
-+    mt, tid = tmdb_of(env, recs[0])
-+    plex.library["1" if mt == "movie" else "2"].append((tid, "4242"))
-+    env.clock["t"] += 900                                           # the next 15-minute check
-+    out = asyncio.run(svc.status_pass())
-+    assert out["playable"] == 1 and pick_rows(env)[0] == (recs[0], "playable", "4242")
-+    assert env.d.conn.execute("SELECT dirty FROM digest WHERE id = ?", (did,)).fetchone()[0] > 0
-+    asyncio.run(svc.edit_pass())                                    # within ~90 s: the edit lands
-+    t = text_of(env.world.edits[-1][2])
-+    assert f"[Watch on Plex](https://app.plex.tv/desktop/#!/server/{MACHINE}/details?key=%2Flibrary%2Fmetadata%2F4242)" in t
-+    assert plex.calls.count("identity") == 1                         # cached in kv after the first time
-+    asyncio.run(svc.status_pass())
-+    assert plex.calls.count("identity") == 1
-+
-+
-+def test_show_matched_in_its_tv_section(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    mt, tid = tmdb_of(env, recs[1])
-+    assert mt == "tv"
-+    plex.library["1"].append((tid, "999"))                          # same TMDB id in the movie section: not it
-+    asyncio.run(service().status_pass())
-+    assert pick_rows(env)[1][1] == "coming"
-+    plex.library["2"].append((tid, "777"))
-+    env.clock["t"] += 900
-+    asyncio.run(service().status_pass())
-+    assert pick_rows(env)[1] == (recs[1], "playable", "777")
-+
-+
-+def test_failed_download_not_coming(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id = ?", (recs[2],))
-+    env.d.conn.commit()
-+    out = asyncio.run(service().status_pass())
-+    assert out["not_coming"] == 1 and pick_rows(env)[2][1] == "not_coming"
-+    asyncio.run(service().edit_pass())
-+    assert "Not coming after all" in text_of(env.world.edits[-1][2])
-+
-+
-+def test_status_updates_after_close_counts_frozen(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    svc = service()
-+    answer(env, svc, ALEX, did, recs[0], "want")
-+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 1
-+    asyncio.run(svc.edit_pass())                                    # closed, counts frozen at want 1
-+    answer(env, svc, SAM, did, recs[0], "seen")                       # refused
-+    mt, tid = tmdb_of(env, recs[0])
-+    plex.library["1" if mt == "movie" else "2"].append((tid, "55"))
-+    env.clock["t"] += 900
-+    asyncio.run(svc.status_pass())
-+    env.clock["t"] += 61
-+    asyncio.run(svc.edit_pass())
-+    t = text_of(env.world.edits[-1][2])
-+    assert "Watch on Plex" in t and "want 1" in t and "seen" not in t and "Responses closed" in t
-+    assert digest_rows(env.d)[0]["state"] == "closed"
-+
-+
-+def test_removed_from_plex_after_two_misses_drops_the_link(env):
-+    """A playable title's key missing on two passes in a row (one glitch can't do it) → "No longer on
-+    Plex", and never a broken link."""
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    svc = service()
-+    mt, tid = tmdb_of(env, recs[0])
-+    sec = "1" if mt == "movie" else "2"
-+    plex.library[sec].append((tid, "4242"))
-+    asyncio.run(svc.status_pass())
-+    assert pick_rows(env)[0][1] == "playable"
-+    plex.library[sec] = []                                          # Maintainerr deleted it
-+    env.clock["t"] += 900
-+    asyncio.run(svc.status_pass())
-+    assert pick_rows(env)[0][1] == "playable"                       # first miss: not yet
-+    plex.library[sec] = [(tid, "4242")]                             # it was a glitch: back
-+    env.clock["t"] += 900
-+    asyncio.run(svc.status_pass())
-+    plex.library[sec] = []
-+    env.clock["t"] += 900
-+    asyncio.run(svc.status_pass())
-+    assert pick_rows(env)[0][1] == "playable"                       # the miss counter was reset
-+    env.clock["t"] += 900
-+    out = asyncio.run(svc.status_pass())
-+    assert out["removed"] == 1 and pick_rows(env)[0][1] == "removed"
-+    asyncio.run(svc.edit_pass())
-+    t = text_of(env.world.edits[-1][2])
-+    assert "No longer on Plex" in t and "Watch on Plex" not in t
-+
-+
-+def test_playable_links_checked_with_no_time_limit(env):
-+    """Unwatched picks are deleted around day 60: a link months old must not stay broken."""
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    mt, tid = tmdb_of(env, recs[0])
-+    sec = "1" if mt == "movie" else "2"
-+    plex.library[sec].append((tid, "4242"))
-+    asyncio.run(service().status_pass())
-+    env.clock["t"] += 120 * 86400                                   # four months later
-+    plex.library[sec] = []
-+    asyncio.run(service().status_pass())
-+    env.clock["t"] += 900
-+    asyncio.run(service().status_pass())
-+    assert pick_rows(env)[0][1] == "removed"
-+
-+
-+def test_failed_download_at_a_realistic_age_still_shows_not_coming(env):
-+    """lifecycle marks failed_download after the 30-day grace period, on a weekly run (day ~35)."""
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    env.clock["t"] += 35 * 86400
-+    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id = ?", (recs[2],))
-+    env.d.conn.commit()
-+    asyncio.run(service().status_pass())
-+    assert pick_rows(env)[2][1] == "not_coming"
-+
-+
-+def test_not_coming_turns_playable_when_a_late_download_lands(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id = ?", (recs[0],))
-+    env.d.conn.commit()
-+    asyncio.run(service().status_pass())
-+    assert pick_rows(env)[0][1] == "not_coming"
-+    mt, tid = tmdb_of(env, recs[0])
-+    plex.library["1" if mt == "movie" else "2"].append((tid, "77"))
-+    env.clock["t"] += 900
-+    asyncio.run(service().status_pass())
-+    assert pick_rows(env)[0] == (recs[0], "playable", "77")
-+
-+
-+def test_quiet_pass_writes_nothing(env, monkeypatch):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    svc = service()
-+    asyncio.run(svc.status_pass())                                  # the daily full pass (writes its stamp)
-+    calls = []
-+    monkeypatch.setattr(svc.store, "write_now", lambda fn, **k: calls.append(fn))
-+    env.clock["t"] += 900
-+    asyncio.run(svc.status_pass())
-+    assert calls == []
-+
-+
-+def test_listing_without_guids_removes_nothing(env):
-+    """Plex ignoring includeGuids (or a migration) must not mark playable titles removed: they're
-+    checked by ratingKey, which doesn't depend on Guids."""
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    mt, tid = tmdb_of(env, recs[0])
-+    sec = "1" if mt == "movie" else "2"
-+    plex.library[sec].append((tid, "4242"))
-+    asyncio.run(service().status_pass())
-+    real = plex._items
-+    plex._items = lambda section: [{"ratingKey": rk} for _, rk in plex.library[section]]   # no Guids
-+    for _ in range(3):
-+        env.clock["t"] += 86400
-+        asyncio.run(service().status_pass())
-+    plex._items = real
-+    assert pick_rows(env)[0] == (recs[0], "playable", "4242")
-+
-+
-+def test_changed_machine_id_updates_every_link(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    svc = service()
-+    mt, tid = tmdb_of(env, recs[0])
-+    plex.library["1" if mt == "movie" else "2"].append((tid, "4242"))
-+    asyncio.run(svc.status_pass())
-+    asyncio.run(svc.edit_pass())
-+    new = "cd" * 20
-+    plex.identity = lambda: new                                     # Plex reinstalled
-+    env.clock["t"] += 86400                                         # the daily refresh
-+    asyncio.run(svc.status_pass())
-+    env.clock["t"] += 61
-+    asyncio.run(svc.edit_pass())
-+    assert f"/server/{new}/" in text_of(env.world.edits[-1][2])
-+
-+
-+def test_duplicate_tmdb_ids_keep_the_newest_item(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    mt, tid = tmdb_of(env, recs[0])
-+    sec = "1" if mt == "movie" else "2"
-+    plex._items = lambda section: ([{"ratingKey": "old", "addedAt": 100, "Guid": [{"id": f"tmdb://{tid}"}]},
-+                                    {"ratingKey": "new", "addedAt": 200, "Guid": [{"id": f"tmdb://{tid}"}]}]
-+                                   if section == sec else [])
-+    plex.existing_keys = lambda keys: set(keys)
-+    asyncio.run(service().status_pass())
-+    assert pick_rows(env)[0] == (recs[0], "playable", "new")
-+
-+
-+def test_re_added_title_follows_its_new_rating_key(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    mt, tid = tmdb_of(env, recs[0])
-+    sec = "1" if mt == "movie" else "2"
-+    plex.library[sec].append((tid, "100"))
-+    asyncio.run(service().status_pass())
-+    plex.library[sec] = [(tid, "200")]
-+    env.clock["t"] += 900
-+    asyncio.run(service().status_pass())
-+    assert pick_rows(env)[0] == (recs[0], "playable", "200")
-+
-+
-+def test_unsettled_picks_followed_only_while_they_can_change(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    svc = service()
-+    env.clock["t"] += svc.follow_s() + 86400                        # past the grace period and closing
-+    mt, tid = tmdb_of(env, recs[0])
-+    plex.library["1" if mt == "movie" else "2"].append((tid, "1"))
-+    asyncio.run(svc.status_pass())
-+    assert pick_rows(env)[0][1] == "coming" and plex.calls == []     # not even asked
-+    assert svc.follow_s() >= (30 + 14) * 86400                       # covers the 30-day grace + a weekly run
-+
-+
-+def test_plex_down_raises_for_the_loop_and_changes_nothing(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    plex.fail = ConnectionError("plex down")
-+    with pytest.raises(ConnectionError):
-+        asyncio.run(service().status_pass())                       # the supervisor logs it; LOOP_MAX_AGE alerts
-+    assert [s for _, s, _ in pick_rows(env)] == ["coming"] * 3
-+
-+
-+def test_plex_client_listing_calls():
-+    import httpx
-+
-+    from recommender.clients.plex import Plex
-+    seen = []
-+
-+    def handler(req):
-+        seen.append((req.url.path, dict(req.url.params)))
-+        if req.url.path == "/identity":
-+            return httpx.Response(200, json={"MediaContainer": {"machineIdentifier": MACHINE}})
-+        return httpx.Response(200, json={"MediaContainer": {"Metadata": [{"ratingKey": "1"}]}})
-+    p = Plex("http://plex", "tok", transport=httpx.MockTransport(handler), retries=0)
-+    assert p.identity() == MACHINE
-+    assert p.recently_added("2") == [{"ratingKey": "1"}]
-+    path, params = seen[-1]
-+    assert path == "/library/sections/2/all" and params["sort"] == "addedAt:desc" and params["includeGuids"] == "1"
-+    assert params["X-Plex-Container-Size"] == "100" and params["X-Plex-Container-Start"] == "0"
-+
-+
-+def test_console_wires_the_status_loop(tmp_path):
-+    from recommender.config import ConsoleSecrets
-+    from recommender.console import main
-+    secrets = ConsoleSecrets.model_validate({"seerr_api_key": "x", "tautulli_api_key": "x", "plex_token": "x",
-+                                            "tmdb_api_key": "x", "discord_bot_token": "t"})
-+    app, supervisor, _ = main.build(cfg(tmp_path), secrets, DB(tmp_path / "engine.db"))
-+    assert "digest_status" in supervisor.states() and app.state.digests.plex is not None
-+
-+
-+def test_anime_show_matched_in_anime_section_and_other_roles_ignored(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    mt, tid = tmdb_of(env, recs[1])
-+    assert mt == "tv"
-+    plex.library["3"] = [(tid, "31")]
-+    plex.library["4"] = [(tid, "41")]
-+    svc = service()
-+    svc.cfg.plex_sections = {"1": "movies", "3": "anime", "4": "music"}
-+    asyncio.run(svc.status_pass())
-+    assert pick_rows(env)[1] == (recs[1], "playable", "31")
-+    assert ("all", "4") not in plex.calls and ("recent", "4") not in plex.calls     # not a movie or show library
-+
-+
-+def test_anime_movie_role_matches_movies(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    mt, tid = tmdb_of(env, recs[0])
-+    svc = service()
-+    svc.cfg.plex_sections = {"5": "anime_movies", "2": "tv"}
-+    plex.library["5"] = [(tid, "51")]
-+    asyncio.run(svc.status_pass())
-+    expect = "playable" if mt == "movie" else "coming"
-+    assert pick_rows(env)[0][1] == expect
-+
-+
-+def test_no_open_picks_no_plex_calls(env):
-+    plex, service = status_env(env)
-+    out = asyncio.run(service().status_pass())
-+    assert out == {"playable": 0, "not_coming": 0, "removed": 0} and plex.calls == []
-+
-+
-+def test_full_listing_timestamp_advances_only_after_a_good_full_pass(env):
-+    from recommender.feedback.digest import FULL_CHECK_KEY
-+    from recommender.feedback.store import kv_get
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    plex.fail = ConnectionError("down")
-+    with pytest.raises(ConnectionError):
-+        asyncio.run(service().status_pass())
-+    assert kv_get(env.d.conn, FULL_CHECK_KEY) is None               # a failed full pass is retried next time
-+    plex.fail = None
-+    asyncio.run(service().status_pass())
-+    first = kv_get(env.d.conn, FULL_CHECK_KEY)
-+    assert first is not None
-+    env.clock["t"] += 900
-+    asyncio.run(service().status_pass())                            # a recent-only pass leaves it alone
-+    assert kv_get(env.d.conn, FULL_CHECK_KEY) == first
-+    assert plex.calls.count(("all", "1")) == 2   # failed + good full; none after
-+
-+
-+def test_playable_stays_playable_when_rec_later_fails_download(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    mt, tid = tmdb_of(env, recs[0])
-+    plex.library["1" if mt == "movie" else "2"].append((tid, "9"))
-+    asyncio.run(service().status_pass())
-+    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id = ?", (recs[0],))
-+    env.d.conn.commit()
-+    env.clock["t"] += 900
-+    asyncio.run(service().status_pass())
-+    assert pick_rows(env)[0] == (recs[0], "playable", "9")          # it is on Plex: the link stays
-+
-+
-+def test_removed_pick_turns_playable_when_it_returns(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    mt, tid = tmdb_of(env, recs[0])
-+    sec = "1" if mt == "movie" else "2"
-+    plex.library[sec].append((tid, "9"))
-+    asyncio.run(service().status_pass())
-+    plex.library[sec] = []
-+    for _ in range(2):
-+        env.clock["t"] += 900
-+        asyncio.run(service().status_pass())
-+    assert pick_rows(env)[0][1] == "removed"
-+    plex.library[sec] = [(tid, "10")]                               # re-requested and back
-+    env.clock["t"] += 900
-+    asyncio.run(service().status_pass())
-+    assert pick_rows(env)[0] == (recs[0], "playable", "10")
-+
-+
-+def test_malformed_machine_id_drops_the_link(env):
-+    from recommender.feedback.store import kv_set
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    mt, tid = tmdb_of(env, recs[0])
-+    plex.library["1" if mt == "movie" else "2"].append((tid, "9"))
-+    kv_set(env.d.conn, "plex_machine_id", "not a machine id\"](http://evil)")
-+    kv_set(env.d.conn, "digest_status_full_at", str(env.clock["t"]))   # no daily refresh due today
-+    env.d.conn.commit()
-+    svc = service()
-+    asyncio.run(svc.status_pass())
-+    t = text_of(build_digest_view(svc, did))
-+    assert "Watch on Plex" not in t and "evil" not in t
-+
-+
-+def test_two_digests_sharing_a_title_both_update(env):
-+    did, recs, _ = posted(env)
-+    first = pick_rows(env)
-+    rid2 = add_run(env.d, picks=0, finished=MON + 700)
-+    cols = [r[1] for r in env.d.conn.execute("PRAGMA table_info(digest)") if r[1] not in ("id", "run_id")]
-+    env.d.conn.execute(f"INSERT INTO digest (run_id, {', '.join(cols)}) SELECT ?, {', '.join(cols)} FROM digest WHERE id = ?", (rid2, did))
-+    new = env.d.conn.execute("SELECT MAX(id) FROM digest").fetchone()[0]
-+    env.d.conn.execute("INSERT INTO digest_pick (digest_id, rec_id, position, reason, status) "
-+                       "SELECT ?, rec_id, position, reason, 'coming' FROM digest_pick WHERE digest_id = ?", (new, did))
-+    env.d.conn.commit()
-+    plex, service = status_env(env)
-+    mt, tid = tmdb_of(env, recs[0])
-+    plex.library["1" if mt == "movie" else "2"].append((tid, "8"))
-+    asyncio.run(service().status_pass())
-+    n = env.d.conn.execute("SELECT COUNT(*) FROM digest_pick WHERE rec_id = ? AND status = 'playable'", (recs[0],)).fetchone()[0]
-+    assert n == 2 and first
-+
-+
-+
-+def test_existing_keys_client_call():
-+    import httpx
-+
-+    from recommender.clients.plex import Plex
-+    seen = []
-+
-+    def handler(req):
-+        seen.append(req.url.path)
-+        if req.url.path.endswith("/404only"):
-+            return httpx.Response(404)
-+        keys = req.url.path.rsplit("/", 1)[-1].split(",")
-+        return httpx.Response(200, json={"MediaContainer": {"Metadata": [{"ratingKey": k} for k in keys if k != "2"]}})
-+    p = Plex("http://plex", "tok", transport=httpx.MockTransport(handler), retries=0)
-+    assert p.existing_keys(["1", "2", "3", "x", "1"]) == {"1", "3"}  # non-digit keys dropped, deduplicated
-+    assert seen == ["/library/metadata/1,2,3"]
-+    assert p.existing_keys([str(i) for i in range(250)], chunk=100) == {str(i) for i in range(250)} - {"2"}
-+
-+
-+
-+def test_whole_chunk_404_checks_keys_one_by_one():
-+    """If Plex 404s a whole batch because one key is gone, only that key is reported missing."""
-+    import httpx
-+
-+    from recommender.clients.plex import Plex
-+    present = {"1", "3", "4"}
-+    calls = []
-+
-+    def handler(req):
-+        keys = req.url.path.rsplit("/", 1)[-1].split(",")
-+        calls.append(keys)
-+        if not set(keys) <= present:
-+            return httpx.Response(404)
-+        return httpx.Response(200, json={"MediaContainer": {"Metadata": [{"ratingKey": k} for k in keys]}})
-+    p = Plex("http://plex", "tok", transport=httpx.MockTransport(handler), retries=0)
-+    assert p.existing_keys(["1", "2", "3", "4"]) == {"1", "3", "4"}
-+    assert calls[0] == ["1", "2", "3", "4"] and calls[1:] == [["1"], ["2"], ["3"], ["4"]]
-+
-+
-+def _all_playable(env, plex, service, recs):
-+    for r in recs:
-+        mt, tid = tmdb_of(env, r)
-+        plex.library["1" if mt == "movie" else "2"].append((tid, f"k{r}"))
-+    asyncio.run(service().status_pass())
-+    assert [s for _, s, _ in pick_rows(env)] == ["playable"] * len(recs)
-+
-+
-+def test_mass_miss_shorter_than_a_day_removes_nothing(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    _all_playable(env, plex, service, recs)
-+    saved = {k: list(v) for k, v in plex.library.items()}
-+    plex.library = {"1": [], "2": []}                               # everything "vanishes" (a Plex failure)
-+    for _ in range(8):                                              # two hours of passes
-+        env.clock["t"] += 900
-+        asyncio.run(service().status_pass())
-+    assert [s for _, s, _ in pick_rows(env)] == ["playable"] * 3
-+    plex.library = saved                                            # back
-+    env.clock["t"] += 900
-+    asyncio.run(service().status_pass())
-+    assert all(r[0] is None for r in env.d.conn.execute("SELECT missing_since FROM digest_pick"))
-+    assert [s for _, s, _ in pick_rows(env)] == ["playable"] * 3
-+
-+
-+def test_mass_deletion_clears_within_a_day(env):
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    svc = service()
-+    _all_playable(env, plex, service, recs)
-+    asyncio.run(svc.edit_pass())
-+    plex.library = {"1": [], "2": []}                               # the owner deleted them all
-+    env.clock["t"] += 900
-+    asyncio.run(svc.status_pass())
-+    env.clock["t"] += 12 * 3600
-+    asyncio.run(svc.status_pass())
-+    assert [s for _, s, _ in pick_rows(env)] == ["playable"] * 3      # held: under a day
-+    env.clock["t"] += 12 * 3600 + 60
-+    out = asyncio.run(svc.status_pass())
-+    assert out["removed"] == 3 and [s for _, s, _ in pick_rows(env)] == ["removed"] * 3
-+    env.clock["t"] += 61
-+    asyncio.run(svc.edit_pass())
-+    t = text_of(env.world.edits[-1][2])
-+    assert t.count("No longer on Plex") == 3 and "Watch on Plex" not in t
-+
-+
-+def test_changed_machine_id_survives_a_failed_listing(env):
-+    """The new id and the re-edit marks are written together: a listing failing after the identity
-+    read leaves both for the next pass."""
-+    did, recs, _ = posted(env)
-+    plex, service = status_env(env)
-+    svc = service()
-+    mt, tid = tmdb_of(env, recs[0])
-+    plex.library["1" if mt == "movie" else "2"].append((tid, "4242"))
-+    asyncio.run(svc.status_pass())
-+    asyncio.run(svc.edit_pass())
-+    new = "cd" * 20
-+    plex.identity = lambda: new
-+    env.clock["t"] += 86400
-+    plex.fail = ConnectionError("rescanning")
-+    with pytest.raises(ConnectionError):
-+        asyncio.run(svc.status_pass())
-+    assert env.d.conn.execute("SELECT value FROM kv WHERE key = 'plex_machine_id'").fetchone()[0] == MACHINE
-+    plex.fail = None
-+    env.clock["t"] += 900
-+    asyncio.run(svc.status_pass())
-+    env.clock["t"] += 61
-+    asyncio.run(svc.edit_pass())
-+    assert f"/server/{new}/" in text_of(env.world.edits[-1][2])
++            assert v in text, (key, v)
++    for g in x["gaps"]:
++        assert g in text, g
++
++
++def test_why_page_shows_every_key_for_an_old_pick(tmp_path):
++    from recommender.explain import explain
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    rid = d.conn.execute(
++        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
++        " added_at, status) VALUES (?, 'movie', 'movie', 5, 'Yearless', NULL, 0.5, '[]', NULL, '{}', ?, 'added')",
++        (run, time.time())).lastrowid
++    d.conn.commit()
++    _, c = client_for(tmp_path, d)
++    x = explain(d, rec_id=rid)
++    assert x["year"] == "year unknown" and x["pick"].startswith("picked; pick order")
++    _assert_every_key_shown(c.get(f"/picks/{rid}").text, x)
++
++
++def test_why_page_shows_every_key_for_a_ranked_title_in_two_lanes(tmp_path):
++    from recommender.explain import explain
++    d, run, _ = recorded_run(tmp_path)
++    r = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'ranked' LIMIT 1", (run,)).fetchone()
++    d.conn.execute("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, outcome, drop_reason) VALUES"
++                   " (?, 'zz_lane', ?, ?, ?, 'dropped', 'filtered')", (run, r["media_type"], r["tmdb_id"], r["title"]))
++    d.conn.commit()
++    _, c = client_for(tmp_path, d)
++    x = explain(d, run_id=run, media_type=r["media_type"], tmdb_id=r["tmdb_id"])
++    assert x["pick"].startswith("not picked: ranked") and x["other_lanes"] == ["zz_lane"]
++    page = c.get(f"/runs/{run}/why/{r['media_type']}/{r['tmdb_id']}").text
++    _assert_every_key_shown(page, x)
++    assert "zz_lane" in page
++
++
++def test_preview_runs_are_marked_not_live(tmp_path):
++    d, run, _ = recorded_run(tmp_path, kind="dry-run")
++    d.conn.execute("UPDATE run SET kind = 'preview' WHERE id = ?", (run,))
++    d.conn.commit()
++    _, c = client_for(tmp_path, d)
++    assert "preview" in c.get("/picks?live=0").text
++    p = d.conn.execute("SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()
++    assert "Not live" in c.get(f"/runs/{run}/why/{p[0]}/{p[1]}").text and "Not live" in c.get(f"/runs/{run}").text
++
++
++
++def test_paging_order_is_total_even_with_equal_scores(tmp_path):
++    """Equal scores in one run and lane: the order still has a unique final key, so no pick is lost
++    or shown twice across pages."""
++    from recommender.console.views_picks import PAGE, picks_context
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    for i in range(PAGE + 20):
++        add_rec(d, run, "movie", i + 1, f"T{i}", "added", score=0.5)   # all equal
++    d.conn.commit()
++    seen = [r["title"] for p in (1, 2) for r in picks_context(d, now=time.time(), page=p)["rows"]]
++    assert len(seen) == len(set(seen)) == PAGE + 20

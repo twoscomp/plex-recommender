@@ -1,0 +1,172 @@
+"""Console pages: the picks list, the why page and the run page (M1.2–M1.5, M1.10, M6.14). Read-only.
+
+- `/picks`: every pick ever. Live picks are what was actually added (`recommendation`, joined so a
+  candidate marked `picked` that wasn't added never shows as added); dry runs and previews are their
+  `candidate` picks, browsable under "not live" and marked so. Filters: library and status.
+- `/picks/<rec_id>` and `/runs/<run>/why/<media_type>/<tmdb_id>`: the why page renders `explain.KEYS`
+  as is (the same dict `recommender explain --json` prints), gaps included, responders with names.
+- `/runs/<run>`: the run's facts, its picks with what was added, and its digest outcome. The raw
+  `run_input.config` is never shown (it holds the DM allowlist and Discord ids).
+Every function here returns a plain context dict; the routes only render it.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from typing import Any
+
+from fastapi import HTTPException, Path, Query, Request
+
+from ..db import DB
+from ..explain import SOURCE_WORDS, explain
+from ..feedback.schedule import TZ
+
+LIBRARIES = {"movie": "Movies", "tv": "TV", "anime_tv": "Anime", "anime_movie": "Anime Movies"}
+STATUSES = ("added", "imported", "converted", "not_converted", "failed_download")
+NOT_LIVE_KINDS = ("dry-run", "preview")
+PAGE = 500                                           # a year of live picks is ~400 rows; older ones page on
+MAX_ID = 2 ** 63 - 1                                 # SQLite's integer range (larger ids are a 422, not a 500)
+
+
+def _day(ts: float | None) -> str:
+    return dt.datetime.fromtimestamp(ts, TZ).strftime("%a %d %b %Y") if ts else ""
+
+
+def _sources(raw: str | None) -> list[str]:
+    try:
+        return [SOURCE_WORDS.get(s, s) for s in json.loads(raw or "[]")]
+    except ValueError:
+        return []
+
+
+def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True, now: float,
+                  page: int = 1) -> dict[str, Any]:
+    lane = lane if lane in LIBRARIES else ""
+    status = status if status in STATUSES and live else ""
+    rows: list[dict[str, Any]] = []
+    if live:
+        sql = ("SELECT rec.id, rec.run_id, rec.lane, rec.title, rec.year, rec.score, rec.sources, rec.reason,"
+               " rec.status, rec.imported_at, r.started_at FROM recommendation rec JOIN run r ON r.id = rec.run_id"
+               " WHERE 1 = 1")
+        args: list[Any] = []
+        if lane:
+            sql += " AND rec.lane = ?"
+            args.append(lane)
+        if status:
+            sql += " AND rec.status = ?"
+            args.append(status)
+        for r in db.conn.execute(sql + " ORDER BY r.started_at DESC, rec.lane, rec.score DESC, rec.id LIMIT ? OFFSET ?",
+                                 (*args, PAGE + 1, (page - 1) * PAGE)):
+            rows.append({"href": f"/picks/{r['id']}", "week": _day(r["started_at"]), "run_id": r["run_id"],
+                         "library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
+                         "score": r["score"], "sources": _sources(r["sources"]), "reason": r["reason"] or "",
+                         "status": r["status"].replace("_", " "), "kind": "live",
+                         "days": int((now - r["imported_at"]) // 86400) if r["imported_at"] else None})
+    else:
+        sql = ("SELECT c.run_id, c.lane, c.media_type, c.tmdb_id, c.title, c.year, c.score, c.sources, c.reason,"
+               " r.kind, r.started_at FROM candidate c JOIN run r ON r.id = c.run_id"
+               f" WHERE c.outcome = 'picked' AND r.kind IN ({','.join('?' * len(NOT_LIVE_KINDS))})")
+        args = list(NOT_LIVE_KINDS)
+        if lane:
+            sql += " AND c.lane = ?"
+            args.append(lane)
+        for r in db.conn.execute(sql + " ORDER BY r.started_at DESC, c.run_id, c.lane, c.pick_rank, c.tmdb_id"
+                                       " LIMIT ? OFFSET ?",
+                                 (*args, PAGE + 1, (page - 1) * PAGE)):
+            rows.append({"href": f"/runs/{r['run_id']}/why/{r['media_type']}/{r['tmdb_id']}",
+                         "week": _day(r["started_at"]), "run_id": r["run_id"],
+                         "library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
+                         "score": r["score"], "sources": _sources(r["sources"]), "reason": r["reason"] or "",
+                         "status": "not live", "kind": r["kind"], "days": None})
+    more = len(rows) > PAGE                          # one extra row fetched: is there a next page?
+    return {"rows": rows[:PAGE], "lane": lane, "status": status, "live": live, "libraries": LIBRARIES,
+            "statuses": STATUSES, "page": page, "more": more}
+
+
+def why_context(db: DB, *, rec_id: int | None = None, run_id: int | None = None, media_type: str | None = None,
+                tmdb_id: int | None = None) -> dict[str, Any]:
+    """`explain`'s dict, untouched (KEYS), plus `not_live` for dry runs and previews."""
+    d = explain(db, rec_id=rec_id, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
+    return {"x": d, "not_live": d["run_kind"] in NOT_LIVE_KINDS,
+            "library": LIBRARIES.get(d["lane"], d["lane"])}
+
+
+def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
+    run = db.conn.execute("SELECT id, kind, status, started_at, finished_at, run_trigger, lineage, lineage_gaps,"
+                          " snapshot_run_id FROM run WHERE id = ?", (run_id,)).fetchone()
+    if run is None:
+        return None
+    ri = db.conn.execute("SELECT config_hash FROM run_input WHERE run_id = ?", (run_id,)).fetchone()
+    picks = []
+    for c in db.conn.execute(
+            "SELECT c.lane, c.media_type, c.tmdb_id, c.title, c.year, c.score, c.pick_rank, rec.id AS rec_id,"
+            " rec.status AS rec_status FROM candidate c LEFT JOIN recommendation rec ON rec.run_id = c.run_id"
+            " AND rec.lane = c.lane AND rec.media_type = c.media_type AND rec.tmdb_id = c.tmdb_id"
+            " WHERE c.run_id = ? AND c.outcome = 'picked' ORDER BY c.lane, c.pick_rank", (run_id,)):
+        picks.append({"library": LIBRARIES.get(c["lane"], c["lane"]), "title": c["title"], "year": c["year"],
+                      "score": c["score"],
+                      "added": c["rec_status"].replace("_", " ") if c["rec_status"] else
+                      ("not live" if run["kind"] in NOT_LIVE_KINDS else "not added (see the run report)"),
+                      "href": f"/picks/{c['rec_id']}" if c["rec_id"] else
+                      f"/runs/{run_id}/why/{c['media_type']}/{c['tmdb_id']}"})
+    # every title actually added is listed, also without a candidate row: a run recorded before lineage,
+    # or a backfill pick it couldn't reproduce (its candidate rows are removed on purpose)
+    shown = {p["href"] for p in picks}
+    for r in db.conn.execute("SELECT id, lane, title, year, score, status FROM recommendation WHERE run_id = ?"
+                             " ORDER BY lane, score DESC", (run_id,)):
+        if f"/picks/{r['id']}" not in shown:
+            picks.append({"library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
+                          "score": r["score"], "added": r["status"].replace("_", " "), "href": f"/picks/{r['id']}"})
+    digest = db.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'digest'",
+                             (run_id,)).fetchone()
+    try:
+        gaps = json.loads(run["lineage_gaps"] or "[]")
+    except ValueError:
+        gaps = ["lineage gaps unreadable"]
+    return {"run": {"id": run["id"], "kind": run["kind"], "status": run["status"],
+                    "started": _day(run["started_at"]), "trigger": run["run_trigger"] or "none",
+                    "lineage": run["lineage"] or "none (recorded before lineage)", "gaps": gaps,
+                    "snapshot": run["snapshot_run_id"], "config_hash": (ri["config_hash"][:12] if ri else None)},
+            "not_live": run["kind"] in NOT_LIVE_KINDS, "picks": picks,
+            # a posted digest's detail is its Discord message id: not shown on this LAN page
+            "digest": ({"status": digest["status"],
+                        "detail": None if digest["status"] == "posted" else digest["detail"]} if digest else None)}
+
+
+def register(app, templates, db: DB, clock) -> None:
+    """GET routes only: these pages change nothing (M1.10)."""
+
+    @app.get("/picks")
+    def picks(request: Request, lane: str = "", status: str = "", live: int = 1,
+              page: int = Query(1, ge=1, le=MAX_ID // PAGE)) -> Any:
+        ctx = picks_context(db, lane=lane, status=status, live=bool(live), now=clock(), page=page)
+        return templates.TemplateResponse(request, "picks.html", ctx)
+
+    @app.get("/picks/{rec_id}")
+    def why(request: Request, rec_id: int = Path(ge=1, le=MAX_ID)) -> Any:
+        try:
+            ctx = why_context(db, rec_id=rec_id)
+        except LookupError:
+            raise HTTPException(404, "no such pick") from None
+        return templates.TemplateResponse(request, "picks_why.html", ctx)
+
+    @app.get("/runs/{run_id}/why/{media_type}/{tmdb_id}")
+    def why_in_run(request: Request, media_type: str, run_id: int = Path(ge=1, le=MAX_ID),
+                   tmdb_id: int = Path(ge=1, le=MAX_ID)) -> Any:
+        if media_type not in ("movie", "tv"):
+            raise HTTPException(404, "no such title")
+        try:
+            ctx = why_context(db, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
+        except LookupError:
+            raise HTTPException(404, "no such run") from None
+        if ctx["x"]["outcome"] == "unknown" and ctx["x"]["rec_id"] is None:
+            raise HTTPException(404, "that title isn't in this run")
+        return templates.TemplateResponse(request, "picks_why.html", ctx)
+
+    @app.get("/runs/{run_id}")
+    def run_page(request: Request, run_id: int = Path(ge=1, le=MAX_ID)) -> Any:
+        ctx = run_context(db, run_id)
+        if ctx is None:
+            raise HTTPException(404, "no such run")
+        return templates.TemplateResponse(request, "run.html", ctx)
