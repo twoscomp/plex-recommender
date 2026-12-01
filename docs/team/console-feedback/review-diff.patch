@@ -1,1474 +1,433 @@
-diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
-index be8d2ed..825fd12 100644
---- a/src/recommender/console/main.py
-+++ b/src/recommender/console/main.py
-@@ -26,7 +26,7 @@ from ..feedback.store import FeedbackStore
- from ..feedback.digest import DigestService
- from ..feedback.dm import DmService
- from ..feedback.watch import WatchPoller
--from .bot import BotHolder, BotState, run_bot
-+from .bot import DiscordRest, BotHolder, BotState, run_bot
- from .health import Health
- from .supervisor import Supervisor
- from .web import create_app
-@@ -65,6 +65,9 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
-     app.state.store = store
-     holder = BotHolder(bot_state) if bot_state else None
-     app.state.bot = holder
-+    if token and cfg.discord.guild_id:          # the identity page's member search (M4.2): REST, no gateway
-+        rest = DiscordRest(token, retries=0)    # interactive: no retry (a retry sleeps the whole Retry-After)
-+        app.state.member_search = lambda q: rest.search_members(cfg.discord.guild_id, q, limit=10)
-     if holder is not None:                      # DMs need the bot; dm_enabled gates every send
-         dms = DmService(db=db, store=store, cfg=cfg, holder=holder, tmdb=tmdb, kids=lambda: poller.kids)
-         holder.handlers["dm"] = dms.handle
-diff --git a/src/recommender/console/static/console.css b/src/recommender/console/static/console.css
-index eb50029..e035149 100644
---- a/src/recommender/console/static/console.css
-+++ b/src/recommender/console/static/console.css
-@@ -29,3 +29,5 @@ tr.top td { font-weight: 600; }
- .cols { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
- @media (max-width: 600px) { .cols { grid-template-columns: 1fr; } }
- nav a { margin-right: 12px; }
-+form.inline { display: inline; }
-+.notice { padding: .4rem .6rem; border-left: 3px solid var(--muted); }
-diff --git a/src/recommender/console/templates/base.html b/src/recommender/console/templates/base.html
-index 6fa0067..a07c8a4 100644
---- a/src/recommender/console/templates/base.html
-+++ b/src/recommender/console/templates/base.html
-@@ -11,7 +11,7 @@
- <body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>
-   <header>
-     <a class="brand" href="/">Recommender console</a>
--    <nav><a href="/picks">Picks</a> <a href="/scoreboard">Scoreboard</a> <a href="/taste">Taste</a></nav>
-+    <nav><a href="/picks">Picks</a> <a href="/scoreboard">Scoreboard</a> <a href="/taste">Taste</a> <a href="/feedback">Feedback</a> <a href="/identity">Identity</a></nav>
-   </header>
-   <main>
-     {% block content %}{% endblock %}
-diff --git a/src/recommender/console/templates/home.html b/src/recommender/console/templates/home.html
-index cb625ce..557a1ce 100644
---- a/src/recommender/console/templates/home.html
-+++ b/src/recommender/console/templates/home.html
-@@ -1,7 +1,7 @@
- {% extends "base.html" %}
- {% block content %}
- <h1>The twosclub Collection</h1>
--<p class="muted">Discord bot: {{ "on" if discord else "off" }}. Browse <a href="/picks">the picks</a>; feedback pages come in later releases.</p>
-+<p class="muted">Discord bot: {{ "on" if discord else "off" }}. Browse <a href="/picks">the picks</a>, <a href="/feedback">feedback health</a> and <a href="/identity">who's who on Discord</a>.</p>
- <h2>Latest runs</h2>
- {% if runs %}
- <table>
-diff --git a/src/recommender/console/web.py b/src/recommender/console/web.py
-index 39e30dd..4abe1b5 100644
---- a/src/recommender/console/web.py
-+++ b/src/recommender/console/web.py
-@@ -211,6 +211,10 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None =
-     register_graph(app, templates, db)
-     from .metrics import register as register_metrics
-     register_metrics(app, templates, db, cfg, time.time)
-+    from .views_feedback import register as register_feedback
-+    register_feedback(app, templates, db, cfg, time.time)
-+    from .views_identity import register as register_identity
-+    register_identity(app, templates, db, time.time)
- 
-     # Starlette: the last middleware added runs first. Host check, then headers, then CSRF.
-     app.add_middleware(CsrfMiddleware, tokens=tokens)
-diff --git a/src/recommender/feedback/dm.py b/src/recommender/feedback/dm.py
-index ea1dc57..887c579 100644
---- a/src/recommender/feedback/dm.py
-+++ b/src/recommender/feedback/dm.py
-@@ -294,9 +294,13 @@ class DmService:
-                       " AND tmdb_id = ? AND season = ?", ev.key)
-             return None
-         # first contact unless a DM to this pair was recorded as delivered (an unknown-outcome one that
--        # later expired doesn't count: introducing twice is the safe direction)
-+        # later expired doesn't count: introducing twice is the safe direction). DMs from before the owner
-+        # relinked this Discord user after a "Not me" (dm_event 'relink', T26) don't count either: the
-+        # relink re-introduces, with "Not me" on it again.
-         first = c.execute("SELECT 1 FROM prompt WHERE plex_user_id = ? AND discord_user_id = ? AND status IN"
--                          " ('sent', 'expired') AND sent_at IS NOT NULL", (ev.plex_user_id, discord_id)).fetchone() is None
-+                          " ('sent', 'expired') AND sent_at IS NOT NULL AND sent_at > COALESCE((SELECT MAX(at)"
-+                          " FROM dm_event WHERE discord_user_id = ? AND kind = 'relink'), 0)",
-+                          (ev.plex_user_id, discord_id, discord_id)).fetchone() is None
-         if first and not has_name:               # decided in the same transaction: no slot used
-             c.execute("UPDATE watch_event SET state = 'dropped' WHERE plex_user_id = ? AND media_type = ?"
-                       " AND tmdb_id = ? AND season = ?", ev.key)
-diff --git a/src/recommender/feedback/identity.py b/src/recommender/feedback/identity.py
-index a36173a..e6b8858 100644
---- a/src/recommender/feedback/identity.py
-+++ b/src/recommender/feedback/identity.py
-@@ -288,39 +288,80 @@ def sync_from_seerr(seerr: Seerr, store: FeedbackStore, now: float | None = None
- 
-     rep = store.write_now(apply)
-     log.info("identity sync: %s", rep.summary())
-+    record_weekly_coverage(store, at)
-     return rep
+diff --git a/src/recommender/db.py b/src/recommender/db.py
+index ddc90d8..5df085d 100644
+--- a/src/recommender/db.py
++++ b/src/recommender/db.py
+@@ -292,6 +292,31 @@ SCHEMA = [
+     ALTER TABLE digest_pick ADD COLUMN missing_since REAL; -- a playable title's key first missing from Plex (T21)
+     ALTER TABLE seed_user ADD COLUMN display_name TEXT;    -- Tautulli's friendly name, for display only (T24b)
+     """,
++    # v5: owner rules (T28; engine + console). v4 is frozen from the T17 deploy (3418a24): additions go here.
++    # The standing kids rule isn't a row: it's code, shown as a fixed rule (M3.6).
++    """
++    CREATE TABLE owner_rule (
++        id              INTEGER PRIMARY KEY,
++        kind            TEXT NOT NULL,          -- block | pin | seed_title | seed_genre
++        media_type      TEXT,                   -- movie | tv (title rules)
++        tmdb_id         INTEGER,                -- title rules: chosen from TMDB search, never free text
++        genre           TEXT,                   -- seed_genre: a profile.GENRE_NAMES name
++        lane            TEXT,                   -- pin: the lane whose slot it takes
++        title           TEXT,                   -- as shown when it was saved
++        note            TEXT,
++        created_at      REAL NOT NULL,
++        removed_at      REAL,                   -- soft removal: removed rules stay in the history (M3.5)
++        consumed_run_id INTEGER                 -- pin: the live run that used it up, used or not (M3.2)
++    );
++    CREATE INDEX owner_rule_active ON owner_rule (removed_at, consumed_run_id);
++    CREATE TABLE run_rule (                     -- per run, what each active rule did (T31, M2.2)
++        run_id          INTEGER NOT NULL,
++        rule_id         INTEGER NOT NULL,
++        effect          TEXT NOT NULL,          -- changed_outcome | applied_no_change | skipped:<reason> | not_computed
++        detail          TEXT,
++        PRIMARY KEY (run_id, rule_id)
++    );
++    """,
+ ]
  
  
-+COVERAGE_KEY = "identity_coverage_weekly"
-+COVERAGE_WEEKS = 26
-+
-+
-+def record_weekly_coverage(store: FeedbackStore, now: float) -> None:
-+    """S5 by week (M1.9): the week's latest linked / active / share, overwritten every hourly sync, so a
-+    week keeps its last value. Best effort: a failure costs a data point, never the sync."""
-+    from .schedule import week_start
-+    try:
-+        cov = coverage(store.db)
-+        if cov is None:
-+            return
-+
-+        def put(c: sqlite3.Connection) -> None:
-+            try:
-+                weeks = json.loads(kv_get(c, COVERAGE_KEY) or "{}")
-+                weeks = weeks if isinstance(weeks, dict) else {}
-+            except ValueError:
-+                weeks = {}
-+            weeks[str(int(week_start(now)))] = {"linked": cov["linked"], "active": cov["active"], "share": cov["share"]}
-+            kv_set(c, COVERAGE_KEY, json.dumps(dict(sorted(weeks.items())[-COVERAGE_WEEKS:])))
-+        store.write_now(put)
-+    except Exception as e:  # noqa: BLE001 - best effort
-+        log.warning("weekly coverage not recorded: %s", type(e).__name__)
-+
-+
- # --- coverage (M4.5, S5) ------------------------------------------------------------------------
- 
-+def active_viewers(db: DB) -> tuple[int, dict[int, dict[str, Any]]] | None:
-+    """(snapshot run, {plex_user_id: {plex_user_id, account, plays}}) for viewers active in the 365 days up to
-+    the latest snapshot's newest play. Cached on the DB object per snapshot (parsing a prod snapshot is the
-+    expensive part, and the console reads this on every identity page). None when there's no snapshot."""
-+    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
-+    if row is None:
-+        return None
-+    rid = row["run_id"]
-+    per_user = db.__dict__.get("_active_viewers", {}).get(rid)
-+    if per_user is None:
-+        plays = db.load_snapshot(rid).get("plays", [])
-+        per_user = {}
-+        if plays:
-+            start = max(p["date"] for p in plays) - ACTIVE_DAYS * 86400
-+            for p in plays:
-+                if p["date"] < start:
-+                    continue
-+                u = per_user.setdefault(p["user_id"], {"plex_user_id": p["user_id"], "account": p["user"], "plays": 0})
-+                u["plays"] += 1
-+        db.__dict__["_active_viewers"] = {rid: per_user}   # replaced whole (atomic): threadpool readers never see it half-done
-+    return rid, per_user
-+
-+
- def coverage(db: DB) -> dict[str, Any] | None:
-     """Linked active viewers out of active viewers, and their share of plays, from the latest snapshot.
- 
-     Active = played something in the 365 days up to the snapshot's newest play. Plays are the snapshot's play rows
--    (resolved titles). None when there's no snapshot yet.
-+    (resolved titles). Names follow `lineage.display_names` (friendly name first). None when there's no snapshot yet.
-     """
--    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
--    if row is None:
-+    from ..lineage import display_names
-+    got = active_viewers(db)
-+    if got is None:
-         return None
--    snap = db.load_snapshot(row["run_id"])
--    plays = snap.get("plays", [])
--    if not plays:
--        return {"snapshot_run": row["run_id"], "active": 0, "linked": 0, "plays": 0, "linked_plays": 0,
--                "share": None, "unlinked": []}
--    end = max(p["date"] for p in plays)
--    start = end - ACTIVE_DAYS * 86400
--    per_user: dict[int, dict[str, Any]] = {}
--    for p in plays:
--        if p["date"] < start:
--            continue
--        u = per_user.setdefault(p["user_id"], {"plex_user_id": p["user_id"], "name": p["user"], "plays": 0})
--        u["plays"] += 1
-+    run_id, per_user = got
-+    names = display_names(db)
-     linked_ids = {r[0] for r in db.conn.execute("SELECT plex_user_id FROM identity WHERE discord_user_id IS NOT NULL")}
-     total = sum(u["plays"] for u in per_user.values())
-     linked_plays = sum(u["plays"] for pid, u in per_user.items() if pid in linked_ids)
--    unlinked = sorted((u for pid, u in per_user.items() if pid not in linked_ids), key=lambda u: -u["plays"])
-+    unlinked = sorted(({**u, "name": names.get(pid, u["account"])} for pid, u in per_user.items() if pid not in linked_ids),
-+                      key=lambda u: -u["plays"])
-     return {
--        "snapshot_run": row["run_id"],
-+        "snapshot_run": run_id,
-         "active": len(per_user),
-         "linked": sum(1 for pid in per_user if pid in linked_ids),
-         "plays": total,
-diff --git a/src/recommender/feedback/schedule.py b/src/recommender/feedback/schedule.py
-index 24a5b81..48fd294 100644
---- a/src/recommender/feedback/schedule.py
-+++ b/src/recommender/feedback/schedule.py
-@@ -139,3 +139,10 @@ def decide(events: Iterable[Event], links: dict[int, str], optouts: set[str], se
-         out.sends.append((ranked[0], discord_id))
-         out.drops.extend((e, "lower_priority") for e in ranked[1:])
-     return out
-+
-+
-+def week_start(ts: float) -> float:
-+    """Monday 00:00 Chicago of the week holding `ts` (the console's weeks: M1.9, S5)."""
-+    d = dt.datetime.fromtimestamp(ts, TZ).date()
-+    monday = d - dt.timedelta(days=d.weekday())
-+    return dt.datetime.combine(monday, dt.time(0), TZ).timestamp()
-diff --git a/tests/test_dm.py b/tests/test_dm.py
-index 9a6184b..846854c 100644
---- a/tests/test_dm.py
-+++ b/tests/test_dm.py
-@@ -828,3 +828,27 @@ def test_stop_after_not_me_doesnt_promise_turning_back_on(tmp_path):
-     it = Interaction(ALEX)
-     w.run(w.svc.handle(it, f"{pid}:stop"))
-     assert "DMs stay off" in _text(it.edits[-1]) and _labels(it.edits[-1]) == []
-+
-+
-+def test_same_pair_relink_after_not_me_is_a_first_contact_again(tmp_path):
-+    """T26 review: the owner unlinks and relinks the same pair after a "Not me"; the next DM must
-+    re-introduce, with "Not me" on it, even though this pair already had a delivered DM."""
-+    from recommender.console.views_identity import link, unlink
-+    w = World(tmp_path)
-+    pid = _sent_prompt(w)
-+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:not_me"))
-+    w.now += 60
-+    w.store.write_now(lambda c: unlink(c, plex_user_id=7, account="alex", now=w.now))
-+    w.store.write_now(lambda c: link(c, plex_user_id=7, account="alex", discord_user_id=ALEX, now=w.now))
-+    assert w.db.conn.execute("SELECT 1 FROM discord_optout").fetchone() is None
-+    w.now += 2 * 86400
-+    w.sent.clear()
-+    w.finish(tmdb=101, ago=600)
-+    w.run(w.svc.send_pass())
-+    assert "Not me" in _labels(w.sent[0].view) and w.prompts()[-1]["first_contact"] == 1
-+    # and the one after that (past the 2-per-7-days cap) is an ordinary DM again
-+    w.now += 8 * 86400
-+    w.sent.clear()
-+    w.finish(tmdb=102, ago=600)
-+    w.run(w.svc.send_pass())
-+    assert "Not me" not in _labels(w.sent[0].view)
-diff --git a/tests/test_web_perf.py b/tests/test_web_perf.py
-index fc1a2d7..e4cc344 100644
---- a/tests/test_web_perf.py
-+++ b/tests/test_web_perf.py
-@@ -97,16 +97,33 @@ def test_pages_under_2s_synthetic_year(tmp_path):
-     rec_id, run = synthetic_year(d)
-     assert d.conn.execute("SELECT COUNT(*) FROM candidate").fetchone()[0] > 180_000
-     assert d.conn.execute("SELECT COUNT(*) FROM run WHERE kind IN ('dry-run', 'preview')").fetchone()[0] == 20
-+    # a year of DMs: 37 viewers, about 2 a week each, with answers, stops and identity rows
-+    t1 = d.conn.execute("SELECT MAX(started_at) FROM run").fetchone()[0]
-+    for k in range(4000):
-+        did, at = str(10 ** 17 + k % 37), t1 - k * 7800
-+        pid = d.conn.execute("INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, due_at, sent_at,"
-+                             " status) VALUES (?, ?, 'movie', ?, 0, ?, ?, ?)",
-+                             (k % 37, did, k, at, at, "expired" if k % 9 else "undeliverable")).lastrowid
-+        if k % 2:
-+            d.conn.execute("INSERT INTO feedback (source, ref_id, discord_user_id, answer, created_at, updated_at)"
-+                           " VALUES ('dm', ?, ?, 'loved', ?, ?)", (pid, did, at, at))
-+        if k % 50 == 0:
-+            d.conn.execute("INSERT INTO dm_event (discord_user_id, kind, at) VALUES (?, 'stop', ?)", (did, at))
-+    for u in range(37):
-+        d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (?, ?, ?, 'seerr')",
-+                       (u, f"u{u}", str(10 ** 17 + u) if u % 2 else None))
-+    d.conn.commit()
-     app, _, _ = build(_cfg(tmp_path), _secrets(), d)
-     client = TestClient(app, base_url=BASE)
-     tid = d.conn.execute("SELECT tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'ranked' LIMIT 1", (run,)).fetchone()[0]
-     assert "Preview title" in client.get("/picks?live=0").text      # the not-live list is really exercised
-     assert "TB of" in client.get("/scoreboard").text and "Top seeds" in client.get("/taste").text   # the real paths
-+    d.__dict__.pop("_active_viewers", None)                          # time /identity with a cold snapshot cache
-     for path in ("/", "/picks", "/picks?lane=tv&status=imported", "/picks?live=0", "/picks?live=0&lane=tv",
-                  f"/picks/{rec_id}",
-                  f"/runs/{run}", f"/runs/{run}/why/movie/{tid}", f"/api/graph?rec={rec_id}",
-                  f"/api/graph?rec={rec_id}&widen=week", f"/api/graph?run={run}", f"/graph?rec={rec_id}",
--                 "/scoreboard", "/taste"):
-+                 "/scoreboard", "/taste", "/identity", "/feedback"):
-         t = time.perf_counter()
-         r = client.get(path)
-         took = time.perf_counter() - t
-diff --git a/src/recommender/console/templates/feedback.html b/src/recommender/console/templates/feedback.html
+diff --git a/src/recommender/rules.py b/src/recommender/rules.py
 new file mode 100644
-index 0000000..c8290b5
+index 0000000..64f8ed6
 --- /dev/null
-+++ b/src/recommender/console/templates/feedback.html
-@@ -0,0 +1,42 @@
-+{% extends "base.html" %}
-+{% block title %}Feedback health{% endblock %}
-+{% block content %}
-+<h1>Feedback health</h1>
-+<p>Viewers linked to Discord now: <strong>{{ linked }}</strong>.
-+{% if coverage %} Active viewers linked: {{ coverage.linked }} of {{ coverage.active }}{% if coverage.share is not none %}, {{ "%.0f"|format(100 * coverage.share) }}% of plays{% endif %} (goal: 18 linked, 75% of plays). <a href="/identity">Link more</a>.{% else %} <span class="gap">no snapshot yet, so no coverage</span>{% endif %}</p>
++++ b/src/recommender/rules.py
+@@ -0,0 +1,192 @@
++"""Owner rules (M3): the model, save-time validation and soft removal (T28). Applying them is T29–T31.
 +
-+<h2>Post-watch DMs by week</h2>
-+<p class="muted">Weeks start Monday (Chicago). Linked = viewers linked at the end of the week, of those active (goal: 18 linked, 75% of plays). Response rate = answered / delivered (goal 40% or more). Stops = viewers who tapped Stop that week. Stop rate = those of them who got a DM that week or the week before / everyone who did (keep under 15%). Limit breaches count prompts over {{ cap }} per person in any 7 days, sent between {{ quiet[0] }} and {{ quiet[1] }}, or about a kids title (goal 0). Why a finish got no DM is in the console's logs.</p>
-+<div class="cols"><table>
-+  <thead><tr><th>Week</th><th>Linked</th><th>Sent</th><th>Delivered</th><th>Answered</th><th>Response rate</th><th>Undeliverable</th><th>Outcome unknown</th><th>Stops</th><th>Stop rate</th><th>Not me</th><th>No DM</th><th>Limit breaches</th></tr></thead>
-+  <tbody>
-+  {% for w in weeks %}
-+    <tr><td>{{ w.label }}</td>
-+      <td>{% if w.linked %}{{ w.linked.linked }} of {{ w.linked.active }}{% if w.linked.share is not none %}, {{ "%.0f"|format(100 * w.linked.share) }}%{% endif %}{% else %}<span class="muted">not recorded</span>{% endif %}</td>
-+      <td>{{ w.sent }}</td><td>{{ w.delivered }}</td><td>{{ w.answered }}</td>
-+      <td>{% if w.s2 is not none %}{{ w.s2 }}%{% else %}<span class="muted">none delivered</span>{% endif %}</td>
-+      <td>{{ w.undeliverable }}</td><td>{{ w.unknown }}</td><td>{{ w.stops }}</td>
-+      <td>{% if w.s3 is not none %}{{ w.s3 }}%{% else %}<span class="muted">nobody prompted</span>{% endif %}</td>
-+      <td>{{ w.not_me }}</td><td>{{ w.dropped }}</td>
-+      <td>{% if w.violations %}<strong>{{ w.violations }}</strong>{% else %}0{% endif %}</td></tr>
-+  {% endfor %}
-+  </tbody>
-+</table></div>
++Four kinds, stored in `owner_rule` (v5):
++- `block` a title: never picked in any lane while the rule exists (M3.1a);
++- `pin` a title in a lane for the next live run: takes the lane's lowest-scored slot, never adds one
++  (M3.2); used up by the next live run with trigger schedule or manual, used or not;
++- `seed_title` / `seed_genre`: the title, or every title of the genre, stops shaping the taste profile
++  (M3.1c, d). They don't stop it being recommended; that's what block is for.
++The standing kids rule (`maintainerr_keep_kids`) isn't a row: it's code (M3.6, T29).
 +
-+<h2>Weekly digests</h2>
-+{% if not digests %}<p>No digests in these weeks.</p>{% endif %}
-+{% for d in digests %}
-+<h3><a href="/runs/{{ d.run_id }}">Run {{ d.run_id }}</a>, {{ d.when }}: {{ "failed (see the console's logs)" if d.state == "failed" else d.state }}</h3>
-+<p>{{ d.people }} people answered ({{ d.linked }} linked, {{ d.unlinked }} not linked); {{ d.answers }} answers, {{ d.seen }} of them "Seen it".</p>
-+{% if d.picks %}
-+<table>
-+  <thead><tr><th>Pick</th>{% for label, _ in d.picks[0].answers %}<th>{{ label }}</th>{% endfor %}</tr></thead>
-+  <tbody>
-+  {% for p in d.picks %}
-+    <tr><td><a href="/picks/{{ p.rec_id }}">{{ p.title }}{% if p.year %} ({{ p.year }}){% endif %}</a></td>{% for _, n in p.answers %}<td>{{ n }}</td>{% endfor %}</tr>
-+  {% endfor %}
-+  </tbody>
-+</table>
-+{% endif %}
-+{% endfor %}
-+{% endblock %}
-diff --git a/src/recommender/console/templates/identity.html b/src/recommender/console/templates/identity.html
-new file mode 100644
-index 0000000..4547530
---- /dev/null
-+++ b/src/recommender/console/templates/identity.html
-@@ -0,0 +1,56 @@
-+{% extends "base.html" %}
-+{% from "_forms.html" import csrf_field %}
-+{% block title %}Who's who on Discord{% endblock %}
-+{% block content %}
-+<h1>Who's who on Discord</h1>
-+{% if done %}<p class="notice">{{ done }}</p>{% endif %}
-+<p>{% if coverage %}Active viewers linked: <strong>{{ coverage.linked }} of {{ coverage.active }}</strong>{% if coverage.share is not none %}, {{ "%.0f"|format(100 * coverage.share) }}% of plays in the last year{% endif %} (goal: 18 linked, 75% of plays).{% else %}<span class="gap">No snapshot yet: active viewers and plays appear after the first collect.</span>{% endif %}
-+{% if sync %}<br><span class="muted">Last Seerr sync {{ sync.when }}: {{ sync.summary }}.</span>{% else %}<br><span class="gap">The Seerr sync hasn't run yet.</span>{% endif %}</p>
-+{% if sync and sync.changes %}<details><summary>What the last sync changed ({{ sync.changes|length }})</summary><ul>{% for c in sync.changes %}<li>{{ c }}</li>{% endfor %}</ul></details>{% endif %}
-+<p class="muted">A wrong link DMs one friend about another friend's viewing. Link only when you're sure. Links and unlinks you make here are never undone by the Seerr sync.{% if not search_on %} <strong>Member search is off:</strong> it needs the bot token and <code>discord.guild_id</code>.{% endif %}</p>
-+
-+{% if attention %}
-+<h2>Needs your attention</h2>
-+<ul>{% for r in attention %}<li><a href="#p{{ r.plex_user_id }}">{{ r.name }}</a>: {{ r.flags|join("; ") }}</li>{% endfor %}</ul>
-+{% endif %}
-+
-+<h2>Plex accounts</h2>
-+<table>
-+  <thead><tr><th>Viewer</th><th>Plays (year)</th><th>Discord</th><th></th></tr></thead>
-+  <tbody>
-+  {% for r in rows %}
-+    <tr id="p{{ r.plex_user_id }}">
-+      <td>{{ r.name }}{% if r.account and r.account != r.name %} <span class="muted">(Plex account {{ r.account }})</span>{% endif %}
-+        {% if not r.active %}<span class="muted"> · not active this year</span>{% endif %}
-+        {% for f in r.flags %}<br><span class="gap">{{ f }}</span>{% endfor %}</td>
-+      <td>{{ r.plays }}</td>
-+      <td>{{ r.status }}{% if r.discord %} <span class="muted">({{ r.discord }})</span>{% endif %}
-+        {% if r.optout %}<br><span class="muted">DMs off: {{ "they tapped Stop" if r.optout == "stop" else "they said Not me" }}</span>{% endif %}</td>
-+      <td>
-+        <form method="get" action="/identity#p{{ r.plex_user_id }}" class="inline">
-+          <input type="hidden" name="search_for" value="{{ r.plex_user_id }}">
-+          <input name="q" placeholder="Discord name starts with…" value="{{ q if search_for == r.plex_user_id else '' }}" maxlength="100" {% if not search_on %}disabled{% endif %}>
-+          <button {% if not search_on %}disabled{% endif %}>Find</button>
-+        </form>
-+        {% if r.discord or not r.manual_lock %}
-+        <form method="post" action="/identity/{{ r.plex_user_id }}/unlink" class="inline">{{ csrf_field() }}<button>{{ "Unlink" if r.discord else "Keep unlinked" }}</button></form>
-+        {% elif r.manual_lock %}
-+        <form method="post" action="/identity/{{ r.plex_user_id }}/release" class="inline">{{ csrf_field() }}<button>Let Seerr manage it again</button></form>
-+        {% endif %}
-+        {% if search_for == r.plex_user_id %}
-+          {% if search_error %}<p class="gap">{{ search_error }}</p>{% endif %}
-+          {% if q and not results and not search_error %}<p class="gap">No members start with that.</p>{% endif %}
-+          {% for m in results %}
-+          <div>{{ m.display }} <span class="muted">@{{ m.username }} ({{ m.masked }})</span>
-+            {% if m.this_one %}<span class="muted"> · already linked to this account</span>
-+            {% elif m.taken_by %}<span class="muted"> · linked to {{ m.taken_by }}: unlink there first</span>
-+            {% else %}<form method="post" action="/identity/{{ r.plex_user_id }}/link" class="inline">{{ csrf_field() }}<input type="hidden" name="discord_user_id" value="{{ m.id }}"><button>Link to {{ r.name }}</button></form>{% endif %}
-+          </div>
-+          {% endfor %}
-+        {% endif %}
-+      </td>
-+    </tr>
-+  {% endfor %}
-+  </tbody>
-+</table>
-+{% endblock %}
-diff --git a/src/recommender/console/views_feedback.py b/src/recommender/console/views_feedback.py
-new file mode 100644
-index 0000000..141de14
---- /dev/null
-+++ b/src/recommender/console/views_feedback.py
-@@ -0,0 +1,179 @@
-+"""Console page: feedback health by week (M1.9, M6.14), the numbers behind S2–S6. Read-only.
-+
-+Weeks run Monday 00:00 to Monday 00:00, Chicago time. Per week:
-+
-+- DMs: **sent** = prompts claimed for sending that week (the claim comes first, so a crash can't
-+  double-DM); **delivered** = Discord accepted them (recorded `sent_at`, the same rule as dm.py's
-+  first contact); **undeliverable** = Discord refused (M5.9); **unknown** = the send's outcome never
-+  came back (still `sending` after 10 minutes, or expired without ever being marked sent; counted
-+  against the cap, never retried); **answered** = delivered prompts with an answer. S2 = answered / delivered.
-+- Stops: S3 = viewers who got a DM this week or last and tapped Stop this week / viewers who got a DM
-+  this week or last (a Stop often answers last week's DM; this way it stays at or under 100%).
-+  "Not me" taps are shown beside it (they're identity problems, not cadence).
-+- Dropped: finishes that got no DM (cap, quiet hours, too old, …). The reasons are only in the
-+  console's logs (decision for T26: M1.9 doesn't ask for them, so `watch_event` gains no column).
-+- S4 violations: more than `dm_cap_per_7d` counted prompts to one person in any 7 days, a prompt sent
-+  inside the quiet hours (an unknown-outcome one counts by its claim time: it may have gone out), or a
-+  prompt about a kids title.
-+- Digests (M6.3, S6): posted or failed, and per digest the distinct responders (linked and not) and
-+  the answers per pick by type.
-+Viewers linked by week (S5): the hourly Seerr sync records the week's linked / active / share in kv
-+(`identity.record_weekly_coverage`); weeks before that started read "not recorded". Plus today's coverage.
++Validation at save (M3.4, M3.2), so nothing is discovered on Monday: titles are a TMDB id + media type
++(chosen from search results, never free text), genres a `profile.GENRE_NAMES` name; duplicates, a pin and
++a block on the same title, and two pins of one title are refused; pins can't exceed the lane's cap; a
++pin must pass the hard rules (not already on the server, not recommended before, not blocked, not
++kids-labelled, a lane of its media type, a TVDB id for shows when known). The same hard rules are
++checked again at run time (T30), since the server changes in between. Every refusal says why.
++Removal is soft (`removed_at`): removed rules stay in the history and in old runs' records (M3.5).
 +"""
 +
 +from __future__ import annotations
 +
-+import datetime as dt
-+import json
-+from collections import defaultdict
++import sqlite3
++from dataclasses import dataclass, field
 +from typing import Any
 +
-+from fastapi import Request
++from .profile import GENRE_NAMES
 +
-+from ..db import DB
-+from ..feedback.digest_render import ANSWERS as DIGEST_ANSWERS
-+from ..feedback.identity import COVERAGE_KEY, coverage
-+from ..feedback.schedule import TZ, week_start
-+from ..feedback.store import kv_get
-+
-+WEEKS = 8
-+UNKNOWN_AFTER_S = 600            # a claim older than this with no outcome: the send's result never came back
-+COUNTED = ("sending", "sent", "expired")   # what the cap counts (T8: only a definite refusal isn't counted)
++KINDS = ("block", "pin", "seed_title", "seed_genre")
++TITLE_KINDS = ("block", "pin", "seed_title")
++MEDIA_TYPES = ("movie", "tv")
++APP_MEDIA = {"radarr": "movie", "sonarr": "tv"}
++GENRES = frozenset(GENRE_NAMES.values())
++MAX_TITLE, MAX_NOTE = 300, 500
++KIND_WORDS = {"block": "block", "pin": "pin", "seed_title": "seed exclusion", "seed_genre": "genre exclusion"}
 +
 +
-+def _label(start: float) -> str:
-+    return "week of " + dt.datetime.fromtimestamp(start, TZ).strftime("%a %d %b %Y")
++class RuleRefused(ValueError):
++    """A rule that can't be saved; the message is the reason, shown to the owner."""
 +
 +
-+def _in_quiet(ts: float, quiet: list[str]) -> bool:
-+    t = dt.datetime.fromtimestamp(ts, TZ).time()
-+    a, b = (dt.time.fromisoformat(x) for x in quiet)
-+    return (a <= t or t < b) if a > b else (a <= t < b)
++@dataclass(frozen=True)
++class Rule:
++    id: int
++    kind: str
++    media_type: str | None
++    tmdb_id: int | None
++    genre: str | None
++    lane: str | None
++    title: str | None
++    note: str | None
++    created_at: float
++    removed_at: float | None = None
++    consumed_run_id: int | None = None
++
++    @property
++    def key(self) -> tuple[str, int] | None:
++        return (self.media_type, self.tmdb_id) if self.tmdb_id is not None else None
++
++    @property
++    def active(self) -> bool:
++        return self.removed_at is None and self.consumed_run_id is None
 +
 +
-+def _pct(n: int, d: int) -> float | None:
-+    return round(100 * n / d, 1) if d else None
++@dataclass
++class Context:
++    """What a rule is validated against: the latest snapshot's server contents, the titles recommended
++    before, the kids-labelled keys (empty until T29 records them) and each lane's cap and media type."""
++    have: set[tuple[str, int]] = field(default_factory=set)
++    have_tvdb: set[int] = field(default_factory=set)
++    recommended: set[tuple[str, int]] = field(default_factory=set)
++    kids: frozenset[tuple[str, int]] = frozenset()
++    lanes: dict[str, tuple[int, str]] = field(default_factory=dict)   # lane -> (cap, media_type)
 +
 +
-+def feedback_context(db: DB, *, now: float, cap: int, quiet: list[str], weeks: int = WEEKS) -> dict[str, Any]:
-+    first = week_start(now)
-+    starts = []
-+    s = first
-+    for _ in range(weeks):
-+        starts.append(s)
-+        s = week_start(s - 1)          # the Monday before (DST-safe: step back across midnight, then snap)
-+    oldest = starts[-1]
-+    rows = {st: {"label": _label(st), "sent": 0, "delivered": 0, "undeliverable": 0, "unknown": 0, "answered": 0,
-+                 "prompted": set(), "stoppers": set(), "not_me": 0, "dropped": 0,
-+                 "violations": 0} for st in starts}
-+
-+    def bucket(ts: float | None) -> dict[str, Any] | None:
-+        return rows.get(week_start(ts)) if ts is not None and ts >= oldest else None
-+
-+    answered = {r[0] for r in db.conn.execute("SELECT DISTINCT ref_id FROM feedback WHERE source = 'dm'")}
-+    prompts = db.conn.execute(
-+        "SELECT p.id, p.discord_user_id, p.status, p.sent_at, p.due_at, COALESCE(w.kids, 0) AS kids FROM prompt p"
-+        " LEFT JOIN watch_event w ON w.plex_user_id = p.plex_user_id AND w.media_type = p.media_type"
-+        " AND w.tmdb_id = p.tmdb_id AND w.season = p.season"
-+        " WHERE p.status IN ('sending', 'sent', 'expired', 'undeliverable')").fetchall()
-+    counted_by_user: dict[str, list[float]] = defaultdict(list)
-+    for p in prompts:
-+        at = p["sent_at"] if p["sent_at"] is not None else p["due_at"]
-+        if p["status"] in COUNTED and at is not None:
-+            counted_by_user[p["discord_user_id"]].append(at)
-+        b = bucket(at)
-+        if b is None:
-+            continue
-+        b["sent"] += 1
-+        delivered = p["status"] in ("sent", "expired") and p["sent_at"] is not None
-+        unknown = (p["status"] == "expired" and p["sent_at"] is None) or (
-+            p["status"] == "sending" and now - (p["due_at"] or now) > UNKNOWN_AFTER_S)
-+        if delivered:
-+            b["delivered"] += 1
-+            b["prompted"].add(p["discord_user_id"])
-+            if p["id"] in answered:
-+                b["answered"] += 1
-+        elif p["status"] == "undeliverable":
-+            b["undeliverable"] += 1
-+        elif unknown:
-+            b["unknown"] += 1
-+        # S4 quiet hours: what went out, or may have (an unknown outcome, by its claim time)
-+        if (delivered or unknown) and at is not None and _in_quiet(at, quiet):
-+            b["violations"] += 1
-+        if p["kids"]:
-+            b["violations"] += 1
-+    for times in counted_by_user.values():           # S4: the cap over any rolling 7 days
-+        times.sort()
-+        lo = 0
-+        for hi, t in enumerate(times):
-+            while t - times[lo] >= 7 * 86400:
-+                lo += 1
-+            if hi - lo + 1 > cap and (b := bucket(t)) is not None:
-+                b["violations"] += 1
-+    for e in db.conn.execute("SELECT discord_user_id, kind, at FROM dm_event WHERE at >= ?", (oldest,)):
-+        b = bucket(e["at"])
-+        if b is None:
-+            continue
-+        if e["kind"] == "stop":
-+            b["stoppers"].add(e["discord_user_id"])
-+        elif e["kind"] == "not_me":
-+            b["not_me"] += 1
-+    for w in db.conn.execute("SELECT finished_at FROM watch_event WHERE state = 'dropped' AND finished_at >= ?",
-+                             (oldest,)):
-+        if (b := bucket(w[0])) is not None:
-+            b["dropped"] += 1
-+
-+    try:
-+        recorded = json.loads(kv_get(db.conn, COVERAGE_KEY) or "{}")
-+        recorded = recorded if isinstance(recorded, dict) else {}
-+    except ValueError:
-+        recorded = {}
-+    table = []
-+    for i, st in enumerate(starts):
-+        r = rows[st]
-+        before = rows[starts[i + 1]]["prompted"] if i + 1 < len(starts) else set()
-+        reach = r["prompted"] | before                    # got a DM this week or last
-+        stoppers = r["stoppers"] & reach
-+        cov = recorded.get(str(int(st)))
-+        table.append({**{k: v for k, v in r.items() if k not in ("prompted", "stoppers")},
-+                      "prompted": len(r["prompted"]), "stops": len(r["stoppers"]),
-+                      "s2": _pct(r["answered"], r["delivered"]), "s3": _pct(len(stoppers), len(reach)),
-+                      "linked": cov if isinstance(cov, dict) else None})
-+    linked = db.conn.execute("SELECT COUNT(*) FROM identity WHERE discord_user_id IS NOT NULL").fetchone()[0]
-+    return {"weeks": table, "linked": linked, "coverage": coverage(db), "digests": digests_context(db, oldest),
-+            "cap": cap, "quiet": quiet}
++def context_from(db, cfg, kids: frozenset[tuple[str, int]] = frozenset()) -> Context:
++    from .score import build_exclusions
++    lanes = {name: (lane.cap, APP_MEDIA[lane.app]) for name, lane in cfg.output.lanes.items()}
++    recommended = db.recommended_keys()
++    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
++    if row is None:
++        return Context(recommended=recommended, kids=kids, lanes=lanes)
++    ex = build_exclusions(db.load_snapshot(row["run_id"]), recommended, cfg.filters.watched_pct)
++    return Context(have=set(ex.have), have_tvdb=set(ex.have_tvdb), recommended=recommended, kids=kids, lanes=lanes)
 +
 +
-+def digests_context(db: DB, since: float) -> list[dict[str, Any]]:
-+    """Digests of runs in the window, newest first: state, responders, answers per pick by type (M6.14)."""
-+    out = []
-+    for d in db.conn.execute(
-+            "SELECT d.id, d.run_id, d.state, d.posted_at, d.error, r.started_at FROM digest d JOIN run r ON r.id = d.run_id"
-+            " WHERE COALESCE(d.posted_at, r.started_at) >= ? ORDER BY r.started_at DESC, d.id DESC", (since,)):
-+        people = db.conn.execute(
-+            "SELECT COUNT(DISTINCT CASE WHEN plex_user_id IS NOT NULL THEN discord_user_id END),"
-+            " COUNT(DISTINCT CASE WHEN plex_user_id IS NULL THEN discord_user_id END), COUNT(DISTINCT discord_user_id)"
-+            " FROM feedback WHERE source = 'digest' AND ref_id = ?", (d["id"],)).fetchone()
-+        counts: dict[int, dict[str, int]] = defaultdict(dict)
-+        for f in db.conn.execute("SELECT rec_id, answer, COUNT(*) FROM feedback WHERE source = 'digest' AND ref_id = ?"
-+                                 " GROUP BY rec_id, answer", (d["id"],)):
-+            counts[f[0]][f[1]] = f[2]
-+        picks = [{"rec_id": p["rec_id"], "title": p["title"], "year": p["year"],
-+                  "answers": [(label, counts[p["rec_id"]].get(key, 0)) for key, label, _ in DIGEST_ANSWERS]}
-+                 for p in db.conn.execute(
-+                     "SELECT dp.rec_id, rec.title, rec.year FROM digest_pick dp JOIN recommendation rec ON rec.id = dp.rec_id"
-+                     " WHERE dp.digest_id = ? ORDER BY dp.position", (d["id"],))]
-+        out.append({"run_id": d["run_id"], "state": d["state"],
-+                    "when": dt.datetime.fromtimestamp(d["posted_at"] or d["started_at"], TZ).strftime("%a %d %b %Y"),
-+                    # a failure's text can carry API detail: shown only as "failed", the detail stays in the logs
-+                    "linked": people[0], "unlinked": people[1], "people": people[2], "picks": picks,
-+                    "seen": sum(dict(p["answers"]).get("Seen it", 0) for p in picks),
-+                    "answers": sum(n for p in picks for _, n in p["answers"])})
++def _row(r: sqlite3.Row) -> Rule:
++    return Rule(**{k: r[k] for k in r.keys()})
++
++
++def all_rules(conn: sqlite3.Connection) -> list[Rule]:
++    """Every rule ever saved, newest first (the console's history, M3.5)."""
++    return [_row(r) for r in conn.execute("SELECT * FROM owner_rule ORDER BY created_at DESC, id DESC")]
++
++
++def active_rules(conn: sqlite3.Connection) -> list[Rule]:
++    """Rules in force: not removed, and (pins) not used up by a live run."""
++    return [_row(r) for r in conn.execute(
++        "SELECT * FROM owner_rule WHERE removed_at IS NULL AND consumed_run_id IS NULL ORDER BY id")]
++
++
++def _describe(r: Rule) -> str:
++    what = r.genre if r.kind == "seed_genre" else (r.title or f"{r.media_type} {r.tmdb_id}")
++    return f"the {KIND_WORDS[r.kind]} of {what} (saved earlier)"
++
++
++def normalise(new: dict[str, Any]) -> dict[str, Any]:
++    """Shape checks only: the fields a kind needs, and nothing it doesn't."""
++    kind = new.get("kind")
++    if kind not in KINDS:
++        raise RuleRefused(f"unknown rule type {kind!r}")
++    note = (new.get("note") or "").strip() or None
++    if note is not None and len(note) > MAX_NOTE:
++        raise RuleRefused(f"the note is longer than {MAX_NOTE} characters")
++    out: dict[str, Any] = {"kind": kind, "media_type": None, "tmdb_id": None, "genre": None, "lane": None,
++                           "title": None, "note": note}
++    if kind in TITLE_KINDS:
++        mt, tid, title = new.get("media_type"), new.get("tmdb_id"), (new.get("title") or "").strip()
++        if mt not in MEDIA_TYPES:
++            raise RuleRefused("choose the title from the search results (movie or show)")
++        if isinstance(tid, bool) or not isinstance(tid, int) or tid <= 0:
++            raise RuleRefused("choose the title from the search results (no TMDB id)")
++        if not title or len(title) > MAX_TITLE:
++            raise RuleRefused("choose the title from the search results (no title)")
++        out.update(media_type=mt, tmdb_id=tid, title=title)
++        if new.get("genre"):
++            raise RuleRefused("a title rule has no genre")
++    else:
++        genre = new.get("genre")
++        if genre not in GENRES:
++            raise RuleRefused(f"unknown genre {genre!r}: choose one from the list")
++        if new.get("tmdb_id") is not None or new.get("lane"):
++            raise RuleRefused("a genre exclusion has no title or lane")
++        out["genre"] = genre
++    if kind == "pin":
++        out["lane"] = new.get("lane")
++    elif new.get("lane"):
++        raise RuleRefused(f"a {KIND_WORDS[kind]} applies to every lane: no lane")
 +    return out
 +
 +
-+def register(app, templates, db: DB, cfg, clock) -> None:
-+    @app.get("/feedback")
-+    def feedback(request: Request):
-+        ctx = feedback_context(db, now=clock(), cap=cfg.discord.dm_cap_per_7d, quiet=cfg.discord.quiet_hours)
-+        return templates.TemplateResponse(request, "feedback.html", ctx)
-diff --git a/src/recommender/console/views_identity.py b/src/recommender/console/views_identity.py
++def validate(new: dict[str, Any], rules: list[Rule], ctx: Context, *, tvdb_id: int | None | bool = False) -> dict[str, Any]:
++    """The normalised rule, or RuleRefused with the reason. `rules` are the active rules. `tvdb_id`: a
++    show's TVDB id from TMDB details (None = TMDB has none: refused); False = not looked up (checked at run time)."""
++    r = normalise(new)
++    key = (r["media_type"], r["tmdb_id"]) if r["tmdb_id"] is not None else None
++    for old in rules:
++        same_target = (old.key == key) if key else (old.kind == "seed_genre" and old.genre == r["genre"])
++        if not same_target:
++            continue
++        if old.kind == r["kind"]:
++            raise RuleRefused(f"already saved: {_describe(old)}")
++        if {old.kind, r["kind"]} == {"pin", "block"}:
++            raise RuleRefused(f"contradicts {_describe(old)}: a title can't be both pinned and blocked")
++    if r["kind"] != "pin":
++        return r
++    lane = r["lane"]
++    if lane not in ctx.lanes:
++        raise RuleRefused(f"unknown lane {lane!r}")
++    cap, lane_media = ctx.lanes[lane]
++    if lane_media != r["media_type"]:
++        raise RuleRefused(f"the {lane} lane takes {'movies' if lane_media == 'movie' else 'shows'}, not "
++                          f"{'a movie' if r['media_type'] == 'movie' else 'a show'}")
++    pins = [o for o in rules if o.kind == "pin" and o.lane == lane]
++    if len(pins) >= cap:
++        raise RuleRefused(f"the {lane} lane already has {len(pins)} pin(s), its weekly count: a pin takes a slot, never adds one")
++    if key in ctx.have or (r["media_type"] == "tv" and isinstance(tvdb_id, int) and not isinstance(tvdb_id, bool)
++                           and tvdb_id in ctx.have_tvdb):
++        raise RuleRefused("already on the server (or requested)")
++    if key in ctx.recommended:
++        raise RuleRefused("already recommended before")
++    if key in ctx.kids:
++        raise RuleRefused("labelled maintainerr_keep_kids: kids titles are never picked")
++    if r["media_type"] == "tv" and tvdb_id is None:
++        raise RuleRefused("TMDB has no TVDB id for this show, so Sonarr can't add it")
++    return r
++
++
++def add_rule(conn: sqlite3.Connection, new: dict[str, Any], ctx: Context, now: float, *,
++             tvdb_id: int | None | bool = False) -> int:
++    """Validate against the rules in force at write time and insert, in the caller's transaction
++    (`FeedbackStore.write_now`), so two saves can't both pass a check meant for one."""
++    r = validate(new, active_rules(conn), ctx, tvdb_id=tvdb_id)
++    return conn.execute(
++        "INSERT INTO owner_rule (kind, media_type, tmdb_id, genre, lane, title, note, created_at)"
++        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
++        (r["kind"], r["media_type"], r["tmdb_id"], r["genre"], r["lane"], r["title"], r["note"], now)).lastrowid
++
++
++def remove_rule(conn: sqlite3.Connection, rule_id: int, now: float) -> bool:
++    """Soft removal; False if there's no such rule or it's already removed or used up."""
++    return conn.execute("UPDATE owner_rule SET removed_at = ? WHERE id = ? AND removed_at IS NULL"
++                        " AND consumed_run_id IS NULL", (now, rule_id)).rowcount == 1
+diff --git a/tests/test_rules.py b/tests/test_rules.py
 new file mode 100644
-index 0000000..62a6cc8
+index 0000000..2a5f1e4
 --- /dev/null
-+++ b/src/recommender/console/views_identity.py
-@@ -0,0 +1,219 @@
-+"""Console page: who each Plex account is on Discord (M4.2, M4.3, M4.5, M5.6). The owner's only write page.
++++ b/tests/test_rules.py
+@@ -0,0 +1,193 @@
++"""T28: owner rules: schema v5, validation at save, soft removal (M3.2, M3.4, M3.5). Synthetic titles only."""
 +
-+- The list: every identity row plus every viewer active in the latest snapshot (365 days), so viewers
-+  who never used Seerr can be linked too. Names follow `lineage.display_names`; the Plex account name
-+  is shown beside a friendly name, because that's what a DM names. Discord IDs are shown masked
-+  (last 4 digits) and never logged; the only full ID is a search result's Link form value.
-+- Needs your attention: rows with a flag ("Not me" from a DM, or a Seerr sync problem), and links whose
-+  Discord user's DMs are off because of a "Not me" (e.g. Seerr linked them again after a release).
-+- Link: the owner searches the twosclub server's members (REST prefix search: no privileged intent),
-+  and picks one. One Discord user per Plex account and the reverse (M4.4): a Discord user already
-+  linked elsewhere must be unlinked there first. A manual link or unlink sets `manual_lock`, so the
-+  hourly Seerr sync never undoes it (M4.3), and clears the row's flags (the owner has decided).
-+  Linking a Discord user whose DMs were stopped by "Not me" lifts that opt-out and records a 'relink'
-+  dm_event: "Not me" meant "wrong link", and dm.py treats every DM before a relink as never sent, so
-+  the next DM is a first contact again, with "Not me" on it (plan §2.2, M5.6), also for the same pair.
-+  A member already linked to this account is shown as such, never with a Link button. A "Stop" is never
-+  lifted by the owner. A busy DB (the engine's Monday lifecycle) shows a notice; nothing is half-written.
-+- "Let Seerr manage it again" clears the lock on an account the owner unlinked by hand.
-+Writes go through `FeedbackStore.write_now` (one short transaction); every POST passes the CSRF middleware.
-+"""
-+
-+from __future__ import annotations
-+
-+import datetime as dt
-+import json
-+import logging
 +import sqlite3
-+from typing import Any, Callable
-+
-+from fastapi import Form, HTTPException, Path, Query, Request
-+from fastapi.responses import RedirectResponse
-+
-+from ..clients.base import ApiError
-+from ..db import DB
-+from ..feedback.identity import DISCORD_ID, SEERR_FLAG, active_viewers, coverage
-+from ..feedback.schedule import TZ
-+from ..feedback.store import FeedbackStore, is_busy, kv_get, record_dm_event
-+from ..lineage import display_names
-+from .views_picks import MAX_ID
-+
-+log = logging.getLogger(__name__)
-+
-+NOT_ME = "not_me"
-+DONE = {"linked": "Linked.", "unlinked": "Unlinked; Seerr won't link this account again until you allow it.",
-+        "released": "Seerr manages this account again (from its next hourly sync).",
-+        "taken": "That Discord member is linked to another account: unlink them there first.",
-+        "unknown_member": "That isn't a Discord member ID.", "not_unlinked": "Only an account unlinked by hand can go back to Seerr.",
-+        "busy": "The database is busy (probably the Monday run): nothing was changed. Try again in a minute."}
-+
-+
-+def _mask(did: str | None) -> str | None:
-+    return f"…{did[-4:]}" if did else None
-+
-+
-+def _flag_text(flag: str) -> str:
-+    if flag == NOT_ME:
-+        return "Said “Not me” to a DM: this link was probably wrong"
-+    return flag.removeprefix(SEERR_FLAG).strip() if flag.startswith(SEERR_FLAG) else flag
-+
-+
-+def identity_context(db: DB, *, search_for: int | None = None, q: str = "",
-+                     member_search: Callable[[str], list[dict[str, Any]]] | None = None) -> dict[str, Any]:
-+    names = display_names(db)
-+    got = active_viewers(db)
-+    active = got[1] if got else {}
-+    optouts = {r[0]: r[1] for r in db.conn.execute("SELECT discord_user_id, reason FROM discord_optout")}
-+    ids = {r["plex_user_id"]: dict(r) for r in db.conn.execute("SELECT * FROM identity")}
-+    holder = {r["discord_user_id"]: pid for pid, r in ids.items() if r["discord_user_id"]}
-+    rows = []
-+    for pid in set(ids) | set(active):
-+        r = ids.get(pid, {})
-+        did = r.get("discord_user_id")
-+        account = r.get("plex_name") or active.get(pid, {}).get("account") or ""
-+        if did:
-+            status = "linked by hand" if r.get("source") != "seerr" else "linked from Seerr"
-+        elif r.get("manual_lock"):
-+            status = "unlinked by hand"
-+        else:
-+            status = "not linked"
-+        flags = [_flag_text(f) for f in (r.get("flagged") or "").split(" | ") if f]
-+        if did and optouts.get(did) == "not_me" and NOT_ME not in (r.get("flagged") or "").split(" | "):
-+            flags.append("DMs are off because this Discord user said \u201cNot me\u201d: check this link")
-+        rows.append({"plex_user_id": pid, "name": names.get(pid, account or f"Plex account {pid}"), "account": account,
-+                     "plays": active.get(pid, {}).get("plays", 0), "active": pid in active, "status": status,
-+                     "discord": _mask(did), "optout": optouts.get(did) if did else None,
-+                     "flags": flags, "manual_lock": bool(r.get("manual_lock"))})
-+    rows.sort(key=lambda r: (not r["flags"], r["status"].startswith("linked"), -r["plays"], r["name"].lower()))
-+    results, search_error = [], None
-+    if search_for is not None and q.strip():
-+        if member_search is None:
-+            search_error = "Member search needs the bot token and discord.guild_id in the console's config."
-+        else:
-+            try:
-+                found = member_search(q)
-+                results = [{**m, "masked": _mask(m["id"]), "this_one": holder.get(m["id"]) == search_for,
-+                            "taken_by": _holder_name(holder.get(m["id"]), search_for, names, ids)} for m in found]
-+            except ApiError as e:                 # the message can carry the URL: only the status is shown
-+                log.warning("member search failed: status %s", e.status)
-+                search_error = f"Discord search failed (status {e.status or 'unknown'}); try again."
-+                results = []
-+            except Exception as e:  # noqa: BLE001 - an unexpected answer: no detail on the page
-+                log.warning("member search failed: %s", type(e).__name__)
-+                search_error = "Discord search gave an unexpected answer; try again."
-+                results = []
-+    try:
-+        last = json.loads(kv_get(db.conn, "identity_sync_last") or "null")
-+    except ValueError:
-+        last = None
-+    if isinstance(last, dict) and last.get("at"):
-+        last = {**last, "when": dt.datetime.fromtimestamp(last["at"], TZ).strftime("%a %d %b %Y %H:%M Chicago time")}
-+    return {"rows": rows, "attention": [r for r in rows if r["flags"]], "coverage": coverage(db), "sync": last,
-+            "search_for": search_for, "q": q, "results": results, "search_error": search_error,
-+            "search_on": member_search is not None}
-+
-+
-+def _holder_name(other: int | None, search_for: int, names: dict[int, str], ids: dict[int, dict]) -> str | None:
-+    if other is None or other == search_for:
-+        return None
-+    return names.get(other) or ids[other]["plex_name"] or f"Plex account {other}"
-+
-+
-+# --- writes (each one `write_now` transaction) ---------------------------------------------------
-+
-+def _owner_flags(flagged: str | None) -> str | None:
-+    """The owner has decided: drop "Not me" and the sync's flags (the sync re-adds a problem that persists)."""
-+    keep = [f for f in (flagged or "").split(" | ") if f and f != NOT_ME and not f.startswith(SEERR_FLAG)]
-+    return " | ".join(keep) or None
-+
-+
-+def link(conn, *, plex_user_id: int, account: str, discord_user_id: str, now: float) -> str:
-+    other = conn.execute("SELECT plex_user_id FROM identity WHERE discord_user_id = ? AND plex_user_id != ?",
-+                         (discord_user_id, plex_user_id)).fetchone()
-+    if other is not None:
-+        return "taken"
-+    row = conn.execute("SELECT flagged FROM identity WHERE plex_user_id = ?", (plex_user_id,)).fetchone()
-+    flags = _owner_flags(row[0]) if row else None
-+    conn.execute(
-+        "INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, manual_lock, flagged, updated_at)"
-+        " VALUES (?, ?, ?, 'manual', 1, ?, ?) ON CONFLICT (plex_user_id) DO UPDATE SET"
-+        " discord_user_id = excluded.discord_user_id, source = 'manual', manual_lock = 1, flagged = excluded.flagged,"
-+        " updated_at = excluded.updated_at", (plex_user_id, account or None, discord_user_id, flags, now))
-+    if conn.execute("DELETE FROM discord_optout WHERE discord_user_id = ? AND reason = 'not_me'",
-+                    (discord_user_id,)).rowcount:
-+        record_dm_event(conn, discord_user_id=discord_user_id, plex_user_id=plex_user_id, prompt_id=None,
-+                        kind="relink", at=now)
-+    return "linked"
-+
-+
-+def unlink(conn, *, plex_user_id: int, account: str, now: float) -> str:
-+    row = conn.execute("SELECT flagged FROM identity WHERE plex_user_id = ?", (plex_user_id,)).fetchone()
-+    flags = _owner_flags(row[0]) if row else None
-+    conn.execute(
-+        "INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, manual_lock, flagged, updated_at)"
-+        " VALUES (?, ?, NULL, 'manual', 1, ?, ?) ON CONFLICT (plex_user_id) DO UPDATE SET discord_user_id = NULL,"
-+        " source = 'manual', manual_lock = 1, flagged = excluded.flagged, updated_at = excluded.updated_at",
-+        (plex_user_id, account or None, flags, now))
-+    return "unlinked"
-+
-+
-+def release(conn, *, plex_user_id: int, now: float) -> str:
-+    n = conn.execute("UPDATE identity SET manual_lock = 0, source = NULL, updated_at = ? WHERE plex_user_id = ?"
-+                     " AND manual_lock = 1 AND discord_user_id IS NULL", (now, plex_user_id)).rowcount
-+    return "released" if n else "not_unlinked"
-+
-+
-+def register(app, templates, db: DB, clock) -> None:
-+    def store(request: Request) -> FeedbackStore:
-+        return getattr(request.app.state, "store", None) or FeedbackStore(db)
-+
-+    def known(pid: int) -> str:
-+        """The account's name for a new row; 404 for an account that's neither mapped nor active."""
-+        r = db.conn.execute("SELECT plex_name FROM identity WHERE plex_user_id = ?", (pid,)).fetchone()
-+        if r is not None:
-+            return r[0] or ""
-+        got = active_viewers(db)
-+        if got and pid in got[1]:
-+            return got[1][pid]["account"]
-+        raise HTTPException(404, "no such Plex account")
-+
-+    def back(code: str, pid: int) -> RedirectResponse:
-+        return RedirectResponse(f"/identity?done={code}#p{pid}", status_code=303)
-+
-+    def write(request: Request, fn, pid: int) -> RedirectResponse:
-+        try:
-+            return back(store(request).write_now(fn), pid)
-+        except sqlite3.OperationalError as e:      # busy after the 30 s wait: rolled back, nothing written
-+            if not is_busy(e):
-+                raise
-+            log.warning("identity change not saved: %s", type(e).__name__)
-+            return back("busy", pid)
-+
-+    @app.get("/identity")
-+    def identity_page(request: Request, search_for: int | None = Query(None, ge=1, le=MAX_ID), q: str = "",
-+                      done: str = "") -> Any:
-+        # a sync route: FastAPI runs it in a worker thread, so the Discord search (retries=0) can't block the loop
-+        ctx = identity_context(db, search_for=search_for, q=q[:100],
-+                               member_search=getattr(request.app.state, "member_search", None))
-+        ctx["done"] = DONE.get(done)
-+        return templates.TemplateResponse(request, "identity.html", ctx)
-+
-+    @app.post("/identity/{plex_user_id}/link")
-+    def link_route(request: Request, plex_user_id: int = Path(ge=1, le=MAX_ID),
-+                   discord_user_id: str = Form(...)) -> Any:
-+        if not DISCORD_ID.fullmatch(discord_user_id):
-+            return back("unknown_member", plex_user_id)
-+        account = known(plex_user_id)
-+        return write(request, lambda c: link(c, plex_user_id=plex_user_id, account=account,
-+                                             discord_user_id=discord_user_id, now=clock()), plex_user_id)
-+
-+    @app.post("/identity/{plex_user_id}/unlink")
-+    def unlink_route(request: Request, plex_user_id: int = Path(ge=1, le=MAX_ID)) -> Any:
-+        account = known(plex_user_id)
-+        return write(request, lambda c: unlink(c, plex_user_id=plex_user_id, account=account, now=clock()),
-+                     plex_user_id)
-+
-+    @app.post("/identity/{plex_user_id}/release")
-+    def release_route(request: Request, plex_user_id: int = Path(ge=1, le=MAX_ID)) -> Any:
-+        known(plex_user_id)
-+        return write(request, lambda c: release(c, plex_user_id=plex_user_id, now=clock()), plex_user_id)
-diff --git a/tests/test_feedback_views.py b/tests/test_feedback_views.py
-new file mode 100644
-index 0000000..e7246a9
---- /dev/null
-+++ b/tests/test_feedback_views.py
-@@ -0,0 +1,322 @@
-+"""T26: the feedback health page (M1.9, M6.14). Synthetic people, IDs and titles only."""
-+
-+import datetime as dt
-+
-+from fastapi.testclient import TestClient
-+from test_web import BASE, _cfg, _secrets
-+
-+from recommender.console.main import build
-+from recommender.console.views_feedback import feedback_context, week_start
-+from recommender.db import DB
-+from recommender.feedback.schedule import TZ
-+
-+NOW = dt.datetime(2026, 12, 1, 12, 0, tzinfo=TZ).timestamp()          # Tue 1 Dec 2026, noon Chicago
-+MON = dt.datetime(2026, 11, 30, 0, 0, tzinfo=TZ).timestamp()          # this week's Monday
-+H, DAY = 3600, 86400
-+A, B, C = "11111111111111111", "22222222222222222", "33333333333333333"
-+
-+
-+def prompt(d, pid, did, tmdb, status, sent=None, due=None, kids=0):
-+    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
-+                   " VALUES (?, 'movie', ?, 0, ?, ?, 'prompted')", (pid, tmdb, (sent or due or NOW) - H, kids))
-+    return d.conn.execute("INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, due_at, sent_at,"
-+                          " status) VALUES (?, ?, 'movie', ?, 0, ?, ?, ?)",
-+                          (pid, did, tmdb, due if due is not None else sent, sent, status)).lastrowid
-+
-+
-+def answer(d, prompt_id, did, ans="loved"):
-+    d.conn.execute("INSERT INTO feedback (source, ref_id, discord_user_id, answer, created_at, updated_at)"
-+                   " VALUES ('dm', ?, ?, ?, ?, ?)", (prompt_id, did, ans, NOW, NOW))
-+
-+
-+def ctx(d, now=NOW):
-+    return feedback_context(d, now=now, cap=2, quiet=["22:00", "09:00"])
-+
-+
-+def test_weekly_rollup_numbers(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    p1 = prompt(d, 1, A, 1, "sent", sent=MON + 10 * H)
-+    p2 = prompt(d, 2, B, 2, "sent", sent=MON + 11 * H)
-+    prompt(d, 3, C, 3, "expired", sent=MON + 12 * H)
-+    prompt(d, 4, "44444444444444444", 4, "undeliverable", due=MON + 13 * H)
-+    prompt(d, 5, "55555555555555555", 5, "sending", due=NOW - 2 * H)         # outcome never came back
-+    prompt(d, 6, "66666666666666666", 6, "sending", due=NOW - 60)            # still in flight: not "unknown"
-+    prompt(d, 7, "77777777777777777", 7, "dropped", due=MON + 14 * H)        # never sent: not counted at all
-+    prompt(d, 1, A, 8, "expired", sent=MON - 3 * DAY)                         # last week
-+    answer(d, p1, A)
-+    answer(d, p2, B, "not_for_me")
-+    d.conn.execute("INSERT INTO dm_event (discord_user_id, kind, at) VALUES (?, 'stop', ?)", (A, MON + 20 * H))
-+    d.conn.execute("INSERT INTO dm_event (discord_user_id, kind, at) VALUES (?, 'stop', ?)", (A, MON + 21 * H))  # one viewer
-+    d.conn.execute("INSERT INTO dm_event (discord_user_id, kind, at) VALUES (?, 'not_me', ?)", (B, MON + 22 * H))
-+    for i in range(2):
-+        d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, state)"
-+                       " VALUES (9, 'movie', ?, 0, ?, 'dropped')", (100 + i, MON + 5 * H))
-+    d.conn.commit()
-+    c = ctx(d)
-+    w, last = c["weeks"][0], c["weeks"][1]
-+    assert w["label"] == "week of Mon 30 Nov 2026" and last["label"] == "week of Mon 23 Nov 2026"
-+    assert (w["sent"], w["delivered"], w["answered"], w["undeliverable"], w["unknown"]) == (6, 3, 2, 1, 1)
-+    assert w["s2"] == 66.7                                       # S2: answered / delivered
-+    assert (w["stops"], w["prompted"], w["s3"], w["not_me"]) == (1, 3, 33.3, 1)   # S3: stoppers / prompted viewers
-+    assert w["dropped"] == 2 and w["violations"] == 0
-+    assert (last["sent"], last["delivered"], last["s2"]) == (1, 1, 0.0)
-+    assert len(c["weeks"]) == 8 and c["weeks"][2]["s2"] is None and c["weeks"][2]["s3"] is None
-+
-+
-+def test_s4_violations_cap_quiet_hours_and_kids(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    for i in range(3):                                           # 3 counted prompts to one person in 7 days, cap 2
-+        prompt(d, 1, A, i + 1, "sent", sent=MON + 10 * H + i * DAY)
-+    prompt(d, 2, B, 10, "sent", sent=MON - 6 * DAY + 10 * H)     # 2 per 7 days, spread out: fine
-+    prompt(d, 2, B, 11, "sent", sent=MON + 10 * H)
-+    prompt(d, 2, B, 12, "sent", sent=MON + 7 * DAY + 11 * H - 7 * DAY + 2 * DAY)  # third within 7 days of the second only
-+    prompt(d, 3, C, 20, "sent", sent=MON + 23 * H)               # 23:00: inside the quiet hours
-+    prompt(d, 4, "44444444444444444", 21, "sent", sent=MON + 12 * H, kids=1)   # a kids title
-+    prompt(d, 5, "55555555555555555", 22, "undeliverable", due=MON + 23 * H + 30 * 60)   # refused: no DM went out
-+    d.conn.commit()
-+    w = ctx(d, now=MON + 6 * DAY)["weeks"][0]
-+    assert w["violations"] == 1 + 1 + 1 + 0                      # cap (A's third), quiet, kids; B stays within 2
-+
-+
-+def test_week_starts_on_monday_across_dst():
-+    tue = dt.datetime(2026, 3, 10, 9, 0, tzinfo=TZ).timestamp()   # after the 8 Mar DST change
-+    assert dt.datetime.fromtimestamp(week_start(tue), TZ) == dt.datetime(2026, 3, 9, 0, 0, tzinfo=TZ)
-+    sun = dt.datetime(2026, 3, 8, 23, 0, tzinfo=TZ).timestamp()
-+    assert dt.datetime.fromtimestamp(week_start(sun), TZ) == dt.datetime(2026, 3, 2, 0, 0, tzinfo=TZ)
-+
-+
-+def _digest(d):
-+    run = d.start_run("run")
-+    d.conn.execute("UPDATE run SET started_at = ? WHERE id = ?", (MON + 10 * H, run))
-+    recs = [d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources,"
-+                           " features, added_at, status) VALUES (?, 'movie', 'movie', ?, ?, 2020, 0.5, '[]', '{}', ?, 'added')",
-+                           (run, 500 + i, f"Pick {i}", MON)).lastrowid for i in range(2)]
-+    dg = d.conn.execute("INSERT INTO digest (run_id, state, posted_at) VALUES (?, 'posted', ?)", (run, MON + 11 * H)).lastrowid
-+    for i, r in enumerate(recs):
-+        d.conn.execute("INSERT INTO digest_pick (digest_id, rec_id, position, status) VALUES (?, ?, ?, 'coming')", (dg, r, i))
-+    for did, pid, rec, ans in ((A, 1, recs[0], "seen"), (A, 1, recs[1], "want"), (B, None, recs[0], "seen"),
-+                               (C, 3, recs[0], "not_for_me")):
-+        d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer, created_at,"
-+                       " updated_at) VALUES ('digest', ?, ?, ?, ?, ?, ?, ?)", (dg, rec, did, pid, ans, NOW, NOW))
-+    d.conn.commit()
-+    return run, recs
-+
-+
-+def test_digest_responders_and_answers_per_pick(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    run, recs = _digest(d)
-+    (g,) = ctx(d)["digests"]
-+    assert (g["run_id"], g["state"], g["linked"], g["unlinked"], g["answers"], g["seen"]) == (run, "posted", 2, 1, 4, 2)
-+    assert g["picks"][0]["answers"] == [("Seen it", 2), ("Want it", 0), ("Not for me", 1)]
-+    assert g["picks"][1]["answers"] == [("Seen it", 0), ("Want it", 1), ("Not for me", 0)]
-+
-+
-+def test_failed_digest_shown_without_its_error_text(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    run = d.start_run("run")
-+    d.conn.execute("INSERT INTO digest (run_id, state, error) VALUES (?, 'failed', 'https://discord.com/api/x?token=SECRET')", (run,))
-+    d.conn.commit()
-+    page = TestClient(build(_cfg(tmp_path), _secrets(), d)[0], base_url=BASE).get("/feedback").text
-+    assert "failed (see the console" in page and "SECRET" not in page
-+
-+
-+def test_feedback_page_renders(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    _digest(d)
-+    p = prompt(d, 1, A, 1, "sent", sent=NOW - H)
-+    answer(d, p, A)
-+    d.conn.commit()
-+    page = TestClient(build(_cfg(tmp_path), _secrets(), d)[0], base_url=BASE).get("/feedback").text
-+    assert "Post-watch DMs by week" in page and "Pick 0" in page and "Seen it" in page
-+    assert "no snapshot yet" in page and A not in page          # no Discord IDs on the page
-+
-+
-+# --- edge cases (tester, T26) ---------------------------------------------------------------------
-+
-+def _viol(d, now=None, cap=2):
-+    return feedback_context(d, now=now or NOW, cap=cap, quiet=["22:00", "09:00"])
-+
-+
-+def test_week_start_exactly_monday_midnight_and_one_second_before():
-+    assert week_start(MON) == MON
-+    assert week_start(MON - 1) == MON - 7 * DAY
-+    assert week_start(MON + 7 * DAY - 1) == MON
-+
-+
-+def test_week_start_across_fall_back_dst():
-+    # US DST ends Sun 1 Nov 2026: Monday 2 Nov 00:00 is CST, Monday 26 Oct 00:00 is CDT
-+    mon = dt.datetime(2026, 11, 2, 0, 0, tzinfo=TZ).timestamp()
-+    prev = dt.datetime(2026, 10, 26, 0, 0, tzinfo=TZ).timestamp()
-+    assert week_start(mon) == mon and week_start(mon - 1) == prev
-+    assert mon - prev == 7 * DAY + H                               # the 25-hour-day week
-+    d_now = dt.datetime(2026, 11, 4, 12, 0, tzinfo=TZ).timestamp()
-+    import tempfile, pathlib
-+    with tempfile.TemporaryDirectory() as t:
-+        d = DB(pathlib.Path(t) / "e.db")
-+        labels = [w["label"] for w in feedback_context(d, now=d_now, cap=2, quiet=["22:00", "09:00"])["weeks"]]
-+    assert len(set(labels)) == 8 and labels[0] == "week of Mon 02 Nov 2026" and labels[1] == "week of Mon 26 Oct 2026"
-+
-+
-+def test_prompt_at_exact_week_boundary_lands_in_new_week(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    prompt(d, 1, A, 1, "sent", sent=MON)
-+    prompt(d, 2, B, 2, "sent", sent=MON - 1)
-+    d.conn.commit()
-+    w = ctx(d)["weeks"]
-+    assert (w[0]["sent"], w[1]["sent"]) == (1, 1)
-+
-+
-+def test_cap_exactly_cap_is_fine_and_cap_plus_one_violates(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    for i in range(2):
-+        prompt(d, 1, A, i + 1, "sent", sent=MON + 10 * H + i * H)
-+    d.conn.commit()
-+    assert _viol(d)["weeks"][0]["violations"] == 0
-+    prompt(d, 1, A, 3, "sent", sent=MON + 12 * H)
-+    d.conn.commit()
-+    assert _viol(d)["weeks"][0]["violations"] == 1
-+
-+
-+def test_cap_prompts_exactly_7_days_apart_are_not_in_one_window(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    t0 = MON - 7 * DAY + 10 * H
-+    prompt(d, 1, A, 1, "sent", sent=t0)
-+    prompt(d, 1, A, 2, "sent", sent=t0 + 7 * DAY)                  # exactly 7 days later
-+    d.conn.commit()
-+    assert sum(w["violations"] for w in _viol(d, cap=1)["weeks"]) == 0
-+    prompt(d, 1, A, 3, "sent", sent=t0 + 14 * DAY - 1)             # 1 s short of 7 days after the second
-+    d.conn.commit()
-+    assert sum(w["violations"] for w in _viol(d, cap=1, now=t0 + 15 * DAY)["weeks"]) == 1
-+
-+
-+def test_cap_counts_sending_and_expired_but_not_undeliverable_or_dropped(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    prompt(d, 1, A, 1, "sending", due=MON + 10 * H)
-+    prompt(d, 1, A, 2, "expired", sent=MON + 11 * H)
-+    prompt(d, 1, A, 3, "undeliverable", due=MON + 12 * H)
-+    prompt(d, 1, A, 4, "dropped", due=MON + 13 * H)
-+    d.conn.commit()
-+    assert _viol(d, now=MON + 2 * DAY)["weeks"][0]["violations"] == 0      # 2 counted, cap 2
-+    prompt(d, 1, A, 5, "sending", due=MON + 14 * H)
-+    d.conn.commit()
-+    assert _viol(d, now=MON + 2 * DAY)["weeks"][0]["violations"] == 1
-+
-+
-+def test_quiet_hours_boundaries(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    for i, off in enumerate((22 * H, 22 * H - 1, 9 * H, 9 * H - 1, 0)):      # in, out, out, in, in (midnight)
-+        prompt(d, 10 + i, f"{i + 1}" * 17, 100 + i, "sent", sent=MON + off)
-+    d.conn.commit()
-+    assert _viol(d, now=MON + 2 * DAY)["weeks"][0]["violations"] == 3
-+
-+
-+def test_sending_unknown_threshold(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    prompt(d, 1, A, 1, "sending", due=NOW - 600)                   # exactly 10 minutes: still in flight
-+    prompt(d, 2, B, 2, "sending", due=NOW - 599)
-+    prompt(d, 3, C, 3, "sending", due=NOW - 601)                   # just over: unknown
-+    d.conn.commit()
-+    w = ctx(d)["weeks"][0]
-+    assert (w["sent"], w["delivered"], w["unknown"]) == (3, 0, 1)
-+
-+
-+def test_digest_with_no_picks_and_with_no_answers(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    run = d.start_run("run")
-+    d.conn.execute("UPDATE run SET started_at = ? WHERE id = ?", (MON + H, run))
-+    d.conn.execute("INSERT INTO digest (run_id, state, posted_at) VALUES (?, 'posted', ?)", (run, MON + 2 * H))
-+    d.conn.commit()
-+    (g,) = ctx(d)["digests"]
-+    assert g["picks"] == [] and (g["linked"], g["unlinked"], g["answers"], g["seen"]) == (0, 0, 0, 0)
-+    run2, recs = _digest(d)                                         # picks, then wipe the answers
-+    d.conn.execute("DELETE FROM feedback")
-+    d.conn.commit()
-+    g2 = [x for x in ctx(d)["digests"] if x["run_id"] == run2][0]
-+    assert g2["answers"] == 0 and all(n == 0 for p in g2["picks"] for _, n in p["answers"])
-+    page = TestClient(build(_cfg(tmp_path), _secrets(), d)[0], base_url=BASE).get("/feedback").text
-+    assert "Post-watch DMs by week" in page
-+
-+
-+def test_empty_db_context_and_page(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    c = ctx(d)
-+    assert len(c["weeks"]) == 8 and all(w["sent"] == 0 and w["s2"] is None for w in c["weeks"])
-+    assert c["digests"] == [] and c["linked"] == 0
-+    assert TestClient(build(_cfg(tmp_path), _secrets(), d)[0], base_url=BASE).get("/feedback").status_code == 200
-+
-+
-+def test_kids_prompt_counts_even_when_undeliverable_or_unsent(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    prompt(d, 1, A, 1, "sent", sent=MON + 12 * H, kids=1)
-+    d.conn.commit()
-+    assert _viol(d, now=MON + DAY)["weeks"][0]["violations"] == 1
-+
-+
-+def test_expired_without_sent_at_is_unknown_not_delivered(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    prompt(d, 1, A, 1, "expired", due=MON + 10 * H)              # an unknown-outcome claim that expire_pass closed
-+    prompt(d, 2, B, 2, "sent", sent=MON + 11 * H)
-+    d.conn.commit()
-+    w = ctx(d)["weeks"][0]
-+    assert (w["sent"], w["delivered"], w["unknown"], w["prompted"]) == (2, 1, 1, 1)
-+
-+
-+def test_unknown_outcome_inside_quiet_hours_counts_as_a_breach(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    prompt(d, 1, A, 1, "sending", due=MON + 23 * H)              # may have gone out at 23:00
-+    d.conn.commit()
-+    assert ctx(d, now=MON + 2 * DAY)["weeks"][0]["violations"] == 1
-+
-+
-+def test_stop_rate_counts_last_weeks_dm_and_stays_under_100(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    prompt(d, 1, A, 1, "sent", sent=MON - 2 * DAY)               # DM last week, Stop this week
-+    prompt(d, 2, B, 2, "sent", sent=MON + 10 * H)
-+    d.conn.execute("INSERT INTO dm_event (discord_user_id, kind, at) VALUES (?, 'stop', ?)", (A, MON + 5 * H))
-+    d.conn.commit()
-+    w = ctx(d)["weeks"][0]
-+    assert (w["stops"], w["s3"]) == (1, 50.0)
-+
-+
-+def test_linked_by_week_from_the_sync_record(tmp_path):
-+    from recommender.feedback.identity import SeerrUser, sync_from_seerr
-+    from recommender.feedback.store import FeedbackStore
-+    d = DB(tmp_path / "e.db")
-+    run = d.start_run("collect")
-+    d.save_snapshot(run, {"plays": [{"user_id": 1, "user": "a", "date": NOW, "tmdb_id": 1, "media_type": "movie"},
-+                                    {"user_id": 2, "user": "b", "date": NOW, "tmdb_id": 1, "media_type": "movie"}]})
-+
-+    class FakeSeerr:
-+        pass
-+    import recommender.feedback.identity as ident
-+    orig = ident.fetch_seerr_users
-+    ident.fetch_seerr_users = lambda s: [SeerrUser(1, "a", [A])]
-+    try:
-+        sync_from_seerr(FakeSeerr(), FeedbackStore(d), now=MON + 3 * H)
-+    finally:
-+        ident.fetch_seerr_users = orig
-+    c = ctx(d)
-+    assert c["weeks"][0]["linked"] == {"linked": 1, "active": 2, "share": 0.5}
-+    assert c["weeks"][1]["linked"] is None                       # before recording started
-+    page = TestClient(build(_cfg(tmp_path), _secrets(), d)[0], base_url=BASE).get("/feedback").text
-+    assert "1 of 2, 50%" in page and "not recorded" in page
-+
-+
-+def test_weekly_coverage_failure_never_fails_the_sync(tmp_path, monkeypatch):
-+    from recommender.feedback import identity as ident
-+    from recommender.feedback.store import FeedbackStore
-+    d = DB(tmp_path / "e.db")
-+    monkeypatch.setattr(ident, "fetch_seerr_users", lambda s: [ident.SeerrUser(1, "a", [A])])
-+    monkeypatch.setattr(ident, "coverage", lambda db: 1 / 0)
-+    rep = ident.sync_from_seerr(object(), FeedbackStore(d), now=NOW)
-+    assert rep.linked == 1 and not d.conn.in_transaction
-+
-+
-+def test_digest_people_counted_once_across_linking(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    run, recs = _digest(d)
-+    dg = d.conn.execute("SELECT id FROM digest").fetchone()[0]
-+    d.conn.execute("UPDATE feedback SET plex_user_id = NULL WHERE discord_user_id = ? AND rec_id = ?", (A, recs[1]))
-+    d.conn.commit()
-+    (g,) = ctx(d)["digests"]
-+    assert (g["linked"], g["unlinked"], g["people"]) == (2, 2, 3)
-diff --git a/tests/test_web_identity.py b/tests/test_web_identity.py
-new file mode 100644
-index 0000000..8156fc3
---- /dev/null
-+++ b/tests/test_web_identity.py
-@@ -0,0 +1,337 @@
-+"""T26: the identity page: coverage, flags, member search, link / unlink / release (M4.2–M4.5, M5.6).
-+Synthetic people and IDs only."""
 +
 +import pytest
-+from fastapi.testclient import TestClient
-+from test_web import BASE, _cfg, _secrets
 +
-+from recommender.clients.base import ApiError
-+from recommender.console.main import build
-+from recommender.db import DB
-+from recommender.feedback.identity import SeerrUser, apply_sync
++from recommender.config import Config
++from recommender.db import DB, SCHEMA
++from recommender.rules import (Context, RuleRefused, active_rules, add_rule, all_rules, context_from, remove_rule,
++                               validate)
 +
-+ALEX, SAM, KAI = "100000000000000001", "100000000000000002", "100000000000000003"
-+NOW = 1_800_000_000
-+DAY = 86400
++NOW = 1_800_000_000.0
++LANES = {"movie": (3, "movie"), "tv": (2, "tv"), "anime_movie": (1, "movie"), "anime_tv": (1, "tv")}
++
++
++def ctx(**kw):
++    return Context(lanes=dict(LANES), **kw)
++
++
++def pin(tid=1, lane="movie", mt="movie", **kw):
++    return {"kind": "pin", "media_type": mt, "tmdb_id": tid, "title": f"T{tid}", "lane": lane, **kw}
++
++
++def block(tid=1, mt="movie"):
++    return {"kind": "block", "media_type": mt, "tmdb_id": tid, "title": f"T{tid}"}
 +
 +
 +@pytest.fixture
-+def env(tmp_path):
-+    d = DB(tmp_path / "e.db")
++def d(tmp_path):
++    return DB(tmp_path / "e.db")
++
++
++def save(d, new, c=None, **kw):
++    rid = add_rule(d.conn, new, c or ctx(), NOW, **kw)
++    d.conn.commit()
++    return rid
++
++
++# --- schema ------------------------------------------------------------------------------------------
++def test_v5_applies_on_a_v4_db_with_data(tmp_path):
++    p = tmp_path / "e.db"
++    c = sqlite3.connect(p)
++    for script in SCHEMA[:4]:
++        c.executescript(script)
++    c.execute("PRAGMA user_version = 4")
++    c.execute("INSERT INTO run (started_at, kind, status) VALUES (1, 'run', 'ok')")
++    c.commit()
++    c.close()
++    d = DB(p)
++    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 5 == len(SCHEMA)
++    tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
++    assert {"owner_rule", "run_rule"} <= tables
++    assert d.conn.execute("SELECT COUNT(*) FROM run").fetchone()[0] == 1
++    assert sqlite3.connect(tmp_path / "e.db.pre-v5").execute("PRAGMA user_version").fetchone()[0] == 4
++    DB(p)                                                        # idempotent
++    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 5
++
++
++# --- validation (M3.4) ---------------------------------------------------------------------------------
++def test_unknown_genre_refused(d):
++    with pytest.raises(RuleRefused, match="unknown genre"):
++        save(d, {"kind": "seed_genre", "genre": "Cozy"})
++    with pytest.raises(RuleRefused, match="unknown genre"):
++        save(d, {"kind": "seed_genre", "genre": "animation"})       # names exactly as listed
++    rid = save(d, {"kind": "seed_genre", "genre": "Animation"})
++    assert all_rules(d.conn)[0].id == rid and all_rules(d.conn)[0].genre == "Animation"
++
++
++@pytest.mark.parametrize("bad", [
++    {"kind": "mute", "media_type": "movie", "tmdb_id": 1, "title": "T"},
++    {"kind": "block", "media_type": "film", "tmdb_id": 1, "title": "T"},
++    {"kind": "block", "media_type": "movie", "tmdb_id": 0, "title": "T"},
++    {"kind": "block", "media_type": "movie", "tmdb_id": "12", "title": "T"},
++    {"kind": "block", "media_type": "movie", "tmdb_id": True, "title": "T"},
++    {"kind": "block", "media_type": "movie", "tmdb_id": 1, "title": "  "},
++    {"kind": "block", "media_type": "movie", "tmdb_id": 1, "title": "T", "lane": "movie"},
++    {"kind": "seed_title", "media_type": "movie", "tmdb_id": 1, "title": "T", "genre": "Drama"},
++    {"kind": "seed_genre", "genre": "Drama", "tmdb_id": 5},
++    {"kind": "block", "media_type": "movie", "tmdb_id": 1, "title": "T", "note": "x" * 501},
++])
++def test_unknown_or_malformed_titles_refused(d, bad):
++    with pytest.raises(RuleRefused):
++        save(d, bad)
++    assert all_rules(d.conn) == []
++
++
++def test_duplicates_refused(d):
++    save(d, block(1))
++    with pytest.raises(RuleRefused, match="already saved"):
++        save(d, block(1))
++    save(d, block(1, mt="tv"))                                   # same id, other media type: another title
++    save(d, {"kind": "seed_genre", "genre": "Horror"})
++    with pytest.raises(RuleRefused, match="already saved"):
++        save(d, {"kind": "seed_genre", "genre": "Horror"})
++
++
++def test_pin_and_block_conflict_refused(d):
++    save(d, block(1))
++    with pytest.raises(RuleRefused, match="both pinned and blocked"):
++        save(d, pin(1))
++    save(d, pin(2))
++    with pytest.raises(RuleRefused, match="both pinned and blocked"):
++        save(d, block(2))
++    save(d, {"kind": "seed_title", "media_type": "movie", "tmdb_id": 2, "title": "T2"})   # seeds don't conflict
++
++
++def test_two_pins_of_one_title_refused_even_in_other_lanes(d):
++    save(d, pin(1, lane="movie"))
++    with pytest.raises(RuleRefused, match="already saved"):
++        save(d, pin(1, lane="anime_movie"))
++
++
++def test_pins_over_lane_cap_refused(d):
++    save(d, pin(1, lane="anime_movie"))
++    with pytest.raises(RuleRefused, match="already has 1 pin"):
++        save(d, pin(2, lane="anime_movie"))
++    for t in (10, 11, 12):
++        save(d, pin(t))
++    with pytest.raises(RuleRefused, match="never adds one"):
++        save(d, pin(13))
++
++
++def test_pin_refused_hard_rules(d):
++    c = ctx(have={("movie", 1)}, have_tvdb={777}, recommended={("movie", 2)}, kids=frozenset({("movie", 3)}))
++    for tid, why in ((1, "already on the server"), (2, "recommended before"), (3, "maintainerr_keep_kids")):
++        with pytest.raises(RuleRefused, match=why):
++            save(d, pin(tid), c)
++    with pytest.raises(RuleRefused, match="takes shows"):
++        save(d, pin(4, lane="tv"), c)                            # wrong lane for the media type
++    with pytest.raises(RuleRefused, match="unknown lane"):
++        save(d, pin(4, lane="docs"), c)
++    with pytest.raises(RuleRefused, match="no TVDB id"):
++        save(d, pin(5, lane="tv", mt="tv"), c, tvdb_id=None)
++    with pytest.raises(RuleRefused, match="already on the server"):
++        save(d, pin(6, lane="tv", mt="tv"), c, tvdb_id=777)      # on Sonarr by TVDB id
++    assert all_rules(d.conn) == []
++    save(d, pin(7, lane="tv", mt="tv"), c, tvdb_id=888)
++    save(d, pin(8, lane="tv", mt="tv"), c)                       # not looked up: checked at run time (T30)
++    # hard rules are for pins: blocking or seed-excluding a title already on the server is fine
++    save(d, block(1), c)
++    save(d, {"kind": "seed_title", "media_type": "movie", "tmdb_id": 3, "title": "T3"}, c)
++
++
++def test_validation_sees_rules_saved_in_between(d):
++    """add_rule re-reads the rules in force inside the write, so a stale list can't let a second pin through."""
++    stale = active_rules(d.conn)
++    save(d, pin(1, lane="anime_movie"))
++    validate(pin(2, lane="anime_movie"), stale, ctx())          # the stale view would allow it...
++    with pytest.raises(RuleRefused):
++        save(d, pin(2, lane="anime_movie"))                      # ...the write doesn't
++
++
++# --- removal (M3.5) ----------------------------------------------------------------------------------
++def test_soft_delete_keeps_history(d):
++    rid = save(d, block(1))
++    assert remove_rule(d.conn, rid, NOW + 60)
++    d.conn.commit()
++    assert active_rules(d.conn) == []
++    (r,) = all_rules(d.conn)
++    assert r.id == rid and r.removed_at == NOW + 60 and not r.active
++    assert not remove_rule(d.conn, rid, NOW + 120)               # already removed: nothing changes
++    assert all_rules(d.conn)[0].removed_at == NOW + 60
++    assert not remove_rule(d.conn, 999, NOW)
++    save(d, pin(1))                                              # the block is gone, so a pin is allowed now
++    save(d, block(2))
++    assert [x.kind for x in active_rules(d.conn)] == ["pin", "block"]
++
++
++def test_used_up_pin_frees_its_slot_and_cant_be_removed(d):
++    rid = save(d, pin(1, lane="anime_movie"))
++    d.conn.execute("UPDATE owner_rule SET consumed_run_id = 9 WHERE id = ?", (rid,))
++    d.conn.commit()
++    assert active_rules(d.conn) == []
++    assert not remove_rule(d.conn, rid, NOW)
++    save(d, pin(2, lane="anime_movie"))
++
++
++# --- context from the DB ------------------------------------------------------------------------------
++def test_context_from_latest_snapshot_and_recommended(d):
++    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
++    c0 = context_from(d, cfg)
++    assert c0.have == set() and c0.lanes["anime_tv"] == (1, "tv") and c0.lanes["movie"] == (3, "movie")
 +    run = d.start_run("collect")
-+    plays = ([{"user_id": 101, "user": "alex", "date": NOW - i * DAY, "tmdb_id": 1, "media_type": "movie"} for i in range(6)]
-+             + [{"user_id": 102, "user": "sam", "date": NOW - i * DAY, "tmdb_id": 1, "media_type": "movie"} for i in range(3)]
-+             + [{"user_id": 103, "user": "kai", "date": NOW, "tmdb_id": 1, "media_type": "movie"}])
-+    d.save_snapshot(run, {"plays": plays})
-+    apply_sync(d.conn, [SeerrUser(101, "alex", [ALEX])], NOW)        # alex linked from Seerr; sam and kai not in Seerr
++    d.save_snapshot(run, {"radarr": [{"tmdb_id": 1}], "sonarr": [{"tmdb_id": None, "tvdb_id": 70}],
++                          "library": {"movies": [{"tmdb_id": 2}]}, "requests": [{"media_type": "tv", "tmdb_id": 3}],
++                          "exclusions": {"movie": [4], "tv_tvdb": [71]}, "plays": []})
++    live = d.start_run("run")
++    d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                   " added_at, status) VALUES (?, 'movie', 'movie', 5, 'x', 0.5, '[]', '{}', 0, 'added')", (live,))
 +    d.conn.commit()
-+    app = build(_cfg(tmp_path), _secrets(), d)[0]
-+    calls = []
-+
-+    def search(q):
-+        calls.append(q)
-+        return [{"id": SAM, "username": "sammy", "display": "Sam W"}, {"id": ALEX, "username": "alexr", "display": "Alex R"}]
-+    app.state.member_search = search
-+    return d, app, TestClient(app, base_url=BASE), calls
-+
-+
-+def post(app, client, path, **data):
-+    return client.post(path, headers={"Origin": BASE}, data={"csrf_token": app.state.csrf.issue(), **data},
-+                       follow_redirects=False)
-+
-+
-+def ident(d, pid):
-+    r = d.conn.execute("SELECT * FROM identity WHERE plex_user_id = ?", (pid,)).fetchone()
-+    return dict(r) if r else None
-+
-+
-+def test_coverage_displayed(env):
-+    d, app, client, _ = env
-+    page = client.get("/identity").text
-+    assert "Active viewers linked: <strong>1 of 3</strong>" in page and "60% of plays" in page
-+    assert ALEX not in page and "…0001" in page                     # Discord IDs masked, never in full
-+
-+
-+def test_manual_link_from_search(env):
-+    d, app, client, calls = env
-+    page = client.get("/identity?search_for=102&q=sa").text
-+    assert calls == ["sa"] and "Sam W" in page and "Link to sam" in page
-+    assert "linked to alex: unlink there first" in page             # Alex's Discord user is taken
-+    r = post(app, client, "/identity/102/link", discord_user_id=SAM)
-+    assert r.status_code == 303 and r.headers["location"].startswith("/identity?done=linked")
-+    assert (ident(d, 102)["discord_user_id"], ident(d, 102)["source"], ident(d, 102)["manual_lock"]) == (SAM, "manual", 1)
-+    assert ident(d, 102)["plex_name"] == "sam"                      # a row created from the snapshot's account name
-+    apply_sync(d.conn, [SeerrUser(101, "alex", [ALEX]), SeerrUser(102, "sam", [KAI])], NOW + 3600)   # M4.3
-+    d.conn.commit()
-+    assert ident(d, 102)["discord_user_id"] == SAM
-+
-+
-+def test_link_is_one_to_one(env):
-+    d, app, client, _ = env
-+    r = post(app, client, "/identity/102/link", discord_user_id=ALEX)
-+    assert "done=taken" in r.headers["location"]
-+    assert ident(d, 102) is None and ident(d, 101)["discord_user_id"] == ALEX
-+
-+
-+def test_unlink_locks(env):
-+    d, app, client, _ = env
-+    assert "done=unlinked" in post(app, client, "/identity/101/unlink").headers["location"]
-+    assert (ident(d, 101)["discord_user_id"], ident(d, 101)["manual_lock"]) == (None, 1)
-+    apply_sync(d.conn, [SeerrUser(101, "alex", [ALEX])], NOW + 3600)  # Seerr still has the ID: not relinked
-+    d.conn.commit()
-+    assert ident(d, 101)["discord_user_id"] is None
-+    assert "Let Seerr manage it again" in client.get("/identity").text
-+    assert "done=released" in post(app, client, "/identity/101/release").headers["location"]
-+    apply_sync(d.conn, [SeerrUser(101, "alex", [ALEX])], NOW + 7200)
-+    d.conn.commit()
-+    assert (ident(d, 101)["discord_user_id"], ident(d, 101)["source"]) == (ALEX, "seerr")
-+
-+
-+def test_release_only_for_an_account_unlinked_by_hand(env):
-+    d, app, client, _ = env
-+    assert "done=not_unlinked" in post(app, client, "/identity/101/release").headers["location"]
-+    assert ident(d, 101)["discord_user_id"] == ALEX
-+
-+
-+def test_not_me_flag_listed_and_cleared_by_the_owner(env):
-+    d, app, client, _ = env
-+    d.conn.execute("UPDATE identity SET flagged = 'not_me' WHERE plex_user_id = 101")
-+    d.conn.execute("INSERT INTO discord_optout VALUES (?, 'not_me', ?)", (ALEX, NOW))
-+    d.conn.commit()
-+    page = client.get("/identity").text
-+    assert "Needs your attention" in page and "Not me" in page and "they said Not me" in page
-+    post(app, client, "/identity/101/unlink")                       # the owner fixes the wrong link
-+    assert ident(d, 101)["flagged"] is None
-+    assert "Needs your attention" not in client.get("/identity").text
-+    # the Discord user who said "Not me" is then linked to their own account: the opt-out is lifted
-+    post(app, client, "/identity/103/link", discord_user_id=ALEX)
-+    assert d.conn.execute("SELECT 1 FROM discord_optout WHERE discord_user_id = ?", (ALEX,)).fetchone() is None
-+    assert d.conn.execute("SELECT kind FROM dm_event WHERE discord_user_id = ?", (ALEX,)).fetchone()[0] == "relink"
-+
-+
-+def test_a_stop_is_never_lifted_by_a_link(env):
-+    d, app, client, _ = env
-+    d.conn.execute("INSERT INTO discord_optout VALUES (?, 'stop', ?)", (SAM, NOW))
-+    d.conn.commit()
-+    post(app, client, "/identity/102/link", discord_user_id=SAM)
-+    assert d.conn.execute("SELECT reason FROM discord_optout WHERE discord_user_id = ?", (SAM,)).fetchone()[0] == "stop"
-+
-+
-+def test_unknown_account_and_bad_ids_refused(env):
-+    d, app, client, _ = env
-+    assert post(app, client, "/identity/999/link", discord_user_id=SAM).status_code == 404
-+    assert post(app, client, "/identity/999/unlink").status_code == 404
-+    for bad in ("0" + SAM[1:], "12345", "not-an-id", SAM + "x"):
-+        assert "done=unknown_member" in post(app, client, "/identity/102/link", discord_user_id=bad).headers["location"]
-+    assert ident(d, 102) is None
-+
-+
-+def test_writes_need_csrf(env):
-+    d, app, client, _ = env
-+    assert client.post("/identity/102/link", headers={"Origin": BASE}, data={"discord_user_id": SAM}).status_code == 403
-+    assert client.post("/identity/101/unlink", headers={"Origin": "http://evil.example"},
-+                       data={"csrf_token": app.state.csrf.issue()}).status_code == 403
-+    assert ident(d, 102) is None and ident(d, 101)["discord_user_id"] == ALEX
-+
-+
-+def test_search_failure_shows_status_not_detail(env):
-+    d, app, client, _ = env
-+
-+    def failing(q):
-+        raise ApiError("GET https://discord.com/api/v10/guilds/1/members/search?token=SECRET", status=429)
-+    app.state.member_search = failing
-+    page = client.get("/identity?search_for=102&q=sa").text
-+    assert "Discord search failed (status 429)" in page and "SECRET" not in page
-+
-+
-+def test_search_off_without_token_or_guild(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    app = build(_cfg(tmp_path), _secrets(), d)[0]
-+    assert getattr(app.state, "member_search", None) is None
-+    page = TestClient(app, base_url=BASE).get("/identity?search_for=1&q=x").text
-+    assert "Member search is off" in page
-+    cfg = _cfg(tmp_path)
-+    cfg.discord.guild_id = "123456789012345678"
-+    app2 = build(cfg, _secrets(token="t"), d)[0]
-+    assert app2.state.member_search is not None
-+
-+
-+def test_member_search_client_never_retries(tmp_path, monkeypatch):
-+    from recommender.console import main
-+    made = {}
-+    real = main.DiscordRest
-+
-+    def spy(token, **kw):
-+        made.update(kw)
-+        return real(token, **kw)
-+    monkeypatch.setattr(main, "DiscordRest", spy)
-+    cfg = _cfg(tmp_path)
-+    cfg.discord.guild_id = "123456789012345678"
-+    build(cfg, _secrets(token="t"), DB(tmp_path / "e.db"))
-+    assert made.get("retries") == 0
-+
-+
-+def test_identity_page_without_snapshot(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    page = TestClient(build(_cfg(tmp_path), _secrets(), d)[0], base_url=BASE).get("/identity").text
-+    assert "No snapshot yet" in page and "hasn't run yet" in page
-+
-+
-+# --- edge cases (tester, T26) ---------------------------------------------------------------------
-+
-+def test_rows_without_plays_and_active_viewers_without_rows(env):
-+    d, app, client, _ = env
-+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, updated_at)"
-+                   " VALUES (555, 'ghost', ?, 'seerr', ?)", (KAI, NOW))
-+    d.conn.commit()
-+    page = client.get("/identity").text
-+    assert "ghost" in page and "not active this year" in page          # row with no plays
-+    assert "kai" in page and "not linked" in page                       # active viewer with no row
-+    assert KAI not in page and "…0003" in page
-+    assert page.count('id="p') == 4                                     # alex, sam, kai, ghost
-+
-+
-+def test_link_same_discord_id_again_is_idempotent(env):
-+    d, app, client, _ = env
-+    post(app, client, "/identity/102/link", discord_user_id=SAM)
-+    before = ident(d, 102)
-+    r = post(app, client, "/identity/102/link", discord_user_id=SAM)
-+    assert "done=linked" in r.headers["location"]
-+    after = ident(d, 102)
-+    assert (after["discord_user_id"], after["source"], after["manual_lock"]) == (SAM, "manual", 1)
-+    assert d.conn.execute("SELECT COUNT(*) FROM identity WHERE discord_user_id = ?", (SAM,)).fetchone()[0] == 1
-+    assert d.conn.execute("SELECT COUNT(*) FROM dm_event").fetchone()[0] == 0   # no relink event without an opt-out
-+    assert before["plex_name"] == after["plex_name"]
-+
-+
-+def test_unlink_active_viewer_without_a_row_creates_a_locked_row(env):
-+    d, app, client, _ = env
-+    assert ident(d, 103) is None
-+    r = post(app, client, "/identity/103/unlink")
-+    assert "done=unlinked" in r.headers["location"]
-+    row = ident(d, 103)
-+    assert (row["discord_user_id"], row["manual_lock"], row["source"], row["plex_name"]) == (None, 1, "manual", "kai")
-+    assert "unlinked by hand" in client.get("/identity").text
-+    apply_sync(d.conn, [SeerrUser(103, "kai", [KAI])], NOW + 3600)       # the sync respects the lock
-+    d.conn.commit()
-+    assert ident(d, 103)["discord_user_id"] is None
-+
-+
-+def test_release_then_sync_may_relink(env):
-+    d, app, client, _ = env
-+    post(app, client, "/identity/101/unlink")
-+    assert "done=released" in post(app, client, "/identity/101/release").headers["location"]
-+    assert ident(d, 101)["manual_lock"] == 0
-+    apply_sync(d.conn, [SeerrUser(101, "alex", [ALEX])], NOW + 3600)
-+    d.conn.commit()
-+    assert ident(d, 101)["discord_user_id"] == ALEX
-+
-+
-+def test_mixed_flags_not_me_dropped_other_flag_survives(env):
-+    d, app, client, _ = env
-+    d.conn.execute("UPDATE identity SET flagged = 'not_me | owner note' WHERE plex_user_id = 101")
-+    d.conn.commit()
-+    page = client.get("/identity").text
-+    assert "Not me" in page and "owner note" in page
-+    post(app, client, "/identity/101/unlink")
-+    assert ident(d, 101)["flagged"] == "owner note"
-+    d.conn.execute("UPDATE identity SET flagged = 'not_me | seerr: boom | other' WHERE plex_user_id = 101")
-+    d.conn.commit()
-+    post(app, client, "/identity/101/link", discord_user_id=ALEX)
-+    assert ident(d, 101)["flagged"] == "other"
-+
-+
-+def test_seerr_flag_shown_without_prefix_and_not_me_is_a_flag_row(env):
-+    d, app, client, _ = env
-+    d.conn.execute("UPDATE identity SET flagged = 'seerr: the Discord ID saved in Seerr isn''t valid' WHERE plex_user_id = 101")
-+    d.conn.commit()
-+    page = client.get("/identity").text
-+    assert "Needs your attention" in page and "the Discord ID saved in Seerr" in page and "seerr:" not in page
-+
-+
-+def test_snapshot_cache_picks_up_a_newer_snapshot(env):
-+    d, app, client, _ = env
-+    assert "1 of 3" in client.get("/identity").text
-+    run2 = d.start_run("collect")
-+    d.save_snapshot(run2, {"plays": [{"user_id": 101, "user": "alex", "date": NOW + 1, "tmdb_id": 1, "media_type": "movie"},
-+                                     {"user_id": 104, "user": "robin", "date": NOW + 1, "tmdb_id": 1, "media_type": "movie"}]})
-+    d.conn.commit()
-+    page = client.get("/identity").text
-+    assert "1 of 2" in page and "robin" in page
-+
-+
-+def test_discord_ids_never_shown_unmasked_outside_the_link_form(env):
-+    d, app, client, _ = env
-+    d.conn.execute("INSERT INTO discord_optout VALUES (?, 'stop', ?)", (SAM, NOW))
-+    d.conn.commit()
-+    post(app, client, "/identity/102/link", discord_user_id=SAM)
-+    for url in ("/identity", "/identity?search_for=103&q=sa", "/feedback"):
-+        text = client.get(url).text
-+        assert ALEX not in text, url                 # linked or taken: never in the HTML
-+        assert SAM not in text.replace(f'value="{SAM}"', ""), url   # only a link form's hidden value may carry an ID
-+
-+
-+def test_blank_query_does_not_search(env):
-+    d, app, client, calls = env
-+    client.get("/identity?search_for=102&q=%20%20")
-+    assert calls == []
-+
-+
-+def test_no_member_ids_in_logs_on_search_failure(env, caplog):
-+    d, app, client, _ = env
-+
-+    def failing(q):
-+        raise ApiError("boom " + SAM, status=500)
-+    app.state.member_search = failing
-+    with caplog.at_level("DEBUG"):
-+        client.get("/identity?search_for=102&q=sa")
-+    assert SAM not in caplog.text
-+
-+
-+def test_member_already_linked_here_gets_no_link_button(env):
-+    d, app, client, _ = env
-+    page = client.get("/identity?search_for=101&q=al").text
-+    assert "already linked to this account" in page and f'value="{ALEX}"' not in page   # no Link form for Alex R
-+
-+
-+def test_seerr_relink_with_a_not_me_optout_needs_attention(env):
-+    d, app, client, _ = env
-+    d.conn.execute("INSERT INTO discord_optout VALUES (?, 'not_me', ?)", (ALEX, NOW))
-+    d.conn.commit()
-+    page = client.get("/identity").text
-+    assert "Needs your attention" in page and "check this link" in page
-+
-+
-+def test_busy_db_shows_a_notice_and_writes_nothing(env, monkeypatch):
-+    import sqlite3
-+    d, app, client, _ = env
-+
-+    def busy(fn, busy_ms=None):
-+        raise sqlite3.OperationalError("database is locked")
-+    monkeypatch.setattr(app.state.store, "write_now", busy)
-+    r = post(app, client, "/identity/102/link", discord_user_id=SAM)
-+    assert r.status_code == 303 and "done=busy" in r.headers["location"]
-+    assert ident(d, 102) is None
-+    assert "The database is busy" in client.get("/identity?done=busy").text
-+
-+
-+def test_search_with_an_unexpected_answer_shows_a_notice(env):
-+    d, app, client, _ = env
-+
-+    def odd(q):
-+        raise KeyError("user")
-+    app.state.member_search = odd
-+    page = client.get("/identity?search_for=102&q=sa").text
-+    assert "unexpected answer" in page
-+
-+
-+def test_names_follow_display_names_with_the_account_beside(env):
-+    d, app, client, _ = env
-+    run = d.start_run("run")
-+    d.conn.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, user_name, plex_user_id, display_name)"
-+                   " VALUES (?, 'movie', 'movie', 1, 'sam', 102, 'Sammy W')", (run,))
-+    d.conn.commit()
-+    page = client.get("/identity").text
-+    assert "Sammy W <span class=\"muted\">(Plex account sam)</span>" in page
-+    from recommender.feedback.identity import coverage
-+    assert {u["name"] for u in coverage(d)["unlinked"]} == {"Sammy W", "kai"}
++    c = context_from(d, cfg, kids=frozenset({("movie", 6)}))
++    assert c.have == {("movie", 1), ("movie", 2), ("tv", 3), ("movie", 4)} and c.have_tvdb == {70, 71}
++    assert c.recommended == {("movie", 5)} and ("movie", 6) in c.kids

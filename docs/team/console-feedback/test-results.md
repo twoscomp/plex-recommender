@@ -1,42 +1,33 @@
-Task: T26    Date: 2026-12-01    Result: PASS
-Suite: 964/964 passed  (command: uv run pytest -q)
+Task: T28    Date: 2026-12-01    Result: FAIL
+Suite: 1086/1090 passed  (command: uv run pytest -q); 4 failures, all one new test, all a source bug (below)
 
-New/changed tests (this run; 21 added, all in tests/):
-tests/test_feedback_views.py
-- test_week_start_exactly_monday_midnight_and_one_second_before: Monday 00:00 is its own week, 1 s earlier is the prior week (M1.9)
-- test_week_start_across_fall_back_dst: 25-hour week, 8 distinct labels across the DST change
-- test_prompt_at_exact_week_boundary_lands_in_new_week
-- test_cap_exactly_cap_is_fine_and_cap_plus_one_violates (S4)
-- test_cap_prompts_exactly_7_days_apart_are_not_in_one_window (and 1 s short is a violation)
-- test_cap_counts_sending_and_expired_but_not_undeliverable_or_dropped
-- test_quiet_hours_boundaries: 22:00 and 08:59:59 in, 21:59:59 and 09:00 out, midnight in
-- test_sending_unknown_threshold: exactly 600 s not unknown, 601 s unknown
-- test_digest_with_no_picks_and_with_no_answers (M6.14)
-- test_empty_db_context_and_page
-- test_kids_prompt_counts_as_violation
-tests/test_web_identity.py
-- test_rows_without_plays_and_active_viewers_without_rows (M4.2, M4.5)
-- test_link_same_discord_id_again_is_idempotent (M4.4)
-- test_unlink_active_viewer_without_a_row_creates_a_locked_row; sync respects the lock (M4.3)
-- test_release_then_sync_may_relink
-- test_mixed_flags_not_me_dropped_other_flag_survives (" | " joined flags; M5.6)
-- test_seerr_flag_shown_without_prefix_and_not_me_is_a_flag_row
-- test_snapshot_cache_picks_up_a_newer_snapshot
-- test_discord_ids_never_shown_unmasked_outside_the_link_form (/identity, search view, /feedback)
-- test_blank_query_does_not_search
-- test_no_member_ids_in_logs_on_search_failure
+New/changed tests (all in tests/test_rules.py, 93 added cases across 33 test functions; the 5 tests the task names already existed):
+- test_normalise_refusals_say_why (17 cases): every refusal path in normalise, message asserted (unknown kind, media type, tmdb id 0/negative/float/None, title empty/301, genre on title rule, note 501, lane on block/seed, lane/id on genre rule, unknown/None genre)
+- test_boundary_lengths_accepted_and_normalised: title 300 and note 500 accepted, stripped; blank note -> None
+- test_wrong_typed_json_values_are_refused_not_crashes (6 cases): FAILS 4/6, see Failures
+- test_every_profile_genre_name_is_accepted (24, from GENRE_NAMES) / test_near_miss_genre_names_refused (case, whitespace, "Sci-Fi", "Other", empty) (M3.4)
+- test_pins_exactly_at_cap_ok_one_over_refused (4 lanes, caps 3/2/1/1); test_other_lanes_and_non_pins_dont_count_toward_the_cap; test_removed_pin_frees_a_cap_slot (M3.2)
+- test_pin_in_each_lane_with_matching_or_mismatched_media_type (4 lanes x 2 types); test_mismatch_message_names_both_sides; test_pin_without_lane_or_empty_lane_refused
+- test_tvdb_tristate (False / None / int in have_tvdb / int not in / 0); test_tvdb_value_is_ignored_for_movies_and_for_non_pins; test_tvdb_false_is_not_confused_with_zero_in_have_tvdb
+- test_pin_of_already_recommended_title_refused_per_media_type; test_have_is_keyed_by_media_type; test_refusal_precedence_is_stable_have_before_recommended_before_kids
+- test_same_id_across_media_types_never_conflicts; test_same_id_same_media_type_conflicts_both_ways_with_reason (message names the earlier rule)
+- test_removed_rule_no_longer_blocks_a_new_one; test_consumed_pin_no_longer_blocks_a_block_or_a_new_pin_of_the_same_title; test_remove_rule_on_consumed_pin_changes_nothing; test_all_rules_newest_first_and_includes_removed_and_consumed; test_refused_save_writes_nothing_and_rule_roundtrips (M3.5)
+- test_v5_is_purely_additive_existing_table_definitions_unchanged (v4 tables/indexes byte-identical; v5 adds exactly owner_rule, owner_rule_active, run_rule)
+- test_v4_era_queries_still_work_on_a_v5_db (v4-column inserts/selects, start_run, recommended_keys on a migrated DB)
+- test_code_with_four_schemas_leaves_a_v5_db_alone (monkeypatched SCHEMA[:4]: user_version stays 5, rows intact, no pre-v6 copy, no new files besides WAL/SHM)
+- test_pre_v5_copy_is_a_v4_snapshot_with_the_data_and_is_not_overwritten; test_fresh_db_makes_no_premigration_copy
+- test_run_rule_primary_key_is_run_and_rule; test_owner_rule_required_columns
 
-Mutation check: changed the cap window `>= 7 * 86400` to `> 7 * 86400` in views_feedback.py; test_cap_prompts_exactly_7_days_apart_are_not_in_one_window failed. Restored; `git diff --stat src` identical to before; 17/17 in the file pass.
+Failures:
+- tests/test_rules.py::test_wrong_typed_json_values_are_refused_not_crashes[bad0, bad1, bad4, bad5]
+  - {"kind":"seed_genre","genre":["Drama"]} and genre={"a":1}: TypeError unhashable (`genre not in GENRES`, a frozenset) at src/recommender/rules.py:129
+  - title=5: AttributeError 'int' has no 'strip' at rules.py:117 ((new.get("title") or "").strip())
+  - note=5: AttributeError at rules.py:111 ((new.get("note") or "").strip())
+  - Cause: normalise assumes strings. Console input is JSON/form data, so a wrong type becomes a 500 instead of a RuleRefused with a reason (spec M3.4: every refusal says why). Fix: check isinstance(..., str) before strip/membership (also media_type/kind lists are already safe because they test against tuples). Tests are correct; not weakened.
 
-Failures: none.
-
-Notes (not failures):
-- A search result's Link form carries the full Discord ID of the candidate in a hidden input (needed for the POST). Linked and "taken" members' IDs never appear. The page is owner-only, so this looks acceptable, but it is "full ID in HTML" for unlinked candidates; the test allows only that one spot.
-- Dropped-DM reasons are logs only (documented decision in the views_feedback docstring); not tested beyond the dropped count.
+Mutation check: changed `len(pins) >= cap` to `> cap` in rules.py:164; 12 tests failed (the cap tests above plus test_pins_over_lane_cap_refused). Restored from a backup; `git diff --stat src` identical to before, and the file byte-identical.
 
 Untested criteria (and why):
-- Real Discord REST search behaviour (Retry-After handling): no live calls; only the retries=1 wiring and the ApiError path are tested.
-
-## Re-run after review fixes (main session)
-Result: PASS. Suite 976/976. Fixed: same-pair relink after "Not me" (dm.py treats DMs before a `relink` dm_event as never sent, so the next DM is a first contact with "Not me"; no Link button for the member already linked to this row); delivered = `sent_at` recorded (an expired claim without it is "unknown"); quiet-hours breaches include unknown-outcome claims by claim time; S3 over viewers DM'd this week or last (≤ 100%); viewers linked by week from a kv record written by the hourly sync (best effort); busy DB → notice, nothing written; search: any unexpected error → notice; retries=0; holder-name fallback; sync time in Chicago; snapshot cache replaced atomically; digest people counted once; "Not me" opt-out on a Seerr relink listed under attention. New tests in test_dm.py, test_feedback_views.py, test_web_identity.py.
-Re-run after the reviewer's final notes (main session): PASS, 976/976.
+- T28 "rules config section goes into lineage.ENGINE_SECTIONS": no rules section was added to Config (rules live in the DB), and the existing classification test (tests/test_lineage.py:378) passes. Nothing to add unless a config section appears.
+- Concurrency of two saves (write_now transaction): add_rule is called in the caller's transaction; that FeedbackStore.write_now wiring isn't in T28 (T33). Only the stale-list case is tested.
+- Applying rules (block/pin/seed effects, kids keys, consumption, run_rule rows) is T29-T31.

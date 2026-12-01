@@ -234,7 +234,7 @@ diff $T/old-picks.txt $T/new-picks.txt && echo SAME
    **Expected:** `4 32 <run count>`, no exception (C7).
 2. `_next_run(cfg)` inside the built image, with media.yaml's environment (T15 review). Without zoneinfo the slot would silently land at 04:00 CST:
    ```bash
-   docker run --rm --network none -e TZ=America/Chicago -v $T/main:/data:ro --entrypoint python plex-recommender:$SHA -c '
+   docker run --rm --user "$(id -u):$(id -g)" --network none -e TZ=America/Chicago -v $T/main:/data:ro --entrypoint python plex-recommender:$SHA -c '
    import time
    from recommender.config import load_config
    from recommender.cli import _next_run
@@ -260,7 +260,7 @@ It needs the read keys in a throwaway container. They're piped from the engine c
 ```bash
 mkdir -p $T/live && cp $T/prod-copy.db $T/live/engine.db
 cp /servarrData/plex-recommender/config.yaml $T/live/config.yaml && chmod 600 $T/live/config.yaml
-docker run --rm --user "$(id -u):$(id -g)" --memory 256m -e TZ=America/Chicago -v $T/live:/data \
+docker run --rm --user "$(id -u):$(id -g)" --memory 256m --network smarthomeserver -e TZ=America/Chicago -v $T/live:/data \
   --env-file <(docker exec "$ECID" sh -c 'for v in TMDB_API_KEY TAUTULLI_API_KEY PLEX_TOKEN SEERR_API_KEY RADARR_API_KEY SONARR_API_KEY; do eval "printf \"%s=%s\n\" $v \"\$$v\""; done') \
   --entrypoint python "plex-recommender:$SHA" -c '
 import resource, subprocess, sys
@@ -653,6 +653,19 @@ Path B: use the earlier entry's shape: "7 Dec run on the untouched engine + O1b;
 | R22 | **The 7 Dec digest posts by surprise** (the `<SHA>` console has the digest code) | 2.5/D7 require `digest=False`; 3.4 check 5; §6 digest check; R-B or `digest_enabled: false` + console restart (outside the freeze) |
 
 ---
+
+## Rehearsal result on nuc8-2 (2026-12-01 09:25–09:31 Chicago, owner OK): **PASS → path A**
+
+`<SHA>` = `3418a24`, copied to nuc8-2 by `git archive` + rsync into `~/plex-recommender-3418a24` (nuc8-2 has no git clone; the old `~/plex-recommender` is kept for a rollback rebuild); image `sha256:626d45c61a7b…` (full ID in `~/t17/image-rehearsed.txt`), no healthcheck, `568:1001`, `["recommender"]`; `:latest` unchanged (`sha256:10767a3096da…`, the running engine). Suite at `3418a24`: 976 passed.
+- P1–P7: OK (prod `user_version` 2, no T9, latest snapshot 3, engine idle, 45 GB free, 2.2 GB available).
+- 2.2: snapshots 222/225/225 series; live 239; all 16 TV picks present.
+- 2.5: both images load the live config, `dry_run=False`, `schedule=0/10:00`; new image `digest=False dm=False`. Config mtime 2026-11-29 19:22 UTC (unchanged).
+- 2.6: exit 0, runs 1 and 3 `matched_all`, every lane `same_order`, 3/2/1/1 and 7/8/5/5, gaps none, stale/late/missing 0, archive 2533/2518 keys, 7.5 MB; rows `1|manual|backfill|1|0`, `3|topoff|backfill|3|0`, `1|7|7`, `3|25|25`; seed_user 243 per run; peak 99 MB.
+- 2.7: replay 1 and 3, every lane same, exit 0, peak 143 MB. 2.8: explain exit 0; `--json` 29 keys, empty only `gaps`/`other_lanes`; peak 41 MB.
+- 2.9: old vs new on snapshot 3: **SAME** (peak 91 / 99 MB).
+- 2.10: `:latest` opens the v4 copy (`4 32 3`); `('CST', 'CDT') 2026-12-07T10:00:00-06:00`; `2026-11-30T10:00:00-06:00 None`; last ok run 29 Nov 19:54 UTC. (Runbook fixes: 2.10.2 needs `--user`, since the config copy is mode 600.)
+- 2.11 (owner OK): `dry-run --fresh --no-llm`, exit 0, peak 112 MB; Plex 319/114/77/74 items, Radarr 465, Sonarr 239, Seerr 465 requests (no short-page error), Tautulli 1939/5556/1533/61 plays, resolution 98.7 % of watch time; every play has a friendly name. (Runbook fix: needs `--network smarthomeserver`, since the config reaches services by Swarm names.) `$T/live` removed.
+- 2.12: all peaks under 256 MB (max 143), no OOM.
 
 ## Local pre-rehearsal (2026-12-01, workstation; done)
 
