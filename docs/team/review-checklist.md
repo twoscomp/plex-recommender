@@ -68,6 +68,8 @@ when a new class of bug gets past the first review.
 
 - [ ] A shortcut that decides "nothing happened" reads complete data, never a display-capped list; a failure on our side (an outage) never consumes the owner's one-shot intent (a pin). A counterfactual is trusted only after the same machinery reproduces the real result. Lesson (T31).
 
+- [ ] A list cut to N for display sorts the most relevant first (what a change removed), and counts what it drops; a best-effort save in the console goes through `write_now` with short waits, returns the result unsaved on busy, and tells busy apart from a bug (`is_busy`, traceback logged). Lesson (T32).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

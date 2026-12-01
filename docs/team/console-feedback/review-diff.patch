@@ -1,27 +1,55 @@
+diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
+index 8bb0284..53db892 100644
+--- a/src/recommender/lineage.py
++++ b/src/recommender/lineage.py
+@@ -74,7 +74,7 @@ def run_inputs(results: list[Any]) -> dict:
+ 
+ def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
+                   trigger: str | None, lineage: str = "native", gaps: list[str] | tuple = (),
+-                  before=None, after=None) -> dict[str, int]:
++                  before=None, after=None, busy_ms: int | None = None) -> dict[str, int]:
+     """Write the cycle's lineage in one `write_now` transaction. Returns row counts.
+     `before(conn)` runs first and `after(conn)` last inside the same transaction (the backfill's
+     re-check and corrections); either may raise to roll everything back."""
+@@ -140,7 +140,7 @@ def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snaps
+             after(c)
+         return n
+ 
+-    return FeedbackStore(db).write_now(write)
++    return FeedbackStore(db).write_now(write, busy_ms=busy_ms)
+ 
+ 
+ def record_lineage(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
 diff --git a/src/recommender/preview.py b/src/recommender/preview.py
 new file mode 100644
-index 0000000..d372bec
+index 0000000..7c3a6c6
 --- /dev/null
 +++ b/src/recommender/preview.py
-@@ -0,0 +1,183 @@
-+"""Before/after preview of an owner rule (M3.3, G2): what this week's picks would be with the rule.
+@@ -0,0 +1,296 @@
++"""Before/after preview of an owner rule (M3.3, G2): what the next run would pick with the change.
 +
 +Two cycles over the latest snapshot, the current `recommended` set and the rules in force: one as is,
-+one with the proposed change (a new rule, or a rule removed). The LLM is held constant: each lane's
-+suggestions come from the latest live run's recorded inputs, because a changed profile changes the LLM
-+prompt, and a fresh answer would make LLM picks vanish spuriously. TMDB is cache-first and fetches on a
-+miss (NUCs and the internet only). The diff per lane: picks before → after, the runners-up (top 20) that
-+moved and what moved them, and notes (a lane whose taste profile becomes empty, seeds left out "and K
-+more").
++one with the proposed change (a new rule, or a rule removed). That's "the next run on the latest data":
++this week's picks are already in `recommended`, so a rule acts on what comes next, which is what the owner
++decides about (decision for T32; the page says so and shows the snapshot's date). The LLM is held
++constant: each lane's suggestions come from the latest live run's recorded inputs, because a changed
++profile changes the LLM prompt, and a fresh answer would make LLM picks vanish spuriously. TMDB reads the
++cache at any age and fetches only true misses (the 10 s budget can't absorb re-fetching aged rows).
 +
-+Decision for T32 (the T10 review's question): only the proposed cycle is persisted, as a `kind='preview'`
-+run (its lineage makes the why page work for previewed titles); the diff itself is the run's summary,
-+kept forever. Preview candidate rows are pruned after 30 days (`prune_previews`); the summary stays.
-+A preview never adds anything and never uses up a pin.
++The diff per lane: picks before → after; the runners-up (top 20) that moved, what the change removed
++first, then the biggest moves, with the weighted feature behind each move; titles that only shifted
++one place because another left are counted, not listed; the seeds the change leaves out (and K more);
++notes (a lane whose taste profile becomes empty, a pin that would be skipped and why).
++
++Only the proposed cycle is persisted, as a `kind='preview'` run, through `write_now` with short busy
++waits; if the DB is busy the preview still returns its diff, unsaved, and says so. The diff is the run's
++summary, kept; `prune_previews` drops a preview's lineage and inputs after 30 days. A preview never adds
++anything and never uses up a pin.
 +"""
 +
 +from __future__ import annotations
 +
++import copy
 +import datetime as dt
 +import json
 +import logging
@@ -29,20 +57,26 @@ index 0000000..d372bec
 +from typing import Any
 +
 +from .db import DB
++from .feedback.schedule import TZ
++from .feedback.store import FeedbackStore, is_busy
 +from .lineage import persist_cycle
 +from .pipeline import run_cycle
-+from .rules import PickRules, SeedExclusions, load_pick_rules, load_seed_exclusions
++from .rules import PIN_REFUSALS, PickRules, SeedExclusions, load_pick_rules, load_seed_exclusions
 +
 +log = logging.getLogger(__name__)
 +
 +TOP = 20
++MAX_MOVERS = 10
 +PREVIEW_KEEP_DAYS = 30
++BUSY_MS = 2000
 +LANE_WORDS = {"movie": "Movies", "tv": "TV", "anime_movie": "Anime Movies", "anime_tv": "Anime"}
 +PROPOSED_ID = 0                               # the rule being previewed has no id yet
++PROPOSED = "the proposed rule"
 +
 +
 +def held_llm(db: DB) -> tuple[dict[str, list[dict]], str | None]:
-+    """Each lane's LLM suggestions from the latest live run (and its date), or ({}, None)."""
++    """Each lane's LLM suggestions from the latest live run (and its Chicago date), or ({}, None) when
++    that run recorded none. Malformed entries are skipped."""
 +    row = db.conn.execute(
 +        "SELECT ri.inputs, r.started_at FROM run_input ri JOIN run r ON r.id = ri.run_id"
 +        " WHERE r.kind = 'run' AND r.status = 'ok' ORDER BY r.id DESC LIMIT 1").fetchone()
@@ -50,10 +84,16 @@ index 0000000..d372bec
 +        return {}, None
 +    try:
 +        llm = json.loads(row["inputs"]).get("llm") or {}
-+        sugg = {lane: list(v.get("suggestions") or []) for lane, v in llm.items()}
++        sugg = {lane: [x for x in (v.get("suggestions") or []) if isinstance(x, dict)] for lane, v in llm.items()}
 +    except (ValueError, AttributeError, TypeError):
 +        return {}, None
-+    return sugg, dt.datetime.fromtimestamp(row["started_at"]).strftime("%a %d %b %Y")
++    if not sum(map(len, sugg.values())):      # nothing recorded (e.g. the LLM failed in every lane)
++        return {}, None
++    return sugg, dt.datetime.fromtimestamp(row["started_at"], TZ).strftime("%a %d %b %Y")
++
++
++def _reason(kind: str, genre: str | None = None) -> str:
++    return f"{PROPOSED} (genre exclusion: {genre})" if kind == "seed_genre" else f"{PROPOSED} (seed exclusion)"
 +
 +
 +def with_change(excl: SeedExclusions, pick: PickRules | None, *, add: dict[str, Any] | None = None,
@@ -64,7 +104,7 @@ index 0000000..d372bec
 +    from .rules import _without
 +    ex2, pick2 = (excl, pick or PickRules()) if remove_id is None else _without(remove_id, excl, pick or PickRules())
 +    ex2 = SeedExclusions(titles=dict(ex2.titles), genres=dict(ex2.genres), kids=ex2.kids,
-+                         rules=list(ex2.rules or []), notes=list(ex2.notes))
++                         rules=list(ex2.rules) if ex2.rules is not None else None, notes=list(ex2.notes))
 +    pick2 = PickRules(blocks=dict(pick2.blocks), pins=list(pick2.pins))
 +    if add:
 +        kind = add["kind"]
@@ -74,26 +114,25 @@ index 0000000..d372bec
 +        elif kind == "pin":
 +            pick2.pins.append((PROPOSED_ID, add["lane"], key))
 +        elif kind == "seed_title":
-+            ex2.titles.setdefault(key, f"owner rule {PROPOSED_ID} (seed exclusion)")
++            ex2.titles.setdefault(key, _reason("seed_title"))
 +        elif kind == "seed_genre":
 +            gid = add["genre_id"]
-+            ex2.genres.setdefault(gid, f"owner rule {PROPOSED_ID} (genre exclusion: {GENRE_NAMES.get(gid, gid)})")
++            ex2.genres.setdefault(gid, _reason("seed_genre", GENRE_NAMES.get(gid, str(gid))))
 +    return ex2, pick2
 +
 +
-+def _why_moved(before, after) -> str:
-+    """The feature or rule behind a runner-up's move, in owner words."""
-+    if after is None:
-+        return before.c.drop_reason and f"dropped ({before.c.drop_reason.replace('_', ' ')})" or "left the top 20"
-+    if before is None:
-+        return "new in the top 20"
-+    deltas = {k: after.features.get(k, 0) - before.features.get(k, 0) for k in after.features}
++def _why_moved(before, after, weights: dict[str, float]) -> str:
++    """The weighted feature behind a move (weight x change), in owner words."""
++    deltas = {k: weights.get(k, 0) * (after.features.get(k, 0) - before.features.get(k, 0)) for k in after.features}
 +    k, v = max(deltas.items(), key=lambda kv: abs(kv[1]), default=("score", 0.0))
-+    return f"{k.replace('_', ' ')} {'up' if v > 0 else 'down'} {abs(v):.2f}" if abs(v) >= 0.005 else "others moved"
++    return f"{k.replace('_', ' ')} {'up' if v > 0 else 'down'}" if abs(v) >= 0.001 else "others moved"
 +
 +
-+def diff_cycles(cur: list, new: list) -> dict[str, Any]:
-+    """Per lane: picks before → after, the top-20 runners-up that moved (and why), and notes."""
++def diff_cycles(cur: list, new: list, *, weights: dict[str, float] | None = None,
++                change_reason: str | None = None, removed_reason: str | None = None) -> dict[str, Any]:
++    """Per lane: picks before → after, the top-20 movers (what the change removed first, then the biggest
++    moves; one-place shifts counted, not listed), the seeds the change leaves out, and notes."""
++    weights = weights or {}
 +    lanes = {}
 +    for b in cur:
 +        a = next((r for r in new if r.lane == b.lane), None)
@@ -101,47 +140,98 @@ index 0000000..d372bec
 +            continue
 +        name = {s.c.key: s.c.title for s in b.ranked + a.ranked + b.picks + a.picks}
 +        before_picks, after_picks = [s.c.key for s in b.picks], [s.c.key for s in a.picks]
-+        rank_b = {s.c.key: s for s in b.ranked[:TOP]}
-+        rank_a = {s.c.key: s for s in a.ranked[:TOP]}
-+        movers = []
-+        for key in list(rank_b) + [k for k in rank_a if k not in rank_b]:
-+            sb, sa = rank_b.get(key), rank_a.get(key)
-+            rb, ra = (sb.rank if sb else None), (sa.rank if sa else None)
++        all_b = {s.c.key: s for s in b.ranked}
++        all_a = {s.c.key: s for s in a.ranked}
++        top_b = {s.c.key: s.rank for s in b.ranked[:TOP]}
++        top_a = {s.c.key: s.rank for s in a.ranked[:TOP]}
++        movers, shifted = [], 0
++        for key in list(top_b) + [k for k in top_a if k not in top_b]:
++            rb, ra = top_b.get(key), top_a.get(key)
 +            if rb == ra or key in before_picks or key in after_picks:
 +                continue
-+            if sa is None:                     # left the top 20: was it dropped in the proposed cycle?
-+                sa_c = next((c for c in a.all_candidates if c.key == key), None)
-+                why = (f"dropped ({sa_c.drop_reason.replace('_', ' ')})" if sa_c is not None and sa_c.drop_reason
-+                       else "left the top 20")
++            sb, sa = all_b.get(key), all_a.get(key)
++            if sa is None:                     # no longer scored: dropped in the proposed cycle
++                c = next((c for c in a.all_candidates if c.key == key), None)
++                why = f"dropped ({c.drop_reason.replace('_', ' ')})" if c is not None and c.drop_reason else "left the top 20"
++            elif sb is None:
++                why = "newly scored"
 +            else:
-+                why = _why_moved(sb, sa)
++                why = _why_moved(sb, sa, weights)
++            if why == "others moved" and rb is not None and ra is not None and abs(rb - ra) == 1:
++                shifted += 1                   # only shifted because another title left or entered
++                continue
 +            movers.append({"key": list(key), "title": name.get(key, "?"), "rank_before": rb, "rank_after": ra,
 +                           "why": why})
++        movers.sort(key=lambda m: (m["rank_after"] is not None,     # what left the top 20 (or was dropped) first
++                                   -abs((m["rank_before"] or TOP + 1) - (m["rank_after"] or TOP + 1)),
++                                   m["rank_after"] or 99))
 +        notes = []
 +        if not a.profile.seeds and b.profile.seeds:
-+            notes.append(f"The proposed change leaves the {LANE_WORDS.get(a.lane, a.lane)} taste profile empty: "
++            notes.append(f"The change leaves the {LANE_WORDS.get(a.lane, a.lane)} taste profile empty: "
 +                         "no title shapes it any more.")
-+        hidden = sum(getattr(a.profile, "excluded_counts", {}).values()) - len(getattr(a.profile, "excluded", []))
-+        if hidden > 0:
-+            notes.append(f"Seeds left out: {len(a.profile.excluded)} shown, and {hidden} more.")
++        left_out, more = [], 0
++        if change_reason:                     # seeds the proposed rule leaves out
++            left_out = [e["title"] for e in getattr(a.profile, "excluded", []) if e["excluded_by"] == change_reason]
++            more = getattr(a.profile, "excluded_counts", {}).get(change_reason, 0) - len(left_out)
++        elif removed_reason:                  # seeds that come back when the rule goes
++            left_out = [e["title"] for e in getattr(b.profile, "excluded", []) if e["excluded_by"] == removed_reason]
++            more = getattr(b.profile, "excluded_counts", {}).get(removed_reason, 0) - len(left_out)
 +        for p in a.pins:
 +            if p.get("rule_id") == PROPOSED_ID and p.get("effect", "").startswith("skipped:"):
-+                notes.append(f"The pin would be skipped: {p['effect'].split(':', 1)[1].replace('_', ' ')}.")
++                code = p["effect"].split(":", 1)[1]
++                if code != "lane_not_configured":
++                    notes.append(f"The pin would be skipped: {PIN_REFUSALS.get(code, code.replace('_', ' '))}.")
 +        lanes[b.lane] = {
 +            "library": LANE_WORDS.get(b.lane, b.lane),
 +            "before": [{"key": list(k), "title": name.get(k, "?")} for k in before_picks],
 +            "after": [{"key": list(k), "title": name.get(k, "?")} for k in after_picks],
-+            "changed": before_picks != after_picks,
-+            "movers": sorted(movers, key=lambda m: (m["rank_after"] or 99, m["rank_before"] or 99))[:10],
++            "changed": set(before_picks) != set(after_picks),   # a reorder of the same picks isn't a change
++            "movers": movers[:MAX_MOVERS], "more_movers": max(0, len(movers) - MAX_MOVERS), "shifted": shifted,
++            "seeds": {"titles": left_out, "more": max(0, more),
++                      "verb": "comes back" if removed_reason and not change_reason else "left out"},
 +            "notes": notes,
 +        }
 +    return lanes
 +
 +
++class _SkipSlowWrites:
++    """The client's cache for one preview: once a cache write has to wait for the lock (the engine's Monday
++    run), later writes are skipped, so a busy DB costs one wait, not one per fetched miss."""
++
++    def __init__(self, cache):
++        self._cache, self.off = cache, False
++
++    def __getattr__(self, name):
++        return getattr(self._cache, name)
++
++    def cache_put(self, key, value):
++        if self.off:
++            return
++        t = time.monotonic()
++        self._cache.cache_put(key, value)
++        if time.monotonic() - t > 0.25:
++            self.off = True
++
++
++def _any_age(tmdb):
++    """A copy of the caller's TMDB client that reads cached rows at any age, fetching only true misses,
++    and stops writing to the cache once a write has waited for the lock."""
++    t = copy.copy(tmdb)
++    t.db = _SkipSlowWrites(tmdb.db)
++    original = type(tmdb).cached
++
++    def cached(path, max_age_s=None, **params):
++        hit = t.db.cache_get(t.cache_key(path, **params), None)
++        return hit if hit is not None else original(t, path, max_age_s, **params)
++    t.cached = cached
++    return t
++
++
 +def preview(db: DB, cfg, tmdb, *, add: dict[str, Any] | None = None, remove_id: int | None = None,
 +            persist: bool = True) -> dict[str, Any]:
-+    """The before/after of one rule change on this week's picks. `add` is a rule dict as `rules.validate`
-+    returns it; `remove_id` an existing rule's id. Returns {lanes, llm_held_from, seconds, run_id, notes}."""
++    """The before/after of one rule change on the next run's picks. `add` is a rule dict as `rules.validate`
++    returns it; `remove_id` an existing rule's id. Returns {lanes, snapshot, llm_held_from, notes, run_id,
++    seconds, change}. Persisting is best effort: a busy DB leaves `run_id` None and a note."""
 +    t0 = time.monotonic()
 +    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
 +    if row is None:
@@ -155,44 +245,89 @@ index 0000000..d372bec
 +    ex2, pick2 = with_change(excl, pick, add=add, remove_id=remove_id)
 +    today = dt.date.fromisoformat(snap["collected_at"][:10])
 +    common = dict(today=today, recommended=recommended, llm_suggestions=llm)
-+    cur = run_cycle(cfg, snap, tmdb, db, None, exclusions=excl, pick_rules=pick, **common)
-+    new = run_cycle(cfg, snap, tmdb, db, None, exclusions=ex2, pick_rules=pick2, **common)
-+    lanes = diff_cycles(cur, new)
-+    out = {"lanes": lanes, "llm_held_from": held_from, "run_id": None,
-+           "notes": ([] if held_from else ["No live run has recorded LLM suggestions yet: the preview has none."])
-+           + list(excl.notes),
-+           "seconds": round(time.monotonic() - t0, 2),
-+           "change": {"add": add, "remove_id": remove_id}}
++    t = _any_age(tmdb) if tmdb is not None else tmdb
++    cur = run_cycle(cfg, snap, t, db, None, exclusions=excl, pick_rules=pick, **common)
++    new = run_cycle(cfg, snap, t, db, None, exclusions=ex2, pick_rules=pick2, **common)
++    change_reason = None
++    if add and add["kind"] in ("seed_title", "seed_genre"):
++        change_reason = next((w for w in list(ex2.titles.values()) + list(ex2.genres.values())
++                              if w.startswith(PROPOSED)), None)
++    removed_reason = None
++    if remove_id is not None:
++        tag = f"owner rule {remove_id} ("
++        removed_reason = next((w for w in list(excl.titles.values()) + list(excl.genres.values())
++                               if w.startswith(tag)), None)
++    lanes = diff_cycles(cur, new, weights=cfg.scoring.weights, change_reason=change_reason,
++                        removed_reason=removed_reason)
++    notes = ([] if held_from else ["No live run has recorded LLM suggestions yet: the preview has none."]) + list(excl.notes)
++    for p in (q for r in new for q in r.pins):
++        if p.get("rule_id") == PROPOSED_ID and p.get("effect") == "skipped:lane_not_configured":
++            notes.append(f"The pin would be skipped: the {LANE_WORDS.get(p.get('lane'), p.get('lane'))} lane isn't configured.")
++    out = {"lanes": lanes, "snapshot": snap["collected_at"][:10], "llm_held_from": held_from, "run_id": None,
++           "notes": notes, "seconds": round(time.monotonic() - t0, 2), "change": {"add": add, "remove_id": remove_id}}
 +    if persist:
-+        run_id = db.start_run("preview")
-+        persist_cycle(db, run_id, new, cfg=cfg, snapshot_run_id=snap_run, trigger=None)
-+        db.finish_run(run_id, "ok", {"preview": {k: v for k, v in out.items() if k != "run_id"}})
-+        out["run_id"] = run_id
++        out["run_id"], err = _persist(db, cfg, new, snap_run, out)
++        if err:
++            out["notes"].append(err)
 +    out["seconds"] = round(time.monotonic() - t0, 2)
 +    log.info("preview: %s lane(s) changed in %.1f s", sum(v["changed"] for v in lanes.values()), out["seconds"])
 +    return out
 +
 +
++def _persist(db: DB, cfg, results: list, snap_run: int, out: dict) -> tuple[int | None, str | None]:
++    """The preview run row, its lineage and summary, each through `write_now` with a short busy wait. On any
++    failure the row is removed (best effort) and the diff is still returned, unsaved."""
++    store = FeedbackStore(db)
++    run_id = None
++    try:
++        run_id = store.write_now(lambda c: c.execute(
++            "INSERT INTO run (started_at, kind, status) VALUES (?, 'preview', 'running')", (time.time(),)).lastrowid,
++            busy_ms=BUSY_MS)
++        summary = json.dumps({"preview": {k: v for k, v in out.items() if k != "run_id"}})
++        persist_cycle(db, run_id, results, cfg=cfg, snapshot_run_id=snap_run, trigger=None, busy_ms=BUSY_MS,
++                      after=lambda c: c.execute("UPDATE run SET finished_at = ?, status = 'ok', summary = ? WHERE id = ?",
++                                                (time.time(), summary, run_id)))
++        return run_id, None
++    except Exception as e:  # noqa: BLE001 - the diff is still worth showing
++        busy = is_busy(e)
++        if busy:
++            log.warning("preview not saved: the database was busy")
++        else:
++            log.exception("preview not saved")   # a bug, not contention: keep the traceback
++        if run_id is not None:
++            try:
++                store.write_now(lambda c: c.execute("DELETE FROM run WHERE id = ? AND status = 'running'", (run_id,)),
++                                busy_ms=BUSY_MS)
++            except Exception:  # noqa: BLE001 - a stale 'running' row is the worst case; logged above
++                pass
++        return None, ("Preview not saved (the database was busy): the before/after above is still right." if busy else
++                      "Preview couldn't be saved (see the console log): the before/after above is still right.")
++
++
 +def prune_previews(db: DB, older_than_days: float = PREVIEW_KEEP_DAYS, now: float | None = None) -> int:
-+    """Drop the candidate rows of previews older than `older_than_days`; their summaries (the diff) stay."""
-+    from .feedback.store import FeedbackStore
++    """After `older_than_days`, drop a preview's lineage and recorded inputs (candidates, seeds, profiles,
++    run_input); its summary (the diff) stays, and its lineage gaps say why. Returns candidate rows removed."""
 +    cutoff = (now if now is not None else time.time()) - older_than_days * 86400
 +
 +    def write(c) -> int:
-+        ids = [r[0] for r in c.execute("SELECT id FROM run WHERE kind = 'preview' AND started_at < ?", (cutoff,))]
++        ids = [r[0] for r in c.execute("SELECT id FROM run WHERE kind = 'preview' AND started_at < ?"
++                                       " AND IFNULL(lineage_gaps, '') NOT LIKE '%pruned%'", (cutoff,))]
 +        n = 0
 +        for rid in ids:
 +            n += c.execute("DELETE FROM candidate WHERE run_id = ?", (rid,)).rowcount
-+            c.execute("DELETE FROM candidate_seed WHERE run_id = ?", (rid,))
++            for table in ("candidate_seed", "seed_user", "seed", "profile", "run_input"):
++                c.execute(f"DELETE FROM {table} WHERE run_id = ?", (rid,))
++            c.execute("UPDATE run SET lineage_gaps = ? WHERE id = ?",
++                      (json.dumps([f"preview details pruned after {int(older_than_days)} days"]), rid))
 +        return n
 +
 +    return FeedbackStore(db).write_now(write)
 diff --git a/tests/test_preview.py b/tests/test_preview.py
 new file mode 100644
-index 0000000..f35096b
+index 0000000..9fc2afb
 --- /dev/null
 +++ b/tests/test_preview.py
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,583 @@
 +"""T32: the before/after preview (M3.3, G2). Synthetic titles (cycle fixture) only."""
 +
 +import json
@@ -306,3 +441,473 @@ index 0000000..f35096b
 +    d = DB(tmp_path / "e.db")
 +    with pytest.raises(LookupError, match="no snapshot yet"):
 +        preview(d, rcfg(), None, add={"kind": "seed_genre", "genre_id": 18})
++
++
++# ---- first-pass additions (tester): probes beyond the builder's tests -----------------------------
++
++import httpx
++
++from recommender.clients.tmdb import CONSOLE_PREFIX, ConsoleCacheView
++from recommender.console.views_picks import picks_context, run_context, why_context
++from recommender.explain import explain
++from recommender.lineage import persist_cycle
++from recommender.preview import diff_cycles, with_change
++
++
++def kids_known(d, keys=()):
++    """The snapshot as a collect after T29 stores it: kids labels read (pins need that or fail closed)."""
++    row = d.conn.execute("SELECT run_id, body FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
++    body = json.loads(row["body"])
++    body["kids"] = {"keys": [list(k) for k in keys], "unresolved": 0}
++    d.conn.execute("UPDATE snapshot SET body = ? WHERE run_id = ?", (json.dumps(body), row["run_id"]))
++    d.conn.commit()
++
++
++def runner_up(live, lane="movie", n=0):
++    r = lane_of(live, lane)
++    picked = {p.c.key for p in r.picks}
++    return [s.c.key for s in r.ranked if s.c.key not in picked][n]
++
++
++def picks_of(out, lane="movie", side="after"):
++    return [tuple(p["key"]) for p in out["lanes"][lane][side]]
++
++
++def tables(d, *names):
++    return {n: [tuple(r) for r in d.conn.execute(f"SELECT * FROM {n} ORDER BY 1, 2")] for n in names}
++
++
++def test_no_live_run_with_llm_suggestions_notes_it_and_does_not_crash(tmp_path, monkeypatch):
++    from recommender import llm as llm_mod
++    d, run, live = recorded_run(tmp_path, kind="dry-run")          # only a dry run exists: no live run at all
++    tmdb = Tmdb("secret-key", d, transport=fixture_transport([]), retries=0)
++    monkeypatch.setattr(llm_mod.LlmSource, "suggestions", lambda *a, **k: (_ for _ in ()).throw(AssertionError("LLM called")))
++    assert held_llm(d) == ({}, None)
++    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18})
++    assert out["llm_held_from"] is None
++    assert any("No live run has recorded LLM suggestions" in n for n in out["notes"])
++    assert set(out["lanes"]) == {"movie", "tv", "anime_movie", "anime_tv"}
++    assert out["run_id"] is not None
++
++
++def test_failed_or_dry_runs_never_supply_the_held_llm(tmp_path):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    want, when = held_llm(d)
++    bad = d.start_run("run")                                       # a later live run that failed
++    d.conn.execute("INSERT INTO run_input (run_id, config, inputs, config_hash) VALUES (?, '{}', ?, 'x')",
++                   (bad, json.dumps({"llm": {"movie": {"suggestions": [{"title": "X"}]}}})))
++    d.finish_run(bad, "failed")
++    dry = d.start_run("dry-run")
++    d.conn.execute("INSERT INTO run_input (run_id, config, inputs, config_hash) VALUES (?, '{}', ?, 'x')",
++                   (dry, json.dumps({"llm": {"movie": {"suggestions": [{"title": "Y"}]}}})))
++    d.finish_run(dry, "ok")
++    assert held_llm(d) == (want, when)
++
++
++@pytest.mark.parametrize("inputs", ["not json {", "null", "[]", "42", '{"llm": []}', '{"llm": "x"}',
++                                    '{"llm": {"movie": 5}}', '{"llm": {"movie": null}}'])
++def test_malformed_latest_live_inputs_means_no_llm_not_a_crash(tmp_path, inputs):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (inputs, run))
++    d.conn.commit()
++    sugg, when = held_llm(d)
++    assert sugg == {} or sugg == {"movie": []}                     # nothing usable: no suggestions, not an error
++    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
++    assert set(out["lanes"]) == {"movie", "tv", "anime_movie", "anime_tv"}
++
++
++@pytest.mark.parametrize("sugg", ['"abc"', "[1, 2]", "[null]"])
++def test_malformed_suggestion_entries_do_not_crash(tmp_path, sugg):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?",
++                   (json.dumps({"llm": {"movie": {"suggestions": json.loads(sugg)}}}), run))
++    d.conn.commit()
++    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
++    assert "movie" in out["lanes"]
++
++
++def test_a_run_without_an_llm_section_says_so_not_that_it_was_held(tmp_path):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    d.conn.execute("UPDATE run_input SET inputs = '{}' WHERE run_id = ?", (run,))
++    d.conn.commit()
++    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
++    # the owner must not be told LLM picks were held when the latest run recorded none
++    assert out["llm_held_from"] is None or any("LLM" in n for n in out["notes"])
++
++
++def rule_dict(kind, live):
++    top = lane_of(live).picks[0].c.key
++    run_up = runner_up(live)
++    return {"block": {"kind": "block", "media_type": top[0], "tmdb_id": top[1]},
++            "pin": {"kind": "pin", "media_type": run_up[0], "tmdb_id": run_up[1], "lane": "movie"},
++            "seed_title": {"kind": "seed_title", "media_type": "movie",
++                           "tmdb_id": lane_of(live).profile.seeds[0].tmdb_id},
++            "seed_genre": {"kind": "seed_genre", "genre_id": 27}}[kind]
++
++
++@pytest.mark.parametrize("kind", ["block", "pin", "seed_title", "seed_genre"])
++def test_adding_and_removing_a_rule_are_mirror_images(tmp_path, kind):
++    """Each rule kind changes this week's picks or runner-ups, and removing the saved rule reverses it exactly."""
++    from test_rules import CAPS, auto
++
++    from recommender.rules import Context, add_rule
++    d, run, live, tmdb, _ = setup(tmp_path)
++    kids_known(d)
++    new = rule_dict(kind, live)
++    added = preview(d, rcfg(), tmdb, add=new, persist=False)
++    m = added["lanes"]["movie"]
++    assert m["changed"] or m["movers"], f"{kind}: the preview shows no effect at all"
++    if kind == "block":
++        assert new["tmdb_id"] in [k[1] for k in picks_of(added, side="before")]
++        assert new["tmdb_id"] not in [k[1] for k in picks_of(added)]
++    if kind == "pin":
++        assert (new["media_type"], new["tmdb_id"]) in picks_of(added) and m["changed"]
++    rid = add_rule(d.conn, new, Context(caps=dict(CAPS)), 1.0, auto(new) or {"id": 0, "title": "G", "genres": []})
++    d.conn.commit()
++    removed = preview(d, rcfg(), tmdb, remove_id=rid, persist=False)
++    for lane in added["lanes"]:                                    # one rule only: the two previews mirror
++        assert picks_of(removed, lane, "before") == picks_of(added, lane, "after"), (kind, lane)
++        assert picks_of(removed, lane, "after") == picks_of(added, lane, "before"), (kind, lane)
++    if len(m["movers"]) < 10 and len(removed["lanes"]["movie"]["movers"]) < 10:    # the list is capped at 10
++        assert {(m_["rank_before"], m_["rank_after"]) for m_ in removed["lanes"]["movie"]["movers"]} == \
++               {(m_["rank_after"], m_["rank_before"]) for m_ in m["movers"]}
++
++
++def test_blocked_runner_up_is_listed_as_dropped_by_the_rule(tmp_path):
++    """The title the owner just blocked is the first thing the preview must show: dropped, and why."""
++    d, run, live, tmdb, _ = setup(tmp_path)
++    victim = runner_up(live, n=2)                                  # a runner-up in the top 20, not a pick
++    out = preview(d, rcfg(), tmdb, add={"kind": "block", "media_type": victim[0], "tmdb_id": victim[1]},
++                  persist=False)
++    mv = {tuple(m["key"]): m for m in out["lanes"]["movie"]["movers"]}
++    assert victim in mv, "the blocked title is missing from the movers (list capped at 10 by rank_after, None sorts last)"
++    assert mv[victim]["rank_after"] is None and mv[victim]["why"] == "dropped (owner block)"
++    # the ones behind it only moved up a place: no feature of theirs changed
++    assert any(m["why"] == "others moved" for k, m in mv.items() if k != victim)
++
++
++def test_mover_why_names_a_feature_when_a_seed_rule_moved_it_and_never_says_dropped(tmp_path):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    seed = lane_of(live).profile.seeds[0].tmdb_id
++    out = preview(d, rcfg(), tmdb, add={"kind": "seed_title", "media_type": "movie", "tmdb_id": seed}, persist=False)
++    whys = [m["why"] for m in out["lanes"]["movie"]["movers"] if m["rank_after"] is not None]
++    assert whys and not any(w.startswith("dropped") for w in whys)
++    assert any(w.split()[-1] in ("up", "down") for w in whys)       # e.g. "seed affinity down" (weighted)
++
++
++def test_mover_left_the_top_20_without_a_drop_reason_says_so():
++    from types import SimpleNamespace as NS
++
++    def sc(key, rank, **feat):
++        return NS(c=NS(key=key, title=f"T{key[1]}", drop_reason=None), rank=rank, features=feat)
++
++    prof = NS(seeds=[1], excluded=[], excluded_counts={})
++    b = NS(lane="movie", picks=[], ranked=[sc(("movie", 1), 1), sc(("movie", 2), 2)], profile=prof, pins=[],
++           all_candidates=[])
++    a = NS(lane="movie", picks=[], ranked=[sc(("movie", 2), 1)], profile=prof, pins=[],
++           all_candidates=[NS(key=("movie", 1), drop_reason=None)])
++    lane = diff_cycles([b], [a])["movie"]
++    mv = {m["key"][1]: m for m in lane["movers"]}
++    assert mv[1]["why"] == "left the top 20" and mv[1]["rank_after"] is None
++    assert 2 not in mv and lane["shifted"] == 1                     # only moved up because 1 left: counted
++
++
++def test_seeds_left_out_note_says_and_k_more(tmp_path):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    cfg = rcfg(history={"seeds_per_lane": {"movie": 2, "tv": 15, "anime_movie": 10, "anime_tv": 15}})
++    out = preview(d, cfg, tmdb, add={"kind": "seed_genre", "genre_id": 27}, persist=False)
++    # compute what the profile reports for the proposed cycle: shown (cap 2) vs every title left out
++    snap = d.load_snapshot(d.conn.execute("SELECT MAX(run_id) FROM snapshot").fetchone()[0])
++    from recommender.preview import with_change as wc
++    from recommender.profile import build_profiles
++    from recommender.rules import load_pick_rules, load_seed_exclusions
++    ex2, _ = wc(load_seed_exclusions(d.conn, snap), load_pick_rules(d.conn), add={"kind": "seed_genre", "genre_id": 27})
++    prof = build_profiles(snap, tmdb, half_life_days=cfg.history.half_life_days, user_cap=cfg.history.user_cap,
++                          seeds_per_lane=cfg.history.seeds_per_lane, exclusions=ex2)["movie"]
++    total = sum(prof.excluded_counts.values())
++    assert len(prof.excluded) == 2 and total > 2, "fixture must exclude more than the cap"
++    seeds = out["lanes"]["movie"]["seeds"]
++    assert len(seeds["titles"]) == 2 and seeds["more"] == total - 2 and seeds["verb"] == "left out"
++    # no note when everything left out is shown
++    out2 = preview(d, rcfg(), tmdb, add={"kind": "seed_title", "media_type": "movie",
++                                         "tmdb_id": lane_of(live).profile.seeds[0].tmdb_id}, persist=False)
++    assert out2["lanes"]["movie"]["seeds"]["more"] == 0 and len(out2["lanes"]["movie"]["seeds"]["titles"]) == 1
++
++
++def test_pin_the_preview_would_skip_is_noted_with_the_reason(tmp_path):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    # snapshot without kids labels (the state right after the T34 deploy): every pin is refused, failing closed
++    out = preview(d, rcfg(), tmdb, add={"kind": "pin", "media_type": "movie", "tmdb_id": runner_up(live)[1],
++                                        "lane": "movie"}, persist=False)
++    m = out["lanes"]["movie"]
++    assert any(n.startswith("The pin would be skipped: the kids labels are unknown") for n in m["notes"]) and not m["changed"]
++    assert any("kids rule NOT applied" in n for n in out["notes"])
++    # a kids-labelled title
++    ru = runner_up(live)
++    kids_known(d, keys=[ru])
++    out = preview(d, rcfg(), tmdb, add={"kind": "pin", "media_type": ru[0], "tmdb_id": ru[1], "lane": "movie"},
++                  persist=False)
++    assert "The pin would be skipped: labelled maintainerr_keep_kids: kids titles are never picked." in out["lanes"]["movie"]["notes"]
++    # a pin in the pool is not skipped, and one outside it (unknown to TMDB) is
++    kids_known(d)
++    out = preview(d, rcfg(), tmdb, add={"kind": "pin", "media_type": ru[0], "tmdb_id": ru[1], "lane": "movie"},
++                  persist=False)
++    assert ru in picks_of(out) and not any("skipped" in n for n in out["lanes"]["movie"]["notes"])
++    out = preview(d, rcfg(), tmdb, add={"kind": "pin", "media_type": "movie", "tmdb_id": 999999, "lane": "movie"},
++                  persist=False)
++    assert "The pin would be skipped: TMDB doesn't know this title." in out["lanes"]["movie"]["notes"]
++    assert not out["lanes"]["movie"]["changed"]
++
++
++def test_an_existing_pin_that_is_skipped_is_not_blamed_on_the_proposed_change(tmp_path):
++    from test_rules import CAPS, auto, pin as pin_rule
++
++    from recommender.rules import Context, add_rule
++    d, run, live, tmdb, _ = setup(tmp_path)                        # kids unknown: the saved pin is skipped too
++    add_rule(d.conn, pin_rule(runner_up(live)[1]), Context(caps=dict(CAPS)), 1.0, auto(pin_rule(runner_up(live)[1])))
++    d.conn.commit()
++    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
++    assert not any("pin would be skipped" in n for v in out["lanes"].values() for n in v["notes"])
++
++
++def test_preview_run_is_not_live_and_its_why_page_works(tmp_path):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    top = lane_of(live).picks[0].c.key
++    out = preview(d, rcfg(), tmdb, add={"kind": "block", "media_type": top[0], "tmdb_id": top[1]})
++    pid = out["run_id"]
++    new_pick = picks_of(out)[0]
++    assert new_pick != top
++    # not in the console's live picks list; in the not-live list as a preview, linked to the why page
++    live_rows = picks_context(d, live=True, now=time.time())["rows"]
++    assert all(r["run_id"] != pid for r in live_rows)
++    nl = [r for r in picks_context(d, live=False, now=time.time())["rows"] if r["run_id"] == pid]
++    assert nl and all(r["kind"] == "preview" and r["status"] == "not live" for r in nl)
++    assert any(r["href"] == f"/runs/{pid}/why/{new_pick[0]}/{new_pick[1]}" for r in nl)
++    # the why page for a previewed title
++    ctxt = why_context(d, run_id=pid, media_type=new_pick[0], tmdb_id=new_pick[1])
++    assert ctxt["not_live"] and ctxt["x"]["run_kind"] == "preview" and ctxt["x"]["outcome"] in ("picked", "pinned")
++    assert ctxt["x"]["added"] != "not added (see the run report)" and ctxt["x"]["title"] != "unknown title"
++    assert explain(d, run_id=pid, media_type=new_pick[0], tmdb_id=new_pick[1])["added"] == ctxt["x"]["added"]
++    rc = run_context(d, pid)
++    assert rc["not_live"] and rc["picks"] and all(p["added"] == "not live" for p in rc["picks"])
++    # the blocked title is shown as dropped in the preview run's lineage, not picked
++    blocked = explain(d, run_id=pid, media_type=top[0], tmdb_id=top[1])
++    assert blocked["outcome"] != "picked"
++
++
++def test_preview_never_writes_live_state_or_uses_up_a_pin(tmp_path):
++    from test_rules import CAPS, auto, pin as pin_rule
++
++    from recommender.rules import Context, add_rule, all_rules
++    d, run, live, tmdb, _ = setup(tmp_path)
++    kids_known(d)
++    ru = runner_up(live)
++    rid = add_rule(d.conn, pin_rule(ru[1]), Context(caps=dict(CAPS)), 1.0, auto(pin_rule(ru[1])))
++    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, ?, 'applied_no_change', NULL)",
++                   (run, rid))
++    d.conn.commit()
++    guarded = ("recommendation", "owner_rule", "run_rule")
++    before = tables(d, *guarded)
++    top = lane_of(live).picks[0].c.key
++    for kw in ({"add": {"kind": "block", "media_type": top[0], "tmdb_id": top[1]}}, {"remove_id": rid},
++               {"add": {"kind": "seed_genre", "genre_id": 27}}):
++        for persist in (True, False):
++            preview(d, rcfg(), tmdb, persist=persist, **kw)
++    assert tables(d, *guarded) == before
++    assert d.conn.execute("SELECT consumed_run_id FROM owner_rule WHERE id = ?", (rid,)).fetchone()[0] is None
++    assert [r.id for r in all_rules(d.conn) if r.removed_at is None] == [rid]      # and nothing was removed
++    # the run_rule rows of the preview runs: none (effects are for live runs)
++    assert d.conn.execute("SELECT COUNT(*) FROM run_rule WHERE run_id IN (SELECT id FROM run WHERE kind='preview')"
++                          ).fetchone()[0] == 0
++
++
++def test_preview_runs_are_the_only_new_run_rows_and_are_closed(tmp_path):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    n = d.conn.execute("SELECT COUNT(*) FROM run").fetchone()[0]
++    preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 27})
++    kinds = [r[0] for r in d.conn.execute("SELECT kind FROM run ORDER BY id")]
++    assert len(kinds) == n + 1 and kinds[-1] == "preview"
++    assert d.conn.execute("SELECT status FROM run WHERE kind = 'preview'").fetchone()[0] == "ok"
++    assert d.recommended_keys() == set()                          # nothing the preview picked counts as recommended
++
++
++def test_prune_leaves_dry_and_live_runs_and_keeps_summaries(tmp_path):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    snap_run = d.conn.execute("SELECT MAX(run_id) FROM snapshot").fetchone()[0]
++    dry = d.start_run("dry-run")
++    persist_cycle(d, dry, live, cfg=rcfg(), snapshot_run_id=snap_run, trigger=None)
++    d.finish_run(dry, "ok")
++    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 27})
++    out2 = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18})
++    d.conn.execute("UPDATE run SET started_at = ? WHERE id = ?", (time.time() - 40 * 86400, out["run_id"]))
++    d.conn.commit()                                               # one old preview, one fresh
++    count = lambda t, r: d.conn.execute(f"SELECT COUNT(*) FROM {t} WHERE run_id = ?", (r,)).fetchone()[0]
++    seeds_old, seeds_new = count("candidate_seed", out["run_id"]), count("candidate_seed", out2["run_id"])
++    keep = {r: (count("candidate", r), count("candidate_seed", r)) for r in (run, dry, out2["run_id"])}
++    assert seeds_old > 0
++    far = time.time() + 365 * 86400
++    assert prune_previews(d, now=time.time()) > 0                 # only the 40-day-old preview goes at 30 days
++    assert count("candidate", out["run_id"]) == 0 and count("candidate_seed", out["run_id"]) == 0
++    assert {r: (count("candidate", r), count("candidate_seed", r)) for r in keep} == keep
++    prune_previews(d, now=far)                                    # a year on: every preview, still no dry/live run
++    assert count("candidate", out2["run_id"]) == 0 and count("candidate_seed", out2["run_id"]) == 0
++    assert (count("candidate", run), count("candidate_seed", run)) == keep[run]
++    assert (count("candidate", dry), count("candidate_seed", dry)) == keep[dry]
++    assert prune_previews(d, now=far) == 0                        # idempotent
++    for r in (out["run_id"], out2["run_id"]):                     # the summary (the diff) stays, and so does the run
++        row = d.conn.execute("SELECT kind, summary FROM run WHERE id = ?", (r,)).fetchone()
++        assert row["kind"] == "preview" and json.loads(row["summary"])["preview"]["lanes"]
++    assert count("run_input", out["run_id"]) == 0 and count("seed", out["run_id"]) == 0   # inputs and lineage pruned too
++    assert count("run_input", run) == 1 and count("run_input", dry) == 1                  # live and dry runs untouched
++    assert "pruned after 30 days" in d.conn.execute("SELECT lineage_gaps FROM run WHERE id = ?", (out["run_id"],)).fetchone()[0]
++
++
++def engine_cache(d):
++    return {r["key"]: (r["body"], r["fetched_at"]) for r in d.conn.execute("SELECT key, body, fetched_at FROM http_cache")}
++
++
++@pytest.mark.parametrize("rule", ["block", "seed_genre"])
++def test_console_tmdb_never_writes_engine_cache_keys_for_a_preview(tmp_path, rule):
++    d, run, live, _, _ = setup(tmp_path)
++    d.conn.execute("DELETE FROM http_cache WHERE key IN (SELECT key FROM http_cache WHERE key LIKE '%recommendations%'"
++                   " LIMIT 3)")                                   # engine rows missing: live fetches on a miss
++    d.conn.commit()
++    engine_before, ids_before = engine_cache(d), [tuple(r) for r in d.conn.execute("SELECT * FROM id_map")]
++    calls = []
++    tmdb = Tmdb("secret-key", ConsoleCacheView(d), transport=fixture_transport(calls), retries=0)
++    new = rule_dict(rule, live)
++    preview(d, rcfg(), tmdb, add=new)
++    after = engine_cache(d)
++    assert calls                                                  # misses were fetched (cache-first, fetch on a miss)
++    assert {k: v for k, v in after.items() if not k.startswith(CONSOLE_PREFIX)} == engine_before   # no engine key written
++    assert sum(k.startswith(CONSOLE_PREFIX) for k in after) >= 1  # what was fetched is kept under the console prefix
++    assert [tuple(r) for r in d.conn.execute("SELECT * FROM id_map")] == ids_before
++
++
++def test_before_side_is_this_weeks_actual_picks(tmp_path):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    out = preview(d, rcfg(), tmdb, add={"kind": "block", "media_type": "movie", "tmdb_id": 999999}, persist=False)
++    for r in live:
++        assert picks_of(out, r.lane, "before") == [p.c.key for p in r.picks]
++        assert picks_of(out, r.lane, "after") == [p.c.key for p in r.picks]
++        assert not out["lanes"][r.lane]["changed"] and not out["lanes"][r.lane]["movers"]
++
++
++# --- T32 review fixes --------------------------------------------------------------------------------
++def test_busy_db_still_returns_the_diff_unsaved(tmp_path):
++    import sqlite3
++    from recommender.clients.tmdb import ConsoleCacheView
++    d, run, live, _, _ = setup(tmp_path)
++    tmdb = Tmdb("secret-key", ConsoleCacheView(d), transport=fixture_transport([]), retries=0)   # the console's client
++    holder = sqlite3.connect(tmp_path / "engine.db", timeout=0)
++    holder.execute("BEGIN IMMEDIATE")                              # the engine holds the write lock
++    try:
++        t = time.monotonic()
++        out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18})
++        assert time.monotonic() - t < 10
++    finally:
++        holder.rollback()
++        holder.close()
++    assert out["run_id"] is None and out["lanes"] and any("Preview not saved" in n for n in out["notes"])
++    assert d.conn.execute("SELECT COUNT(*) FROM run WHERE kind = 'preview'").fetchone()[0] == 0   # no 'running' row left
++    assert not d.conn.in_transaction
++
++
++def test_before_is_the_next_run_with_this_weeks_picks_already_recommended(tmp_path):
++    """The prod shape: the latest live run's picks are in `recommendation`, so a preview shows the next run."""
++    d, run, live, tmdb, _ = setup(tmp_path)
++    for r in live:
++        for p in r.picks:
++            d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                           " added_at, status) VALUES (?, ?, ?, ?, ?, 0.5, '[]', '{}', 0, 'added')",
++                           (run, r.lane, p.c.media_type, p.c.tmdb_id, p.c.title))
++    d.conn.commit()
++    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
++    this_week = {tuple(p.c.key) for r in live for p in r.picks}
++    before = {tuple(p["key"]) for v in out["lanes"].values() for p in v["before"]}
++    assert not (before & this_week)                                # already recommended: not picked again
++    assert out["snapshot"] == d.load_snapshot(1)["collected_at"][:10]
++
++
++def test_kids_exclusions_dont_show_as_the_changes_seeds(tmp_path):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    kids_known(d, keys=[tuple((s.media_type, s.tmdb_id)) for s in lane_of(live).profile.seeds[:3]])
++    out = preview(d, rcfg(), tmdb, add={"kind": "block", "media_type": "tv", "tmdb_id": 2001}, persist=False)
++    assert all(v["seeds"] == {"titles": [], "more": 0, "verb": "left out"} for v in out["lanes"].values())
++
++
++def test_dropped_title_survives_the_cap_and_shifts_are_counted():
++    from types import SimpleNamespace as NS
++
++    def sc(key, rank, **feat):
++        return NS(c=NS(key=key, title=f"T{key[1]}", drop_reason=None), rank=rank, features=feat or {"taste": 0.5})
++
++    prof = NS(seeds=[1], excluded=[], excluded_counts={})
++    b_ranked = [sc(("movie", i), i) for i in range(1, 21)]
++    a_ranked = [sc(("movie", i), i - 1) for i in range(2, 21)] + [sc(("movie", 99), 20)]
++    b = NS(lane="movie", picks=[], ranked=b_ranked, profile=prof, pins=[], all_candidates=[])
++    a = NS(lane="movie", picks=[], ranked=a_ranked, profile=prof, pins=[],
++           all_candidates=[NS(key=("movie", 1), drop_reason="owner_block")])
++    lane = diff_cycles([b], [a], weights={"taste": 1.0})["movie"]
++    assert lane["movers"][0]["key"] == ["movie", 1] and lane["movers"][0]["why"] == "dropped (owner block)"
++    assert lane["shifted"] == 19 and len(lane["movers"]) == 2      # the blocked title + the newcomer at 20
++
++
++def test_why_is_weighted():
++    from types import SimpleNamespace as NS
++
++    from recommender.preview import _why_moved
++    before = NS(features={"taste": 0.2, "discovery": 0.1})
++    after = NS(features={"taste": 0.3, "discovery": 0.9})
++    assert _why_moved(before, after, {"taste": 3.0, "discovery": 0.1}) == "taste up"     # 0.3 vs 0.08 weighted
++
++
++def test_any_age_cache_used_without_refetching(tmp_path):
++    d, run, live, tmdb, calls = setup(tmp_path)
++    preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
++    calls.clear()
++    preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
++    warm = len(calls)                                              # true misses: uncached 404s and the like
++    d.conn.execute("UPDATE http_cache SET fetched_at = 0")        # every cached row is now ancient
++    d.conn.commit()
++    calls.clear()
++    preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
++    assert len(calls) == warm                                      # aged rows are read, not fetched again
++
++
++def test_proposed_rule_wording_and_failed_rules_stay_unapplied(tmp_path):
++    from recommender.preview import with_change
++    from recommender.rules import SeedExclusions
++    ex = SeedExclusions(kids=None, rules=None)
++    ex2, _ = with_change(ex, None, add={"kind": "seed_genre", "genre_id": 27})
++    assert ex2.genres[27] == "the proposed rule (genre exclusion: Horror)" and ex2.rules is None
++
++
++def test_builder_movers_not_vacuous(tmp_path):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    seed = lane_of(live).profile.seeds[0].tmdb_id
++    out = preview(d, rcfg(), tmdb, add={"kind": "seed_title", "media_type": "movie", "tmdb_id": seed}, persist=False)
++    m = out["lanes"]["movie"]
++    assert m["movers"] or m["shifted"] or m["changed"]
++
++
++
++def test_a_non_busy_save_error_says_so_and_logs_the_traceback(tmp_path, monkeypatch, caplog):
++    import recommender.preview as pmod
++    d, run, live, tmdb, _ = setup(tmp_path)
++    monkeypatch.setattr(pmod, "persist_cycle", lambda *a, **k: 1 / 0)
++    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18})
++    assert out["run_id"] is None and any("couldn't be saved (see the console log)" in n for n in out["notes"])
++    assert any(r.exc_info for r in caplog.records if "preview not saved" in r.getMessage())
++    assert d.conn.execute("SELECT COUNT(*) FROM run WHERE kind = 'preview'").fetchone()[0] == 0
++
++
++def test_a_run_with_only_empty_llm_lists_holds_nothing(tmp_path):
++    d, run, live, tmdb, _ = setup(tmp_path)
++    row = d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0]
++    inputs = json.loads(row)
++    for v in inputs["llm"].values():
++        v["suggestions"] = []
++    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (json.dumps(inputs), run))
++    d.conn.commit()
++    assert held_llm(d) == ({}, None)

@@ -74,7 +74,7 @@ def run_inputs(results: list[Any]) -> dict:
 
 def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
                   trigger: str | None, lineage: str = "native", gaps: list[str] | tuple = (),
-                  before=None, after=None) -> dict[str, int]:
+                  before=None, after=None, busy_ms: int | None = None) -> dict[str, int]:
     """Write the cycle's lineage in one `write_now` transaction. Returns row counts.
     `before(conn)` runs first and `after(conn)` last inside the same transaction (the backfill's
     re-check and corrections); either may raise to roll everything back."""
@@ -140,7 +140,7 @@ def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snaps
             after(c)
         return n
 
-    return FeedbackStore(db).write_now(write)
+    return FeedbackStore(db).write_now(write, busy_ms=busy_ms)
 
 
 def record_lineage(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
