@@ -1,5 +1,5 @@
 diff --git a/src/recommender/db.py b/src/recommender/db.py
-index ddc90d8..5df085d 100644
+index ddc90d8..4d01523 100644
 --- a/src/recommender/db.py
 +++ b/src/recommender/db.py
 @@ -292,6 +292,31 @@ SCHEMA = [
@@ -14,9 +14,9 @@ index ddc90d8..5df085d 100644
 +        kind            TEXT NOT NULL,          -- block | pin | seed_title | seed_genre
 +        media_type      TEXT,                   -- movie | tv (title rules)
 +        tmdb_id         INTEGER,                -- title rules: chosen from TMDB search, never free text
-+        genre           TEXT,                   -- seed_genre: a profile.GENRE_NAMES name
++        genre_id        INTEGER,                -- seed_genre: a TMDB genre id (a profile.GENRE_NAMES key; names are display only)
 +        lane            TEXT,                   -- pin: the lane whose slot it takes
-+        title           TEXT,                   -- as shown when it was saved
++        title           TEXT,                   -- TMDB's title when it was saved (from details, not the form)
 +        note            TEXT,
 +        created_at      REAL NOT NULL,
 +        removed_at      REAL,                   -- soft removal: removed rules stay in the history (M3.5)
@@ -34,46 +34,68 @@ index ddc90d8..5df085d 100644
  ]
  
  
+diff --git a/tests/test_lineage.py b/tests/test_lineage.py
+index 60fa0be..f46c289 100644
+--- a/tests/test_lineage.py
++++ b/tests/test_lineage.py
+@@ -375,7 +375,7 @@ def test_topoff_honours_config_dry_run(tmp_path, monkeypatch):
+ 
+ 
+ def test_every_config_section_is_classified_for_the_hash():
+-    """A new pick-deciding section (rules T28, multipliers T35) must be added to ENGINE_SECTIONS."""
++    """A new pick-deciding config section (multipliers T35) must be added to ENGINE_SECTIONS. (T28 added none: rules live in the DB.)"""
+     fields = set(Config.model_fields)
+     assert fields == set(lineage.ENGINE_SECTIONS) | set(lineage.NON_ENGINE_SECTIONS)
+     assert not set(lineage.ENGINE_SECTIONS) & set(lineage.NON_ENGINE_SECTIONS)
 diff --git a/src/recommender/rules.py b/src/recommender/rules.py
 new file mode 100644
-index 0000000..64f8ed6
+index 0000000..4150da5
 --- /dev/null
 +++ b/src/recommender/rules.py
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,237 @@
 +"""Owner rules (M3): the model, save-time validation and soft removal (T28). Applying them is T29–T31.
 +
 +Four kinds, stored in `owner_rule` (v5):
 +- `block` a title: never picked in any lane while the rule exists (M3.1a);
-+- `pin` a title in a lane for the next live run: takes the lane's lowest-scored slot, never adds one
++- `pin` a title for the next live run: takes the lowest-scored slot in the title's lane, never adds one
 +  (M3.2); used up by the next live run with trigger schedule or manual, used or not;
 +- `seed_title` / `seed_genre`: the title, or every title of the genre, stops shaping the taste profile
 +  (M3.1c, d). They don't stop it being recommended; that's what block is for.
 +The standing kids rule (`maintainerr_keep_kids`) isn't a row: it's code (M3.6, T29).
 +
-+Validation at save (M3.4, M3.2), so nothing is discovered on Monday: titles are a TMDB id + media type
-+(chosen from search results, never free text), genres a `profile.GENRE_NAMES` name; duplicates, a pin and
-+a block on the same title, and two pins of one title are refused; pins can't exceed the lane's cap; a
-+pin must pass the hard rules (not already on the server, not recommended before, not blocked, not
-+kids-labelled, a lane of its media type, a TVDB id for shows when known). The same hard rules are
-+checked again at run time (T30), since the server changes in between. Every refusal says why.
-+Removal is soft (`removed_at`): removed rules stay in the history and in old runs' records (M3.5).
++Validation at save (M3.4, M3.2), so nothing is discovered on Monday:
++- a title rule needs the title's TMDB details, fetched by the caller before the write (the console's
++  cache-first TMDB client). No details = an unknown title, refused. The stored title comes from the
++  details, never from the form. A genre is a TMDB genre id from `profile.GENRE_NAMES`.
++- duplicates, a pin and a block on the same title, and two pins of one title are refused;
++- a pin's lane is the engine's own (`lanes.lane_of_details`): a chosen lane that differs is refused
++  with the right one named; pins can't exceed the lane's cap;
++- a pin must pass the engine's hard rules (score.py): not adult, not already on the server or requested,
++  not on a Radarr/Sonarr exclusion list, not recommended before, not kids-labelled, and a show needs a
++  TVDB id. They're checked again at run time (T30), since the server changes in between.
++Every refusal says why. Removal is soft (`removed_at`): removed rules stay in the history (M3.5).
 +"""
 +
 +from __future__ import annotations
 +
++import re
 +import sqlite3
 +from dataclasses import dataclass, field
 +from typing import Any
 +
++from .lanes import lane_of_details, media_type_of
 +from .profile import GENRE_NAMES
 +
 +KINDS = ("block", "pin", "seed_title", "seed_genre")
 +TITLE_KINDS = ("block", "pin", "seed_title")
 +MEDIA_TYPES = ("movie", "tv")
-+APP_MEDIA = {"radarr": "movie", "sonarr": "tv"}
-+GENRES = frozenset(GENRE_NAMES.values())
 +MAX_TITLE, MAX_NOTE = 300, 500
++MAX_TMDB_ID = 2 ** 31                  # far above any TMDB id; keeps SQLite's integer range out of reach
 +KIND_WORDS = {"block": "block", "pin": "pin", "seed_title": "seed exclusion", "seed_genre": "genre exclusion"}
++LANE_WORDS = {"movie": "Movies", "tv": "TV", "anime_movie": "Anime Movies", "anime_tv": "Anime"}
++COLUMNS = ("id", "kind", "media_type", "tmdb_id", "genre_id", "lane", "title", "note", "created_at", "removed_at",
++           "consumed_run_id")
++_SPACE = re.compile(r"\s+")
 +
 +
 +class RuleRefused(ValueError):
@@ -86,7 +108,7 @@ index 0000000..64f8ed6
 +    kind: str
 +    media_type: str | None
 +    tmdb_id: int | None
-+    genre: str | None
++    genre_id: int | None
 +    lane: str | None
 +    title: str | None
 +    note: str | None
@@ -99,45 +121,59 @@ index 0000000..64f8ed6
 +        return (self.media_type, self.tmdb_id) if self.tmdb_id is not None else None
 +
 +    @property
++    def genre(self) -> str | None:
++        return GENRE_NAMES.get(self.genre_id) if self.genre_id is not None else None
++
++    @property
 +    def active(self) -> bool:
 +        return self.removed_at is None and self.consumed_run_id is None
 +
 +
 +@dataclass
 +class Context:
-+    """What a rule is validated against: the latest snapshot's server contents, the titles recommended
-+    before, the kids-labelled keys (empty until T29 records them) and each lane's cap and media type."""
++    """What a rule is validated against: the latest snapshot's server contents (plus requests), the
++    Radarr/Sonarr exclusion lists, the titles recommended before, the kids-labelled keys (empty until
++    T29 records them) and each lane's cap."""
 +    have: set[tuple[str, int]] = field(default_factory=set)
 +    have_tvdb: set[int] = field(default_factory=set)
++    excluded: set[tuple[str, int]] = field(default_factory=set)
++    excluded_tvdb: set[int] = field(default_factory=set)
 +    recommended: set[tuple[str, int]] = field(default_factory=set)
 +    kids: frozenset[tuple[str, int]] = frozenset()
-+    lanes: dict[str, tuple[int, str]] = field(default_factory=dict)   # lane -> (cap, media_type)
++    caps: dict[str, int] = field(default_factory=dict)
 +
 +
 +def context_from(db, cfg, kids: frozenset[tuple[str, int]] = frozenset()) -> Context:
 +    from .score import build_exclusions
-+    lanes = {name: (lane.cap, APP_MEDIA[lane.app]) for name, lane in cfg.output.lanes.items()}
++    caps = {name: lane.cap for name, lane in cfg.output.lanes.items()}
 +    recommended = db.recommended_keys()
 +    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
 +    if row is None:
-+        return Context(recommended=recommended, kids=kids, lanes=lanes)
-+    ex = build_exclusions(db.load_snapshot(row["run_id"]), recommended, cfg.filters.watched_pct)
-+    return Context(have=set(ex.have), have_tvdb=set(ex.have_tvdb), recommended=recommended, kids=kids, lanes=lanes)
++        return Context(recommended=recommended, kids=kids, caps=caps)
++    snap = db.load_snapshot(row["run_id"])
++    ex = build_exclusions(snap, recommended, cfg.filters.watched_pct)
++    lists = snap.get("exclusions") or {}
++    excluded = {("movie", t) for t in lists.get("movie", [])}
++    excluded_tvdb = set(lists.get("tv_tvdb", []))
++    return Context(have=set(ex.have) - excluded, have_tvdb=set(ex.have_tvdb) - excluded_tvdb, excluded=excluded,
++                   excluded_tvdb=excluded_tvdb, recommended=recommended, kids=kids, caps=caps)
 +
 +
 +def _row(r: sqlite3.Row) -> Rule:
-+    return Rule(**{k: r[k] for k in r.keys()})
++    return Rule(*(r[c] for c in COLUMNS))
++
++
++_SELECT = f"SELECT {', '.join(COLUMNS)} FROM owner_rule"   # explicit columns: a later column can't break old code
 +
 +
 +def all_rules(conn: sqlite3.Connection) -> list[Rule]:
 +    """Every rule ever saved, newest first (the console's history, M3.5)."""
-+    return [_row(r) for r in conn.execute("SELECT * FROM owner_rule ORDER BY created_at DESC, id DESC")]
++    return [_row(r) for r in conn.execute(f"{_SELECT} ORDER BY created_at DESC, id DESC")]
 +
 +
 +def active_rules(conn: sqlite3.Connection) -> list[Rule]:
 +    """Rules in force: not removed, and (pins) not used up by a live run."""
-+    return [_row(r) for r in conn.execute(
-+        "SELECT * FROM owner_rule WHERE removed_at IS NULL AND consumed_run_id IS NULL ORDER BY id")]
++    return [_row(r) for r in conn.execute(f"{_SELECT} WHERE removed_at IS NULL AND consumed_run_id IS NULL ORDER BY id")]
 +
 +
 +def _describe(r: Rule) -> str:
@@ -145,48 +181,64 @@ index 0000000..64f8ed6
 +    return f"the {KIND_WORDS[r.kind]} of {what} (saved earlier)"
 +
 +
++def _line(v: Any, what: str, limit: int) -> str | None:
++    if v is None:
++        return None
++    if not isinstance(v, str):
++        raise RuleRefused(f"the {what} must be text")
++    v = _SPACE.sub(" ", v).strip()                # one line: rules appear as single lines in the run report
++    if len(v) > limit:
++        raise RuleRefused(f"the {what} is longer than {limit} characters")
++    return v or None
++
++
 +def normalise(new: dict[str, Any]) -> dict[str, Any]:
-+    """Shape checks only: the fields a kind needs, and nothing it doesn't."""
++    """Shape checks only: the fields a kind needs, of the right types, and nothing it doesn't."""
 +    kind = new.get("kind")
-+    if kind not in KINDS:
++    if not isinstance(kind, str) or kind not in KINDS:
 +        raise RuleRefused(f"unknown rule type {kind!r}")
-+    note = (new.get("note") or "").strip() or None
-+    if note is not None and len(note) > MAX_NOTE:
-+        raise RuleRefused(f"the note is longer than {MAX_NOTE} characters")
-+    out: dict[str, Any] = {"kind": kind, "media_type": None, "tmdb_id": None, "genre": None, "lane": None,
-+                           "title": None, "note": note}
++    out: dict[str, Any] = {"kind": kind, "media_type": None, "tmdb_id": None, "genre_id": None, "lane": None,
++                           "title": None, "note": _line(new.get("note"), "note", MAX_NOTE)}
 +    if kind in TITLE_KINDS:
-+        mt, tid, title = new.get("media_type"), new.get("tmdb_id"), (new.get("title") or "").strip()
-+        if mt not in MEDIA_TYPES:
++        mt, tid = new.get("media_type"), new.get("tmdb_id")
++        if not isinstance(mt, str) or mt not in MEDIA_TYPES:
 +            raise RuleRefused("choose the title from the search results (movie or show)")
-+        if isinstance(tid, bool) or not isinstance(tid, int) or tid <= 0:
++        if isinstance(tid, bool) or not isinstance(tid, int) or not 0 < tid < MAX_TMDB_ID:
 +            raise RuleRefused("choose the title from the search results (no TMDB id)")
-+        if not title or len(title) > MAX_TITLE:
-+            raise RuleRefused("choose the title from the search results (no title)")
-+        out.update(media_type=mt, tmdb_id=tid, title=title)
-+        if new.get("genre"):
++        if new.get("genre_id") is not None:
 +            raise RuleRefused("a title rule has no genre")
++        out.update(media_type=mt, tmdb_id=tid)
 +    else:
-+        genre = new.get("genre")
-+        if genre not in GENRES:
-+            raise RuleRefused(f"unknown genre {genre!r}: choose one from the list")
-+        if new.get("tmdb_id") is not None or new.get("lane"):
++        gid = new.get("genre_id")
++        if isinstance(gid, bool) or not isinstance(gid, int) or gid not in GENRE_NAMES:
++            raise RuleRefused(f"unknown genre {gid!r}: choose one from the list")
++        if new.get("tmdb_id") is not None or new.get("lane") is not None:
 +            raise RuleRefused("a genre exclusion has no title or lane")
-+        out["genre"] = genre
++        out["genre_id"] = gid
++    lane = new.get("lane")
 +    if kind == "pin":
-+        out["lane"] = new.get("lane")
-+    elif new.get("lane"):
++        if lane is not None and (not isinstance(lane, str) or lane not in LANE_WORDS):
++            raise RuleRefused(f"unknown lane {lane!r}")
++        out["lane"] = lane
++    elif lane is not None:
 +        raise RuleRefused(f"a {KIND_WORDS[kind]} applies to every lane: no lane")
 +    return out
 +
 +
-+def validate(new: dict[str, Any], rules: list[Rule], ctx: Context, *, tvdb_id: int | None | bool = False) -> dict[str, Any]:
-+    """The normalised rule, or RuleRefused with the reason. `rules` are the active rules. `tvdb_id`: a
-+    show's TVDB id from TMDB details (None = TMDB has none: refused); False = not looked up (checked at run time)."""
++def validate(new: dict[str, Any], rules: list[Rule], ctx: Context, details: dict[str, Any] | None = None) -> dict[str, Any]:
++    """The rule as it will be stored, or RuleRefused with the reason. `rules` are the active rules;
++    `details` are the title's TMDB details (with external_ids and keywords), required for a title rule."""
 +    r = normalise(new)
++    if r["kind"] in TITLE_KINDS:
++        if not isinstance(details, dict) or not details or details.get("id") not in (None, r["tmdb_id"]):
++            raise RuleRefused("TMDB doesn't know this title: choose it from the search results")
++        title = details.get("title") or details.get("name")
++        r["title"] = _line(title, "title", MAX_TITLE) if isinstance(title, str) else None
++        if not r["title"]:
++            raise RuleRefused("TMDB has no title for this: choose it from the search results")
 +    key = (r["media_type"], r["tmdb_id"]) if r["tmdb_id"] is not None else None
 +    for old in rules:
-+        same_target = (old.key == key) if key else (old.kind == "seed_genre" and old.genre == r["genre"])
++        same_target = (old.key == key) if key else (old.kind == "seed_genre" and old.genre_id == r["genre_id"])
 +        if not same_target:
 +            continue
 +        if old.kind == r["kind"]:
@@ -195,37 +247,43 @@ index 0000000..64f8ed6
 +            raise RuleRefused(f"contradicts {_describe(old)}: a title can't be both pinned and blocked")
 +    if r["kind"] != "pin":
 +        return r
-+    lane = r["lane"]
-+    if lane not in ctx.lanes:
-+        raise RuleRefused(f"unknown lane {lane!r}")
-+    cap, lane_media = ctx.lanes[lane]
-+    if lane_media != r["media_type"]:
-+        raise RuleRefused(f"the {lane} lane takes {'movies' if lane_media == 'movie' else 'shows'}, not "
-+                          f"{'a movie' if r['media_type'] == 'movie' else 'a show'}")
++    lane = lane_of_details(r["media_type"], details)            # the engine's own lane rule (score.py)
++    if r["lane"] is not None and r["lane"] != lane:
++        raise RuleRefused(f"{r['title']} belongs in {LANE_WORDS[lane]}, not {LANE_WORDS[r['lane']]}")
++    if lane not in ctx.caps or media_type_of(lane) != r["media_type"]:
++        raise RuleRefused(f"no {LANE_WORDS.get(lane, lane)} lane is configured")
++    r["lane"] = lane
 +    pins = [o for o in rules if o.kind == "pin" and o.lane == lane]
-+    if len(pins) >= cap:
-+        raise RuleRefused(f"the {lane} lane already has {len(pins)} pin(s), its weekly count: a pin takes a slot, never adds one")
-+    if key in ctx.have or (r["media_type"] == "tv" and isinstance(tvdb_id, int) and not isinstance(tvdb_id, bool)
-+                           and tvdb_id in ctx.have_tvdb):
-+        raise RuleRefused("already on the server (or requested)")
++    if len(pins) >= ctx.caps[lane]:
++        raise RuleRefused(f"{LANE_WORDS[lane]} already has {len(pins)} pin(s), its weekly count: a pin takes a slot, "
++                          f"never adds one")
++    tvdb = (details.get("external_ids") or {}).get("tvdb_id") if r["media_type"] == "tv" else None
++    tvdb = tvdb if isinstance(tvdb, int) and not isinstance(tvdb, bool) and tvdb > 0 else None
++    if details.get("adult"):
++        raise RuleRefused("TMDB marks this title adult: it's never picked")
++    if key in ctx.excluded or (tvdb is not None and tvdb in ctx.excluded_tvdb):
++        raise RuleRefused("on the Radarr/Sonarr exclusion list: remove it there first")
++    if key in ctx.have or (tvdb is not None and tvdb in ctx.have_tvdb):
++        raise RuleRefused("already on the server, or requested in Seerr")
 +    if key in ctx.recommended:
 +        raise RuleRefused("already recommended before")
 +    if key in ctx.kids:
 +        raise RuleRefused("labelled maintainerr_keep_kids: kids titles are never picked")
-+    if r["media_type"] == "tv" and tvdb_id is None:
++    if r["media_type"] == "tv" and tvdb is None:
 +        raise RuleRefused("TMDB has no TVDB id for this show, so Sonarr can't add it")
 +    return r
 +
 +
-+def add_rule(conn: sqlite3.Connection, new: dict[str, Any], ctx: Context, now: float, *,
-+             tvdb_id: int | None | bool = False) -> int:
++def add_rule(conn: sqlite3.Connection, new: dict[str, Any], ctx: Context, now: float,
++             details: dict[str, Any] | None = None) -> int:
 +    """Validate against the rules in force at write time and insert, in the caller's transaction
-+    (`FeedbackStore.write_now`), so two saves can't both pass a check meant for one."""
-+    r = validate(new, active_rules(conn), ctx, tvdb_id=tvdb_id)
++    (`FeedbackStore.write_now`: BEGIN IMMEDIATE), so two saves can't both pass a check meant for one.
++    Fetch `details` before the write (network calls never happen inside a transaction)."""
++    r = validate(new, active_rules(conn), ctx, details)
 +    return conn.execute(
-+        "INSERT INTO owner_rule (kind, media_type, tmdb_id, genre, lane, title, note, created_at)"
++        "INSERT INTO owner_rule (kind, media_type, tmdb_id, genre_id, lane, title, note, created_at)"
 +        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-+        (r["kind"], r["media_type"], r["tmdb_id"], r["genre"], r["lane"], r["title"], r["note"], now)).lastrowid
++        (r["kind"], r["media_type"], r["tmdb_id"], r["genre_id"], r["lane"], r["title"], r["note"], now)).lastrowid
 +
 +
 +def remove_rule(conn: sqlite3.Connection, rule_id: int, now: float) -> bool:
@@ -234,35 +292,65 @@ index 0000000..64f8ed6
 +                        " AND consumed_run_id IS NULL", (now, rule_id)).rowcount == 1
 diff --git a/tests/test_rules.py b/tests/test_rules.py
 new file mode 100644
-index 0000000..2a5f1e4
+index 0000000..5af2b5f
 --- /dev/null
 +++ b/tests/test_rules.py
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,473 @@
 +"""T28: owner rules: schema v5, validation at save, soft removal (M3.2, M3.4, M3.5). Synthetic titles only."""
 +
 +import sqlite3
 +
 +import pytest
 +
++import recommender.db as dbmod
 +from recommender.config import Config
 +from recommender.db import DB, SCHEMA
-+from recommender.rules import (Context, RuleRefused, active_rules, add_rule, all_rules, context_from, remove_rule,
-+                               validate)
++from recommender.feedback.store import FeedbackStore
++from recommender.profile import GENRE_NAMES
++from recommender.rules import (Context, RuleRefused, active_rules, add_rule, all_rules, context_from, normalise,
++                               remove_rule, validate)
 +
 +NOW = 1_800_000_000.0
-+LANES = {"movie": (3, "movie"), "tv": (2, "tv"), "anime_movie": (1, "movie"), "anime_tv": (1, "tv")}
++CAPS = {"movie": 3, "tv": 2, "anime_movie": 1, "anime_tv": 1}
++ANIM, DRAMA, HORROR = 16, 18, 27
++MT_OF = {"movie": "movie", "anime_movie": "movie", "tv": "tv", "anime_tv": "tv"}
++
++
++def det(tid, mt="movie", *, anime=False, tvdb=None, adult=False, title=None):
++    """TMDB details as the engine reads them: genres, language, keywords, external ids."""
++    d = {"id": tid, "genres": [{"id": ANIM if anime else DRAMA}], "original_language": "ja" if anime else "en",
++         "keywords": {"keywords": []}, "adult": adult}
++    d["title" if mt == "movie" else "name"] = title or f"T{tid}"
++    if mt == "tv":
++        d["external_ids"] = {"tvdb_id": 10_000 + tid if tvdb is None else tvdb}
++    return d
 +
 +
 +def ctx(**kw):
-+    return Context(lanes=dict(LANES), **kw)
++    return Context(caps=dict(CAPS), **kw)
 +
 +
-+def pin(tid=1, lane="movie", mt="movie", **kw):
-+    return {"kind": "pin", "media_type": mt, "tmdb_id": tid, "title": f"T{tid}", "lane": lane, **kw}
++def pin(tid=1, lane="movie", **kw):
++    return {"kind": "pin", "media_type": MT_OF.get(lane, "movie"), "tmdb_id": tid, "lane": lane, **kw}
 +
 +
 +def block(tid=1, mt="movie"):
-+    return {"kind": "block", "media_type": mt, "tmdb_id": tid, "title": f"T{tid}"}
++    return {"kind": "block", "media_type": mt, "tmdb_id": tid}
++
++
++def seed_title(tid=1, mt="movie"):
++    return {"kind": "seed_title", "media_type": mt, "tmdb_id": tid}
++
++
++def genre(gid, **kw):
++    return {"kind": "seed_genre", "genre_id": gid, **kw}
++
++
++def auto(new):
++    """Details matching the rule's lane (a pin into an anime lane gets anime details)."""
++    if new.get("tmdb_id") is None:
++        return None
++    return det(new["tmdb_id"], new["media_type"], anime=str(new.get("lane") or "").startswith("anime"))
 +
 +
 +@pytest.fixture
@@ -270,68 +358,94 @@ index 0000000..2a5f1e4
 +    return DB(tmp_path / "e.db")
 +
 +
-+def save(d, new, c=None, **kw):
-+    rid = add_rule(d.conn, new, c or ctx(), NOW, **kw)
++def save(d, new, c=None, details="auto"):
++    rid = add_rule(d.conn, new, c or ctx(), NOW, auto(new) if details == "auto" else details)
 +    d.conn.commit()
 +    return rid
 +
 +
-+# --- schema ------------------------------------------------------------------------------------------
++# --- schema --------------------------------------------------------------------------------------------
 +def test_v5_applies_on_a_v4_db_with_data(tmp_path):
 +    p = tmp_path / "e.db"
-+    c = sqlite3.connect(p)
-+    for script in SCHEMA[:4]:
-+        c.executescript(script)
-+    c.execute("PRAGMA user_version = 4")
-+    c.execute("INSERT INTO run (started_at, kind, status) VALUES (1, 'run', 'ok')")
-+    c.commit()
-+    c.close()
++    _v4_db(p)
 +    d = DB(p)
 +    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 5 == len(SCHEMA)
 +    tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 +    assert {"owner_rule", "run_rule"} <= tables
-+    assert d.conn.execute("SELECT COUNT(*) FROM run").fetchone()[0] == 1
++    cols = {r[1] for r in d.conn.execute("PRAGMA table_info(owner_rule)")}
++    assert "genre_id" in cols and "genre" not in cols
 +    assert sqlite3.connect(tmp_path / "e.db.pre-v5").execute("PRAGMA user_version").fetchone()[0] == 4
-+    DB(p)                                                        # idempotent
-+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 5
 +
 +
-+# --- validation (M3.4) ---------------------------------------------------------------------------------
++# --- unknown titles and genres (M3.4) ------------------------------------------------------------------
 +def test_unknown_genre_refused(d):
-+    with pytest.raises(RuleRefused, match="unknown genre"):
-+        save(d, {"kind": "seed_genre", "genre": "Cozy"})
-+    with pytest.raises(RuleRefused, match="unknown genre"):
-+        save(d, {"kind": "seed_genre", "genre": "animation"})       # names exactly as listed
-+    rid = save(d, {"kind": "seed_genre", "genre": "Animation"})
-+    assert all_rules(d.conn)[0].id == rid and all_rules(d.conn)[0].genre == "Animation"
++    for bad in (999, "Drama", "18", None, True, 18.0, [18], {"id": 18}):
++        with pytest.raises(RuleRefused, match="unknown genre"):
++            save(d, genre(bad))
++    rid = save(d, genre(ANIM))
++    (r,) = all_rules(d.conn)
++    assert r.id == rid and r.genre_id == ANIM and r.genre == "Animation"     # stored by id, shown by name
 +
 +
-+@pytest.mark.parametrize("bad", [
-+    {"kind": "mute", "media_type": "movie", "tmdb_id": 1, "title": "T"},
-+    {"kind": "block", "media_type": "film", "tmdb_id": 1, "title": "T"},
-+    {"kind": "block", "media_type": "movie", "tmdb_id": 0, "title": "T"},
-+    {"kind": "block", "media_type": "movie", "tmdb_id": "12", "title": "T"},
-+    {"kind": "block", "media_type": "movie", "tmdb_id": True, "title": "T"},
-+    {"kind": "block", "media_type": "movie", "tmdb_id": 1, "title": "  "},
-+    {"kind": "block", "media_type": "movie", "tmdb_id": 1, "title": "T", "lane": "movie"},
-+    {"kind": "seed_title", "media_type": "movie", "tmdb_id": 1, "title": "T", "genre": "Drama"},
-+    {"kind": "seed_genre", "genre": "Drama", "tmdb_id": 5},
-+    {"kind": "block", "media_type": "movie", "tmdb_id": 1, "title": "T", "note": "x" * 501},
-+])
-+def test_unknown_or_malformed_titles_refused(d, bad):
-+    with pytest.raises(RuleRefused):
-+        save(d, bad)
++@pytest.mark.parametrize("gid", sorted(GENRE_NAMES))
++def test_every_profile_genre_is_accepted(d, gid):
++    assert save(d, genre(gid))
++
++
++def test_unknown_title_refused_without_tmdb_details(d):
++    for details in (None, {}, "x", det(2)):                       # none, empty, junk, another title's details
++        with pytest.raises(RuleRefused, match="TMDB doesn't know this title"):
++            save(d, block(1), details=details)
++    with pytest.raises(RuleRefused, match="no title"):
++        save(d, block(1), details={"id": 1, "genres": []})
 +    assert all_rules(d.conn) == []
 +
 +
++def test_title_comes_from_tmdb_not_the_form(d):
++    save(d, {**block(1), "title": "Something else"}, details=det(1, title="Real\nTitle  Here"))
++    assert all_rules(d.conn)[0].title == "Real Title Here"        # one line, from TMDB
++
++
++@pytest.mark.parametrize("bad, why", [
++    ({"kind": "mute", "media_type": "movie", "tmdb_id": 1}, "unknown rule type"),
++    ({"kind": ["block"], "media_type": "movie", "tmdb_id": 1}, "unknown rule type"),
++    ({"kind": "block", "media_type": "film", "tmdb_id": 1}, "movie or show"),
++    ({"kind": "block", "media_type": ["movie"], "tmdb_id": 1}, "movie or show"),
++    ({"kind": "block", "media_type": "movie", "tmdb_id": 0}, "no TMDB id"),
++    ({"kind": "block", "media_type": "movie", "tmdb_id": -3}, "no TMDB id"),
++    ({"kind": "block", "media_type": "movie", "tmdb_id": "12"}, "no TMDB id"),
++    ({"kind": "block", "media_type": "movie", "tmdb_id": True}, "no TMDB id"),
++    ({"kind": "block", "media_type": "movie", "tmdb_id": 2 ** 63}, "no TMDB id"),
++    ({"kind": "block", "media_type": "movie", "tmdb_id": 1, "lane": "movie"}, "every lane"),
++    ({"kind": "seed_title", "media_type": "movie", "tmdb_id": 1, "genre_id": DRAMA}, "no genre"),
++    ({"kind": "seed_genre", "genre_id": DRAMA, "tmdb_id": 5}, "no title or lane"),
++    ({"kind": "seed_genre", "genre_id": DRAMA, "lane": "movie"}, "no title or lane"),
++    ({"kind": "block", "media_type": "movie", "tmdb_id": 1, "note": "x" * 501}, "longer than 500"),
++    ({"kind": "block", "media_type": "movie", "tmdb_id": 1, "note": 5}, "must be text"),
++    ({"kind": "pin", "media_type": "movie", "tmdb_id": 1, "lane": ["movie"]}, "unknown lane"),
++    ({"kind": "pin", "media_type": "movie", "tmdb_id": 1, "lane": "docs"}, "unknown lane"),
++])
++def test_malformed_input_refused_with_a_reason_never_a_crash(d, bad, why):
++    with pytest.raises(RuleRefused, match=why):
++        save(d, bad, details=det(1))
++    assert all_rules(d.conn) == []
++
++
++def test_note_is_one_line_and_empty_is_none():
++    assert normalise({**block(1), "note": "  two\n lines\tand  tabs "})["note"] == "two lines and tabs"
++    assert normalise({**block(1), "note": "   "})["note"] is None
++    assert normalise({**block(1), "note": "x" * 500})["note"] == "x" * 500
++
++
++# --- duplicates and contradictions (M3.4) -------------------------------------------------------------
 +def test_duplicates_refused(d):
 +    save(d, block(1))
 +    with pytest.raises(RuleRefused, match="already saved"):
 +        save(d, block(1))
-+    save(d, block(1, mt="tv"))                                   # same id, other media type: another title
-+    save(d, {"kind": "seed_genre", "genre": "Horror"})
++    save(d, block(1, mt="tv"))                                    # same id, other media type: another title
++    save(d, genre(HORROR))
 +    with pytest.raises(RuleRefused, match="already saved"):
-+        save(d, {"kind": "seed_genre", "genre": "Horror"})
++        save(d, genre(HORROR))
 +
 +
 +def test_pin_and_block_conflict_refused(d):
@@ -341,53 +455,130 @@ index 0000000..2a5f1e4
 +    save(d, pin(2))
 +    with pytest.raises(RuleRefused, match="both pinned and blocked"):
 +        save(d, block(2))
-+    save(d, {"kind": "seed_title", "media_type": "movie", "tmdb_id": 2, "title": "T2"})   # seeds don't conflict
++    save(d, seed_title(2))                                        # seed exclusions don't conflict
 +
 +
-+def test_two_pins_of_one_title_refused_even_in_other_lanes(d):
-+    save(d, pin(1, lane="movie"))
++def test_same_id_across_media_types_never_conflicts(d):
++    save(d, block(1))
++    save(d, pin(1, lane="tv"))
++
++
++def test_two_pins_of_one_title_refused(d):
++    save(d, pin(1))
 +    with pytest.raises(RuleRefused, match="already saved"):
-+        save(d, pin(1, lane="anime_movie"))
++        save(d, pin(1, lane=None))
 +
 +
-+def test_pins_over_lane_cap_refused(d):
-+    save(d, pin(1, lane="anime_movie"))
-+    with pytest.raises(RuleRefused, match="already has 1 pin"):
-+        save(d, pin(2, lane="anime_movie"))
-+    for t in (10, 11, 12):
-+        save(d, pin(t))
++# --- the pin's lane is the engine's ------------------------------------------------------------------
++@pytest.mark.parametrize("anime, mt, right", [(False, "movie", "movie"), (True, "movie", "anime_movie"),
++                                              (False, "tv", "tv"), (True, "tv", "anime_tv")])
++def test_pin_lane_derived_from_details_and_wrong_lane_refused(d, anime, mt, right):
++    details = det(1, mt, anime=anime)
++    r = validate({"kind": "pin", "media_type": mt, "tmdb_id": 1}, [], ctx(), details)
++    assert r["lane"] == right                                     # no lane given: the engine's lane
++    for lane in CAPS:
++        if lane == right:
++            continue
++        with pytest.raises(RuleRefused, match="belongs in|unknown lane"):
++            validate({"kind": "pin", "media_type": mt, "tmdb_id": 1, "lane": lane}, [], ctx(), details)
++
++
++def test_wrong_lane_message_names_the_right_one():
++    with pytest.raises(RuleRefused, match="T1 belongs in Movies, not Anime Movies"):
++        validate(pin(1, lane="anime_movie"), [], ctx(), det(1))
++
++
++def test_pin_in_an_unconfigured_lane_refused():
++    with pytest.raises(RuleRefused, match="no Anime lane is configured"):
++        validate(pin(1, lane="anime_tv"), [], Context(caps={"movie": 3, "tv": 2}), det(1, "tv", anime=True))
++
++
++# --- pin limits (M3.2) --------------------------------------------------------------------------------
++@pytest.mark.parametrize("lane", list(CAPS))
++def test_pins_exactly_at_cap_ok_one_over_refused(d, lane):
++    for i in range(CAPS[lane]):
++        save(d, pin(100 + i, lane=lane))
 +    with pytest.raises(RuleRefused, match="never adds one"):
-+        save(d, pin(13))
++        save(d, pin(200, lane=lane))
 +
 +
++def test_other_lanes_and_non_pins_dont_count_toward_the_cap(d):
++    save(d, pin(1, lane="anime_movie"))
++    save(d, block(2))
++    save(d, seed_title(3))
++    save(d, pin(4, lane="movie"))
++    save(d, pin(5, lane="anime_tv"))
++
++
++def test_removed_or_used_pin_frees_a_cap_slot(d):
++    a = save(d, pin(1, lane="anime_movie"))
++    remove_rule(d.conn, a, NOW)
++    b = save(d, pin(2, lane="anime_movie"))
++    d.conn.execute("UPDATE owner_rule SET consumed_run_id = 4 WHERE id = ?", (b,))
++    d.conn.commit()
++    save(d, pin(3, lane="anime_movie"))
++
++
++# --- the engine's hard rules for pins (M3.2) ----------------------------------------------------------
 +def test_pin_refused_hard_rules(d):
-+    c = ctx(have={("movie", 1)}, have_tvdb={777}, recommended={("movie", 2)}, kids=frozenset({("movie", 3)}))
-+    for tid, why in ((1, "already on the server"), (2, "recommended before"), (3, "maintainerr_keep_kids")):
++    c = ctx(have={("movie", 1)}, have_tvdb={777}, recommended={("movie", 2)}, kids=frozenset({("movie", 3)}),
++            excluded={("movie", 8)}, excluded_tvdb={888})
++    for tid, why in ((1, "already on the server"), (2, "recommended before"), (3, "maintainerr_keep_kids"),
++                     (8, "exclusion list")):
 +        with pytest.raises(RuleRefused, match=why):
 +            save(d, pin(tid), c)
-+    with pytest.raises(RuleRefused, match="takes shows"):
-+        save(d, pin(4, lane="tv"), c)                            # wrong lane for the media type
-+    with pytest.raises(RuleRefused, match="unknown lane"):
-+        save(d, pin(4, lane="docs"), c)
-+    with pytest.raises(RuleRefused, match="no TVDB id"):
-+        save(d, pin(5, lane="tv", mt="tv"), c, tvdb_id=None)
++    with pytest.raises(RuleRefused, match="adult"):
++        save(d, pin(9), c, details=det(9, adult=True))
 +    with pytest.raises(RuleRefused, match="already on the server"):
-+        save(d, pin(6, lane="tv", mt="tv"), c, tvdb_id=777)      # on Sonarr by TVDB id
++        save(d, pin(5, lane="tv"), c, details=det(5, "tv", tvdb=777))     # on Sonarr by TVDB id
++    with pytest.raises(RuleRefused, match="exclusion list"):
++        save(d, pin(6, lane="tv"), c, details=det(6, "tv", tvdb=888))
 +    assert all_rules(d.conn) == []
-+    save(d, pin(7, lane="tv", mt="tv"), c, tvdb_id=888)
-+    save(d, pin(8, lane="tv", mt="tv"), c)                       # not looked up: checked at run time (T30)
-+    # hard rules are for pins: blocking or seed-excluding a title already on the server is fine
++    # hard rules are for pins only
 +    save(d, block(1), c)
-+    save(d, {"kind": "seed_title", "media_type": "movie", "tmdb_id": 3, "title": "T3"}, c)
++    save(d, seed_title(3), c)
++
++
++@pytest.mark.parametrize("tvdb", [None, 0, "123", False, -1])
++def test_show_without_a_usable_tvdb_id_refused(d, tvdb):
++    details = det(5, "tv")
++    details["external_ids"] = {"tvdb_id": tvdb}
++    with pytest.raises(RuleRefused, match="no TVDB id"):
++        save(d, pin(5, lane="tv"), details=details)
++    details.pop("external_ids")
++    with pytest.raises(RuleRefused, match="no TVDB id"):
++        save(d, pin(5, lane="tv"), details=details)
++
++
++def test_hard_rule_keys_are_per_media_type(d):
++    c = ctx(have={("tv", 1)}, recommended={("tv", 2)})
++    save(d, pin(1), c)                                            # movie 1 isn't tv 1
++    save(d, pin(2), c)
++
++
++# --- writes through the real store ---------------------------------------------------------------------
++def test_add_rule_through_write_now_commits_or_rolls_back(tmp_path):
++    d = DB(tmp_path / "e.db")
++    store = FeedbackStore(d)
++    rid = store.write_now(lambda c: add_rule(c, pin(1, lane="anime_movie"), ctx(), NOW, auto(pin(1, lane="anime_movie"))))
++    other = DB(tmp_path / "e.db")                                 # a second connection (the engine, say) sees it
++    assert [r.id for r in active_rules(other.conn)] == [rid]
++    with pytest.raises(RuleRefused):                              # over the cap: refused inside the write
++        store.write_now(lambda c: add_rule(c, pin(2, lane="anime_movie"), ctx(), NOW, auto(pin(2, lane="anime_movie"))))
++    assert not d.conn.in_transaction
++    assert len(all_rules(other.conn)) == 1
++    # a save from the second connection sees the first's pin too
++    with pytest.raises(RuleRefused, match="already saved"):
++        FeedbackStore(other).write_now(lambda c: add_rule(c, pin(1, lane="anime_movie"), ctx(), NOW,
++                                                          auto(pin(1, lane="anime_movie"))))
 +
 +
 +def test_validation_sees_rules_saved_in_between(d):
-+    """add_rule re-reads the rules in force inside the write, so a stale list can't let a second pin through."""
 +    stale = active_rules(d.conn)
 +    save(d, pin(1, lane="anime_movie"))
-+    validate(pin(2, lane="anime_movie"), stale, ctx())          # the stale view would allow it...
++    validate(pin(2, lane="anime_movie"), stale, ctx(), auto(pin(2, lane="anime_movie")))   # the stale view allows it...
 +    with pytest.raises(RuleRefused):
-+        save(d, pin(2, lane="anime_movie"))                      # ...the write doesn't
++        save(d, pin(2, lane="anime_movie"))                        # ...the write doesn't
 +
 +
 +# --- removal (M3.5) ----------------------------------------------------------------------------------
@@ -398,36 +589,183 @@ index 0000000..2a5f1e4
 +    assert active_rules(d.conn) == []
 +    (r,) = all_rules(d.conn)
 +    assert r.id == rid and r.removed_at == NOW + 60 and not r.active
-+    assert not remove_rule(d.conn, rid, NOW + 120)               # already removed: nothing changes
++    assert not remove_rule(d.conn, rid, NOW + 120)
 +    assert all_rules(d.conn)[0].removed_at == NOW + 60
 +    assert not remove_rule(d.conn, 999, NOW)
-+    save(d, pin(1))                                              # the block is gone, so a pin is allowed now
-+    save(d, block(2))
-+    assert [x.kind for x in active_rules(d.conn)] == ["pin", "block"]
++    save(d, pin(1))                                               # the block is gone, so a pin is allowed now
 +
 +
-+def test_used_up_pin_frees_its_slot_and_cant_be_removed(d):
-+    rid = save(d, pin(1, lane="anime_movie"))
-+    d.conn.execute("UPDATE owner_rule SET consumed_run_id = 9 WHERE id = ?", (rid,))
-+    d.conn.commit()
-+    assert active_rules(d.conn) == []
-+    assert not remove_rule(d.conn, rid, NOW)
-+    save(d, pin(2, lane="anime_movie"))
++def test_old_code_reading_rules_survives_a_later_column(d):
++    d.conn.execute("ALTER TABLE owner_rule ADD COLUMN future TEXT")
++    save(d, block(1))
++    assert active_rules(d.conn)[0].tmdb_id == 1                  # explicit column list, not SELECT *
 +
 +
 +# --- context from the DB ------------------------------------------------------------------------------
++def _snap(radarr=(), library=(), exclusions=None):
++    return {"radarr": [{"tmdb_id": t} for t in radarr], "sonarr": [{"tmdb_id": None, "tvdb_id": 70}],
++            "library": {"movies": [{"tmdb_id": t} for t in library]}, "requests": [{"media_type": "tv", "tmdb_id": 3}],
++            "exclusions": exclusions or {"movie": [4], "tv_tvdb": [71]}, "plays": []}
++
++
 +def test_context_from_latest_snapshot_and_recommended(d):
 +    cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}})
 +    c0 = context_from(d, cfg)
-+    assert c0.have == set() and c0.lanes["anime_tv"] == (1, "tv") and c0.lanes["movie"] == (3, "movie")
++    assert c0.have == set() and c0.caps == {"movie": 3, "tv": 2, "anime_movie": 1, "anime_tv": 1}
++    old = d.start_run("collect")
++    d.save_snapshot(old, _snap(radarr=[99]))
 +    run = d.start_run("collect")
-+    d.save_snapshot(run, {"radarr": [{"tmdb_id": 1}], "sonarr": [{"tmdb_id": None, "tvdb_id": 70}],
-+                          "library": {"movies": [{"tmdb_id": 2}]}, "requests": [{"media_type": "tv", "tmdb_id": 3}],
-+                          "exclusions": {"movie": [4], "tv_tvdb": [71]}, "plays": []})
++    d.save_snapshot(run, _snap(radarr=[1], library=[2]))
 +    live = d.start_run("run")
 +    d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
 +                   " added_at, status) VALUES (?, 'movie', 'movie', 5, 'x', 0.5, '[]', '{}', 0, 'added')", (live,))
 +    d.conn.commit()
 +    c = context_from(d, cfg, kids=frozenset({("movie", 6)}))
-+    assert c.have == {("movie", 1), ("movie", 2), ("tv", 3), ("movie", 4)} and c.have_tvdb == {70, 71}
++    assert c.have == {("movie", 1), ("movie", 2), ("tv", 3)}     # the newest snapshot only (99 was older)
++    assert c.excluded == {("movie", 4)} and c.excluded_tvdb == {71} and c.have_tvdb == {70}
 +    assert c.recommended == {("movie", 5)} and ("movie", 6) in c.kids
++
++
++
++def test_consumed_pin_no_longer_blocks_a_block_or_a_new_pin_of_the_same_title(d):
++    rid = save(d, pin(1, lane="anime_movie"))
++    d.conn.execute("UPDATE owner_rule SET consumed_run_id = 3 WHERE id = ?", (rid,))
++    d.conn.commit()
++    save(d, block(1))                                             # no pin/block conflict with a used-up pin
++    other = save(d, pin(2, lane="anime_movie"))                   # and its cap slot is free
++    assert other != rid
++
++
++def test_remove_rule_on_consumed_pin_changes_nothing(d):
++    rid = save(d, pin(1, lane="anime_movie"))
++    d.conn.execute("UPDATE owner_rule SET consumed_run_id = 3 WHERE id = ?", (rid,))
++    d.conn.commit()
++    assert remove_rule(d.conn, rid, NOW + 5) is False
++    (r,) = all_rules(d.conn)
++    assert r.removed_at is None and r.consumed_run_id == 3 and not r.active
++
++
++def test_all_rules_newest_first_and_includes_removed_and_consumed(d):
++    a = save(d, block(1))
++    b = save(d, block(2))
++    remove_rule(d.conn, a, NOW)
++    d.conn.commit()
++    assert [r.id for r in all_rules(d.conn)] == [b, a]
++    assert [r.id for r in active_rules(d.conn)] == [b]
++
++
++def test_refused_save_writes_nothing_and_rule_roundtrips(d):
++    with pytest.raises(RuleRefused):
++        save(d, {**pin(1, lane="tv"), "media_type": "movie"}, details=det(1))   # a movie into the TV lane
++    assert d.conn.execute("SELECT COUNT(*) FROM owner_rule").fetchone()[0] == 0
++    rid = save(d, {**pin(4, lane="movie"), "note": "  because  "})
++    (r,) = all_rules(d.conn)
++    assert (r.id, r.kind, r.media_type, r.tmdb_id, r.lane, r.title, r.note, r.created_at) == \
++        (rid, "pin", "movie", 4, "movie", "T4", "because", NOW)
++    assert r.key == ("movie", 4) and r.active and r.genre is None
++
++
++# --- schema v5 and the old engine ------------------------------------------------------------------------------
++def _v4_db(p, with_data=True):
++    c = sqlite3.connect(p)
++    for script in SCHEMA[:4]:
++        c.executescript(script)
++    c.execute("PRAGMA user_version = 4")
++    if with_data:
++        c.execute("INSERT INTO run (started_at, kind, status) VALUES (1, 'run', 'ok')")
++        c.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                  " added_at, status) VALUES (1, 'movie', 'movie', 5, 'x', 0.5, '[]', '{}', 0, 'added')")
++    c.commit()
++    c.close()
++
++
++def test_v5_is_purely_additive_existing_table_definitions_unchanged(tmp_path):
++    a, b = tmp_path / "a.db", tmp_path / "b.db"
++    _v4_db(a, with_data=False)
++    DB(b)                                                         # fresh: all five versions
++    ca, cb = sqlite3.connect(a), sqlite3.connect(b)
++    q = "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'"
++    v4 = dict(ca.execute(q).fetchall())
++    v5 = dict(cb.execute(q).fetchall())
++    assert set(v5) - set(v4) == {"owner_rule", "owner_rule_active", "run_rule"}
++    assert all(v5[k] == v4[k] for k in v4)
++
++
++def test_v4_era_queries_still_work_on_a_v5_db(tmp_path):
++    p = tmp_path / "e.db"
++    _v4_db(p)
++    d = DB(p)
++    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 5
++    # old-engine style statements, naming only v4 columns
++    rid = d.start_run("run")
++    d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                   " added_at, status) VALUES (?, 'tv', 'tv', 6, 'y', 0.4, '[]', '{}', 0, 'added')", (rid,))
++    d.conn.commit()
++    rows = d.conn.execute("SELECT run_id, lane, tmdb_id FROM recommendation ORDER BY tmdb_id").fetchall()
++    assert [tuple(r) for r in rows] == [(1, "movie", 5), (rid, "tv", 6)]
++    assert d.recommended_keys() == {("movie", 5), ("tv", 6)}
++    assert d.conn.execute("SELECT COUNT(*) FROM run").fetchone()[0] == 2
++    assert d.conn.execute("SELECT COUNT(*) FROM owner_rule").fetchone()[0] == 0
++
++
++def test_code_with_four_schemas_leaves_a_v5_db_alone(tmp_path, monkeypatch):
++    """Rollback to a v4 build: it must open a v5 DB without touching, downgrading or copying it."""
++    p = tmp_path / "e.db"
++    _v4_db(p)
++    d = DB(p)
++    rid = save(d, block(1))
++    d.conn.close()
++    before = {f.name for f in tmp_path.iterdir()}
++    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:4])
++    old = DB(p)
++    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 5
++    assert old.conn.execute("SELECT id FROM owner_rule").fetchall()[0][0] == rid
++    assert old.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0] == 1
++    assert {f.name for f in tmp_path.iterdir()} - before <= {"e.db-wal", "e.db-shm"}
++    assert not (tmp_path / "e.db.pre-v6").exists()
++
++
++def test_pre_v5_copy_is_a_v4_snapshot_with_the_data_and_is_not_overwritten(tmp_path):
++    p = tmp_path / "e.db"
++    _v4_db(p)
++    DB(p).conn.close()
++    cp = tmp_path / "e.db.pre-v5"
++    c = sqlite3.connect(cp)
++    assert c.execute("PRAGMA user_version").fetchone()[0] == 4
++    assert c.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0] == 1
++    assert "owner_rule" not in {r[0] for r in c.execute("SELECT name FROM sqlite_master")}
++    c.close()
++    marker = cp.read_bytes()
++    # restore-and-redeploy: a v4 DB again, stale copy still there -> kept, not overwritten
++    p.unlink()
++    _v4_db(p, with_data=False)
++    DB(p).conn.close()
++    assert cp.read_bytes() == marker
++
++
++def test_fresh_db_makes_no_premigration_copy(tmp_path):
++    DB(tmp_path / "e.db").conn.close()
++    assert not [f for f in tmp_path.iterdir() if ".pre-v" in f.name]
++
++
++def test_run_rule_primary_key_is_run_and_rule(d):
++    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect) VALUES (1, 1, 'not_computed')")
++    with pytest.raises(sqlite3.IntegrityError):
++        d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect) VALUES (1, 1, 'changed_outcome')")
++    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (1, 2, 'applied_no_change', NULL)")
++    d.conn.rollback()
++
++
++def test_owner_rule_required_columns(d):
++    with pytest.raises(sqlite3.IntegrityError):
++        d.conn.execute("INSERT INTO owner_rule (kind, created_at) VALUES (NULL, 1)")
++    with pytest.raises(sqlite3.IntegrityError):
++        d.conn.execute("INSERT INTO owner_rule (kind) VALUES ('block')")
++    d.conn.rollback()
++
++
++def test_details_without_an_id_are_accepted():
++    """Deliberately lenient: some cached TMDB responses lack "id"; a different id is still refused."""
++    details = det(1)
++    details.pop("id")
++    assert validate(block(1), [], ctx(), details)["title"] == "T1"

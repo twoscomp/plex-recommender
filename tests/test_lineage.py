@@ -375,7 +375,7 @@ def test_topoff_honours_config_dry_run(tmp_path, monkeypatch):
 
 
 def test_every_config_section_is_classified_for_the_hash():
-    """A new pick-deciding section (rules T28, multipliers T35) must be added to ENGINE_SECTIONS."""
+    """A new pick-deciding config section (multipliers T35) must be added to ENGINE_SECTIONS. (T28 added none: rules live in the DB.)"""
     fields = set(Config.model_fields)
     assert fields == set(lineage.ENGINE_SECTIONS) | set(lineage.NON_ENGINE_SECTIONS)
     assert not set(lineage.ENGINE_SECTIONS) & set(lineage.NON_ENGINE_SECTIONS)

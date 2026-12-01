@@ -292,6 +292,31 @@ SCHEMA = [
     ALTER TABLE digest_pick ADD COLUMN missing_since REAL; -- a playable title's key first missing from Plex (T21)
     ALTER TABLE seed_user ADD COLUMN display_name TEXT;    -- Tautulli's friendly name, for display only (T24b)
     """,
+    # v5: owner rules (T28; engine + console). v4 is frozen from the T17 deploy (3418a24): additions go here.
+    # The standing kids rule isn't a row: it's code, shown as a fixed rule (M3.6).
+    """
+    CREATE TABLE owner_rule (
+        id              INTEGER PRIMARY KEY,
+        kind            TEXT NOT NULL,          -- block | pin | seed_title | seed_genre
+        media_type      TEXT,                   -- movie | tv (title rules)
+        tmdb_id         INTEGER,                -- title rules: chosen from TMDB search, never free text
+        genre_id        INTEGER,                -- seed_genre: a TMDB genre id (a profile.GENRE_NAMES key; names are display only)
+        lane            TEXT,                   -- pin: the lane whose slot it takes
+        title           TEXT,                   -- TMDB's title when it was saved (from details, not the form)
+        note            TEXT,
+        created_at      REAL NOT NULL,
+        removed_at      REAL,                   -- soft removal: removed rules stay in the history (M3.5)
+        consumed_run_id INTEGER                 -- pin: the live run that used it up, used or not (M3.2)
+    );
+    CREATE INDEX owner_rule_active ON owner_rule (removed_at, consumed_run_id);
+    CREATE TABLE run_rule (                     -- per run, what each active rule did (T31, M2.2)
+        run_id          INTEGER NOT NULL,
+        rule_id         INTEGER NOT NULL,
+        effect          TEXT NOT NULL,          -- changed_outcome | applied_no_change | skipped:<reason> | not_computed
+        detail          TEXT,
+        PRIMARY KEY (run_id, rule_id)
+    );
+    """,
 ]
 
 

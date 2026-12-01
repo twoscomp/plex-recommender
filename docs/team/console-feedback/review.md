@@ -1,14 +1,12 @@
-# Review: T26 feedback health and identity mapping
+# Review: T28 migration v5, the owner-rule model and validation
 
-**Final verdict: PASS** (one re-check; suite 976/976)
+**Final verdict: PASS** (one re-check; suite 1062/1062)
 
 ## First review: CHANGES REQUESTED (all fixed)
-1. [major] Relinking the same pair after "Not me" lifted the opt-out but the next DM wasn't a first contact (no "Not me" button), and the search offered a one-click "Link" for the member already linked. **Fixed:** no Link form for the member already linked here; dm.py treats DMs before a `relink` dm_event as never sent, so every relink re-introduces with "Not me".
-2. [major] "Delivered" counted unknown-outcome prompts once expire_pass closed them. **Fixed:** delivered requires `sent_at` (dm.py's rule); expired without it is "unknown".
-3. [major] M1.9/S5 asks for viewers linked by week; only the current number was shown. **Fixed:** the hourly sync records the week's linked/active/share in kv (best effort); "not recorded" before.
-Minors fixed: busy DB → notice (narrowed to `is_busy`); cache replaced atomically; any search error → notice; `retries=0`; holder-name fallback; sync time in Chicago. Notes applied: S3 bounded (stoppers among viewers DM'd this week or last), digest people counted distinctly, quiet-hour breaches include unknown outcomes, Seerr relinks with a "Not me" opt-out listed under attention, display-name test.
+1. [major] A pin was checked only against its lane's media type: a live-action movie in Anime Movies (or an invented TMDB id) passed at save and failed on Monday (M3.4), or would have been added to the wrong root folder. **Fixed:** title rules require the title's TMDB details (fetched before the write); the title comes from TMDB; a pin's lane is `lanes.lane_of_details`, and a different chosen lane is refused naming the right one; the hard rules follow score.py.
+Minors fixed: wrong-typed input refused, not crashing (also the tester's failing test); `tmdb_id < 2**31`; a falsy TVDB id is none; exclusion lists get their own reason; explicit column list; title and note collapsed to one line; genre exclusions stored by TMDB id (`genre_id`).
 
 ## Re-check: PASS
-Notes applied: stale retries comment, `is_busy` narrowing, the Stops column explained. Open for the owner (plan.md): store DM drop reasons (recommended before T9 step 12).
+The missing test (details without an `id` accepted) was added. Notes for T33 (empty form fields, int conversion, TMDB unreachable) carried into tasks.md, as were notes for T29–T31.
 
-Tester first pass: PASS (964), mutation check on the 7-day cap window. Checklist: two new lines (undoing a viewer's safety signal restores its safeguard; counts follow the code's own definitions).
+Tester first pass: FAIL on wrong-typed input (a source bug, fixed); 93 new cases; mutation check on the lane cap.
