@@ -29,7 +29,8 @@ from .feedback.store import FeedbackStore
 log = logging.getLogger(__name__)
 
 
-LINEAGE_TABLES = ("profile", "seed", "seed_user", "candidate", "candidate_seed")
+# run_rule (T31) too: re-recording a run clears its rule effects, which are written after the lineage
+LINEAGE_TABLES = ("profile", "seed", "seed_user", "candidate", "candidate_seed", "run_rule")
 
 
 def config_json(cfg: Config) -> str:

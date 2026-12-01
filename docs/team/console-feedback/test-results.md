@@ -27,3 +27,7 @@ Untested criteria (and why):
 - The 60 s wall-clock budget itself is tested through an injected clock, not real time.
 - cmd_dry_run (the CLI command) isn't run end to end; its path is the shared _owner_rules_after with use_up_pins=False.
 - Source note, not a failure: test_preview_pick_not_labelled_not_added (existing) has a weak assertion; the new control test supersedes it.
+
+## Re-run after review fixes (main session)
+Result: PASS. Suite 1211/1211. Fixed: the seed-rule shortcut reads uncapped counts (`TasteProfile.excluded_counts`); pins skipped as `kids_unknown` aren't used up (`rules.pins_to_use_up`) and the report says they're kept; counterfactuals also read the console's cache (read-only, `console:` keys); per-lane sets (a reorder isn't a change); "without" picks named from the counterfactual (`titles` in the detail); `affected_runs` counts live runs only; a faithfulness re-run (every rule, offline) must reproduce the run before any rule's effect is trusted; counterfactual cycle logs lowered to WARNING; `_owner_rules_after` wrapped so it can't leave a run row "running". Known limitation, asserted: a TMDB 404 on a recommendations list is never cached, so a counterfactual needing it is `not_computed` ("a TMDB answer it needs isn't cached"). New tests per the review's list.
+Re-run after the reviewer's wording catch (main session): PASS, see the commit.

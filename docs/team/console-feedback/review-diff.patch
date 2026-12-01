@@ -1,5 +1,5 @@
 diff --git a/src/recommender/cli.py b/src/recommender/cli.py
-index d93f54b..a13a723 100644
+index d93f54b..35df3ad 100644
 --- a/src/recommender/cli.py
 +++ b/src/recommender/cli.py
 @@ -11,7 +11,8 @@ from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
@@ -8,7 +8,7 @@ index d93f54b..a13a723 100644
  from .lineage import record_baseline, record_lineage
 -from .rules import load_pick_rules, load_seed_exclusions
 +from .rules import (all_rules, compute_effects, consume_pins, load_pick_rules, load_seed_exclusions,
-+                    owner_rules_text, record_effects)
++                    owner_rules_text, pins_to_use_up, record_effects)
  from .llm import LlmSource
  from .pipeline import run_cycle
  from .profile import build_profiles, render
@@ -24,7 +24,7 @@ index d93f54b..a13a723 100644
      if lineage_err:
          text += f"\n**{lineage_err}**\n"
      out = cfg.data_dir / "reports" / f"dry-run-{when}-run{run_id}.md"
-@@ -137,6 +140,33 @@ def cmd_dry_run(args) -> int:
+@@ -137,6 +140,34 @@ def cmd_dry_run(args) -> int:
      return 0
  
  
@@ -34,9 +34,10 @@ index d93f54b..a13a723 100644
 +    Best effort: returns (text, effects, pins used up, error note or None)."""
 +    from .feedback.store import FeedbackStore
 +    store, errs, used, effects = FeedbackStore(db), [], 0, {}
-+    if use_up_pins and pick is not None and pick.pins:
++    ids_up = pins_to_use_up(pick, results) if use_up_pins else []
++    if ids_up:
 +        try:
-+            used = store.write_now(lambda c: consume_pins(c, run_id, [p[0] for p in pick.pins]))
++            used = store.write_now(lambda c: consume_pins(c, run_id, ids_up))
 +        except Exception as e:  # noqa: BLE001 - reported; the pins apply again next run
 +            errs.append(f"pins not used up ({type(e).__name__}): they'll apply again next run")
 +    ids = set(pick.blocks.values()) | {p[0] for p in pick.pins} if pick is not None else set()
@@ -58,12 +59,15 @@ index d93f54b..a13a723 100644
  def _rule_notes_text(excl) -> str:
      """The report's line about seed exclusions; failures to apply them are said loudly (G1)."""
      kids = f"{len(excl.kids)} labelled titles" if excl.kids is not None else "NOT applied"
-@@ -195,8 +225,11 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
+@@ -195,8 +226,14 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
      if not dry_run:                           # the scoreboard's weekly baseline (best effort, M1.7), after the archive
          lineage_err = "; ".join(e for e in (lineage_err, record_baseline(
              db, snap, c.radarr, window_days=cfg.lifecycle.conversion_window_days)) if e) or None
-+    rules_text, effects, used, rules_err = _owner_rules_after(
-+        cfg, snap, db, run_id, results, excl, pick, use_up_pins=not dry_run and trigger in ("schedule", "manual"))
++    try:                                      # never leaves the run row "running" after titles were added
++        rules_text, effects, used, rules_err = _owner_rules_after(
++            cfg, snap, db, run_id, results, excl, pick, use_up_pins=not dry_run and trigger in ("schedule", "manual"))
++    except Exception as e:  # noqa: BLE001 - best effort, reported
++        rules_text, effects, used, rules_err = "", {}, 0, f"owner rules section not written ({type(e).__name__})"
 +    lineage_err = "; ".join(e for e in (lineage_err, rules_err) if e) or None
      when = snap["collected_at"][:10]
 -    text = render_cycle(cfg, results, when, dry_run=dry_run) + _rule_notes_text(excl)
@@ -71,7 +75,7 @@ index d93f54b..a13a723 100644
      if lineage_err:
          text += f"\n**{lineage_err}**\n"
      text += "\n## This run\n\n" + f"Lifecycle: {json.dumps(life)}\n\n" + (
-@@ -206,7 +239,8 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
+@@ -206,7 +243,8 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
      out.parent.mkdir(exist_ok=True)
      out.write_text(text)
      summary = {"added": added, "lifecycle": life, "report": str(out), "lineage": lineage_err or "recorded",
@@ -108,11 +112,34 @@ index 69ed903..8bb0284 100644
  
  
  def config_json(cfg: Config) -> str:
+diff --git a/src/recommender/profile.py b/src/recommender/profile.py
+index 5177a36..f76847b 100644
+--- a/src/recommender/profile.py
++++ b/src/recommender/profile.py
+@@ -116,6 +116,7 @@ class TasteProfile:
+     # titles left out by the kids rule or an owner rule (M1.8): {tmdb_id, media_type, title, year,
+     # engagement, excluded_by}, most engaged first, at most as many as the lane's seeds
+     excluded: list[dict] = field(default_factory=list)
++    excluded_counts: dict[str, int] = field(default_factory=dict)   # every title left out, per reason (uncapped)
+ 
+     def to_dict(self) -> dict:
+         return asdict(self)
+@@ -215,6 +216,10 @@ def build_profiles(snap: dict, tmdb: Tmdb, *, half_life_days: float = 240, user_
+                                user_ids, display)
+            for lane, eng in by_lane.items()}
+     for lane, keys in left_out.items():
++        counts: dict[str, int] = defaultdict(int)
++        for why, _ in keys.values():
++            counts[why] += 1
++        out[lane].excluded_counts = dict(sorted(counts.items()))
+         top = sorted(keys.items(), key=lambda kv: (-kv[1][1], kv[0]))[:seeds_per_lane.get(lane, 15)]
+         out[lane].excluded = [{"tmdb_id": k[1], "media_type": k[0], "title": det(*k).get("title") or det(*k).get("name") or "?",
+                                "year": year_of(det(*k)), "engagement": round(e, 5), "excluded_by": why}
 diff --git a/src/recommender/rules.py b/src/recommender/rules.py
-index bfd5343..5e449cc 100644
+index bfd5343..0b5dee4 100644
 --- a/src/recommender/rules.py
 +++ b/src/recommender/rules.py
-@@ -414,3 +414,182 @@ def load_pick_rules(conn: sqlite3.Connection, *, with_pins: bool = True) -> Pick
+@@ -414,3 +414,241 @@ def load_pick_rules(conn: sqlite3.Connection, *, with_pins: bool = True) -> Pick
          elif r.kind == "pin" and with_pins and r.lane:
              out.pins.append((r.id, r.lane, r.key))
      return out
@@ -169,7 +196,7 @@ index bfd5343..5e449cc 100644
 +                still = any(key in v for v in actual.values())
 +                effects[p["rule_id"]] = (eff, json.dumps({"still_picked": True}) if still else None)
 +    touched_blocks = {c.key for r in results for c in r.all_candidates if c.drop_reason == "owner_block"}
-+    left_out = [e["excluded_by"] for r in results for e in getattr(r.profile, "excluded", [])]
++    left_out = [why for r in results for why, n in getattr(r.profile, "excluded_counts", {}).items() if n]   # uncapped
 +    todo: list[int] = []
 +    for key, rid in sorted((pick.blocks if pick else {}).items(), key=lambda kv: kv[1]):
 +        (todo.append(rid) if key in touched_blocks else effects.__setitem__(rid, ("applied_no_change", None)))
@@ -179,16 +206,37 @@ index bfd5343..5e449cc 100644
 +    inputs = results[0].inputs
 +    tmdb = _CacheThenArchive(bodies, db, ArchiveTmdb, ArchiveMiss)
 +    start = clock()
++
++    def cycle(ex2, pick2):
++        with _quiet_cycle_logs():             # counterfactuals mustn't look like real cycles in the log
++            return run_cycle(cfg, snap, tmdb, db, None, today=dt.date.fromisoformat(inputs["today"]),
++                             recommended={tuple(k) for k in inputs["recommended"]},
++                             llm_suggestions={r.lane: list(r.suggestions) for r in results},
++                             exclusions=ex2, pick_rules=pick2)
++
++    def lane_sets(res) -> dict[str, set]:
++        return {r.lane: {tuple(p.c.key) for p in r.picks} for r in res}
++
++    if todo:                                  # faithfulness: offline, with every rule, it must reproduce the run
++        why = None
++        try:
++            if lane_sets(cycle(exclusions, pick)) != {l: {tuple(k) for k in v} for l, v in actual.items()}:
++                why = "the offline re-run doesn't reproduce this run"
++        except ArchiveMiss:
++            why = "a TMDB answer it needs isn't cached"
++        except Exception as e:  # noqa: BLE001
++            why = type(e).__name__
++        if why:
++            for rid in todo:
++                effects[rid] = ("not_computed", json.dumps({"why": why}))
++            return effects
 +    for rid in todo:
 +        if clock() - start > budget_s:
 +            effects[rid] = ("not_computed", json.dumps({"why": "time budget spent"}))
 +            continue
 +        ex2, pick2 = _without(rid, exclusions, pick)
 +        try:
-+            cf = run_cycle(cfg, snap, tmdb, db, None, today=dt.date.fromisoformat(inputs["today"]),
-+                           recommended={tuple(k) for k in inputs["recommended"]},
-+                           llm_suggestions={r.lane: list(r.suggestions) for r in results},
-+                           exclusions=ex2, pick_rules=pick2)
++            cf = cycle(ex2, pick2)
 +        except ArchiveMiss:                   # offline by design: no fetch just to explain a rule
 +            effects[rid] = ("not_computed", json.dumps({"why": "a TMDB answer it needs isn't cached"}))
 +            continue
@@ -196,10 +244,30 @@ index bfd5343..5e449cc 100644
 +            effects[rid] = ("not_computed", json.dumps({"why": type(e).__name__}))
 +            continue
 +        without = {r.lane: [list(p.c.key) for p in r.picks] for r in cf}
-+        diff = {lane: {"with": actual.get(lane, []), "without": without.get(lane, [])}
-+                for lane in sorted(set(actual) | set(without)) if actual.get(lane) != without.get(lane)}
++        names = {f"{p.c.key[0]}:{p.c.key[1]}": p.c.title for r in cf for p in r.picks}
++        diff = {}
++        for lane in sorted(set(actual) | set(without)):
++            w, wo = actual.get(lane, []), without.get(lane, [])
++            if {tuple(k) for k in w} != {tuple(k) for k in wo}:     # sets: a reorder of the same picks isn't a change
++                diff[lane] = {"with": w, "without": wo,
++                              "titles": {f"{k[0]}:{k[1]}": names.get(f"{k[0]}:{k[1]}") for k in wo if k not in w}}
 +        effects[rid] = ("changed_outcome", json.dumps(diff)) if diff else ("applied_no_change", None)
 +    return effects
++
++
++class _quiet_cycle_logs:
++    """Raise the pipeline's loggers to WARNING for the duration of a counterfactual."""
++    NAMES = ("recommender.pipeline", "recommender.discover", "recommender.score", "recommender.profile")
++
++    def __enter__(self):
++        import logging
++        self.saved = [(logging.getLogger(n), logging.getLogger(n).level) for n in self.NAMES]
++        for lg, _ in self.saved:
++            lg.setLevel(logging.WARNING)
++
++    def __exit__(self, *exc):
++        for lg, level in self.saved:
++            lg.setLevel(level)
 +
 +
 +def _CacheThenArchive(bodies, db, ArchiveTmdb, ArchiveMiss):
@@ -209,7 +277,10 @@ index bfd5343..5e449cc 100644
 +        def cached(self, path, max_age_s=None, **params):
 +            key = self.cache_key(path, **params)
 +            if key not in self.bodies:
++                from .clients.tmdb import CONSOLE_PREFIX
 +                hit = db.cache_get(key, None)
++                if hit is None:               # what the console fetched (rule save, preview): read-only
++                    hit = db.cache_get(CONSOLE_PREFIX + key, None)
 +                if hit is None:
 +                    raise ArchiveMiss(key)
 +                return hit
@@ -226,6 +297,15 @@ index bfd5343..5e449cc 100644
 +                     (run_id, rid, effect, detail))
 +
 +
++def pins_to_use_up(pick: "PickRules | None", results: list) -> list[int]:
++    """The pins a live run uses up: every pin it loaded, used or not (M3.2), except one skipped because the
++    kids labels couldn't be read: that's our outage, not the owner's choice, so it applies next run."""
++    if pick is None:
++        return []
++    kept = {p["rule_id"] for r in results for p in r.pins if p.get("effect") == "skipped:kids_unknown"}
++    return [p[0] for p in pick.pins if p[0] not in kept]
++
++
 +def consume_pins(conn: sqlite3.Connection, run_id: int, pin_ids: list[int]) -> int:
 +    """A live schedule/manual run uses up the pins it loaded at its start, used or not (M3.2). A pin removed,
 +    or already used up, meanwhile is left alone."""
@@ -240,7 +320,8 @@ index bfd5343..5e449cc 100644
 +    """The runs a rule changed the outcome of, newest first (the console's "has it affected a run", M3.5)."""
 +    return [dict(r) for r in conn.execute(
 +        "SELECT rr.run_id, r.kind, r.started_at, rr.detail FROM run_rule rr JOIN run r ON r.id = rr.run_id"
-+        " WHERE rr.rule_id = ? AND rr.effect = 'changed_outcome' ORDER BY rr.run_id DESC", (rule_id,))]
++        " WHERE rr.rule_id = ? AND rr.effect = 'changed_outcome' AND r.kind = 'run'"   # live runs only (M3.5)
++        " ORDER BY rr.run_id DESC", (rule_id,))]
 +
 +
 +EFFECT_WORDS = {"changed_outcome": "changed the picks", "applied_no_change": "applied, no change to the picks",
@@ -276,16 +357,21 @@ index bfd5343..5e449cc 100644
 +        d = json.loads(detail) if detail else {}
 +        if effect.startswith("skipped:"):
 +            code = effect.split(":", 1)[1]
-+            words = f"skipped: {PIN_REFUSALS.get(code, code.replace('_', ' '))}"
++            words = (f"skipped: {PIN_REFUSALS.get(code, code.replace('_', ' '))}" if code != "kids_unknown" else
++                     "skipped: the kids labels couldn't be read this run, so it's kept for the next run")
 +            if d.get("still_picked"):
-+                words += " (it was picked anyway, as an ordinary pick)"
++                words = (f"skipped: {PIN_REFUSALS.get(code, code.replace('_', ' '))}" if code != "kids_unknown"
++                         else "skipped: the kids labels couldn't be read this run") + \
++                        " (it was picked anyway, as an ordinary pick" + (")" if code != "kids_unknown" else
++                                                                        "; the pin is kept but will lapse next run)")
 +        else:
 +            words = EFFECT_WORDS.get(effect, effect)
 +            if effect == "changed_outcome" and "pinned" in d:
 +                words += f": pinned in {d['lane']}" + (f", replacing {name(d['displaced'])}" if d.get("displaced") else "")
 +            elif effect == "changed_outcome":
 +                words += ": " + "; ".join(
-+                    f"{lane} without it: " + ", ".join(name(k) for k in v["without"] if k not in v["with"])
++                    f"{lane} without it: " + ", ".join((v.get("titles") or {}).get(f"{k[0]}:{k[1]}") or name(k)
++                                                        for k in v["without"] if k not in v["with"])
 +                    for lane, v in d.items())
 +            elif effect == "not_computed" and d.get("why"):
 +                words += f" ({d['why']})"
@@ -296,10 +382,18 @@ index bfd5343..5e449cc 100644
 +        out.append(f"\n**{n}**")
 +    return "\n".join(out) + "\n"
 diff --git a/tests/test_exclusions.py b/tests/test_exclusions.py
-index 98621dd..7fb3035 100644
+index 98621dd..ec1314a 100644
 --- a/tests/test_exclusions.py
 +++ b/tests/test_exclusions.py
-@@ -260,7 +260,7 @@ def test_dry_run_applies_and_reports_exclusions(tmp_path, monkeypatch):
+@@ -57,6 +57,7 @@ def eps(user, tid, n, date=PNOW):
+ def strip(p):
+     d = p.to_dict()
+     d.pop("excluded")
++    d.pop("excluded_counts")
+     return d
+ 
+ 
+@@ -260,7 +261,7 @@ def test_dry_run_applies_and_reports_exclusions(tmp_path, monkeypatch):
      s["kids"] = {"keys": [[played["media_type"], played["tmdb_id"]]], "unresolved": 0}
      d, run, seen, report = _dry(tmp_path, monkeypatch, s)
      assert isinstance(seen["exclusions"], SeedExclusions) and seen["exclusions"].kids
@@ -310,10 +404,10 @@ index 98621dd..7fb3035 100644
      assert inputs["kids"] == [[played["media_type"], played["tmdb_id"]]]
 diff --git a/tests/test_effects.py b/tests/test_effects.py
 new file mode 100644
-index 0000000..0c5822a
+index 0000000..71cb73b
 --- /dev/null
 +++ b/tests/test_effects.py
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,575 @@
 +"""T31: rule effects (M2.2), pin expiry (M3.2), the report's Owner rules section, affected runs (M3.5)."""
 +
 +import json
@@ -396,7 +490,9 @@ index 0000000..0c5822a
 +    seeds = {(s.media_type, s.tmdb_id) for r in plain for s in r.profile.seeds}
 +    ex = SeedExclusions(titles={k: "owner rule 3 (seed exclusion)" for k in seeds}, kids=[], rules=[3, 4])
 +    _, d, run, res, eff = effects_of(tmp_path, ex=ex)
-+    assert eff[3][0] in ("changed_outcome", "not_computed")       # all seeds out: picks move (or an input isn't cached)
++    # all seeds out: the re-run needs recommendation lists the run never read; one of them is a TMDB 404,
++    # which is never cached, so the offline re-run can't know it: a known, reported limitation
++    assert eff[3] == ("not_computed", json.dumps({"why": "a TMDB answer it needs isn't cached"}))
 +    assert eff[4] == ("applied_no_change", None)                   # rule 4 left nothing out
 +
 +
@@ -419,7 +515,7 @@ index 0000000..0c5822a
 +    assert eff[8][0] == "not_computed" and "budget" in eff[8][1]
 +
 +
-+def test_counterfactual_never_fetches(tmp_path):
++def test_counterfactual_with_nothing_cached_is_not_computed(tmp_path):
 +    """An input neither archived nor cached: not_computed, and no request leaves the process."""
 +    c, d, run, plain = recorded(tmp_path, name="plain.db")
 +    top = lane(plain).picks[0].c.key
@@ -491,7 +587,7 @@ index 0000000..0c5822a
 +    assert "## Owner rules" in t and "Standing kids rule: 1 labelled titles" in t
 +    assert "Rule 7, block of Blocked Film: changed the picks: movie without it: Blocked Film." in t
 +    assert "Rule 5, pin of Pinned Film: changed the picks: pinned in movie, replacing Dropped Film." in t
-+    assert "Rule 6, pin of Kids Show: skipped: the kids labels are unknown" in t and "picked anyway" in t
++    assert "Rule 6, pin of Kids Show: skipped: the kids labels couldn't be read this run (it was picked anyway, as an ordinary pick; the pin is kept but will lapse next run)" in t
 +    assert "Rule 3, genre exclusion of Horror: applied, no change to the picks." in t
 +    assert "Rule 4, seed exclusion of Seed Film: effect not computed (time budget spent)." in t
 +    assert "2 pin(s) used up by this run" in t
@@ -527,3 +623,363 @@ index 0000000..0c5822a
 +    p = lane(res).picks[0]
 +    x = explain(d, run_id=run, media_type=p.c.media_type, tmdb_id=p.c.tmdb_id)
 +    assert "added" not in x or x["added"] != "not added (see the run report)"
++
++
++# --- tester additions (T31 first pass) ---------------------------------------------------------------
++def _env(tmp_path, monkeypatch, n_pins=2):
++    from test_lineage import _fake_run_once_env
++    from test_rules import CAPS, auto, pin
++
++    from recommender.rules import Context, add_rule
++    c, db, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    for t in range(2, 2 + n_pins):
++        add_rule(db.conn, pin(t, lane="movie"), Context(caps=dict(CAPS)), 1.0, auto(pin(t, lane="movie")))
++    db.conn.commit()
++    return c, db, clients, secrets
++
++
++def _active(db):
++    from recommender.rules import active_rules
++    return len(active_rules(db.conn))
++
++
++@pytest.mark.parametrize("trigger", ["schedule", "manual"])
++def test_pins_not_consumed_when_blocks_unknown(tmp_path, monkeypatch, trigger):
++    from recommender import cli
++    c, db, clients, secrets = _env(tmp_path, monkeypatch)
++
++    def boom(*a, **k):
++        raise RuntimeError("db locked")
++    monkeypatch.setattr(cli, "load_pick_rules", boom)
++    s = cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger=trigger)
++    assert s["blocks_unknown"] is True and s["pins_used_up"] == 0 and _active(db) == 2
++
++
++def test_pins_not_consumed_when_run_raises_before_adding(tmp_path, monkeypatch):
++    from recommender import act, cli
++    c, db, clients, secrets = _env(tmp_path, monkeypatch)
++
++    def boom(*a, **k):
++        raise RuntimeError("radarr down")
++    monkeypatch.setattr(act, "add_picks", boom)
++    with pytest.raises(RuntimeError):
++        cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger="schedule")
++    assert _active(db) == 2
++
++
++def test_pin_saved_mid_run_is_not_consumed(tmp_path, monkeypatch):
++    from test_lineage import cycle
++    from test_rules import CAPS, auto, pin
++
++    from recommender import cli
++    from recommender.rules import Context, add_rule
++    c, db, clients, secrets = _env(tmp_path, monkeypatch)
++    late = []
++
++    def run_cycle_and_save(*a, **k):                    # the owner saves a pin after the run loaded its rules
++        late.append(add_rule(db.conn, pin(9, lane="movie"), Context(caps=dict(CAPS)), 1.0, auto(pin(9, lane="movie"))))
++        db.conn.commit()
++        return cycle()
++    monkeypatch.setattr(cli, "run_cycle", run_cycle_and_save)
++    s = cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger="schedule")
++    assert s["pins_used_up"] == 2
++    row = db.conn.execute("SELECT consumed_run_id, removed_at FROM owner_rule WHERE id = ?", (late[0],)).fetchone()
++    assert row[0] is None and row[1] is None
++
++
++def test_summary_rule_effects_and_run_rule_rows(tmp_path, monkeypatch):
++    from recommender import cli
++    c, db, clients, secrets = _env(tmp_path, monkeypatch, n_pins=0)
++    monkeypatch.setattr(cli, "compute_effects", lambda *a, **k: {7: ("changed_outcome", None), 3: ("applied_no_change", None)})
++    s = cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger="schedule")
++    assert s["rule_effects"] == {"3": "applied_no_change", "7": "changed_outcome"}
++    run = db.conn.execute("SELECT MAX(id) FROM run").fetchone()[0]
++    got = {r[0]: r[1] for r in db.conn.execute("SELECT rule_id, effect FROM run_rule WHERE run_id = ?", (run,))}
++    assert got == {7: "changed_outcome", 3: "applied_no_change"}
++
++
++def test_dry_run_records_effects_but_consumes_nothing(tmp_path, monkeypatch):
++    from test_rules import CAPS, auto, block, pin
++
++    from recommender import cli
++    from recommender.rules import Context, add_rule, load_pick_rules
++    c, db, clients, secrets = _env(tmp_path, monkeypatch, n_pins=0)
++    _, _, _, plain = recorded(tmp_path, name="plain.db")
++    top = lane(plain).picks[0].c.key
++    ctx = lambda: Context(caps=dict(CAPS))
++    bid = add_rule(db.conn, block(top[1], top[0]), ctx(), 1.0, auto(block(top[1], top[0])))
++    pid = add_rule(db.conn, pin(5, lane="movie"), ctx(), 1.0, auto(pin(5, lane="movie")))
++    db.conn.commit()
++    pk = load_pick_rules(db.conn)
++    cc, d2, run, res = recorded(tmp_path, pk, name="real.db")
++    prime(d2)
++    # copy the rule rows into the DB that holds the run so all_rules sees them
++    for r in db.conn.execute("SELECT * FROM owner_rule").fetchall():
++        d2.conn.execute(f"INSERT INTO owner_rule ({','.join(r.keys())}) VALUES ({','.join('?' * len(r.keys()))})", tuple(r))
++    d2.conn.commit()
++    text, eff, used, err = cli._owner_rules_after(cc, snapshot(), d2, run, res, SeedExclusions(kids=[], rules=[]), pk,
++                                                  use_up_pins=False)
++    assert used == 0 and err is None and eff[bid][0] == "changed_outcome" and pid in eff
++    assert d2.conn.execute("SELECT COUNT(*) FROM run_rule WHERE run_id = ?", (run,)).fetchone()[0] == len(eff)
++    assert d2.conn.execute("SELECT COUNT(*) FROM owner_rule WHERE consumed_run_id IS NOT NULL").fetchone()[0] == 0
++    assert f"Rule {bid}, block of" in text and f"Rule {pid}, pin of" in text
++    _, _, used, _ = cli._owner_rules_after(cc, snapshot(), d2, run, res, SeedExclusions(kids=[], rules=[]), pk, use_up_pins=True)
++    assert used == 1
++
++
++def test_genre_rule_covering_no_seed_is_no_change_without_counterfactual(tmp_path, monkeypatch):
++    import recommender.pipeline as pmod
++    ex = SeedExclusions(genres={99_999: "owner rule 3 (genre exclusion)"}, kids=[], rules=[3])
++    c, d, run, res = recorded(tmp_path, ex=ex)
++    cycles = []
++    real = pmod.run_cycle
++    monkeypatch.setattr(pmod, "run_cycle", lambda *a, **k: cycles.append(1) or real(*a, **k))
++    eff = compute_effects(c, snapshot(), d, res, exclusions=ex, pick=PickRules(), bodies=archive.load(d, run))
++    assert eff[3] == ("applied_no_change", None) and cycles == []
++
++
++def test_one_counterfactual_errors_others_still_computed(tmp_path, monkeypatch):
++    import recommender.pipeline as pmod
++    _, _, _, plain = recorded(tmp_path, name="plain.db")
++    tops = [r.picks[0].c.key for r in plain if r.picks][:2]
++    pick = PickRules(blocks={tops[0]: 7, tops[1]: 8})
++    c, d, run, res = recorded(tmp_path, pick)
++    prime(d)
++    real, calls = pmod.run_cycle, []
++
++    def flaky(*a, **k):
++        calls.append(1)
++        if len(calls) == 2:                                         # call 1 is the faithfulness re-run
++            raise RuntimeError("boom with secret-key")
++        return real(*a, **k)
++    monkeypatch.setattr(pmod, "run_cycle", flaky)
++    eff = compute_effects(c, snapshot(), d, res, exclusions=SeedExclusions(kids=[], rules=[]), pick=pick,
++                          bodies=archive.load(d, run))
++    assert eff[7] == ("not_computed", json.dumps({"why": "RuntimeError"}))          # class name only, no message
++    assert eff[8][0] == "changed_outcome" and len(calls) == 3
++
++
++def test_budget_clock_checked_before_each_counterfactual(tmp_path, monkeypatch):
++    import recommender.pipeline as pmod
++    _, _, _, plain = recorded(tmp_path, name="plain.db")
++    tops = [r.picks[0].c.key for r in plain if r.picks][:2]
++    pick = PickRules(blocks={tops[0]: 7, tops[1]: 8})
++    c, d, run, res = recorded(tmp_path, pick)
++    prime(d)
++    ticks = []
++
++    def clock():
++        ticks.append(1)
++        return 0.0
++    eff = compute_effects(c, snapshot(), d, res, exclusions=SeedExclusions(kids=[], rules=[]), pick=pick,
++                          bodies=archive.load(d, run), clock=clock)
++    assert len(ticks) == 3 and eff[7][0] == eff[8][0] == "changed_outcome"           # start + one check per rule
++    real, cycles = pmod.run_cycle, []
++    monkeypatch.setattr(pmod, "run_cycle", lambda *a, **k: cycles.append(1) or real(*a, **k))
++    eff = compute_effects(c, snapshot(), d, res, exclusions=SeedExclusions(kids=[], rules=[]), pick=pick,
++                          bodies=archive.load(d, run), budget_s=-1.0)
++    assert eff[7][0] == eff[8][0] == "not_computed" and cycles == [1]                # only the faithfulness re-run
++
++
++def test_counterfactuals_never_write_cache_or_touch_network(tmp_path, monkeypatch):
++    import socket
++
++    import httpx
++    _, _, _, plain = recorded(tmp_path, name="plain.db")
++    top = lane(plain).picks[0].c.key
++    c, d, run, res = recorded(tmp_path, PickRules(blocks={top: 7}))
++    prime(d)
++    d.conn.execute("DELETE FROM http_cache WHERE key LIKE '%/trending%' OR key LIKE '%discover%'")  # force some archive/cache mix
++    d.conn.commit()
++    before = d.conn.execute("SELECT key, body, fetched_at FROM http_cache ORDER BY key").fetchall()
++    sent = []
++    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, req: sent.append(req) or (_ for _ in ()).throw(AssertionError("network")))
++    monkeypatch.setattr(httpx.MockTransport, "handle_request", lambda self, req: sent.append(req) or (_ for _ in ()).throw(AssertionError("network")))
++    monkeypatch.setattr(socket.socket, "connect", lambda *a: (_ for _ in ()).throw(AssertionError("socket")))
++    eff = compute_effects(c, snapshot(), d, res, exclusions=SeedExclusions(kids=[], rules=[]),
++                          pick=PickRules(blocks={top: 7}), bodies=archive.load(d, run))
++    after = d.conn.execute("SELECT key, body, fetched_at FROM http_cache ORDER BY key").fetchall()
++    assert sent == [] and [tuple(r) for r in before] == [tuple(r) for r in after] and 7 in eff
++
++
++def test_persist_cycle_clears_run_rule(tmp_path):
++    from recommender import lineage
++    assert "run_rule" in lineage.LINEAGE_TABLES
++    c, d, run, res = recorded(tmp_path)
++    FeedbackStore(d).write_now(lambda cn: record_effects(cn, run, {7: ("changed_outcome", "{}")}))
++    persist_cycle(d, run, res, cfg=c, snapshot_run_id=run, trigger="manual")
++    assert d.conn.execute("SELECT COUNT(*) FROM run_rule WHERE run_id = ?", (run,)).fetchone()[0] == 0
++
++
++def test_report_skipped_pin_reasons_and_not_picked():
++    rules = {5: Rule(5, "pin", "movie", 12, None, "movie", "Gone Film", None, NOW),
++             6: Rule(6, "pin", "movie", 13, None, "movie", "Full Lane", None, NOW)}
++    eff = {5: ("skipped:tmdb_missing", None), 6: ("skipped:lane_full_of_pins", None)}
++    t = owner_rules_text(SeedExclusions(kids=[], rules=[]), PickRules(pins=[(5, "movie", ("movie", 12)), (6, "movie", ("movie", 13))]),
++                         rules, eff, {})
++    l5 = next(x for x in t.splitlines() if x.startswith("- Rule 5"))
++    l6 = next(x for x in t.splitlines() if x.startswith("- Rule 6"))
++    assert "skipped:" in l5 and "picked anyway" not in l5 and "skipped:" in l6 and "tmdb_missing" not in l5.split("skipped:")[0]
++    assert "pins used up" not in t
++
++
++def test_explain_live_run_still_says_not_added_control(tmp_path):
++    """Control for the preview exemption: a live run's picked candidate with no recommendation row says so."""
++    from recommender.explain import explain
++    c, d, run, res = recorded(tmp_path)
++    p = lane(res).picks[0]
++    x = explain(d, run_id=run, media_type=p.c.media_type, tmdb_id=p.c.tmdb_id)
++    d.conn.execute("UPDATE run SET kind = 'preview' WHERE id = ?", (run,))
++    d.conn.commit()
++    y = explain(d, run_id=run, media_type=p.c.media_type, tmdb_id=p.c.tmdb_id)
++    assert x.get("added") == "not added (see the run report)" and y.get("added") != "not added (see the run report)"
++
++
++
++# --- T31 review fixes -------------------------------------------------------------------------------
++def test_seed_rule_hidden_past_the_cap_still_gets_a_counterfactual(tmp_path, monkeypatch):
++    """The left-out list is capped at the lane's seed count; the shortcut reads the uncapped counts."""
++    import recommender.pipeline as pmod
++    c, d, run, res = recorded(tmp_path)
++    for r in res:
++        r.profile.excluded = []                                    # nothing visible in the capped list...
++    res[0].profile.excluded_counts = {"owner rule 3 (seed exclusion)": 2}   # ...but the rule did leave titles out
++    cycles = []
++    real = pmod.run_cycle
++    monkeypatch.setattr(pmod, "run_cycle", lambda *a, **k: cycles.append(1) or real(*a, **k))
++    compute_effects(c, snapshot(), d, res, exclusions=SeedExclusions(kids=[], rules=[3]), pick=PickRules(),
++                    bodies=archive.load(d, run))
++    assert cycles                                                  # not shortcut to applied_no_change
++
++
++def test_profile_counts_every_left_out_title_uncapped():
++    from test_profile import DET, FakeTmdb, play, snap as psnap
++
++    from recommender.profile import build_profiles
++    plays = [play(f"u{i}", "movie", 1) for i in range(3)] + [play("a", "movie", 2)]
++    ex = SeedExclusions(titles={("movie", 1): "owner rule 3 (seed exclusion)", ("movie", 2): "owner rule 3 (seed exclusion)"})
++    p = build_profiles(psnap(plays), FakeTmdb(DET), now=2_000_000_000, exclusions=ex, seeds_per_lane={"movie": 1})["movie"]
++    assert len(p.excluded) == 1 and p.excluded_counts == {"owner rule 3 (seed exclusion)": 2}
++
++
++def test_reorder_of_the_same_picks_is_no_change(tmp_path, monkeypatch):
++    import copy
++
++    import recommender.pipeline as pmod
++    _, _, _, plain = recorded(tmp_path, name="plain.db")
++    top = lane(plain).picks[0].c.key
++    c, d, run, res = recorded(tmp_path, PickRules(blocks={top: 7}))
++    prime(d)
++    real, calls = pmod.run_cycle, []
++
++    def reordered(*a, **k):
++        calls.append(1)
++        if len(calls) == 1:
++            return real(*a, **k)                                   # the faithfulness re-run
++        out = copy.copy(res)                                       # the same picks as the run, in reverse order
++        return [type(r)(**{**r.__dict__, "picks": list(reversed(r.picks))}) for r in out]
++    monkeypatch.setattr(pmod, "run_cycle", reordered)
++    eff = compute_effects(c, snapshot(), d, res, exclusions=SeedExclusions(kids=[], rules=[]),
++                          pick=PickRules(blocks={top: 7}), bodies=archive.load(d, run))
++    assert eff[7] == ("applied_no_change", None) and len(calls) == 2
++
++
++def test_kids_unknown_pins_are_kept_for_the_next_run():
++    from types import SimpleNamespace
++
++    from recommender.rules import pins_to_use_up
++    pick = PickRules(pins=[(5, "movie", ("movie", 1)), (6, "movie", ("movie", 2)), (7, "tv", ("tv", 3))])
++    results = [SimpleNamespace(pins=[{"rule_id": 5, "effect": "skipped:kids_unknown"},
++                                     {"rule_id": 6, "effect": "pinned"}]),
++               SimpleNamespace(pins=[{"rule_id": 7, "effect": "skipped:recommended_before"}])]
++    assert pins_to_use_up(pick, results) == [6, 7]
++    assert pins_to_use_up(None, results) == []                     # blocks unknown: nothing loaded, nothing used up
++
++
++def test_pins_not_used_up_when_the_run_fails_or_blocks_are_unknown(tmp_path, monkeypatch):
++    import sqlite3
++
++    from test_lineage import _fake_run_once_env
++    from test_rules import CAPS, auto, pin
++
++    from recommender import act, cli
++    from recommender.rules import Context, active_rules, add_rule
++    c, db, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    add_rule(db.conn, pin(2, lane="movie"), Context(caps=dict(CAPS)), 1.0, auto(pin(2, lane="movie")))
++    db.conn.commit()
++    monkeypatch.setattr(act, "add_picks", lambda *a: 1 / 0)
++    with pytest.raises(ZeroDivisionError):
++        cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger="schedule")
++    assert len(active_rules(db.conn)) == 1                         # the run failed before adding
++    monkeypatch.setattr(act, "add_picks", lambda *a: [])
++    real = cli.load_pick_rules
++    monkeypatch.setattr(cli, "load_pick_rules", lambda conn, **k: (_ for _ in ()).throw(sqlite3.OperationalError("x")))
++    s = cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger="schedule")
++    assert s["pins_used_up"] == 0 and len(active_rules(db.conn)) == 1
++    monkeypatch.setattr(cli, "load_pick_rules", real)
++
++
++def test_consume_failure_is_a_note(tmp_path, monkeypatch):
++    from test_lineage import _fake_run_once_env
++    from test_rules import CAPS, auto, pin
++
++    from recommender import cli
++    from recommender.feedback import store as smod
++    from recommender.rules import Context, add_rule
++    c, db, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    add_rule(db.conn, pin(2, lane="movie"), Context(caps=dict(CAPS)), 1.0, auto(pin(2, lane="movie")))
++    db.conn.commit()
++    monkeypatch.setattr(cli, "consume_pins", lambda *a: 1 / 0)
++    s = cli.run_once(c, db, clients, secrets, dry_run=False, no_llm=True, trigger="schedule")
++    assert "pins not used up (ZeroDivisionError): they'll apply again next run" in s["lineage"]
++
++
++def test_rerecording_a_run_clears_its_rule_effects(tmp_path):
++    c, d, run, res = recorded(tmp_path)
++    FeedbackStore(d).write_now(lambda conn: record_effects(conn, run, {7: ("applied_no_change", None)}))
++    persist_cycle(d, run, res, cfg=c, snapshot_run_id=1, trigger="manual")
++    assert d.conn.execute("SELECT COUNT(*) FROM run_rule WHERE run_id = ?", (run,)).fetchone()[0] == 0
++
++
++def test_skipped_pin_that_was_picked_anyway_says_so(tmp_path):
++    _, _, _, plain = recorded(tmp_path, name="plain.db")
++    top = lane(plain).picks[0].c.key
++    c, d, run, res = recorded(tmp_path, PickRules(pins=[(5, "movie", top)]), SeedExclusions(kids=None, rules=[]))
++    eff = compute_effects(c, snapshot(), d, res, exclusions=SeedExclusions(kids=None, rules=[]),
++                          pick=PickRules(pins=[(5, "movie", top)]), bodies=archive.load(d, run))
++    assert eff[5] == ("skipped:kids_unknown", json.dumps({"still_picked": True}))
++
++
++def test_affected_runs_counts_live_runs_only(tmp_path):
++    d = DB(tmp_path / "e.db")
++    live, dry = d.start_run("run"), d.start_run("dry-run")
++    for r in (live, dry):
++        FeedbackStore(d).write_now(lambda conn, r=r: record_effects(conn, r, {7: ("changed_outcome", "{}")}))
++    assert [x["run_id"] for x in affected_runs(d.conn, 7)] == [live]
++
++
++def test_counterfactual_reads_the_console_cache_too(tmp_path):
++    from recommender.archive import ArchiveMiss, ArchiveTmdb
++    from recommender.clients.tmdb import CONSOLE_PREFIX
++    from recommender.rules import _CacheThenArchive
++    d = DB(tmp_path / "e.db")
++    t = _CacheThenArchive({}, d, ArchiveTmdb, ArchiveMiss)
++    key = t.cache_key("/movie/9", append_to_response="x")
++    d.cache_put(CONSOLE_PREFIX + key, {"id": 9})
++    assert t.cached("/movie/9", append_to_response="x") == {"id": 9}
++    assert d.cache_get(key, None) is None                          # read-only: nothing written under the engine key
++
++
++def test_without_picks_named_from_the_counterfactual():
++    t = owner_rules_text(SeedExclusions(kids=[], rules=[]), PickRules(),
++                         {7: Rule(7, "block", "movie", 11, None, None, "B", None, NOW)},
++                         {7: ("changed_outcome", json.dumps({"movie": {"with": [["movie", 1]], "without": [["movie", 99]],
++                                                                       "titles": {"movie:99": "Never Seen Film"}}}))}, {})
++    assert "movie without it: Never Seen Film" in t
++
++
++
++def test_kids_unknown_pin_not_picked_is_kept_wording():
++    t = owner_rules_text(SeedExclusions(kids=None, rules=[]), PickRules(),
++                         {6: Rule(6, "pin", "tv", 13, None, "tv", "Show", None, NOW)}, {6: ("skipped:kids_unknown", None)}, {})
++    assert "skipped: the kids labels couldn't be read this run, so it's kept for the next run" in t

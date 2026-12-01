@@ -66,6 +66,8 @@ when a new class of bug gets past the first review.
 
 - [ ] An override applied in order (pins, rules) is checked for order dependence: protect everything the override covers, not only what this step applied; a dry "probe" step never mutates shared objects before the outcome is decided. Every new value of an enumerated field (a source, an outcome) is added to every map that renders it, with a safe fallback. Lesson (T30).
 
+- [ ] A shortcut that decides "nothing happened" reads complete data, never a display-capped list; a failure on our side (an outage) never consumes the owner's one-shot intent (a pin). A counterfactual is trusted only after the same machinery reproduces the real result. Lesson (T31).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

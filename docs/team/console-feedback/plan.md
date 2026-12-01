@@ -374,7 +374,7 @@ Test files are new unless marked (existing). Tests named here are the minimum. T
 | M2.4 29 Nov picks backfilled | T16, T17 | `test_backfill.py::test_topoff_caps_from_recorded_picks`, `::test_recommended_as_of_run`, `::test_unmatched_pick_marked_gap`, `::test_two_source_backups_7dec_and_29nov`; `test_watch.py::test_console_never_overwrites_engine_cache_rows`; T17 prod check: all picks of runs 1, 3 and 7 Dec have lineage |
 | M2.5 pick that became a seed is linked | T24 | `test_graph.py::test_feeds_edge_pick_to_later_seed` |
 | M3.1 four rule types | T29, T30 | `test_pins.py::test_block_drops`, `test_rules.py::test_seed_title_and_genre_excluded_from_profile` |
-| M3.2 pin limits, refusals, expiry | T28, T30, T31 | `test_pins.py::test_pin_replaces_lowest`, `test_rules.py::test_pin_refused_hard_rules`, `::test_pin_expires_after_next_live_run` (T31), `test_pins.py::test_topoff_with_an_active_pin_in_the_db_passes_no_pins` |
+| M3.2 pin limits, refusals, expiry | T28, T30, T31 | `test_pins.py::test_pin_replaces_lowest`, `test_rules.py::test_pin_refused_hard_rules`, `test_effects.py::test_pin_expires_after_next_live_run`, `test_pins.py::test_topoff_with_an_active_pin_in_the_db_passes_no_pins` |
 | M3.3 preview under 10 s | T32, T33 | `test_preview.py::test_diff_picks_and_movers`, `::test_under_10s_fixture`, `::test_llm_held_constant` |
 | M3.4 validation | T28, T33 | `test_rules.py::test_unknown_genre_refused`, `::test_pin_and_block_conflict_refused` |
 | M3.5 apply, undo, history | T28, T31, T33 | `test_rules.py::test_soft_delete_keeps_history`, `::test_affected_run_shown` |

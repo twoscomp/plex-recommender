@@ -11,7 +11,8 @@ from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
 from .db import DB
 from . import archive
 from .lineage import record_baseline, record_lineage
-from .rules import load_pick_rules, load_seed_exclusions
+from .rules import (all_rules, compute_effects, consume_pins, load_pick_rules, load_seed_exclusions,
+                    owner_rules_text, pins_to_use_up, record_effects)
 from .llm import LlmSource
 from .pipeline import run_cycle
 from .profile import build_profiles, render
@@ -119,8 +120,10 @@ def cmd_dry_run(args) -> int:
         c.tmdb.recorder = None
     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_snap, trigger=None)
     lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
+    rules_text, _, _, rules_err = _owner_rules_after(cfg, snap, db, run_id, results, excl, pick, use_up_pins=False)
+    lineage_err = "; ".join(e for e in (lineage_err, rules_err) if e) or None
     when = snap["collected_at"][:10]
-    text = render_cycle(cfg, results, when, dry_run=True) + _rule_notes_text(excl)
+    text = render_cycle(cfg, results, when, dry_run=True) + rules_text
     if lineage_err:
         text += f"\n**{lineage_err}**\n"
     out = cfg.data_dir / "reports" / f"dry-run-{when}-run{run_id}.md"
@@ -135,6 +138,34 @@ def cmd_dry_run(args) -> int:
     print(text)
     log.info("written to %s", out)
     return 0
+
+
+def _owner_rules_after(cfg, snap, db, run_id, results, excl, pick, *, use_up_pins: bool):
+    """After the picks are added and the lineage saved: use up the run's pins (live schedule/manual runs,
+    M3.2), record what each rule did (`run_rule`, M2.2) and build the report's "Owner rules" section.
+    Best effort: returns (text, effects, pins used up, error note or None)."""
+    from .feedback.store import FeedbackStore
+    store, errs, used, effects = FeedbackStore(db), [], 0, {}
+    ids_up = pins_to_use_up(pick, results) if use_up_pins else []
+    if ids_up:
+        try:
+            used = store.write_now(lambda c: consume_pins(c, run_id, ids_up))
+        except Exception as e:  # noqa: BLE001 - reported; the pins apply again next run
+            errs.append(f"pins not used up ({type(e).__name__}): they'll apply again next run")
+    ids = set(pick.blocks.values()) | {p[0] for p in pick.pins} if pick is not None else set()
+    ids |= set(excl.rules or []) if excl is not None else set()
+    try:
+        rules_by_id = {r.id: r for r in all_rules(db.conn) if r.id in ids}
+    except Exception:  # noqa: BLE001 - names only
+        rules_by_id = {}
+    try:
+        effects = compute_effects(cfg, snap, db, results, exclusions=excl, pick=pick, bodies=archive.load(db, run_id))
+        store.write_now(lambda c: record_effects(c, run_id, effects))
+    except Exception as e:  # noqa: BLE001 - best effort: never costs the run
+        errs.append(f"rule effects not recorded ({type(e).__name__})")
+    titles = {c.key: c.title for r in results for c in r.all_candidates}
+    text = owner_rules_text(excl, pick, rules_by_id, effects, titles, pins_used_up=used)
+    return text, effects, used, "; ".join(errs) or None
 
 
 def _rule_notes_text(excl) -> str:
@@ -195,8 +226,14 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
     if not dry_run:                           # the scoreboard's weekly baseline (best effort, M1.7), after the archive
         lineage_err = "; ".join(e for e in (lineage_err, record_baseline(
             db, snap, c.radarr, window_days=cfg.lifecycle.conversion_window_days)) if e) or None
+    try:                                      # never leaves the run row "running" after titles were added
+        rules_text, effects, used, rules_err = _owner_rules_after(
+            cfg, snap, db, run_id, results, excl, pick, use_up_pins=not dry_run and trigger in ("schedule", "manual"))
+    except Exception as e:  # noqa: BLE001 - best effort, reported
+        rules_text, effects, used, rules_err = "", {}, 0, f"owner rules section not written ({type(e).__name__})"
+    lineage_err = "; ".join(e for e in (lineage_err, rules_err) if e) or None
     when = snap["collected_at"][:10]
-    text = render_cycle(cfg, results, when, dry_run=dry_run) + _rule_notes_text(excl)
+    text = render_cycle(cfg, results, when, dry_run=dry_run) + rules_text
     if lineage_err:
         text += f"\n**{lineage_err}**\n"
     text += "\n## This run\n\n" + f"Lifecycle: {json.dumps(life)}\n\n" + (
@@ -206,7 +243,8 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
     out.parent.mkdir(exist_ok=True)
     out.write_text(text)
     summary = {"added": added, "lifecycle": life, "report": str(out), "lineage": lineage_err or "recorded",
-               "rule_notes": list(excl.notes), "blocks_unknown": pick is None,
+               "rule_notes": list(excl.notes), "blocks_unknown": pick is None, "pins_used_up": used,
+               "rule_effects": {str(k): v[0] for k, v in sorted(effects.items())},
                "pins": [{"lane": r.lane, **{k: (list(v) if isinstance(v, tuple) else v) for k, v in p.items()}}
                         for r in results for p in r.pins],
                "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,

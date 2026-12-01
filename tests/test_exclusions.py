@@ -57,6 +57,7 @@ def eps(user, tid, n, date=PNOW):
 def strip(p):
     d = p.to_dict()
     d.pop("excluded")
+    d.pop("excluded_counts")
     return d
 
 
@@ -260,7 +261,7 @@ def test_dry_run_applies_and_reports_exclusions(tmp_path, monkeypatch):
     s["kids"] = {"keys": [[played["media_type"], played["tmdb_id"]]], "unresolved": 0}
     d, run, seen, report = _dry(tmp_path, monkeypatch, s)
     assert isinstance(seen["exclusions"], SeedExclusions) and seen["exclusions"].kids
-    assert "## Seeds left out" in report and "kids rule NOT applied" not in report
+    assert "## Owner rules" in report and "kids rule NOT applied" not in report
     inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
     assert inputs["v"] == 3 and inputs["owner_rules"] == {"blocks": [], "pins": []}   # T30: format 3
     assert inputs["kids"] == [[played["media_type"], played["tmdb_id"]]]

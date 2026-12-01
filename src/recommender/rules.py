@@ -414,3 +414,241 @@ def load_pick_rules(conn: sqlite3.Connection, *, with_pins: bool = True) -> Pick
         elif r.kind == "pin" and with_pins and r.lane:
             out.pins.append((r.id, r.lane, r.key))
     return out
+
+
+# --- rule effects and pin expiry (T31: M2.2, M3.2, M3.5) ---------------------------------------------
+
+EFFECT_BUDGET_S = 60.0
+
+
+def _without(rule_id: int, exclusions: SeedExclusions | None, pick: PickRules | None):
+    """The run's exclusions and pick rules minus one owner rule (the kids rule isn't a rule row)."""
+    tag = f"owner rule {rule_id} ("
+    ex2 = None if exclusions is None else SeedExclusions(
+        titles={k: v for k, v in exclusions.titles.items() if not v.startswith(tag)},
+        genres={g: v for g, v in exclusions.genres.items() if not v.startswith(tag)},
+        kids=exclusions.kids, rules=[r for r in exclusions.rules or [] if r != rule_id] if exclusions.rules is not None else None,
+        notes=list(exclusions.notes))
+    pick2 = None if pick is None else PickRules(blocks={k: r for k, r in pick.blocks.items() if r != rule_id},
+                                                pins=[p for p in pick.pins if p[0] != rule_id])
+    return ex2, pick2
+
+
+def compute_effects(cfg, snap: dict, db, results: list, *, exclusions: SeedExclusions | None,
+                    pick: PickRules | None, bodies: dict[str, Any], budget_s: float = EFFECT_BUDGET_S,
+                    clock=None) -> dict[int, tuple[str, str | None]]:
+    """What each owner rule in force did this run (M2.2): rule id -> (effect, detail JSON or None).
+    Effects: changed_outcome | applied_no_change | skipped:<code> | not_computed.
+    Pins come straight from the pin step. A block or seed rule that touched nothing (no candidate blocked,
+    no seed left out with its reason) is applied_no_change without more work. Otherwise one counterfactual
+    cycle without that rule, offline: this run's archived responses first, then the cache (any age), never
+    the network, LLM suggestions held as recorded. A response neither has, or the budget spent (60 s in
+    all), gives not_computed. Runs after the picks are added, so it can't change or delay them."""
+    import datetime as dt
+    import json
+    import time
+
+    from .archive import ArchiveMiss, ArchiveTmdb
+    from .pipeline import run_cycle
+    clock = clock or time.monotonic
+    effects: dict[int, tuple[str, str | None]] = {}
+    if not results:
+        return effects
+    actual = {r.lane: [list(p.c.key) for p in r.picks] for r in results}
+    for r in results:
+        for p in r.pins:
+            eff, key = p.get("effect") or f"skipped:{p.get('skip')}", list(p["key"])
+            if eff == "pinned":
+                effects[p["rule_id"]] = ("changed_outcome", json.dumps(
+                    {"lane": r.lane, "pinned": key, "displaced": list(p["displaced"]) if p.get("displaced") else None}))
+            elif eff == "already_pick":
+                effects[p["rule_id"]] = ("applied_no_change", None)
+            else:
+                still = any(key in v for v in actual.values())
+                effects[p["rule_id"]] = (eff, json.dumps({"still_picked": True}) if still else None)
+    touched_blocks = {c.key for r in results for c in r.all_candidates if c.drop_reason == "owner_block"}
+    left_out = [why for r in results for why, n in getattr(r.profile, "excluded_counts", {}).items() if n]   # uncapped
+    todo: list[int] = []
+    for key, rid in sorted((pick.blocks if pick else {}).items(), key=lambda kv: kv[1]):
+        (todo.append(rid) if key in touched_blocks else effects.__setitem__(rid, ("applied_no_change", None)))
+    for rid in sorted((exclusions.rules or []) if exclusions else []):
+        hit = any(w.startswith(f"owner rule {rid} (") for w in left_out)
+        (todo.append(rid) if hit else effects.__setitem__(rid, ("applied_no_change", None)))
+    inputs = results[0].inputs
+    tmdb = _CacheThenArchive(bodies, db, ArchiveTmdb, ArchiveMiss)
+    start = clock()
+
+    def cycle(ex2, pick2):
+        with _quiet_cycle_logs():             # counterfactuals mustn't look like real cycles in the log
+            return run_cycle(cfg, snap, tmdb, db, None, today=dt.date.fromisoformat(inputs["today"]),
+                             recommended={tuple(k) for k in inputs["recommended"]},
+                             llm_suggestions={r.lane: list(r.suggestions) for r in results},
+                             exclusions=ex2, pick_rules=pick2)
+
+    def lane_sets(res) -> dict[str, set]:
+        return {r.lane: {tuple(p.c.key) for p in r.picks} for r in res}
+
+    if todo:                                  # faithfulness: offline, with every rule, it must reproduce the run
+        why = None
+        try:
+            if lane_sets(cycle(exclusions, pick)) != {l: {tuple(k) for k in v} for l, v in actual.items()}:
+                why = "the offline re-run doesn't reproduce this run"
+        except ArchiveMiss:
+            why = "a TMDB answer it needs isn't cached"
+        except Exception as e:  # noqa: BLE001
+            why = type(e).__name__
+        if why:
+            for rid in todo:
+                effects[rid] = ("not_computed", json.dumps({"why": why}))
+            return effects
+    for rid in todo:
+        if clock() - start > budget_s:
+            effects[rid] = ("not_computed", json.dumps({"why": "time budget spent"}))
+            continue
+        ex2, pick2 = _without(rid, exclusions, pick)
+        try:
+            cf = cycle(ex2, pick2)
+        except ArchiveMiss:                   # offline by design: no fetch just to explain a rule
+            effects[rid] = ("not_computed", json.dumps({"why": "a TMDB answer it needs isn't cached"}))
+            continue
+        except Exception as e:  # noqa: BLE001 - anything else: reported, never fatal
+            effects[rid] = ("not_computed", json.dumps({"why": type(e).__name__}))
+            continue
+        without = {r.lane: [list(p.c.key) for p in r.picks] for r in cf}
+        names = {f"{p.c.key[0]}:{p.c.key[1]}": p.c.title for r in cf for p in r.picks}
+        diff = {}
+        for lane in sorted(set(actual) | set(without)):
+            w, wo = actual.get(lane, []), without.get(lane, [])
+            if {tuple(k) for k in w} != {tuple(k) for k in wo}:     # sets: a reorder of the same picks isn't a change
+                diff[lane] = {"with": w, "without": wo,
+                              "titles": {f"{k[0]}:{k[1]}": names.get(f"{k[0]}:{k[1]}") for k in wo if k not in w}}
+        effects[rid] = ("changed_outcome", json.dumps(diff)) if diff else ("applied_no_change", None)
+    return effects
+
+
+class _quiet_cycle_logs:
+    """Raise the pipeline's loggers to WARNING for the duration of a counterfactual."""
+    NAMES = ("recommender.pipeline", "recommender.discover", "recommender.score", "recommender.profile")
+
+    def __enter__(self):
+        import logging
+        self.saved = [(logging.getLogger(n), logging.getLogger(n).level) for n in self.NAMES]
+        for lg, _ in self.saved:
+            lg.setLevel(logging.WARNING)
+
+    def __exit__(self, *exc):
+        for lg, level in self.saved:
+            lg.setLevel(level)
+
+
+def _CacheThenArchive(bodies, db, ArchiveTmdb, ArchiveMiss):
+    """A TMDB client for counterfactuals: the run's archive first, then the cache at any age; never fetches."""
+
+    class CacheThenArchive(ArchiveTmdb):
+        def cached(self, path, max_age_s=None, **params):
+            key = self.cache_key(path, **params)
+            if key not in self.bodies:
+                from .clients.tmdb import CONSOLE_PREFIX
+                hit = db.cache_get(key, None)
+                if hit is None:               # what the console fetched (rule save, preview): read-only
+                    hit = db.cache_get(CONSOLE_PREFIX + key, None)
+                if hit is None:
+                    raise ArchiveMiss(key)
+                return hit
+            return super().cached(path, max_age_s, **params)
+
+    return CacheThenArchive(bodies)
+
+
+def record_effects(conn: sqlite3.Connection, run_id: int, effects: dict[int, tuple[str, str | None]]) -> None:
+    """`run_rule` rows for one run (inside the caller's write transaction); re-recording replaces them."""
+    conn.execute("DELETE FROM run_rule WHERE run_id = ?", (run_id,))
+    for rid, (effect, detail) in sorted(effects.items()):
+        conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, ?, ?, ?)",
+                     (run_id, rid, effect, detail))
+
+
+def pins_to_use_up(pick: "PickRules | None", results: list) -> list[int]:
+    """The pins a live run uses up: every pin it loaded, used or not (M3.2), except one skipped because the
+    kids labels couldn't be read: that's our outage, not the owner's choice, so it applies next run."""
+    if pick is None:
+        return []
+    kept = {p["rule_id"] for r in results for p in r.pins if p.get("effect") == "skipped:kids_unknown"}
+    return [p[0] for p in pick.pins if p[0] not in kept]
+
+
+def consume_pins(conn: sqlite3.Connection, run_id: int, pin_ids: list[int]) -> int:
+    """A live schedule/manual run uses up the pins it loaded at its start, used or not (M3.2). A pin removed,
+    or already used up, meanwhile is left alone."""
+    n = 0
+    for rid in pin_ids:
+        n += conn.execute("UPDATE owner_rule SET consumed_run_id = ? WHERE id = ? AND kind = 'pin'"
+                          " AND removed_at IS NULL AND consumed_run_id IS NULL", (run_id, rid)).rowcount
+    return n
+
+
+def affected_runs(conn: sqlite3.Connection, rule_id: int) -> list[dict[str, Any]]:
+    """The runs a rule changed the outcome of, newest first (the console's "has it affected a run", M3.5)."""
+    return [dict(r) for r in conn.execute(
+        "SELECT rr.run_id, r.kind, r.started_at, rr.detail FROM run_rule rr JOIN run r ON r.id = rr.run_id"
+        " WHERE rr.rule_id = ? AND rr.effect = 'changed_outcome' AND r.kind = 'run'"   # live runs only (M3.5)
+        " ORDER BY rr.run_id DESC", (rule_id,))]
+
+
+EFFECT_WORDS = {"changed_outcome": "changed the picks", "applied_no_change": "applied, no change to the picks",
+                "not_computed": "effect not computed"}
+
+
+def owner_rules_text(exclusions: SeedExclusions | None, pick: PickRules | None, rules_by_id: dict[int, Rule],
+                     effects: dict[int, tuple[str, str | None]], titles: dict[tuple[str, int], str], *,
+                     pins_used_up: int | None = None) -> str:
+    """The run report's "Owner rules" section (M3.2, M2.2): the kids rule, every rule in force with what it
+    did, and anything that wasn't applied."""
+    import json
+    out = ["", "## Owner rules", ""]
+    if exclusions is not None and exclusions.kids is not None:
+        out.append(f"- Standing kids rule: {len(exclusions.kids)} labelled titles left out of seeds.")
+    else:
+        out.append("- Standing kids rule: **NOT applied** this run.")
+    if pick is None and (exclusions is None or exclusions.rules is None):
+        out.append("- Owner rules: **NOT applied** this run.")
+    ids = sorted(set(effects) | set(rules_by_id))
+    if not ids:
+        out.append("- No owner rules in force.")
+
+    def name(key) -> str:
+        key = tuple(key)
+        return titles.get(key) or f"{key[0]} {key[1]}"
+
+    for rid in ids:
+        rule = rules_by_id.get(rid)
+        what = (f"{KIND_WORDS[rule.kind]} of {rule.genre if rule.kind == 'seed_genre' else rule.title}"
+                if rule else "a rule")
+        effect, detail = effects.get(rid, ("not_computed", None))
+        d = json.loads(detail) if detail else {}
+        if effect.startswith("skipped:"):
+            code = effect.split(":", 1)[1]
+            words = (f"skipped: {PIN_REFUSALS.get(code, code.replace('_', ' '))}" if code != "kids_unknown" else
+                     "skipped: the kids labels couldn't be read this run, so it's kept for the next run")
+            if d.get("still_picked"):
+                words = (f"skipped: {PIN_REFUSALS.get(code, code.replace('_', ' '))}" if code != "kids_unknown"
+                         else "skipped: the kids labels couldn't be read this run") + \
+                        " (it was picked anyway, as an ordinary pick" + (")" if code != "kids_unknown" else
+                                                                        "; the pin is kept but will lapse next run)")
+        else:
+            words = EFFECT_WORDS.get(effect, effect)
+            if effect == "changed_outcome" and "pinned" in d:
+                words += f": pinned in {d['lane']}" + (f", replacing {name(d['displaced'])}" if d.get("displaced") else "")
+            elif effect == "changed_outcome":
+                words += ": " + "; ".join(
+                    f"{lane} without it: " + ", ".join((v.get("titles") or {}).get(f"{k[0]}:{k[1]}") or name(k)
+                                                        for k in v["without"] if k not in v["with"])
+                    for lane, v in d.items())
+            elif effect == "not_computed" and d.get("why"):
+                words += f" ({d['why']})"
+        out.append(f"- Rule {rid}, {what}: {words}.")
+    if pins_used_up:
+        out.append(f"- {pins_used_up} pin(s) used up by this run, used or not.")
+    for n in (exclusions.notes if exclusions else []):
+        out.append(f"\n**{n}**")
+    return "\n".join(out) + "\n"

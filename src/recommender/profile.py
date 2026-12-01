@@ -116,6 +116,7 @@ class TasteProfile:
     # titles left out by the kids rule or an owner rule (M1.8): {tmdb_id, media_type, title, year,
     # engagement, excluded_by}, most engaged first, at most as many as the lane's seeds
     excluded: list[dict] = field(default_factory=list)
+    excluded_counts: dict[str, int] = field(default_factory=dict)   # every title left out, per reason (uncapped)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -215,6 +216,10 @@ def build_profiles(snap: dict, tmdb: Tmdb, *, half_life_days: float = 240, user_
                                user_ids, display)
            for lane, eng in by_lane.items()}
     for lane, keys in left_out.items():
+        counts: dict[str, int] = defaultdict(int)
+        for why, _ in keys.values():
+            counts[why] += 1
+        out[lane].excluded_counts = dict(sorted(counts.items()))
         top = sorted(keys.items(), key=lambda kv: (-kv[1][1], kv[0]))[:seeds_per_lane.get(lane, 15)]
         out[lane].excluded = [{"tmdb_id": k[1], "media_type": k[0], "title": det(*k).get("title") or det(*k).get("name") or "?",
                                "year": year_of(det(*k)), "engagement": round(e, 5), "excluded_by": why}

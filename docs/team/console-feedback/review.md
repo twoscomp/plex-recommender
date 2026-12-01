@@ -1,12 +1,13 @@
-# Review: T30 block and pin in score/select
+# Review: T31 rule effects, pin expiry and the run report
 
-**Final verdict: PASS** (one re-check, one confirmed minor; suite 1174/1174)
+**Final verdict: PASS** (one re-check, two confirmed wording fixes; suite 1212/1212)
 
 ## First review: CHANGES REQUESTED (all fixed)
-1. [major] A pin that was already a pick could be displaced by a later pin (order-dependent; M3.1b broken). **Fixed:** every pinned key is excluded from the displacement victims.
-Minors fixed: one shared hard-rule function `rules.pin_refusal` for save and run time; release status a hard rule for pins (an unreleased pin would never download and count as a failed pick: the owner-facing DECIDED entry updated); score_pins changes nothing until apply_pins applies the pin (skipped pins leave candidates and drop counts as they were); "pin" in sources on every applied pin, in explain and the report (the report would have crashed on an unknown source; `SRC.get` now); "Picked by the owner" when a pin has no seed reason; explain's rank for a pin outside the scored titles; pins of an unconfigured lane reported; topoff pushes Kuma "down" with unknown blocks (the tester's finding); the Kuma suffix deduplicated.
+1. [major] The "seed rule left nothing out" shortcut read the display-capped left-out list, so a rule whose titles fell past the cap was recorded as no change. **Fixed:** uncapped `excluded_counts` per reason.
+2. [major] A run whose snapshot couldn't read the kids labels skipped every pin (correct) and then used them all up, losing the owner's intent to our outage. **Fixed:** pins skipped as `kids_unknown` are kept for the next run (`pins_to_use_up`), and the report says so.
+Minors fixed: counterfactuals also read the console's cache (read-only); per-lane sets (a reorder isn't a change); "without" picks named from the counterfactual; `affected_runs` counts live runs only. Notes applied: a faithfulness re-run must reproduce the run before any effect is trusted; quieter counterfactual logs; the owner-rules step can't leave a run row "running".
 
-## Re-check: PASS, one note confirmed fixed
-The kids rule also applies to a pin that survived the filters. Note for T31 (wording of a surviving pick skipped as kids_unknown) carried into tasks.md.
+## Re-check: PASS
+Wording for a kids-unknown pin that was picked anyway ("picked", not "added", since dry runs add nothing). Known limitation, accepted by the reviewer: a TMDB 404 on a recommendations list isn't cached, so a counterfactual needing it is not_computed with that reason (caching those 404s would be its own engine task).
 
-Tester first pass: PASS (1158 + 1 xfail for the topoff Kuma finding, now fixed), mutation check on the displacement victim.
+Tester first pass: PASS (1200), mutation check on consume_pins' removed_at guard.

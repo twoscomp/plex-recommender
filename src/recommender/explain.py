@@ -296,7 +296,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
     if outcome in ("picked", "pinned"):
         out["pick"] = {"order": cand["pick_rank"], "slot": cand["slot"] or "mmr",
                        "diversity_penalty": cand["mmr_penalty"] if cand["mmr_penalty"] is not None else 0.0}
-        if rec is None and run["kind"] != "dry-run":
+        if rec is None and run["kind"] not in ("dry-run", "preview"):   # previews are "not live" too
             out["added"] = "not added (see the run report)"
     elif outcome == "ranked":
         out["pick"] = f"not picked: ranked {cand['rank']} of {ranked_total}"
