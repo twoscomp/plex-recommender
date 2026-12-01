@@ -55,7 +55,7 @@ def test_explain_seeds_carry_weight_and_viewer_names(tmp_path):
     assert isinstance(seeds, list) and seeds
     assert [s["weight"] for s in seeds] == sorted((s["weight"] for s in seeds), reverse=True)
     assert all(s["title"] for s in seeds)
-    assert any(s["finished_by"] for s in seeds) and all(set(s["finished_by"]) <= set(s["watched_by"]) for s in seeds)
+    assert any(s["finished_by"] for s in seeds) and all(not set(s["finished_by"]) & set(s["engaged_by"]) for s in seeds)
 
 
 def test_backfill_gaps_rendered_not_blank(tmp_path):

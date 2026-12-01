@@ -1,19 +1,24 @@
-# Review: T16b retry a failed show promotion (+ Seerr paging, recommendation_event writer)
+# Review: T18 display reasons with names, and the digest renderer
 
-**Final verdict: PASS** (same reviewer, one re-check; suite 643/643)
+**Final verdict: PASS** (a first review, an interrupted re-check, and two re-checks by a fresh reviewer; suite 695/695)
+
+## Tester (first pass): FAIL, 2 source bugs (fixed)
+- Newlines in a title or reason broke the 3-line limit → `one_line` collapses whitespace.
+- Escaping after cutting pushed markdown-heavy text over 4,000 → `safe_cut` cuts the raw text so the escaped result fits, never mid-escape.
 
 ## First review: CHANGES REQUESTED (all fixed)
-1. **[major] A permanent promotion failure was retried and logged every pass, without end** (a series deleted inside its window → about 100 identical events over two years, then a wrong `not_converted`). **Fixed:** `_promote` classifies errors. Permanent (400/404/410/422, wrong-shaped response, series missing from the snapshot) → converted with "not promoted: <reason>" (`promote_skipped`). Transient (no response, 401/403/429/5xx) → retried every pass with one `promotion_failed` event (a new one only when the error changes).
-2. [minor] The failure event reused status `imported`. **Fixed:** `promotion_failed`; semantics recorded in plan §2.1.
-3. [minor] A failed event insert left a transaction holding the write lock. **Fixed:** `with db.conn:` in `_transition` and `_event`.
-4. [minor] A request added mid-read made Seerr paging raise and fail the run. **Fixed:** a shared `_all()` re-reads once, then raises (requests and users).
-5. [minor] A wrong-shaped Sonarr response crashed the run. **Fixed:** treated as permanent.
-6. [minor] The `imported` event was stamped with the pass time and a raw epoch. **Fixed:** `at` = the import time, detail "file imported".
-Event details hold no response bodies (the console is LAN-readable).
+1. [major] The reason didn't come from the top seed (it skipped to any finished seed) → the top seed by weight.
+2. [major] Request-only viewers were named as "watched" → see the second review.
+3. [major] Newlines → as above.
+4. [minor] `display_reason` could exceed `max_len`; 5. `names_phrase` crashed on empty names; 6. no 4,000-character guard (`build_digest` now raises before sending, via `LayoutView.content_length()`); 7. the placeholder title "seed <id>" could reach Discord. All fixed.
+Notes applied: `to_components()` serialization tested; the footer says "The post shows counts, not names."; plan count 26/27; carried to T19 (store reasons at post time; Chicago `run_date`), T21 (a broken link after a deletion), T22 (headings and subtext on devices; the owner's names decision).
 
-## Re-check: PASS, no findings.
-Notes applied: the re-read is logged only on an actual re-read; the length-cap test was renamed (reasons are short now); a T17 pre-check confirms Sonarr's series list is complete. Pre-existing issue carried to T35: with `s1_total` unknown, conversion falls to 1 episode.
+## Second review: CHANGES REQUESTED (fixed)
+1. [major] The fix for 2 was incomplete: `seed_user.plex_user_id` is per person, so anyone with plays elsewhere was still named "watched" on a seed they only requested. **Fixed:** reasons name finishers of the top seed only (finishing comes only from plays); otherwise the stored reason. explain's seeds have `finished_by` and `engaged_by` (no "watched"). Test parametrized with and without a Plex id, on the asserted top seed.
+2. [minor] Stale module docstring → fixed.
+3. [minor] The reason was cut twice (raw, then escaped) → `measure=escaped_len` budgets it once; T19 must pass it.
 
-Checklist: two new lines (retry paths need an end; two-statement commits use `with conn:`).
+## Third review: PASS, no findings.
+Notes (non-blocking): measure budgeting is best-effort for contrived `[..](..)` text (the hard limit still holds via `safe_cut`); `_no_list` can add 1 invisible character.
 
-The tester's first pass: PASS (628) with a mutation check; its KeyError test now expects a terminal conversion (G1).
+Checklist: two new lines (claims about named people need proof for that title; escaped-length budgets and one-line collapse).

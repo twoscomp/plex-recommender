@@ -41,6 +41,9 @@ when a new class of bug gets past the first review.
 - [ ] A retry-next-run path has an end: classify the error (gone/refused = terminal with a recorded reason; transient = retry), and a repeated failure doesn't write the same event every pass. Lesson (T16b): a deleted series would have been retried and logged weekly for two years.
 - [ ] Every explicit `commit()` sequence of two statements uses `with conn:` (commit or roll back), so a failure never leaves the write lock held.
 
+- [ ] A claim about a named person (watched, finished, answered) is backed by data that proves *that* fact for *that* title, not by a per-person attribute that happens to correlate. Lesson (T18): a Plex id is per person, so request-only viewers were still named as having "watched".
+- [ ] Text that's escaped for Discord is budgeted by its escaped length (escaping can double it), and user text is collapsed to one line before any line or length limit is checked. Lesson (T18).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

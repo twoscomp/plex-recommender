@@ -1,636 +1,741 @@
-diff --git a/src/recommender/clients/seerr.py b/src/recommender/clients/seerr.py
-index 609eb88..7810f55 100644
---- a/src/recommender/clients/seerr.py
-+++ b/src/recommender/clients/seerr.py
-@@ -1,40 +1,54 @@
- from __future__ import annotations
- 
-+import logging
-+
- from .base import ApiError, BaseClient
- 
- 
-+log = logging.getLogger(__name__)
-+
-+
- class Seerr(BaseClient):
-     name = "seerr"
- 
-     def __init__(self, url: str, api_key: str, **kw):
-         super().__init__(url, headers={"X-Api-Key": api_key}, timeout=60, **kw)
- 
-+    def _all(self, path: str, label: str, **params) -> list[dict]:
-+        """Every row of a paged list. Pages advance by what actually came back (a server capping the
-+        page size would otherwise skip rows), and the list is re-read once from scratch if it comes
-+        back short or with repeats (a row added or removed mid-read shifts the pages); a second bad
-+        read raises: callers act on the full list, so a silently partial one is worse than none."""
-+        problem = ""
-+        for attempt in range(2):
-+            if attempt:
-+                log.warning("%s; reading it again", problem)
-+            out: list[dict] = []
-+            while True:
-+                page = self.get(path, take=100, skip=len(out), **params)
-+                total = page["pageInfo"]["results"]
-+                out += page["results"]
-+                if len(out) >= total:
-+                    if len({r["id"] for r in out}) == len(out):
-+                        return out
-+                    problem = f"seerr: {label} list has repeated {label}s; paging isn't working"
-+                    break
-+                if not page["results"]:
-+                    problem = f"seerr: {label} list stopped at {len(out)} of {total}"
-+                    break
-+        raise ApiError(problem)
-+
-     def requests(self) -> list[dict]:
--        out, skip, take = [], 0, 100
--        while True:
--            page = self.get("/api/v1/request", take=take, skip=skip, filter="all", sort="added")
--            out += page["results"]
--            skip += take
--            if skip >= page["pageInfo"]["results"]:
--                return out
-+        """All Seerr requests (a request deleted mid-read can still be missed once; it's back next run)."""
-+        return self._all("/api/v1/request", "request", filter="all", sort="added")
- 
-     def users(self) -> list[dict]:
-         """All Seerr users (id, plexId, plexUsername, displayName, ...).
- 
--        Pages advance by what actually came back, and a short list raises: the identity sync
--        unlinks users missing from it, so a silently partial list would unlink real viewers.
-+        A short list raises (see `_all`): the identity sync unlinks users missing from it, so a
-+        silently partial list would unlink real viewers.
-         """
--        out: list[dict] = []
--        while True:
--            page = self.get("/api/v1/user", take=100, skip=len(out))
--            total = page["pageInfo"]["results"]
--            out += page["results"]
--            if len(out) >= total:
--                if len({u["id"] for u in out}) != len(out):   # a server ignoring `skip` repeats page 1
--                    raise ApiError("seerr: user list has repeated users; paging isn't working")
--                return out
--            if not page["results"]:
--                raise ApiError(f"seerr: user list stopped at {len(out)} of {total}")
-+        return self._all("/api/v1/user", "user")
- 
-     def discord_ids(self, user_id: int) -> list[str]:
-         """The Discord IDs a user saved in their Seerr notification settings, and nothing else.
-diff --git a/src/recommender/lifecycle.py b/src/recommender/lifecycle.py
-index 05767b3..2a4dfee 100644
---- a/src/recommender/lifecycle.py
-+++ b/src/recommender/lifecycle.py
-@@ -22,13 +22,31 @@ def _ts(iso: str | None) -> float | None:
-     return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() if iso else None
+diff --git a/src/recommender/explain.py b/src/recommender/explain.py
+index ee93659..1173f35 100644
+--- a/src/recommender/explain.py
++++ b/src/recommender/explain.py
+@@ -343,15 +343,17 @@ def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> lis
+     for seed_id, w in edges.items():
+         s = db.conn.execute("SELECT title, year, rank FROM seed WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
+                             (run_id, lane, seed_id)).fetchone()
+-        viewers = db.conn.execute("SELECT user_name, finished FROM seed_user WHERE run_id = ? AND lane = ? AND tmdb_id = ?"
+-                                  " ORDER BY engagement DESC, user_name", (run_id, lane, seed_id)).fetchall()
++        viewers = db.conn.execute("SELECT user_name, finished, plex_user_id FROM seed_user WHERE run_id = ? AND lane = ?"
++                                  " AND tmdb_id = ? ORDER BY engagement DESC, user_name", (run_id, lane, seed_id)).fetchall()
++        # `finished` only ever comes from plays. Other viewers engaged by a partial watch *or a Seerr
++        # request* (seed_user doesn't say which), so they're "engaged", never "watched"
+         # forward + reverse = the seed's share of seed_affinity (Candidate.seeds), so the sum is meaningful
+         out.append({"tmdb_id": seed_id, "title": (s["title"] if s and s["title"] else f"seed {seed_id}"),
+                     "seed_rank": s["rank"] if s else None,
+                     "weight": round(sum(x or 0.0 for x in w.values()), 6),
+                     "forward": w.get("forward"), "reverse": w.get("reverse"),
+                     "finished_by": [v["user_name"] for v in viewers if v["finished"]],
+-                    "watched_by": [v["user_name"] for v in viewers]})
++                    "engaged_by": [v["user_name"] for v in viewers if not v["finished"]]})
+     return sorted(out, key=lambda x: (-x["weight"], x["tmdb_id"]))
  
  
--def _write(db: DB, sql: str, params: tuple, dry_run: bool = False) -> None:
--    """One statement, committed at once: never hold the write lock across the Arr calls in this loop.
--    A dry run computes and reports everything but writes no status change."""
-+def _transition(db: DB, rid: int, status: str, sql: str, params: tuple, *, at: float, detail: str | None = None,
-+                dry_run: bool = False) -> None:
-+    """A status change and its `recommendation_event` row, in one commit (the console's history, M1.4).
-+    Committed at once: never hold the write lock across the Arr calls in this loop. A dry run computes
-+    and reports everything but writes neither."""
-     if dry_run:
-         return
--    db.conn.execute(sql, params)
--    db.conn.commit()
-+    with db.conn:                                  # commit both, or roll both back (never leave the lock held)
-+        db.conn.execute(sql, params)
-+        db.conn.execute("INSERT INTO recommendation_event (rec_id, at, status, detail) VALUES (?, ?, ?, ?)",
-+                        (rid, at, status, detail))
+diff --git a/src/recommender/feedback/digest_render.py b/src/recommender/feedback/digest_render.py
+new file mode 100644
+index 0000000..154cc98
+--- /dev/null
++++ b/src/recommender/feedback/digest_render.py
+@@ -0,0 +1,181 @@
++"""The weekly digest post, layout A (plan §2.6; M6.4–M6.6, M6.8, M6.11, M6.12): pure rendering.
++
++One Components V2 message: a header line; per pick (at most 8, highest score first within a fixed
++library order) one Text Display of at most 3 lines (title (year), the reason, the status and counts)
++followed by its "Your take…" select; a "+N more" line when the run added more than 8; a footer of
++at most 2 lines. The library heading sits inside the first pick's Text Display of its group, so the
++worst case is 1 + 8 × 3 + 1 + 1 = 27 components (limit 40) and about 3,300 characters (limit 4,000).
++No posters (the plan's decision: they're what gives way). The closed variant has no controls.
++
++All text from titles and reasons is escaped (markdown and mentions); the client and every send also
++use `allowed_mentions=none`. Counts never carry names (M6.11).
++"""
++
++from __future__ import annotations
++
++import datetime as dt
++import re
++from dataclasses import dataclass, field
++
++import discord
++
++from ..console.bot import DigestSelect
++
++MAX_PICKS = 8
++MAX_TEXT = 4000
++TITLE_MAX = 90
++REASON_MAX = 80
++GROUPS = (("movie", "Movies"), ("tv", "TV"), ("anime_tv", "Anime"), ("anime_movie", "Anime Movies"))
++ANSWERS = (("seen", "Seen it", "seen"), ("want", "Want it", "want"), ("not_for_me", "Not for me", "not for me"))
++STATUS_TEXT = {"on_its_way": "On its way", "not_coming": "Not coming after all"}
++_MACHINE = re.compile(r"[0-9a-f]{40}\Z")
++_RATING_KEY = re.compile(r"[0-9]{1,12}\Z")
 +
 +
-+def _event(db: DB, rid: int, status: str, *, at: float, detail: str, dry_run: bool = False) -> None:
-+    """An event without a status change (`promotion_failed`: a promotion that will be retried).
-+    Written only when it says something new: not if the row's latest event already says the same."""
-+    if dry_run:
-+        return
-+    last = db.conn.execute("SELECT status, detail FROM recommendation_event WHERE rec_id = ? ORDER BY at DESC, rowid DESC"
-+                           " LIMIT 1", (rid,)).fetchone()
-+    if last and tuple(last) == (status, detail):
-+        return
-+    with db.conn:
-+        db.conn.execute("INSERT INTO recommendation_event (rec_id, at, status, detail) VALUES (?, ?, ?, ?)",
-+                        (rid, at, status, detail))
- 
- 
- def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool, now: float | None = None) -> dict:
-@@ -68,12 +86,14 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
-                     dates = [_ts(f["dateAdded"]) for f in files if f.get("dateAdded")]
-                     imported = min(dates) if dates else None
-             if imported:
--                _write(db, "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?", (imported, rid), dry_run)
-+                _transition(db, rid, "imported", "UPDATE recommendation SET imported_at=?, status='imported' WHERE id=?",
-+                            (imported, rid), at=imported, detail="file imported", dry_run=dry_run)
-                 status = "imported"
-                 stats["newly_imported"] += 1
-                 found_imports[rid] = imported
-             elif status == "added" and now - r["added_at"] > lc.download_grace_days * DAY:
--                _write(db, "UPDATE recommendation SET status='failed_download' WHERE id=?", (rid,), dry_run)
-+                _transition(db, rid, "failed_download", "UPDATE recommendation SET status='failed_download' WHERE id=?",
-+                            (rid,), at=now, detail=f"no file after {lc.download_grace_days} days", dry_run=dry_run)
-                 status = "failed_download"
-                 stats["failed_download"] += 1
-         imp = imported or r["imported_at"]   # carried locally: a dry run doesn't write it
-@@ -90,14 +110,30 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
-                     len({k for k, d in eps if imp <= d <= window_end}) >= max(1, (s1_total or 2) // 2)
-                     for eps in s1_eps.get(r["tmdb_id"], {}).values())
-             if converted:
--                # promote before recording: if the process dies in between, the next run still promotes
-+                # promote before recording: if the process dies in between, or Sonarr refuses, the row
-+                # stays 'imported' and the next lifecycle pass promotes again
-+                detail = f"finished within {lc.conversion_window_days} days"
-                 if r["media_type"] == "tv" and not dry_run:
--                    _promote(sonarr, r["arr_id"], r["title"])
--                    stats["promoted"] += 1
--                _write(db, "UPDATE recommendation SET status='converted' WHERE id=?", (rid,), dry_run)
-+                    if r["arr_id"] not in sonarr_by_id:
-+                        outcome = ("permanent", "series no longer in Sonarr")
-+                    else:
-+                        outcome = _promote(sonarr, r["arr_id"], r["title"])
-+                    if outcome is None:
-+                        stats["promoted"] += 1
-+                        detail += "; all seasons monitored"
-+                    elif outcome[0] == "transient":   # Sonarr down or busy: retried next pass
-+                        stats["promote_failed"] += 1
-+                        _event(db, rid, "promotion_failed", at=now, detail=f"retried next run: {outcome[1]}")
-+                        continue
-+                    else:                             # it won't work by retrying: converted, not promoted
-+                        stats["promote_skipped"] += 1
-+                        detail += f"; not promoted: {outcome[1]}"
-+                _transition(db, rid, "converted", "UPDATE recommendation SET status='converted' WHERE id=?", (rid,),
-+                            at=now, detail=detail, dry_run=dry_run)
-                 stats["converted"] += 1
-             elif now > window_end:
--                _write(db, "UPDATE recommendation SET status='not_converted' WHERE id=?", (rid,), dry_run)
-+                _transition(db, rid, "not_converted", "UPDATE recommendation SET status='not_converted' WHERE id=?",
-+                            (rid,), at=now, detail=f"no finish within {lc.conversion_window_days} days", dry_run=dry_run)
-                 stats["not_converted"] += 1
- 
-     stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run, found_imports))
-@@ -113,8 +149,14 @@ def _season1_size(sonarr: Sonarr, series_id: int) -> int | None:
-     return (s1 or {}).get("statistics", {}).get("totalEpisodeCount")
- 
- 
--def _promote(sonarr: Sonarr, series_id: int, title: str) -> None:
--    """Season 1 converted: monitor every season and search."""
-+PERMANENT_STATUS = (400, 404, 410, 422)   # the series is gone or Sonarr refuses this request: retrying won't help
++@dataclass
++class DigestPick:
++    rec_id: int
++    lane: str
++    title: str
++    year: int | None
++    score: float
++    reason: str                                   # the display reason (reasons.py), plain text
++    status: str = "on_its_way"                    # on_its_way | playable | not_coming
++    plex: tuple[str, str] | None = None           # (machineIdentifier, ratingKey) once playable
++    counts: dict[str, int] = field(default_factory=dict)
 +
 +
-+def _promote(sonarr: Sonarr, series_id: int, title: str) -> tuple[str, str] | None:
-+    """Season 1 converted: monitor every season and search. None on success, else (kind, reason):
-+    'transient' (no response, 401/403, 429, 5xx: the caller leaves the pick 'imported' and the next
-+    pass repeats it, which is harmless) or 'permanent' (404/410 gone, 400/422 refused, or a response
-+    of the wrong shape). The reason is short (no response body: the console shows it on the LAN)."""
-     try:
-         s = sonarr.one(series_id)
-         for season in s["seasons"]:
-@@ -122,9 +164,16 @@ def _promote(sonarr: Sonarr, series_id: int, title: str) -> None:
-                 season["monitored"] = True
-         sonarr.update(s)
-         sonarr.search_series(series_id)
--        log.info("promoted %s: all seasons monitored", title)
-     except ApiError as e:
--        log.error("could not promote %s: %s", title, e)
-+        reason = f"Sonarr HTTP {e.status}" if e.status else "Sonarr not reachable"
-+        kind = "permanent" if e.status in PERMANENT_STATUS else "transient"
-+        log.error("could not promote %s (%s): %s", title, kind, e)
-+        return kind, reason
-+    except (KeyError, TypeError) as e:
-+        log.error("could not promote %s: unexpected Sonarr response (%s)", title, e)
-+        return "permanent", "unexpected Sonarr response"
-+    log.info("promoted %s: all seasons monitored", title)
-+    return None
- 
- 
- def rotate(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool,
-diff --git a/tests/test_lifecycle.py b/tests/test_lifecycle.py
-index 4c7595a..b3f71a2 100644
---- a/tests/test_lifecycle.py
-+++ b/tests/test_lifecycle.py
-@@ -1,6 +1,8 @@
- import json
- import time
- 
-+import pytest
-+
- from recommender.config import Config
- from recommender.db import DB
- from recommender.lifecycle import rotate
-@@ -225,3 +227,322 @@ def test_dry_run_rotation_counts_imports_found_this_pass(tmp_path):
-             "sonarr": [], "plays": []}
-     stats = update(cfg, db, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=True, now=now)
-     assert stats["newly_imported"] == 1 and stats["rotated_out"] == 1    # what a live run would rotate
++@dataclass
++class DigestContent:
++    digest_id: int
++    run_date: dt.date
++    scheduled: bool                               # "week of Mon 7 Dec"; a manual run uses its own date
++    picks: list[DigestPick]                       # every pick the run added
++    closes_on: dt.date
++    closed: bool = False
 +
 +
-+# --- T16b: promotion retry and status events -----------------------------------------------------
-+def _show_row(db, imported):
-+    db.conn.execute("""INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources,
-+                       features, added_at, arr_id, imported_at, status)
-+                       VALUES (1,'tv','tv',500,'Show',0.5,'[]','{}',?,50,?,'imported')""", (imported, imported))
-+    db.conn.commit()
++def one_line(text: str) -> str:
++    """Collapse every run of whitespace (newlines included) to one space: a pick keeps its 3 lines."""
++    return " ".join(str(text).split())
 +
 +
-+def _converted_show_snap(imported):
-+    plays = [{"media_type": "tv", "percent_complete": 100, "season": 1, "tmdb_id": 500, "user": "u",
-+              "episode_key": k, "date": imported + DAY} for k in ("e1", "e2")]
-+    return {"radarr": [], "sonarr": [{"id": 50, "tags": []}], "plays": plays}
++def safe(text: str) -> str:
++    return discord.utils.escape_mentions(discord.utils.escape_markdown(text))
 +
 +
-+class FlakySonarr(FakeArr):
-+    """Sonarr whose update fails with an API error until `ok` is set."""
-+
-+    def __init__(self):
-+        super().__init__()
-+        self.ok = False
-+        self.updates = 0
-+        self.searches = 0
-+
-+    def one(self, series_id):
-+        return {"seasons": [{"seasonNumber": 1, "monitored": True, "statistics": {"totalEpisodeCount": 2}},
-+                            {"seasonNumber": 2, "monitored": False}]}
-+
-+    def update(self, s):
-+        from recommender.clients.base import ApiError
-+        self.updates += 1
-+        if not self.ok:
-+            raise ApiError("sonarr: PUT /api/v3/series/50: HTTP 500: boom", status=500)
-+        assert all(x["monitored"] for x in s["seasons"])
-+
-+    def search_series(self, series_id):
-+        self.searches += 1
++def escaped_len(text: str) -> int:
++    """The length `text` will have on the post (reasons are budgeted with this, so they're cut once)."""
++    return len(safe(one_line(text)))
 +
 +
-+def test_promote_api_error_not_marked_converted(tmp_path):
-+    from recommender.lifecycle import update
-+    db = DB(tmp_path / "e.db")
-+    now = time.time()
-+    _show_row(db, now - 10 * DAY)
-+    sonarr = FlakySonarr()
-+    stats = update(_cfg(), db, _converted_show_snap(now - 10 * DAY), FakeArr(), sonarr, dry_run=False, now=now)
-+    assert stats["promote_failed"] == 1 and stats.get("converted", 0) == 0 and stats.get("promoted", 0) == 0
-+    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "imported"
-+    ev = db.conn.execute("SELECT status, detail FROM recommendation_event").fetchall()
-+    assert [tuple(e) for e in ev] == [("promotion_failed", "retried next run: Sonarr HTTP 500")]   # no body text
++def safe_cut(text: str, n: int) -> str:
++    """`text` on one line, escaped, and at most `n` characters *after* escaping (escapes can double
++    markdown-heavy text). The raw text is cut before escaping, so an escape is never split."""
++    t = one_line(text)
++    if len(safe(t)) <= n:
++        return safe(t)
++    lo, hi = 0, len(t)                            # the longest raw prefix whose escaped form + "…" fits
++    while lo < hi:
++        mid = (lo + hi + 1) // 2
++        if len(safe(t[:mid].rstrip()) + "…") <= n:
++            lo = mid
++        else:
++            hi = mid - 1
++    return safe(t[:lo].rstrip()) + "…"
 +
 +
-+def test_promote_retried_next_run(tmp_path):
-+    from recommender.lifecycle import update
-+    db = DB(tmp_path / "e.db")
-+    now = time.time()
-+    _show_row(db, now - 10 * DAY)
-+    sonarr = FlakySonarr()
-+    snap = _converted_show_snap(now - 10 * DAY)
-+    update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=now)
-+    sonarr.ok = True                                              # Sonarr is back next week
-+    stats = update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=now + 7 * DAY)
-+    assert stats["promoted"] == 1 and stats["converted"] == 1 and sonarr.searches == 1
-+    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"
-+    assert [r[0] for r in db.conn.execute("SELECT status FROM recommendation_event ORDER BY at, rowid")] == \
-+        ["promotion_failed", "converted"]
-+    stats = update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=now + 14 * DAY)
-+    assert stats.get("promoted", 0) == 0 and sonarr.searches == 1    # converted: never promoted twice
++def _no_list(line: str) -> str:
++    """escape_markdown leaves "1. " at a line start, which Discord renders as a list: escape the dot."""
++    return re.sub(r"\A(\d+)\.(?=\s)", r"\1\\.", line)
 +
 +
-+def test_promote_retried_even_after_the_window_closes(tmp_path):
-+    """The finish happened inside the window, so a promotion that failed stays owed after it closes."""
-+    from recommender.lifecycle import update
-+    db = DB(tmp_path / "e.db")
-+    now = time.time()
-+    imported = now - 10 * DAY
-+    _show_row(db, imported)
-+    sonarr = FlakySonarr()
-+    snap = _converted_show_snap(imported)
-+    update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=now)
-+    sonarr.ok = True
-+    later = imported + (_cfg().lifecycle.conversion_window_days + 5) * DAY
-+    stats = update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=later)
-+    assert stats["converted"] == 1 and stats.get("not_converted", 0) == 0
++def _day(d: dt.date) -> str:
++    return f"{d:%a} {d.day} {d:%b}"
 +
 +
-+def test_each_status_change_writes_one_event_in_the_same_commit(tmp_path):
-+    from recommender.lifecycle import update
-+    db = DB(tmp_path / "e.db")
-+    now = 1_800_000_000.0
-+    rows = [(1, 300, now - DAY, 30, "added"),                      # its file arrived: imported
-+            (2, 301, now - 40 * DAY, 31, "added"),                 # no file for 40 days: failed download
-+            (3, 302, now - 100 * DAY, 32, "imported")]             # imported long ago, never watched
-+    for rid, tmdb, added, arr, status in rows:
-+        db.conn.execute(
-+            "INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+            " added_at, arr_id, imported_at, status) VALUES (?, 1, 'movie', 'movie', ?, 't', 0.5, '[]', '{}', ?, ?, ?, ?)",
-+            (rid, tmdb, added, arr, added if status == "imported" else None, status))
-+    db.conn.commit()
-+    snap = {"radarr": [{"id": 30, "has_file": True, "file_added": None, "tags": []},
-+                       {"id": 31, "has_file": False, "file_added": None, "tags": []},
-+                       {"id": 32, "has_file": True, "file_added": None, "tags": []}],
-+            "sonarr": [], "plays": [{"media_type": "movie", "tmdb_id": 300, "percent_complete": 90, "date": now - 3600}]}
-+    update(_cfg(), db, snap, FakeRadarr(lambda n: None), FakeArr(), dry_run=False, now=now)
-+    status = dict(db.conn.execute("SELECT id, status FROM recommendation"))
-+    events = db.conn.execute("SELECT rec_id, status, at, detail FROM recommendation_event ORDER BY rec_id, rowid").fetchall()
-+    # every row's latest event is its current status; each has a reason; an import is stamped with
-+    # the import time, other transitions with the pass's time
-+    latest = {}
-+    for rid, st, at, detail in events:
-+        latest[rid] = st
-+        assert detail
-+        imported_at = db.conn.execute("SELECT imported_at FROM recommendation WHERE id = ?", (rid,)).fetchone()[0]
-+        assert at == (imported_at if st == "imported" else now), (rid, st)
-+    assert latest == {rid: st for rid, st in status.items() if rid in latest}
-+    assert {rid for rid, *_ in events} == {1, 2, 3}
-+    assert status[2] == "failed_download" and status[3] == "not_converted"
++def plex_url(plex: tuple[str, str] | None) -> str | None:
++    """The Watch on Plex link, or None when the IDs aren't well formed (never a broken link)."""
++    if not plex:
++        return None
++    machine, key = plex
++    if not (isinstance(machine, str) and _MACHINE.match(machine) and isinstance(key, str) and _RATING_KEY.match(key)):
++        return None
++    return f"https://app.plex.tv/desktop/#!/server/{machine}/details?key=%2Flibrary%2Fmetadata%2F{key}"
 +
 +
-+def test_status_change_and_event_commit_together(tmp_path, monkeypatch):
-+    """If the event insert fails, the status change isn't committed either (one commit per transition)."""
-+    import sqlite3
++def counts_text(counts: dict[str, int]) -> str:
++    """'seen 2 · want 3 · not for me 1', zeros omitted; '' when nobody answered. Never names."""
++    return " · ".join(f"{label} {counts[k]}" for k, _, label in ANSWERS if counts.get(k, 0) > 0)
 +
++
++def status_line(p: DigestPick) -> str:
++    url = plex_url(p.plex) if p.status == "playable" else None
++    status = f"[Watch on Plex]({url})" if url else STATUS_TEXT["not_coming" if p.status == "not_coming" else "on_its_way"]
++    c = counts_text(p.counts)
++    return f"{status} · {c}" if c else status
++
++
++def shown_picks(picks: list[DigestPick]) -> tuple[list[tuple[str, DigestPick]], int]:
++    """([(group heading or '', pick)], hidden count): the top 8 by score, grouped in library order,
++    highest score first within a group; the heading is on the first pick of each group."""
++    top = sorted(picks, key=lambda p: (-p.score, p.rec_id))[:MAX_PICKS]
++    out: list[tuple[str, DigestPick]] = []
++    for lane, heading in GROUPS:
++        group = [p for p in top if p.lane == lane]
++        for i, p in enumerate(group):
++            out.append((heading if i == 0 else "", p))
++    others = [p for p in top if p.lane not in dict(GROUPS)]       # an unknown lane still shows, last
++    out += [("Other" if i == 0 else "", p) for i, p in enumerate(others)]
++    return out, len(picks) - len(top)
++
++
++def pick_text(heading: str, p: DigestPick) -> str:
++    title = f"**{safe_cut(p.title or '?', TITLE_MAX) or '?'}**" + (f" ({p.year})" if p.year else "")
++    lines = ([f"### {heading}"] if heading else []) + [title]
++    reason = _no_list(safe_cut(p.reason, REASON_MAX)) if one_line(p.reason) else ""
++    if reason:
++        lines.append(reason)
++    lines.append(status_line(p))
++    return "\n".join(lines)
++
++
++def header_text(c: DigestContent) -> str:
++    when = f"week of {_day(c.run_date)}" if c.scheduled else _day(c.run_date)
++    n = len(c.picks)
++    return f"**twosclub picks** · {when} · {n} new title{'s' if n != 1 else ''}"
++
++
++def footer_text(c: DigestContent) -> str:
++    if c.closed:
++        return f"-# Responses closed {_day(c.closes_on)}"
++    return ("-# Pick **Your take…** under a title: seen it, want it, or not for me.\n"
++            f"-# You can change it until {_day(c.closes_on)}. The post shows counts, not names.")
++
++
++def select_options() -> list[discord.SelectOption]:
++    return [discord.SelectOption(label=label, value=key) for key, label, _ in ANSWERS]
++
++
++def build_digest(c: DigestContent) -> discord.ui.LayoutView:
++    view = discord.ui.LayoutView(timeout=None)
++    view.add_item(discord.ui.TextDisplay(header_text(c)))
++    rows, hidden = shown_picks(c.picks)
++    for heading, p in rows:
++        view.add_item(discord.ui.TextDisplay(pick_text(heading, p)))
++        if not c.closed:
++            view.add_item(discord.ui.ActionRow(
++                DigestSelect(f"{c.digest_id}:{p.rec_id}", options=select_options(), placeholder="Your take…")))
++    if hidden > 0:
++        view.add_item(discord.ui.TextDisplay(f"+{hidden} more in The twosclub Collection on Plex"))
++    view.add_item(discord.ui.TextDisplay(footer_text(c)))
++    # discord.py counts components (raises above 40) but only reports text length: check it here,
++    # since an over-limit post would be refused. The per-field budgets keep it far below (≈3,300).
++    if view.content_length() > MAX_TEXT:
++        raise ValueError(f"digest text is {view.content_length()} characters (limit {MAX_TEXT})")
++    return view
++
++
++def text_length(view: discord.ui.LayoutView) -> int:
++    """Characters across all Text Displays (Discord's 4,000 limit counts these)."""
++    return view.content_length()
+diff --git a/src/recommender/reasons.py b/src/recommender/reasons.py
+new file mode 100644
+index 0000000..747f647
+--- /dev/null
++++ b/src/recommender/reasons.py
+@@ -0,0 +1,91 @@
++"""Display reasons with viewer names (M6.6, owner answers 8 and S-Q4): one short line per pick.
++
++"Because Sam, Priya and 4 others finished Knives Out" names the viewers who **finished** the pick's
++top seed (by weight, as the engine's own reason uses). Finishing only ever comes from plays; other
++engagement can be a partial watch or just a Seerr request (lineage doesn't say which), so nobody is
++ever named as having "watched" something. When the top seed has no finishers, or the pick has no
++lineage, the engine's stored reason is used (it gives counts, not names). Used by the digest, the
++Plex summaries and the console; the engine's stored `reason` is never changed. Text here is plain;
++`measure` lets a caller budget by the length the text will have once escaped (the digest does).
++"""
++
++from __future__ import annotations
++
++ELLIPSIS = "…"
++
++
++def names_phrase(names: list[str], shown: int = 2) -> str:
++    """'Sam', 'Sam and Priya', 'Sam, Priya and Kai', 'Sam, Priya and 4 others' ('' for no names)."""
++    names = [" ".join(str(n).split()) for n in names if n and str(n).strip()]
++    if not names:
++        return ""
++    if len(names) <= shown + 1:                 # "and 1 other" reads worse than the name itself
++        return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
++    return ", ".join(names[:shown]) + f" and {len(names) - shown} others"
++
++
++def _shorten(text: str, max_len: int, measure=len) -> str:
++    """At most `max_len` by `measure`, ending on a word when that loses little, with "…"."""
++    if measure(text) <= max_len:
++        return text
++    lo, hi = 0, len(text)                         # the longest prefix that fits with the ellipsis
++    while lo < hi:
++        mid = (lo + hi + 1) // 2
++        if measure(text[:mid].rstrip() + ELLIPSIS) <= max_len:
++            lo = mid
++        else:
++            hi = mid - 1
++    cut = text[:lo].rstrip()
++    space = cut.rfind(" ")
++    if space >= lo // 2:
++        cut = cut[:space].rstrip(" ,")
++    return cut + ELLIPSIS
++
++
++def _clean(text) -> str:
++    return " ".join(str(text or "").split())
++
++
++def _top_seed(seeds) -> tuple[str, list[str]] | None:
++    """(title, finisher names) of the pick's top seed by weight, or None if it has no finishers or
++    no real title (explain shows "seed <id>" when the seed row is missing)."""
++    if not isinstance(seeds, list):
++        return None
++    ranked = sorted((s for s in seeds if isinstance(s, dict)), key=lambda s: -(s.get("weight") or 0))
++    if not ranked:
++        return None
++    top = ranked[0]
++    title = _clean(top.get("title"))
++    if not title or title == f"seed {top.get('tmdb_id')}":
++        return None
++    names = [_clean(n) for n in (top.get("finished_by") or []) if _clean(n)]
++    return (title, names) if names else None
++
++
++def display_reason(seeds, stored: str | None, *, max_len: int = 80, measure=len) -> str:
++    """The reason line for a pick, on one line and at most `max_len` by `measure`. `seeds` is
++    explain's `seeds` (a list, or a gap message string); `stored` is the engine's reason, the fallback."""
++    fits = lambda t: measure(t) <= max_len
++    top = _top_seed(seeds)
++    if top is None:
++        return _shorten(_clean(stored), max_len, measure)
++    title, names = top
++    # most detail first, then fewer names, then a shortened title, so the line always fits
++    for shown in (2, 1, 0):
++        who = names_phrase(names, shown) if shown else (names[0] if len(names) == 1 else f"{len(names)} people")
++        text = f"Because {who} finished {title}"
++        if fits(text):
++            return text
++    who = names[0] if len(names) == 1 else f"{len(names)} people"
++    head = f"Because {who} finished "
++    if measure(head) + 8 <= max_len:
++        return head + _shorten(title, max_len - measure(head), measure)
++    return _shorten(f"{head}{title}", max_len, measure)      # an extreme name: shorten the whole line
++
++
++def pick_reason(db, rec_id: int, *, max_len: int = 80, measure=len) -> str:
++    """The display reason for a recommendation, from its lineage (explain) or its stored reason."""
++    from .explain import explain
++    d = explain(db, rec_id=rec_id)
++    stored = d["reason"] if not str(d["reason"]).startswith(("no reason", "not recorded")) else None
++    return display_reason(d["seeds"], stored, max_len=max_len, measure=measure)
+diff --git a/tests/test_digest_render.py b/tests/test_digest_render.py
+new file mode 100644
+index 0000000..23eed2b
+--- /dev/null
++++ b/tests/test_digest_render.py
+@@ -0,0 +1,240 @@
++"""T18: the digest renderer, layout A (plan §2.6; M6.2, M6.4–M6.6, M6.11, M6.12)."""
++
++import datetime as dt
++
++import discord
++
++from recommender.console.bot import DigestSelect
++from recommender.feedback.digest_render import (DigestContent, DigestPick, build_digest, counts_text, plex_url,
++                                                text_length)
++
++MON = dt.date(2026, 12, 7)
++CLOSE = dt.date(2026, 12, 21)
++MACHINE = "a" * 40
++
++
++def pick(rec_id, lane, score, title=None, **kw):
++    return DigestPick(rec_id=rec_id, lane=lane, title=title or f"Title {rec_id}", year=2024, score=score,
++                      reason=kw.pop("reason", f"Because Sam finished Seed {rec_id}"), **kw)
++
++
++def week(n_extra=0, **kw):
++    picks = [pick(1, "movie", .5), pick(2, "movie", .7), pick(3, "movie", .6), pick(4, "tv", .4), pick(5, "tv", .9),
++             pick(6, "anime_movie", .3), pick(7, "anime_tv", .35)]
++    picks += [pick(100 + i, "movie", .1 - i / 100) for i in range(n_extra)]
++    return DigestContent(digest_id=12, run_date=MON, scheduled=True, picks=picks, closes_on=CLOSE, **kw)
++
++
++def texts(view):
++    return [i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay)]
++
++
++def selects(view):
++    return [i for i in view.walk_children() if isinstance(i, DigestSelect)]
++
++
++def test_group_order_and_header_footer():
++    v = build_digest(week())
++    t = texts(v)
++    assert t[0] == "**twosclub picks** · week of Mon 7 Dec · 7 new titles"
++    headings = [x.split("\n")[0] for x in t[1:-1] if x.startswith("### ")]
++    assert headings == ["### Movies", "### TV", "### Anime", "### Anime Movies"]   # fixed order, each once
++    order = [s.item.custom_id for s in selects(v)]
++    assert order == [f"dg:12:{r}" for r in (2, 3, 1, 5, 4, 7, 6)]                  # score order within groups
++    footer = t[-1].split("\n")
++    assert len(footer) <= 2 and "Mon 21 Dec" in t[-1]
++    manual = build_digest(DigestContent(digest_id=1, run_date=dt.date(2026, 12, 10), scheduled=False,
++                                        picks=[pick(1, "tv", .5)], closes_on=CLOSE))
++    assert texts(manual)[0] == "**twosclub picks** · Thu 10 Dec · 1 new title"
++    assert [x.split("\n")[0] for x in texts(manual)[1:-1]] == ["### TV"]           # empty groups omitted
++
++
++def test_each_pick_at_most_3_lines_plus_heading():
++    for x in texts(build_digest(week()))[1:-1]:
++        lines = [ln for ln in x.split("\n") if not ln.startswith("### ")]
++        assert 2 <= len(lines) <= 3
++
++
++def test_top8_by_score_plus_more():
++    v = build_digest(week(n_extra=4))                              # 11 picks
++    assert len(selects(v)) == 8
++    shown = {int(s.item.custom_id.split(":")[2]) for s in selects(v)}
++    assert shown == {1, 2, 3, 4, 5, 6, 7, 100}                     # the 8 highest scores
++    assert "+3 more in The twosclub Collection on Plex" in texts(v)
++    assert texts(v)[0].endswith("11 new titles")
++    assert not any("more in" in x for x in texts(build_digest(week())))
++
++
++def test_counts_zero_omitted_no_names():
++    assert counts_text({"seen": 2, "want": 3, "not_for_me": 1}) == "seen 2 · want 3 · not for me 1"
++    assert counts_text({"seen": 0, "want": 1}) == "want 1"
++    assert counts_text({}) == ""
++    p = pick(1, "movie", .5, counts={"seen": 2, "not_for_me": 0})
++    line = [x for x in texts(build_digest(DigestContent(1, MON, True, [p], CLOSE)))[1].split("\n")][-1]
++    assert line == "On its way · seen 2"
++    nobody = texts(build_digest(DigestContent(1, MON, True, [pick(2, "movie", .5)], CLOSE)))[1].split("\n")[-1]
++    assert nobody == "On its way"
++
++
++def test_status_lines_and_never_a_broken_link():
++    good = pick(1, "movie", .5, status="playable", plex=(MACHINE, "4242"))
++    bad = pick(2, "movie", .4, status="playable", plex=("not-hex", "4242"))
++    gone = pick(3, "movie", .3, status="not_coming")
++    t = texts(build_digest(DigestContent(1, MON, True, [good, bad, gone], CLOSE)))
++    assert t[1].endswith(f"[Watch on Plex]({plex_url((MACHINE, '4242'))})")
++    assert "%2Flibrary%2Fmetadata%2F4242" in t[1]
++    assert t[2].endswith("On its way") and "Watch on Plex" not in t[2]          # malformed IDs: no link
++    assert t[3].endswith("Not coming after all")
++    assert plex_url((MACHINE, "12; DROP")) is None and plex_url(None) is None
++
++
++def test_reason_truncated_80():
++    p = pick(1, "movie", .5, reason="Because " + "x" * 200, title="T" * 150)
++    body = texts(build_digest(DigestContent(1, MON, True, [p], CLOSE)))[1].split("\n")
++    assert len(body[2]) <= 80 and body[2].endswith("…")
++    assert body[1].startswith("**" + "T" * 89 + "…**")             # title cut at 90
++
++
++def test_mentions_escaped_allowed_none():
++    evil = pick(1, "movie", .5, title="@everyone **bold** <@123456789012345678>",
++                reason="Because @here and <@&123456789012345678> finished `x`")
++    t = texts(build_digest(DigestContent(1, MON, True, [evil], CLOSE)))[1]
++    assert "@everyone" not in t and "@here" not in t                # zero-width break after @
++    assert "<@123456789012345678>" not in t and "<@&123456789012345678>" not in t
++    assert "\\*\\*bold\\*\\*" in t and "\\`x\\`" in t               # markdown escaped, so it can't restyle the post
++    from recommender.console.bot import ConsoleBot, BotState
++    assert ConsoleBot(BotState(enabled=False)).allowed_mentions.to_dict() == discord.AllowedMentions.none().to_dict()
++
++
++def test_closed_variant_no_controls():
++    v = build_digest(week(closed=True))
++    assert selects(v) == [] and not [i for i in v.walk_children() if isinstance(i, discord.ui.ActionRow)]
++    assert texts(v)[-1] == "-# Responses closed Mon 21 Dec"
++    assert len(texts(v)) == 1 + 7 + 1                               # counts and statuses still shown
++
++
++def test_select_options_and_custom_ids():
++    s = selects(build_digest(week()))[0]
++    assert [(o.label, o.value) for o in s.item.options] == [("Seen it", "seen"), ("Want it", "want"),
++                                                            ("Not for me", "not_for_me")]
++    assert s.item.placeholder == "Your take…" and len(s.item.custom_id) <= 100
++
++
++def test_worst_case_8_picks_within_40_components_4000_chars():
++    reason = "Because Alexandrina, Bartholomew and 9 others finished The Longest Seed Title Ever"[:80]
++    lanes = ["movie", "movie", "movie", "tv", "tv", "anime_tv", "anime_movie", "anime_movie"]
++    picks = [DigestPick(rec_id=10 ** 9 + i, lane=lanes[i], title="W" * 200, year=2026, score=1 - i / 10,
++                        reason=reason + "x" * 50, status="playable", plex=(MACHINE, "9" * 12),
++                        counts={"seen": 99, "want": 99, "not_for_me": 99}) for i in range(8)]
++    picks += [DigestPick(rec_id=i, lane="movie", title="extra", year=None, score=0, reason="") for i in range(30)]
++    v = build_digest(DigestContent(digest_id=10 ** 9, run_date=MON, scheduled=True, picks=picks, closes_on=CLOSE))
++    assert v.total_children_count <= 40, v.total_children_count     # discord.py's own count (raises above 40)
++    assert text_length(v) <= 4000, text_length(v)
++    assert len(selects(v)) == 8
++    assert all(len(s.item.custom_id) <= 100 for s in selects(v))
++
++
++# ---- first-pass additions (tester) ----
++
++def body(p, **kw):
++    return texts(build_digest(DigestContent(1, MON, True, [p], CLOSE, **kw)))[1]
++
++
++def test_newlines_in_title_or_reason_keep_three_lines():
++    p = pick(1, "movie", .5, title="Line one\nline two\n### Injected", reason="Because\nSam\n\nfinished X")
++    lines = [ln for ln in body(p).split("\n") if not ln.startswith("### Movies")]
++    assert len(lines) <= 3, lines
++
++
++def test_heading_or_quote_injection_from_text_is_neutralised():
++    p = pick(1, "movie", .5, title="# Big", reason="# Because Sam finished X")
++    lines = body(p).split("\n")
++    assert not any(ln.startswith("#") and not ln.startswith("### Movies") for ln in lines[1:]), lines
++
++
++def test_unknown_lane_still_shown_last_with_other_heading():
++    v = build_digest(DigestContent(1, MON, True, [pick(1, "movie", .5), pick(2, "podcast", .9)], CLOSE))
++    assert [s.item.custom_id for s in selects(v)] == ["dg:1:1", "dg:1:2"]
++    assert "### Other" in texts(v)[2]
++
++
++def test_year_missing_has_no_parens():
++    p = DigestPick(rec_id=1, lane="movie", title="Untitled", year=None, score=.5, reason="r")
++    assert "(None)" not in body(p) and "()" not in body(p) and "**Untitled**\n" in body(p)
++
++
++def test_more_line_boundaries_8_and_9():
++    for n, more in ((8, False), (9, True)):
++        picks = [pick(i, "movie", 1 - i / 100) for i in range(n)]
++        v = build_digest(DigestContent(1, MON, True, picks, CLOSE))
++        assert len(selects(v)) == 8
++        assert any(x.startswith("+1 more") for x in texts(v)) is more
++
++
++def test_score_ties_deterministic_by_rec_id():
++    picks = [pick(i, "movie", .5) for i in (9, 3, 7, 1, 8, 2, 6, 5, 4, 10)]
++    ids = [s.item.custom_id for s in selects(build_digest(DigestContent(1, MON, True, picks, CLOSE)))]
++    assert ids == [f"dg:1:{i}" for i in range(1, 9)]
++
++
++def test_closed_variant_with_more_line_and_no_controls():
++    v = build_digest(week(n_extra=4, closed=True))
++    assert selects(v) == [] and any(x.startswith("+3 more") for x in texts(v))
++    assert texts(v)[-1].startswith("-# Responses closed")
++
++
++def test_dates_at_month_and_year_boundary():
++    c = DigestContent(1, dt.date(2026, 12, 28), True, [pick(1, "movie", .5)], dt.date(2027, 1, 11))
++    t = texts(build_digest(c))
++    assert "week of Mon 28 Dec" in t[0] and "Mon 11 Jan" in t[-1]
++    closed = DigestContent(1, dt.date(2026, 12, 28), True, [pick(1, "movie", .5)], dt.date(2027, 1, 11), closed=True)
++    assert texts(build_digest(closed))[-1] == "-# Responses closed Mon 11 Jan"
++
++
++def test_zero_picks_renders_header_and_footer():
++    t = texts(build_digest(DigestContent(1, MON, True, [], CLOSE)))
++    assert t[0].endswith("0 new titles") and len(t) == 2
++
++
++def test_worst_case_with_markdown_heavy_text_still_in_limits():
++    """Escaping can double characters; the 4,000 budget must hold for adversarial titles and reasons."""
++    picks = [DigestPick(rec_id=10 ** 9 + i, lane=["movie", "tv", "anime_tv", "anime_movie"][i % 4], title="*" * 200,
++                        year=2026, score=1 - i / 10, reason="*" * 200, status="playable", plex=(MACHINE, "9" * 12),
++                        counts={"seen": 99, "want": 99, "not_for_me": 99}) for i in range(8)]
++    v = build_digest(DigestContent(10 ** 9, MON, True, picks, CLOSE))
++    assert text_length(v) <= 4000, text_length(v)
++
++
++
++# --- T18 review fixes -----------------------------------------------------------------------------
++def test_serialized_payload_through_the_library():
++    """What discord.py actually sends: TD (10) and ActionRow (1) top level, each row one select (3)."""
++    v = build_digest(week())
++    comps = v.to_components()
++    assert [c["type"] for c in comps] == [10] + [10, 1] * 7 + [10]
++    for row in [c for c in comps if c["type"] == 1]:
++        (sel,) = row["components"]
++        assert sel["type"] == 3 and sel["custom_id"].startswith("dg:12:") and sel["placeholder"] == "Your take…"
++        assert [o["value"] for o in sel["options"]] == ["seen", "want", "not_for_me"]
++    closed = build_digest(week(closed=True)).to_components()
++    assert {c["type"] for c in closed} == {10}
++
++
++def test_reason_starting_with_a_number_isnt_a_list():
++    t = texts(build_digest(DigestContent(1, MON, True, [pick(1, "movie", .5, reason="1. Great pick\n2. Also")], CLOSE)))
++    reason = t[1].split("\n")[2]
++    assert reason.startswith("1\\. Great pick 2. Also")
++
++
++def test_footer_promises_counts_not_names():
++    f = texts(build_digest(week()))[-1]
++    assert "counts, not names" in f and "Only you see" not in f and len(f.split("\n")) == 2
++
++
++def test_over_limit_text_is_refused_not_sent(monkeypatch):
 +    import pytest
 +
-+    from recommender.lifecycle import _transition
-+    db = DB(tmp_path / "e.db")
-+    db.conn.execute("INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources,"
-+                    " features, added_at, status) VALUES (1, 1, 'movie', 'movie', 1, 't', 0.5, '[]', '{}', 0, 'added')")
-+    db.conn.commit()
-+    db.conn.execute("DROP TABLE recommendation_event")            # make the second statement fail
-+    with pytest.raises(sqlite3.OperationalError):
-+        _transition(db, 1, "failed_download", "UPDATE recommendation SET status='failed_download' WHERE id=?", (1,), at=0)
-+    db.conn.rollback()
-+    assert DB(tmp_path / "e.db").conn.execute("SELECT status FROM recommendation").fetchone()[0] == "added"
-+
-+
-+def test_dry_run_writes_no_events(tmp_path):
-+    from recommender.lifecycle import update
-+    db = DB(tmp_path / "e.db")
-+    now = time.time()
-+    _show_row(db, now - 10 * DAY)
-+    update(_cfg(), db, _converted_show_snap(now - 10 * DAY), FakeArr(), FlakySonarr(), dry_run=True, now=now)
-+    assert db.conn.execute("SELECT COUNT(*) FROM recommendation_event").fetchone()[0] == 0
-+
-+
-+# --- T16b tester additions -----------------------------------------------------------------------
-+def test_search_fails_after_update_is_retried_idempotently(tmp_path):
-+    """update() succeeded but search_series raised ApiError: still 'imported', retried; second pass converts."""
-+    from recommender.clients.base import ApiError
-+    from recommender.lifecycle import update
-+
-+    class SearchFails(FlakySonarr):
-+        def update(self, s):
-+            self.updates += 1
-+
-+        def search_series(self, series_id):
-+            self.searches += 1
-+            if not self.ok:
-+                raise ApiError("sonarr: POST /api/v3/command: HTTP 503", status=503)
-+
-+    db = DB(tmp_path / "e.db")
-+    now = time.time()
-+    _show_row(db, now - 10 * DAY)
-+    sonarr = SearchFails()
-+    snap = _converted_show_snap(now - 10 * DAY)
-+    stats = update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=now)
-+    assert stats["promote_failed"] == 1 and stats.get("converted", 0) == 0
-+    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "imported"
-+    sonarr.ok = True
-+    stats = update(_cfg(), db, snap, FakeArr(), sonarr, dry_run=False, now=now + DAY)
-+    assert stats["converted"] == 1 and sonarr.updates == 2 and sonarr.searches == 2
-+    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"
-+
-+
-+def test_wrong_shaped_sonarr_response_is_permanent_not_a_crash(tmp_path):
-+    """A KeyError/TypeError from Sonarr's response no longer fails the whole run (G1): the pick is
-+    converted, not promoted, and that's said in its event."""
-+    from recommender.lifecycle import update
-+
-+    class Bug(FlakySonarr):
-+        def one(self, series_id):
-+            return {"no_seasons": []}
-+
-+    db = DB(tmp_path / "e.db")
-+    now = time.time()
-+    _show_row(db, now - 10 * DAY)
-+    stats = update(_cfg(), db, _converted_show_snap(now - 10 * DAY), FakeArr(), Bug(), dry_run=False, now=now)
-+    assert stats["promote_skipped"] == 1 and stats["converted"] == 1
-+    detail = db.conn.execute("SELECT detail FROM recommendation_event WHERE status = 'converted'").fetchone()[0]
-+    assert detail.endswith("not promoted: unexpected Sonarr response")
-+
-+
-+def test_failed_promotion_event_uses_pass_time_and_a_short_reason(tmp_path):
-+    from recommender.clients.base import ApiError
-+    from recommender.lifecycle import update
-+
-+    class LongError(FlakySonarr):
-+        def update(self, s):
-+            raise ApiError("sonarr: " + "x" * 1000, status=500)
-+
-+    db = DB(tmp_path / "e.db")
-+    now = 1_800_000_000.0
-+    _show_row(db, now - 10 * DAY)
-+    update(_cfg(), db, _converted_show_snap(now - 10 * DAY), FakeArr(), LongError(), dry_run=False, now=now)
-+    at, detail = db.conn.execute("SELECT at, detail FROM recommendation_event").fetchone()
-+    assert at == now and detail == "retried next run: Sonarr HTTP 500"   # no body text
-+
-+
-+def test_movie_conversion_writes_converted_event_with_pass_time(tmp_path):
-+    from recommender.lifecycle import update
-+    db = DB(tmp_path / "e.db")
-+    now = 1_800_000_000.0
-+    imported = now - 10 * DAY
-+    db.conn.execute("""INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources,
-+                       features, added_at, arr_id, imported_at, status)
-+                       VALUES (1,'movie','movie',700,'Film',0.5,'[]','{}',?,70,?,'imported')""", (imported, imported))
-+    db.conn.commit()
-+    snap = {"radarr": [{"id": 70, "has_file": True, "file_added": None, "tags": []}], "sonarr": [],
-+            "plays": [{"media_type": "movie", "tmdb_id": 700, "percent_complete": 95, "date": imported + DAY}]}
-+    stats = update(_cfg(), db, snap, FakeArr(), FakeArr(), dry_run=False, now=now)
-+    assert stats["converted"] == 1 and stats.get("promoted", 0) == 0
-+    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"
-+    ev = db.conn.execute("SELECT status, at, detail FROM recommendation_event").fetchall()
-+    assert len(ev) == 1 and ev[0][0] == "converted" and ev[0][1] == now and "finished within" in ev[0][2]
-+
-+
-+
-+# --- T16b review fixes ----------------------------------------------------------------------------
-+class StatusSonarr(FlakySonarr):
-+    """Sonarr whose update fails with a given HTTP status (None = not reachable)."""
-+
-+    def __init__(self, status):
-+        super().__init__()
-+        self.status = status
-+
-+    def update(self, s):
-+        from recommender.clients.base import ApiError
-+        self.updates += 1
-+        raise ApiError(f"sonarr: PUT /api/v3/series/50: HTTP {self.status}: <html>stack trace</html>", status=self.status)
-+
-+
-+def _passes(db, sonarr, n, start, snap=None, imported=None):
-+    from recommender.lifecycle import update
-+    out = []
-+    for i in range(n):
-+        out.append(update(_cfg(), db, snap or _converted_show_snap(imported), FakeArr(), sonarr, dry_run=False,
-+                          now=start + i * 7 * DAY))
-+    return out
-+
-+
-+@pytest.mark.parametrize("status,reason", [(404, "Sonarr HTTP 404"), (410, "Sonarr HTTP 410"),
-+                                           (422, "Sonarr HTTP 422"), (400, "Sonarr HTTP 400")])
-+def test_permanent_promotion_failure_is_terminal(tmp_path, status, reason):
-+    db = DB(tmp_path / "e.db")
-+    now = time.time()
-+    _show_row(db, now - 10 * DAY)
-+    sonarr = StatusSonarr(status)
-+    stats = _passes(db, sonarr, 3, now, imported=now - 10 * DAY)
-+    assert stats[0]["promote_skipped"] == 1 and stats[0]["converted"] == 1
-+    assert sonarr.updates == 1                                    # not retried on later passes
-+    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "converted"
-+    ev = db.conn.execute("SELECT status, detail FROM recommendation_event").fetchall()
-+    assert len(ev) == 1 and ev[0][1].endswith(f"not promoted: {reason}") and "stack" not in ev[0][1]
-+
-+
-+def test_series_gone_from_sonarr_is_terminal_without_calling_it(tmp_path):
-+    db = DB(tmp_path / "e.db")
-+    now = time.time()
-+    _show_row(db, now - 10 * DAY)
-+    snap = _converted_show_snap(now - 10 * DAY)
-+    snap["sonarr"] = []                                           # deleted (owner or Maintainerr)
-+    sonarr = FlakySonarr()
-+    stats = _passes(db, sonarr, 3, now, snap=snap)
-+    assert stats[0]["promote_skipped"] == 1 and sonarr.updates == 0
-+    ev = db.conn.execute("SELECT status, detail FROM recommendation_event").fetchall()
-+    assert len(ev) == 1 and ev[0][1].endswith("not promoted: series no longer in Sonarr")
-+
-+
-+@pytest.mark.parametrize("status", [None, 401, 403, 429, 500, 503])
-+def test_transient_failure_retried_each_pass_with_one_event(tmp_path, status):
-+    db = DB(tmp_path / "e.db")
-+    now = time.time()
-+    _show_row(db, now - 10 * DAY)
-+    sonarr = StatusSonarr(status)
-+    stats = _passes(db, sonarr, 3, now, imported=now - 10 * DAY)
-+    assert [x["promote_failed"] for x in stats] == [1, 1, 1] and sonarr.updates == 3   # retried every pass
-+    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "imported"
-+    assert db.conn.execute("SELECT COUNT(*) FROM recommendation_event").fetchone()[0] == 1   # said once
-+
-+
-+def test_changed_transient_error_is_a_new_event(tmp_path):
-+    db = DB(tmp_path / "e.db")
-+    now = time.time()
-+    _show_row(db, now - 10 * DAY)
-+    _passes(db, StatusSonarr(500), 2, now, imported=now - 10 * DAY)
-+    _passes(db, StatusSonarr(None), 1, now + 14 * DAY, imported=now - 10 * DAY)
-+    assert [r[0] for r in db.conn.execute("SELECT detail FROM recommendation_event ORDER BY at, rowid")] == \
-+        ["retried next run: Sonarr HTTP 500", "retried next run: Sonarr not reachable"]
-+
-+
-+def test_failed_transition_releases_the_write_lock(tmp_path, monkeypatch):
-+    """A failed event insert rolls the status change back and leaves no transaction holding the lock."""
-+    import sqlite3
-+
-+    from recommender.lifecycle import _transition
-+    db = DB(tmp_path / "e.db")
-+    db.conn.execute("INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources,"
-+                    " features, added_at, status) VALUES (1, 1, 'movie', 'movie', 1, 't', 0.5, '[]', '{}', 0, 'added')")
-+    db.conn.commit()
-+    db.conn.execute("DROP TABLE recommendation_event")
-+    with pytest.raises(sqlite3.OperationalError):
-+        _transition(db, 1, "failed_download", "UPDATE recommendation SET status='failed_download' WHERE id=?", (1,), at=0)
-+    assert not db.conn.in_transaction
-+    other = sqlite3.connect(tmp_path / "e.db", timeout=0.1)       # the console writing right after
-+    other.execute("UPDATE recommendation SET title = 'u' WHERE id = 1")
-+    other.commit()
-+    assert other.execute("SELECT status FROM recommendation").fetchone()[0] == "added"
-diff --git a/tests/test_seerr.py b/tests/test_seerr.py
++    from recommender.feedback import digest_render
++    monkeypatch.setattr(digest_render, "MAX_TEXT", 100)
++    with pytest.raises(ValueError, match="limit 100"):
++        build_digest(week())
+diff --git a/tests/test_explain.py b/tests/test_explain.py
+index 953cfbd..ead9e3c 100644
+--- a/tests/test_explain.py
++++ b/tests/test_explain.py
+@@ -55,7 +55,7 @@ def test_explain_seeds_carry_weight_and_viewer_names(tmp_path):
+     assert isinstance(seeds, list) and seeds
+     assert [s["weight"] for s in seeds] == sorted((s["weight"] for s in seeds), reverse=True)
+     assert all(s["title"] for s in seeds)
+-    assert any(s["finished_by"] for s in seeds) and all(set(s["finished_by"]) <= set(s["watched_by"]) for s in seeds)
++    assert any(s["finished_by"] for s in seeds) and all(not set(s["finished_by"]) & set(s["engaged_by"]) for s in seeds)
+ 
+ 
+ def test_backfill_gaps_rendered_not_blank(tmp_path):
+diff --git a/tests/test_reasons.py b/tests/test_reasons.py
 new file mode 100644
-index 0000000..8ab251c
+index 0000000..a17663d
 --- /dev/null
-+++ b/tests/test_seerr.py
-@@ -0,0 +1,85 @@
-+"""T16b (from the T4 test pass): Seerr `requests()` pages by rows received and never returns a partial list."""
++++ b/tests/test_reasons.py
+@@ -0,0 +1,167 @@
++"""T18: display reasons with names (M6.6, owner answers 8 and S-Q4)."""
 +
-+import httpx
 +import pytest
 +
-+from recommender.clients.base import ApiError
-+from recommender.clients.seerr import Seerr
++from recommender.reasons import display_reason, names_phrase
 +
 +
-+def server(rows, *, page_size=None, ignore_skip=False, stop_at=None):
-+    calls = []
-+
-+    def handler(req):
-+        assert req.url.path == "/api/v1/request"
-+        take, skip = int(req.url.params["take"]), int(req.url.params["skip"])
-+        calls.append((take, skip))
-+        if ignore_skip:
-+            skip = 0
-+        n = min(take, page_size or take)
-+        page = rows[skip:skip + n] if stop_at is None or skip < stop_at else []
-+        return httpx.Response(200, json={"pageInfo": {"results": len(rows)}, "results": page})
-+
-+    return Seerr("http://seerr", "k", transport=httpx.MockTransport(handler), retries=0), calls
++def seed(title, finished=(), watched=None, weight=0.1):
++    return {"title": title, "weight": weight, "finished_by": list(finished),
++            "engaged_by": list(watched if watched is not None else [])}
 +
 +
-+REQS = [{"id": i, "media": {"tmdbId": 5000 + i}} for i in range(1, 251)]
++@pytest.mark.parametrize("names,out", [
++    (["Sam"], "Sam"), (["Sam", "Priya"], "Sam and Priya"), (["Sam", "Priya", "Kai"], "Sam, Priya and Kai"),
++    (["Sam", "Priya", "Kai", "Lee"], "Sam, Priya and 2 others"),
++    (["Sam", "Priya", "Kai", "Lee", "Ana", "Bo"], "Sam, Priya and 4 others")])
++def test_names_two_plus_others(names, out):
++    assert names_phrase(names) == out
 +
 +
-+@pytest.mark.parametrize("n", [0, 1, 100, 101, 250])
-+def test_requests_all_pages(n):
-+    seerr, calls = server(REQS[:n])
-+    assert [r["id"] for r in seerr.requests()] == [r["id"] for r in REQS[:n]]
-+    assert all(take == 100 for take, _ in calls)
++def test_reason_from_the_top_seed_by_weight():
++    """The top seed decides, as in the engine's own reason: a minor seed with a finisher doesn't win
++    over a heavy seed that was only watched (e.g. a long-running show nobody has finished)."""
++    seeds = [seed("Fleabag", finished=["Kai"], weight=0.02),
++             seed("The Office", finished=[], watched=["Sam", "Priya", "Kai", "Lee", "Ana", "Bo"], weight=0.5)]
++    assert display_reason(seeds, "stored") == "stored"             # no finishers on the top seed: nobody named
++    seeds[1]["finished_by"] = ["Ana"]
++    assert display_reason(seeds, "stored") == "Because Ana finished The Office"
 +
 +
-+def test_requests_complete_when_server_caps_page_size():
-+    seerr, calls = server(REQS, page_size=30)                     # asks for 100, gets 30 at a time
-+    assert [r["id"] for r in seerr.requests()] == [r["id"] for r in REQS]
-+    assert [skip for _, skip in calls][:3] == [0, 30, 60]         # advances by rows received
++def test_nobody_named_when_nobody_finished_the_top_seed():
++    """Engagement without a finish may be only a Seerr request: never "Because Sam watched Dune"."""
++    assert display_reason([seed("Dune", finished=[], watched=["Sam"])], "Because 2 people watched Dune") == \
++        "Because 2 people watched Dune"
 +
 +
-+def test_requests_short_list_raises():
-+    seerr, _ = server(REQS, stop_at=100)
-+    with pytest.raises(ApiError, match="stopped at 100 of 250"):
-+        seerr.requests()
++@pytest.mark.parametrize("seeds", [None, [], "seed weights not recorded for this run", [seed("X", finished=[], watched=[])]])
++def test_fallback_to_stored_reason(seeds):
++    assert display_reason(seeds, "Because 2 people watched Your Name. (and 1 other favourite)") == \
++        "Because 2 people watched Your Name. (and 1 other favourite)"
++    assert display_reason(seeds, None) == ""
 +
 +
-+def test_requests_server_ignoring_skip_raises():
-+    seerr, _ = server(REQS[:150], ignore_skip=True)
-+    with pytest.raises(ApiError, match="repeated requests"):
-+        seerr.requests()
++@pytest.mark.parametrize("names", [["Alexandrina", "Bartholomew", "Constantine", "Dmitri"], ["Alexandrina"]])
++@pytest.mark.parametrize("title", ["Knives Out", "The Lord of the Rings: The Fellowship of the Ring (Extended Edition) Remastered"])
++def test_reason_truncated_80(names, title):
++    out = display_reason([seed(title, finished=names)], None)
++    assert len(out) <= 80 and out.startswith("Because ")
++    if len(f"Because {names[0]} finished {title}") <= 80:
++        assert title in out                                      # shortens names before the title
++    long = "Because " + "x" * 200
++    assert len(display_reason(None, long)) <= 80 and display_reason(None, long).endswith("…")
++
++
++def test_pick_reason_uses_lineage_then_stored(tmp_path):
++    """End to end on a recorded run: the reason names the viewers who finished the top seed."""
++    import time
++
++    from test_replay import recorded_run
++
++    from recommender.reasons import pick_reason
++    d, run, _ = recorded_run(tmp_path)
++    c = d.conn.execute("SELECT c.* FROM candidate c JOIN candidate_seed s ON s.run_id = c.run_id AND s.lane = c.lane"
++                       " AND s.cand_tmdb_id = c.tmdb_id WHERE c.run_id = ? AND c.outcome = 'picked' LIMIT 1", (run,)).fetchone()
++    rid = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, reason,"
++                         " features, added_at, status) VALUES (?, ?, ?, ?, ?, 0.5, '[]', 'stored reason', '{}', ?, 'added')",
++                         (run, c["lane"], c["media_type"], c["tmdb_id"], c["title"], time.time())).lastrowid
++    out = pick_reason(d, rid)
++    assert out.startswith("Because ") and len(out) <= 80 and out != "stored reason"
++    assert any(name in out for name in ("alex", "jo", "kai", "priya", "remy")), out   # a fixture viewer is named
++    old = d.start_run("run")                                      # a pick without lineage
++    rid2 = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, reason,"
++                          " features, added_at, status) VALUES (?, 'movie', 'movie', 9, 'Old', 0.5, '[]', 'stored reason',"
++                          " '{}', ?, 'added')", (old, time.time())).lastrowid
++    assert pick_reason(d, rid2) == "stored reason"
++
++
++# ---- first-pass additions (tester) ----
++
++def test_seed_without_title_is_skipped_then_falls_back():
++    s = {"title": None, "weight": 0.9, "finished_by": ["Sam"], "engaged_by": []}
++    assert display_reason([s, seed("Dune", finished=["Kai"], weight=0.1)], "stored") == "stored"   # the top seed decides
++    assert display_reason([s], "stored") == "stored"
++
++
++def test_weight_ties_and_missing_weight_do_not_crash():
++    a = {"title": "A", "finished_by": ["Sam"]}
++    b = {"title": "B", "weight": None, "finished_by": ["Kai"]}
++    assert display_reason([a, b], None).startswith("Because ")
++
++
++def test_names_with_markdown_stay_plain_and_fit():
++    out = display_reason([seed("X", finished=["@everyone", "**Bo**"])], None)
++    assert "@everyone" in out and len(out) <= 80                  # escaping happens at send time
++
++
++def test_names_phrase_ignores_empty_names():
++    assert names_phrase(["", "Sam"]) == "Sam"
++
++
++def test_many_names_huge_title_never_over_80():
++    out = display_reason([seed("T" * 300, finished=[f"Name{i}" * 5 for i in range(30)])], None)
++    assert len(out) <= 80
 +
 +
 +
-+def test_request_added_mid_read_is_tolerated_by_one_reread():
-+    """Seerr lists newest first: a request added after page 1 shifts page 2 by one (a repeat). The
-+    list is read again once, consistently, instead of failing the Monday run."""
-+    rows = [{"id": i} for i in range(150, 0, -1)]                 # newest first
-+    state = {"calls": 0}
-+
-+    def handler(req):
-+        take, skip = int(req.url.params["take"]), int(req.url.params["skip"])
-+        state["calls"] += 1
-+        if state["calls"] == 2:                                   # a new request arrives between pages
-+            rows.insert(0, {"id": 151})
-+        return httpx.Response(200, json={"pageInfo": {"results": len(rows)}, "results": rows[skip:skip + take]})
-+
-+    seerr = Seerr("http://seerr", "k", transport=httpx.MockTransport(handler), retries=0)
-+    out = seerr.requests()
-+    assert [r["id"] for r in out] == list(range(151, 0, -1)) and state["calls"] == 4
++def test_blank_names_or_title_fall_back_to_stored():
++    assert display_reason([seed("Dune", finished=["  ", "\n"])], "stored") == "stored"
++    assert display_reason([seed("  ", finished=["Sam"])], "stored") == "stored"
++    assert display_reason([seed("Dune\nPart Two", finished=["Sam\nLee"])], None) == "Because Sam Lee finished Dune Part Two"
 +
 +
-+def test_users_short_list_reread_once_then_raises():
-+    calls = []
 +
-+    def handler(req):
-+        skip = int(req.url.params["skip"])
-+        calls.append(skip)
-+        rows = [{"id": i} for i in range(1, 51)] if skip == 0 else []
-+        return httpx.Response(200, json={"pageInfo": {"results": 120}, "results": rows})
++# --- T18 review fixes -----------------------------------------------------------------------------
++def test_placeholder_seed_title_is_never_shown():
++    s = {"tmdb_id": 12345, "title": "seed 12345", "weight": 0.9, "finished_by": ["Sam"], "engaged_by": []}
++    assert display_reason([s], "stored") == "stored"
 +
-+    seerr = Seerr("http://seerr", "k", transport=httpx.MockTransport(handler), retries=0)
-+    with pytest.raises(ApiError, match="user list stopped at 50 of 120"):
-+        seerr.users()
-+    assert calls == [0, 50, 0, 50]                                # read twice, then refused
++
++@pytest.mark.parametrize("plex_user_id", [None, 7])
++def test_request_only_viewer_is_never_named(tmp_path, plex_user_id):
++    """A viewer engaged with the top seed only by a Seerr request (with or without a Plex id: someone
++    who plays other titles has one) is never named, whatever their engagement."""
++    from test_replay import recorded_run
++
++    from recommender.explain import explain
++    d, run, _ = recorded_run(tmp_path)
++    c = d.conn.execute("SELECT c.lane, c.media_type, c.tmdb_id FROM candidate c WHERE c.run_id = ?"
++                       " AND c.outcome = 'picked' AND EXISTS (SELECT 1 FROM candidate_seed s WHERE s.run_id = c.run_id"
++                       " AND s.lane = c.lane AND s.cand_tmdb_id = c.tmdb_id) LIMIT 1", (run,)).fetchone()
++    seeds = explain(d, run_id=run, media_type=c["media_type"], tmdb_id=c["tmdb_id"])["seeds"]
++    top = seeds[0]                                                 # explain sorts by weight: the top seed
++    d.conn.execute("UPDATE seed_user SET finished = 0 WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
++                   (run, c["lane"], top["tmdb_id"]))                # nobody finished it...
++    d.conn.execute("INSERT OR REPLACE INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name,"
++                   " engagement, finished, share) VALUES (?, ?, ?, ?, ?, 'priya_r93', 99, 0, 0.9)",
++                   (run, c["lane"], c["media_type"], top["tmdb_id"], plex_user_id))   # ...priya only requested it
++    d.conn.commit()
++    seeds = explain(d, run_id=run, media_type=c["media_type"], tmdb_id=c["tmdb_id"])["seeds"]
++    top = next(x for x in seeds if x["tmdb_id"] == top["tmdb_id"])
++    assert top is seeds[0] and top["finished_by"] == [] and "priya_r93" in top["engaged_by"]
++    out = display_reason(seeds, "stored reason")
++    assert out == "stored reason" and "priya" not in out and "watched" not in out
++
++
++def test_an_extreme_name_still_fits():
++    out = display_reason([seed("Dune", finished=["N" * 120])], None)
++    assert len(out) <= 80 and out.endswith("…")
++    out = display_reason([seed("D" * 120, finished=["N" * 70])], None)
++    assert len(out) <= 80
++
++
++def test_names_phrase_with_no_names():
++    assert names_phrase([]) == "" and names_phrase(["", "  "]) == ""
++
++
++
++def test_measure_budgets_the_escaped_length():
++    """The digest budgets by escaped length, so a reason with underscores is cut once, by names first."""
++    from recommender.feedback.digest_render import escaped_len, safe, safe_cut
++    names = ["priya_r93", "sam_k_77", "jo_x"]
++    title = "The Grand Budapest Hotel Extended Cut"
++    out = display_reason([seed(title, finished=names)], None, measure=escaped_len)
++    assert escaped_len(out) <= 80 and out.endswith(title)       # names dropped, the title kept whole
++    assert safe_cut(out, 80) == safe(out)                         # the renderer doesn't cut it again
++    plain = display_reason([seed(title, finished=names)], None)   # by raw length it would need a second cut
++    assert escaped_len(plain) > 80 or plain == out

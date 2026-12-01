@@ -343,15 +343,17 @@ def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> lis
     for seed_id, w in edges.items():
         s = db.conn.execute("SELECT title, year, rank FROM seed WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
                             (run_id, lane, seed_id)).fetchone()
-        viewers = db.conn.execute("SELECT user_name, finished FROM seed_user WHERE run_id = ? AND lane = ? AND tmdb_id = ?"
-                                  " ORDER BY engagement DESC, user_name", (run_id, lane, seed_id)).fetchall()
+        viewers = db.conn.execute("SELECT user_name, finished, plex_user_id FROM seed_user WHERE run_id = ? AND lane = ?"
+                                  " AND tmdb_id = ? ORDER BY engagement DESC, user_name", (run_id, lane, seed_id)).fetchall()
+        # `finished` only ever comes from plays. Other viewers engaged by a partial watch *or a Seerr
+        # request* (seed_user doesn't say which), so they're "engaged", never "watched"
         # forward + reverse = the seed's share of seed_affinity (Candidate.seeds), so the sum is meaningful
         out.append({"tmdb_id": seed_id, "title": (s["title"] if s and s["title"] else f"seed {seed_id}"),
                     "seed_rank": s["rank"] if s else None,
                     "weight": round(sum(x or 0.0 for x in w.values()), 6),
                     "forward": w.get("forward"), "reverse": w.get("reverse"),
                     "finished_by": [v["user_name"] for v in viewers if v["finished"]],
-                    "watched_by": [v["user_name"] for v in viewers]})
+                    "engaged_by": [v["user_name"] for v in viewers if not v["finished"]]})
     return sorted(out, key=lambda x: (-x["weight"], x["tmdb_id"]))
 
 

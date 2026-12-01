@@ -1,21 +1,30 @@
-Task: T16b    Date: 2026-11-30    Result: PASS
-Suite: 628/628  (command: uv run pytest -q)
+Task: T18    Date: 2026-11-30    Result: FAIL
+Suite: 682/684 passed  (command: uv run pytest -q)
 
-New/changed tests (tester additions in tests/test_lifecycle.py; the implementer's 7 + tests/test_seerr.py (8) reviewed and kept):
-- test_search_fails_after_update_is_retried_idempotently — update OK, search_series ApiError: row stays imported, next pass converts, repeating update/search is harmless (G1).
-- test_non_api_error_in_promote_propagates_and_row_stays_imported — a KeyError is not swallowed; row stays imported, no event written.
-- test_failed_promotion_event_uses_pass_time_and_is_capped — failed-promotion event `at` == pass `now`, detail <= 300 chars.
-- test_movie_conversion_writes_converted_event_with_pass_time — movie conversion: status converted, one event, `at` == now, no promotion.
-Already covered by the implementer's tests: test_promote_api_error_not_marked_converted, test_promote_retried_next_run (also checks no second promotion once converted), test_promote_retried_even_after_the_window_closes, test_each_status_change_writes_one_event_in_the_same_commit (imported/failed_download/not_converted, `at`==now), test_status_change_and_event_commit_together, test_dry_run_writes_no_events; test_seerr.py (paging, capped page size, short list, repeated ids).
+New/changed tests (all added by tester, existing tests untouched):
+- tests/test_digest_render.py::test_newlines_in_title_or_reason_keep_three_lines — newlines in title/reason keep the 3-line limit (M6.4)  [FAILS]
+- tests/test_digest_render.py::test_worst_case_with_markdown_heavy_text_still_in_limits — 4,000 chars holds when escaping inflates text (plan §2.6 worst case)  [FAILS]
+- ::test_heading_or_quote_injection_from_text_is_neutralised — "# x" in title/reason is escaped
+- ::test_unknown_lane_still_shown_last_with_other_heading
+- ::test_year_missing_has_no_parens
+- ::test_more_line_boundaries_8_and_9 — no "+N more" at 8, "+1 more" at 9
+- ::test_score_ties_deterministic_by_rec_id
+- ::test_closed_variant_with_more_line_and_no_controls
+- ::test_dates_at_month_and_year_boundary — header and footer across Dec/Jan, open and closed
+- ::test_zero_picks_renders_header_and_footer
+- tests/test_reasons.py::test_seed_without_title_is_skipped_then_falls_back, test_weight_ties_and_missing_weight_do_not_crash, test_names_with_markdown_stay_plain_and_fit, test_names_phrase_ignores_empty_names, test_many_names_huge_title_never_over_80
+Mutation check: removing safe() from the title in pick_text makes test_mentions_escaped_allowed_none fail (confirmed; source restored).
 
-Mutation check: replaced the `continue` after a failed promotion with `pass` (so the row is written 'converted' anyway). Failed: test_promote_api_error_not_marked_converted, test_promote_retried_next_run, test_promote_retried_even_after_the_window_closes, and the new search-fails test (4 failures). Source restored afterwards; suite is back to 628 passing.
-
-Failures: none.
+Failures:
+- test_newlines_in_title_or_reason_keep_three_lines — a title "Line one\nline two\n### Injected" and a reason with newlines yield 8 lines in one Text Display instead of at most 3. safe() escapes markdown but not newlines; the title and reason are inserted raw. Likely cause: digest_render.py pick_text (title/reason), and display_reason has no whitespace collapsing. Fix idea: collapse whitespace (" ".join(text.split())) before _cut.
+- test_worst_case_with_markdown_heavy_text_still_in_limits — 8 picks with "*"-heavy title/reason total 4,503 characters (> 4,000). _cut runs before safe(), so escaping (each "*" becomes "\*") doubles the text. The measured worst case of 3,203 assumed plain text. Likely cause: digest_render.py pick_text cut-then-escape order; fix idea: cut the escaped text, or budget the worst case with escaping (take care not to cut mid-escape). Discord would reject the over-4,000 message.
 
 Untested criteria (and why):
-- `collect` survives a capped Seerr page size end to end: no collect test harness exists (no tests/test_collect*); collect.py:94 just iterates `c.seerr.requests()`, and requests() itself is tested with MockTransport. Not added.
-- Secrets in the stored error string: the event detail stores `str(ApiError)`, which is the client's message (method, path, status). I did not verify that BaseClient never includes query strings or headers; reviewer should confirm against clients/base.py (the Seerr key is a header, so not expected).
-- Busy-DB behavior of the new event writes: covered by the existing test_writer_not_blocked_during_lifecycle for the per-row commit; no dedicated test for _event.
+- Posting, answers and closing behaviour (T19 to T21) are out of scope for T18.
+- Exact Discord rendering (masked link, phone layout) is T22 owner checking.
 
-## Re-run after review fixes (main session)
-Result: PASS. Suite 643/643. Covered: permanent promotion failures (404/410/400/422, series gone from the snapshot, wrong-shaped response) are terminal after one pass (converted, "not promoted: ..."), not retried, one event over three passes; transient failures (no response, 401/403/429/5xx) retried every pass with a single `promotion_failed` event, plus a new event when the error changes; no response body in `detail`; a failed transition rolls back and releases the lock (another connection writes at once); `imported` events stamped with the import time; Seerr re-reads once on a request added mid-read and raises on a second bad read. The tester's KeyError test now expects a terminal conversion instead of a crash (G1).
+## Re-run after fixes (main session)
+Result: PASS. Suite 693/693. The tester's two failures are fixed (whitespace collapsed to one line; text cut after escaping, never mid-escape). Review fixes covered: the top seed by weight decides the reason ("watched" when it has no finishers); request-only viewers (no Plex id) go under explain's `requested_by` and are never named; placeholder seed titles skipped; the length guarantee holds for extreme names; `names_phrase` with no names; serialized payload checked through `to_components()`; a reason starting "1. " isn't a list; the footer says "counts, not names"; over-limit text is refused before sending; `pick_reason` names a fixture viewer.
+
+## Re-run after the second review (main session)
+Result: PASS. Suite 695/695. Reasons name finishers of the top seed only (finishing comes only from plays); a request-only viewer, with or without a Plex id, is never named (parametrized test on the top seed); explain's seeds have `finished_by` and `engaged_by` (no "watched"); `measure=escaped_len` budgets the reason by its escaped length so the renderer never cuts it twice.

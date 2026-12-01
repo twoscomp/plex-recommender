@@ -51,7 +51,7 @@ Engine side (existing package, changed):
 | `lineage.py` (new) | `persist_cycle(db, run_id, results, inputs)`: one short transaction per run. Wrapped so that a failure logs, adds "lineage not recorded: …" to the report, and lets the run continue |
 | `archive.py` (new) | Records the TMDB/LLM bodies a cycle reads (compressed as they're read, 404s as a marker); at run end, stores them in `response_blob`/`run_response` (`archived_at` = save time). `ArchiveTmdb` serves replays from the archive with no network. LLM suggestions in replays come from `run_input` (T12), so there's no archive-mode LLM client. `archive-prune --older-than 400d` |
 | `explain.py` (new) | `explain(db, rec_id or run_id+tmdb_id) -> dict`, shared by the CLI and the console why page (M1.4 "matches `recommender explain`") |
-| `reasons.py` (new) | `display_reason(lineage, max_len)`: "Because Sam, Priya and 4 others finished Knives Out" from the top seed's finishers. Falls back to the stored engine reason for picks without lineage. Used by the digest, the summaries and the console. The engine's stored `reason` is unchanged |
+| `reasons.py` (new) | `display_reason(lineage, max_len)`: "Because Sam, Priya and 4 others finished Knives Out" from the top seed's finishers (finishers only: other engagement may be just a Seerr request, so nobody is named as having "watched"; no finishers → the stored reason). T19 budgets it with the digest's escaped length. Falls back to the stored engine reason for picks without lineage. Used by the digest, the summaries and the console. The engine's stored `reason` is unchanged |
 | `rules.py` (new) | Rule model, validation (M3.2, M3.4), application helpers, effect recording |
 | `multipliers.py` (new) | Feedback buckets and multipliers (§2.5) |
 | `preview.py` (new) | Before/after replay of the latest inputs (M3.3) |
@@ -231,7 +231,7 @@ Size: lineage is about 1–2 MB per run. The response archive measured 3.5x zlib
 
 | Option | Components | Text (worst case) | Taps | Fits? |
 |---|---|---|---|---|
-| **A. TD per pick + AR(select), no poster** (group headings inside the first pick's TD) | header 1 + 8 × (TD 1 + AR 1 + select 1) + footer 1 = **26** | ≈3,400 | **2** | **Yes** (14 spare) |
+| **A. TD per pick + AR(select), no poster** (group headings inside the first pick's TD) | header 1 + 8 × (TD 1 + AR 1 + select 1) + footer 1 = **26** (27 with the "+N more" line, as built in T18) | ≈3,400 | **2** | **Yes** (14 spare) |
 | B. Section(TD + thumbnail) + AR(select) per pick | 1 + 8 × (3 + 2) + 1 = **42** | ≈3,400 | 2 | **No** (40 only by folding the header and footer into sections, with 0 spare and headings next to posters) |
 | C. Poster + per-pick "Respond" button | A Section can't hold both a thumbnail and a button, so 1 + 8 × (3 + 2) + 1 = **42** | | 3 | **No** |
 | D. Section(TD + thumbnail) per pick + one "Respond" button for the post, opening a private 8-select picker | 1 + 8 × 3 + 1 + 2 = **28** (picker: 16) | ≈3,400 | **3** | Yes |
@@ -523,3 +523,7 @@ The binding record is "Decisions on the plan" in owner-answers.md.
 | D4 | Catch-up after a missed Monday slot | **(a) Same-day catch-up** within 12 h | T15, deployed with the engine in T17 |
 
 No decisions are open.
+
+## Decisions for the owner
+
+- **Names in reasons (from the T18 review), before T22:** reasons name viewers by `seed_user.user_name`, which is the Tautulli `user` field (the Plex username, often a handle like "priya_r93"), not Tautulli's friendly name that the Activity Feed uses ("Priya has watched…"). Options: (a) keep usernames; (b) carry Tautulli's `friendly_name` in the snapshot and name viewers by it (an engine change: snapshot + profile, so it would ride with a later engine deploy); (c) a name map in config. Only viewers with plays are ever named (never a Seerr requester).
