@@ -1,17 +1,16 @@
-# Review: T24b viewer display names = Tautulli friendly names
+# Review: T25 scoreboard and taste profile
 
-**Final verdict: PASS** (one re-check; suite 887/887). Owner decision 2026-12-01: option (b), Tautulli's friendly names.
+**Final verdict: PASS** (one re-check; suite 924/924)
 
-## First review: PASS with five minors (all fixed)
-1. Seerr's `plex_name` (possibly an email or an id) outranked the play's username for runs without friendly names. **Fixed:** one precedence everywhere: friendly name, then the play's username, then Seerr (only for people without plays).
-2. A renamed Plex user could be named twice ("Priya and Priya"). **Fixed:** viewers de-duplicated by Plex id; finished if any of their rows for that title is.
-3. "Latest" was the highest run id (a dry run over an old snapshot could revert a name). **Fixed:** ordered by the data's age; a linear query (a first correlated-subquery version took 20 s on the perf year and was replaced).
-4. The name lookup ran per responder. **Fixed:** once per page; the perf year now exercises it.
-5. The T17 note lacked `seed_user.display_name`. **Fixed.**
-Notes applied: the DM identity check deliberately keeps the Plex name (T26 note); digests posted before the deploy keep their frozen usernames (T22 note).
+## First review: CHANGES REQUESTED (all fixed)
+1. [major] The new-release slot row mixed TV picks (judged by half of season 1) into a comparison with a movie baseline (finish ≥ 50%), which feeds the Steven Lu retirement decision. **Fixed:** movies only vs the baseline; TV in its own row with no baseline.
+2. [major] The taste page claimed kids titles are always left out of seeds; that's T29. **Fixed:** says what the run actually did.
+3. [major] `record_baseline` could leave a transaction open on failure and ran before the archive, so a best-effort extra could cost the run's replay archive. **Fixed:** rolls back; runs after the archive.
+Minors fixed: slot data required (`slot = 'new_release'`), with picks without it shown as a gap; the Resolved column and the baseline's date and too-few marker rendered; disk counts an item with both tags once; a baseline with no rate falls back to 40.6%; taste seeds come from the seed table and a wrong-shaped profile is a lane gap; "engaged"; past pending dates read "the next run"; `disk_alert_tb > 0`. The perf data gained a prod-sized snapshot and profiles.
 
-## Re-check: PASS.
+## Re-check: PASS
+Cosmetic notes applied: the pending cell reads "(resolves at the next run)" when both dates have passed; the docstring is corrected; a T29 note (record `kids` only on a successful label load).
 
-Safety: `display_name` never reaches scoring, the LLM prompt, `config_hash` or `run_inputs`; the golden picks are unchanged (and a test runs one week with and without friendly names: identical); old snapshots and backfills fall back cleanly. The engine part (collect, profile, lineage) ships with T17.
+Engine part: `record_baseline` (weekly, best effort, live runs only, after the archive) ships with T17. Checklist: two new lines (baselines compared like for like, and pages never claim behaviour that doesn't exist yet; never edit a deployed schema version).
 
-The tester's first pass: PASS (883).
+The tester's first pass: PASS (916) with a mutation check on the seen-it rule.

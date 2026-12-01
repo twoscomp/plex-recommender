@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Scoreboard · Recommender console{% endblock %}
+{% block content %}
+<h1>Scoreboard</h1>
+<p class="muted">Watch rate: picks someone finished within {{ window_days }} days of import, out of the picks whose window is over.
+  Baseline: {{ baseline.rate_in_window_pct }}% ({{ baseline.get("group", "Kometa-added movies") }}, {{ baseline.source }}{% if baseline.resolved %}, {{ baseline.resolved }} resolved{% endif %}{% if baseline.get("measured") %}, measured {{ baseline.measured }}{% endif %}){% if baseline.get("too_few") %} <span class="gap">too few to read</span>{% endif %}.
+  It covers movies only, so only movie picks from the new-release slot are compared to it.</p>
+<div class="scroll"><table>
+  <thead><tr><th></th><th>Watch rate</th><th>Resolved</th><th>Converted</th><th>Not converted</th><th>Seen it</th><th>Pending</th><th>Failed</th></tr></thead>
+  <tbody>{% for r in rows %}
+    <tr class="{{ 'top' if r.kind == 'overall' }}">
+      <td>{{ r.name }}{% if r.kind == "new_release" %} <span class="muted">vs {{ baseline.rate_in_window_pct }}% baseline</span>{% endif %}</td>
+      <td>{% if r.rate is none %}<span class="gap">no resolved picks yet</span>{% else %}{{ r.rate }}%{% if r.too_few %} <span class="gap">too few to read</span>{% endif %}{% endif %}</td>
+      <td>{{ r.resolved }}</td><td>{{ r.converted }}</td><td>{{ r.not_converted }}</td><td>{{ r.seen }}</td>
+      <td>{{ r.pending }}{% if r.pending_until == "the next run" %} <span class="muted">(resolves at the next run)</span>{% elif r.pending_until %} <span class="muted">(next {{ r.next_resolves }}, last until {{ r.pending_until }})</span>{% elif r.pending %} <span class="muted">(waiting for import)</span>{% endif %}</td>
+      <td>{{ r.failed }}</td>
+    </tr>{% endfor %}
+  </tbody>
+</table></div>
+{% if not rows %}<p>No picks yet.</p>{% endif %}
+{% if no_slot %}<p class="gap">Slot not recorded for {{ no_slot }} picks (made before lineage was recorded): they're not in the new-release rows.</p>{% endif %}
+<p class="muted">Resolved = converted + not converted, with "too few to read" under {{ too_few }}. "Seen it" picks (answered in the digest) that weren't watched here aren't counted as misses.</p>
+
+<h2>Disk</h2>
+{% if disk.known %}
+<p>{{ disk.total_tb }} TB of {{ disk.alert_tb }} TB ({{ disk.pct }}%){% if disk.over %} <strong class="notlive">over the alert threshold</strong>{% endif %}
+  <span class="muted">· {% for tag, tb in disk.by_tag.items() %}{{ tag }} {{ tb }} TB{% if not loop.last %}, {% endif %}{% endfor %} · as of {{ disk.collected }}</span></p>
+{% else %}<p class="gap">{{ disk.note }}</p>{% endif %}
+{% endblock %}

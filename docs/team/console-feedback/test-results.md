@@ -1,29 +1,38 @@
-Task: T24b    Date: 2026-12-01    Result: PASS
-Suite: 883/883  (command: uv run pytest -q)
+Task: T25    Date: 2026-12-01    Result: PASS
+Suite: 916/916  (command: uv run pytest -q)  (was 896 before this pass; +20 tests, all in tests/test_metrics.py)
 
-New/changed tests (tests/test_friendly_names.py; 6 by the builder, 9 added by the tester):
-- test_picks_are_unchanged_by_friendly_names (builder) — picks and scores identical with and without friendly names (picks unchanged).
-- test_seed_viewers_recorded_and_shown_by_friendly_name (builder) — seed_user.display_name recorded; explain and reasons show friendly names, never usernames.
-- test_older_runs_get_friendly_names_from_later_data (builder) — an old run shows names from later runs.
-- test_name_falls_back_to_identity_then_username (builder) — viewer_name fallbacks.
-- test_responders_shown_by_friendly_name (builder) — responders and graph labels beat the Seerr name.
-- test_collect_keeps_the_friendly_name (builder) — collect carries friendly_name.
-- test_replay_identical_with_friendly_names — a recorded run with names replays identically (replay identical).
-- test_old_snapshot_without_friendly_name_key — pre-T24b snapshot: no crash, display_name NULL, usernames shown (fallback, backfill).
-- test_llm_prompt_never_contains_friendly_names — build_prompt output has no friendly name (non-vacuous: viewers carry display_name).
-- test_hostile_friendly_name_is_escaped_in_the_digest_text — "**Bo** @everyone" in a reason is escaped by the digest renderer's safe().
-- test_shared_friendly_name_is_still_two_graph_nodes — two Plex accounts named "Sam" stay two viewer nodes.
-- test_latest_friendly_name_wins_when_it_changes — renamed viewer shows the newest name, including on the older run.
-- test_empty_friendly_name_is_none[ "" , None ] — collect stores None for empty or null.
-- test_profile_empty_friendly_name_ignored — build_profiles leaves display_name None for "".
-- Builder's updated column lists in test_db and test_pipeline_golden pass (golden picks unchanged).
+New/changed tests (tests/test_metrics.py), on top of the implementer's 9:
+- test_multi_source_pick_counts_under_each_source: a pick with 2 sources counts under each, once overall (M1.7).
+- test_failed_download_not_in_rate: failed shown, excluded from resolved/rate.
+- test_converted_and_seen_stays_converted: a converted pick with digest 'seen' is converted, not seen (M7.3).
+- test_seen_from_non_digest_source_is_still_a_miss: only digest 'seen' exempts a miss.
+- test_too_few_boundary_exactly_10: 9 resolved is too_few, 10 is not.
+- test_pending_date_across_dst: pending_until across the March DST change equals the Chicago-local date of imported_at + 60 d.
+- test_pending_dates_from_two_imports_next_and_last: next_resolves differs from pending_until.
+- test_disk_item_with_both_tags_counted_in_each_tag: pins double count (see Notes).
+- test_disk_missing_or_null_size_and_tags: missing/None size and tags don't crash, count 0.
+- test_disk_threshold_boundary_is_over: exactly 2.5 TB is over (>=), pct 100.
+- test_disk_zero_alert_threshold_has_no_pct: no ZeroDivisionError.
+- test_malformed_baseline_kv_falls_back_to_design.
+- test_taste_malformed_profile_body_skipped: bad JSON lane skipped, no 500.
+- test_taste_ignores_dry_run_profiles: only kind='run'.
+- test_scoreboard_html_for_group_with_no_rate_and_pending: "no resolved picks yet", pending dates, no "None%".
+- test_scoreboard_html_empty_db: /scoreboard and /taste return 200 on an empty DB.
+- test_baseline_exactly_six_days_old_is_remeasured: 6 d old re-measures, 6 d minus 1 s skips.
+- test_baseline_no_pmm_movies_is_a_noop.
+- test_baseline_failure_message_has_no_exception_text: no URL/key/IP in the returned message (checklist: secrets in errors).
+- test_run_report_shows_baseline_failure: the message reaches the run report.
+
+Mutation check: counting 'seen' as not_converted makes test_seen_it_separate fail (0, 2, 3, 33.3); source restored byte-identical (cmp).
 
 Failures: none.
 
+Notes (judgment, not failures):
+- Disk: an item tagged both `recommended` and `recommended-past` is added to both tag lines and counted twice in the total. Harmless if the tags are mutually exclusive in production (act moves recommended to recommended-past); if they can overlap, the total over-reports. The reviewer or owner can decide whether to dedupe by item. The test pins the current behaviour.
+- A resolved 'imported' pick whose window has already passed but lifecycle hasn't updated it yet shows as pending with a past date. Expected; not tested.
+
 Untested criteria (and why):
-- "ships with the engine in T17": ops, not testable here.
-- Rendering of friendly names on the why-page HTML template and through the live bot was not exercised separately (they consume explain output, which is covered).
-- Backfill via backfill_run was not run with a friendly-name snapshot; the old-snapshot and later-data tests cover its path indirectly.
+- Real-browser rendering of the new pages (visual only; HTML content is asserted).
 
 ## Re-run after review fixes (main session)
-Result: PASS. Suite 887/887. One name precedence everywhere: friendly name, then the play's username, then Seerr's name (only for people without plays); one person named once after a username change; "latest" follows the data's age (a dry run over an old snapshot can't revert a name); names looked up once per page with a linear query (the perf test now has friendly names and linked responders; a quadratic first version took 20 s and was replaced). Weak assertions strengthened (non-empty picks and names; the reason names the top seed's finisher by friendly name); collect maps a missing or empty friendly name to None.
+Result: PASS. Suite 924/924. The new-release row vs the baseline counts movie slot picks only (TV in its own row, no baseline); slot data required (`slot = 'new_release'`), with "slot not recorded for N picks" shown; the taste page says honestly that kids titles aren't excluded yet (until a run's inputs record it); `record_baseline` rolls back an open transaction on failure and runs after the archive is saved; the resolved count is shown, and the baseline's date and its too-few marker too; a baseline with no rate falls back to 40.6%; disk counts an item with both tags once in the total; past pending dates read "the next run"; taste seeds come from the seed table and a wrong-shaped profile shows a gap; "engaged" instead of "watched"; `disk_alert_tb > 0`. The perf data now has a prod-sized snapshot and profiles.

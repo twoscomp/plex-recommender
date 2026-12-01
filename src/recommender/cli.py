@@ -10,7 +10,7 @@ from .collect import Clients, collect
 from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
 from .db import DB
 from . import archive
-from .lineage import record_lineage
+from .lineage import record_baseline, record_lineage
 from .llm import LlmSource
 from .pipeline import run_cycle
 from .profile import build_profiles, render
@@ -163,6 +163,9 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_id,
                                  trigger=None if dry_run else trigger)
     lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
+    if not dry_run:                           # the scoreboard's weekly baseline (best effort, M1.7), after the archive
+        lineage_err = "; ".join(e for e in (lineage_err, record_baseline(
+            db, snap, c.radarr, window_days=cfg.lifecycle.conversion_window_days)) if e) or None
     when = snap["collected_at"][:10]
     text = render_cycle(cfg, results, when, dry_run=dry_run)
     if lineage_err:

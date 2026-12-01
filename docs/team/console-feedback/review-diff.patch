@@ -1,601 +1,919 @@
-diff --git a/src/recommender/collect.py b/src/recommender/collect.py
-index ac5234c..de84da0 100644
---- a/src/recommender/collect.py
-+++ b/src/recommender/collect.py
-@@ -135,6 +135,7 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
-             stats[f"via:{res.source}"] += 1
-             plays.append({
-                 "user_id": p["user_id"], "user": p["user"], "role": role,
-+                "friendly_name": p.get("friendly_name") or None,     # Tautulli's display name (T24b)
-                 "tmdb_id": res.tmdb_id, "media_type": res.media_type,
-                 "date": p["date"], "percent_complete": p["percent_complete"],
-                 "watched_status": p.get("watched_status"),
-diff --git a/src/recommender/console/graph.py b/src/recommender/console/graph.py
-index 876c5c9..08f4d57 100644
---- a/src/recommender/console/graph.py
-+++ b/src/recommender/console/graph.py
-@@ -27,6 +27,7 @@ from fastapi import HTTPException, Query, Request
- from fastapi.responses import JSONResponse
- 
- from ..db import DB
-+from ..lineage import display_names
- from ..feedback.schedule import TZ
- from .views_picks import MAX_ID
- 
-@@ -68,15 +69,9 @@ class _G:
-         return self._viewer_ids[key]
- 
-     def _label(self, plex_user_id: int) -> str:
-+        """The same name everywhere (T24b): `display_names`' precedence, else unknown."""
-         if self._labels is None:
--            self._labels = {}
--            for r in self.db.conn.execute("SELECT plex_user_id, plex_name FROM identity WHERE plex_name IS NOT NULL"):
--                self._labels[r[0]] = r[1]
--            # the latest name a viewer's plays were recorded under wins (the name reasons use)
--            for r in self.db.conn.execute(
--                    "SELECT plex_user_id, user_name FROM seed_user WHERE plex_user_id IS NOT NULL"
--                    " ORDER BY run_id, user_name"):
--                self._labels[r[0]] = r[1]
-+            self._labels = display_names(self.db)          # the one precedence (T24b)
-         return self._labels.get(plex_user_id, UNKNOWN)
- 
-     def out(self, **meta: Any) -> dict[str, Any]:
-diff --git a/src/recommender/db.py b/src/recommender/db.py
-index 87607c5..ddc90d8 100644
---- a/src/recommender/db.py
-+++ b/src/recommender/db.py
-@@ -290,6 +290,7 @@ SCHEMA = [
-     ALTER TABLE digest ADD COLUMN edit_failed_at REAL;     -- first failure of the owed edit since the last success (T20)
-     ALTER TABLE digest_pick ADD COLUMN reason TEXT;        -- the display reason, fixed at post time (T19)
-     ALTER TABLE digest_pick ADD COLUMN missing_since REAL; -- a playable title's key first missing from Plex (T21)
-+    ALTER TABLE seed_user ADD COLUMN display_name TEXT;    -- Tautulli's friendly name, for display only (T24b)
-     """,
- ]
- 
-diff --git a/src/recommender/explain.py b/src/recommender/explain.py
-index 1173f35..e9d0db7 100644
---- a/src/recommender/explain.py
-+++ b/src/recommender/explain.py
-@@ -26,7 +26,7 @@ from . import archive
- from .archive import ArchiveMiss, ArchiveTmdb
- from .config import Config
+diff --git a/src/recommender/cli.py b/src/recommender/cli.py
+index cc03e5c..41f10c8 100644
+--- a/src/recommender/cli.py
++++ b/src/recommender/cli.py
+@@ -10,7 +10,7 @@ from .collect import Clients, collect
+ from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
  from .db import DB
--from .lineage import ENGINE_SECTIONS, recorded_picks
-+from .lineage import ENGINE_SECTIONS, display_names, recorded_picks, viewer_name
+ from . import archive
+-from .lineage import record_lineage
++from .lineage import record_baseline, record_lineage
+ from .llm import LlmSource
  from .pipeline import run_cycle
- from .lanes import LANES
+ from .profile import build_profiles, render
+@@ -163,6 +163,9 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger:
+     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_id,
+                                  trigger=None if dry_run else trigger)
+     lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
++    if not dry_run:                           # the scoreboard's weekly baseline (best effort, M1.7), after the archive
++        lineage_err = "; ".join(e for e in (lineage_err, record_baseline(
++            db, snap, c.radarr, window_days=cfg.lifecycle.conversion_window_days)) if e) or None
+     when = snap["collected_at"][:10]
+     text = render_cycle(cfg, results, when, dry_run=dry_run)
+     if lineage_err:
+diff --git a/src/recommender/config.py b/src/recommender/config.py
+index cb9ba6b..90d5633 100644
+--- a/src/recommender/config.py
++++ b/src/recommender/config.py
+@@ -159,6 +159,7 @@ class Console(BaseModel):
+     # The deployment names (NPM host, Swarm service name for the health probe) are set in
+     # config.yaml, so a missing one fails loudly (400) at deploy rather than silently.
+     allowed_hosts: list[str] = Field(default_factory=lambda: ["localhost", "127.0.0.1"])
++    disk_alert_tb: float = Field(2.5, gt=0)   # the scoreboard's disk alert for recommended + recommended-past (M1.7)
  
-@@ -156,11 +156,11 @@ def _iso(ts: float | None) -> str | None:
-     return dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="minutes") if ts is not None else None
- 
- 
--def _viewer(db: DB, plex_user_id: int | None) -> str:
-+def _viewer(names: dict[int, str], plex_user_id: int | None) -> str:
-+    """A responder's name (T24b precedence via `display_names`), else unknown."""
-     if plex_user_id is None:
-         return "someone (not linked)"
--    row = db.conn.execute("SELECT plex_name FROM identity WHERE plex_user_id = ?", (plex_user_id,)).fetchone()
--    return row[0] if row and row[0] else "a Plex account (name unknown)"
-+    return names.get(plex_user_id, "a Plex account (name unknown)")
- 
- 
- def _feedback(db: DB, rec_id: int | None) -> list[dict] | str:
-@@ -168,7 +168,8 @@ def _feedback(db: DB, rec_id: int | None) -> list[dict] | str:
-         return "no feedback: not a recommendation"
-     rows = db.conn.execute("SELECT source, answer, plex_user_id, updated_at FROM feedback WHERE rec_id = ?"
-                            " ORDER BY updated_at, id", (rec_id,)).fetchall()
--    return [{"source": r["source"], "answer": r["answer"], "viewer": _viewer(db, r["plex_user_id"]),
-+    names = display_names(db) if any(r["plex_user_id"] is not None for r in rows) else {}   # once per page
-+    return [{"source": r["source"], "answer": r["answer"], "viewer": _viewer(names, r["plex_user_id"]),
-              "at": _iso(r["updated_at"])} for r in rows] or "no feedback yet"
- 
- 
-@@ -335,6 +336,7 @@ def _sources(sources: list[str]) -> list[dict] | str:
- 
- 
- def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> list[dict]:
-+    names = display_names(db)
-     edges: dict[int, dict[str, float]] = {}
-     for r in db.conn.execute("SELECT seed_tmdb_id, direction, weight FROM candidate_seed WHERE run_id = ? AND lane = ?"
-                              " AND media_type = ? AND cand_tmdb_id = ?", (run_id, lane, media_type, tmdb_id)):
-@@ -345,6 +347,13 @@ def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> lis
-                             (run_id, lane, seed_id)).fetchone()
-         viewers = db.conn.execute("SELECT user_name, finished, plex_user_id FROM seed_user WHERE run_id = ? AND lane = ?"
-                                   " AND tmdb_id = ? ORDER BY engagement DESC, user_name", (run_id, lane, seed_id)).fetchall()
-+        # one person once, by Plex id (a renamed Plex user has two usernames with one id); finished if any
-+        # of their rows for this title is (still proven for this title: the T18 rule)
-+        people: dict[Any, dict[str, Any]] = {}
-+        for v in viewers:
-+            key = ("id", v["plex_user_id"]) if v["plex_user_id"] is not None else ("name", v["user_name"])
-+            p = people.setdefault(key, {"name": viewer_name(names, v["plex_user_id"], v["user_name"]), "finished": False})
-+            p["finished"] = p["finished"] or bool(v["finished"])
-         # `finished` only ever comes from plays. Other viewers engaged by a partial watch *or a Seerr
-         # request* (seed_user doesn't say which), so they're "engaged", never "watched"
-         # forward + reverse = the seed's share of seed_affinity (Candidate.seeds), so the sum is meaningful
-@@ -352,8 +361,8 @@ def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> lis
-                     "seed_rank": s["rank"] if s else None,
-                     "weight": round(sum(x or 0.0 for x in w.values()), 6),
-                     "forward": w.get("forward"), "reverse": w.get("reverse"),
--                    "finished_by": [v["user_name"] for v in viewers if v["finished"]],
--                    "engaged_by": [v["user_name"] for v in viewers if not v["finished"]]})
-+                    "finished_by": [p["name"] for p in people.values() if p["finished"]],
-+                    "engaged_by": [p["name"] for p in people.values() if not p["finished"]]})
-     return sorted(out, key=lambda x: (-x["weight"], x["tmdb_id"]))
- 
- 
-diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
-index 66e5d7c..5c4db39 100644
---- a/src/recommender/lineage.py
-+++ b/src/recommender/lineage.py
-@@ -96,9 +96,9 @@ def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snaps
-                 n["seed"] += 1
-                 for v in s.viewers:
-                     c.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name,"
--                              " engagement, finished, share) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-+                              " engagement, finished, share, display_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                               (run_id, r.lane, s.media_type, s.tmdb_id, v.plex_user_id, v.user_name,
--                               v.engagement, int(v.finished), v.share))
-+                               v.engagement, int(v.finished), v.share, v.display_name))
-                     n["seed_user"] += 1
-             for cand, outcome, sc in r.outcomes():
-                 c.execute(
-@@ -176,3 +176,30 @@ def recorded_titles(db, run_id: int) -> dict[tuple[str, int], str]:
-             if p.get("title"):
-                 out[(lane, int(p["tmdb_id"]))] = p["title"]
-     return out
+     @property
+     def host_port(self) -> tuple[str, int]:
+diff --git a/src/recommender/console/metrics.py b/src/recommender/console/metrics.py
+new file mode 100644
+index 0000000..bcc4e8b
+--- /dev/null
++++ b/src/recommender/console/metrics.py
+@@ -0,0 +1,190 @@
++"""Console pages: the scoreboard (M1.7, M7.3) and the taste profile (M1.8). Read-only.
++
++Scoreboard: the watch rate of live picks within the lifecycle's conversion window (60 days of import):
++`converted / resolved`, where resolved = converted + not converted. Shown overall, per library, per
++source (a pick counts under each of its sources) and for the new-release slot, beside the baseline (the
++engine's weekly measurement of Kometa-added movies, "measured the same way"; the design's 40.6% until
++the first one exists). Every rate shows its counts; under TOO_FEW resolved it reads "too few to read".
++Unresolved picks show when they resolve ("pending until <date>"). Picks answered "Seen it" in the
++digest that didn't convert are shown separately and aren't counted as misses (M7.3). Disk: the latest
++snapshot's Radarr/Sonarr items tagged `recommended` / `recommended-past`, against the alert threshold.
++
++Taste: the latest live run's profile per library: top seeds (with finishers and engaged viewers), genres, and any
++seed left out (`seed.excluded_by`: owner rules, kids titles) with the reason.
++"""
++
++from __future__ import annotations
++
++import datetime as dt
++import json
++from typing import Any
++
++from fastapi import Request
++
++from ..db import DB
++from ..feedback.schedule import TZ
++from ..act import PAST_TAG
++from ..lineage import BASELINE_KEY
++from .views_picks import LIBRARIES, _sources
++
++TOO_FEW = 10
++DESIGN_BASELINE = {"rate_in_window_pct": 40.6, "resolved": None, "at": None, "source": "the design's measurement"}
 +
 +
-+def display_names(db) -> dict[int, str]:
-+    """Plex user id -> the name to show (owner decision 2026-12-01). One precedence everywhere:
-+    Tautulli's friendly name, else the username the viewer's plays were recorded under, else the
-+    identity map's (Seerr) name, which only people without plays (responders, watchers) reach.
-+    "Latest" follows the data's age (the snapshot a run used), not the run id: a dry run over an old
-+    snapshot can't bring back an old name. Older runs and backfills get later names this way."""
-+    out: dict[int, str] = {}
-+    for r in db.conn.execute("SELECT plex_user_id, plex_name FROM identity WHERE plex_name IS NOT NULL"):
-+        out[r[0]] = r[1]
-+    # one ordered pass per column (oldest data first, so the latest overwrites): linear, no subqueries
-+    for col in ("user_name", "display_name"):               # usernames over Seerr, friendly names over both
-+        for r in db.conn.execute(
-+                f"SELECT DISTINCT su.plex_user_id, su.{col}, COALESCE(r.snapshot_run_id, r.id) AS age, r.id"
-+                f" FROM seed_user su JOIN run r ON r.id = su.run_id"
-+                f" WHERE su.plex_user_id IS NOT NULL AND su.{col} IS NOT NULL ORDER BY age, r.id, su.{col}"):
-+            out[r[0]] = r[1]
++def _day(ts: float) -> str:
++    return dt.datetime.fromtimestamp(ts, TZ).strftime("%a %d %b %Y")
++
++
++def _rate(group: dict[str, Any], now: float) -> dict[str, Any]:
++    resolved = group["converted"] + group["not_converted"]
++    out = {**group, "resolved": resolved,
++           "rate": round(100 * group["converted"] / resolved, 1) if resolved else None,
++           "too_few": resolved < TOO_FEW}
++    dates = group["pending_dates"]
++    out["pending_until"] = (_day(max(dates)) if max(dates) > now else "the next run") if dates else None
++    out["next_resolves"] = (_day(min(dates)) if min(dates) > now else "the next run") if dates else None
++    out.pop("pending_dates")
 +    return out
 +
 +
-+def viewer_name(names: dict[int, str], plex_user_id: int | None, recorded: str | None) -> str:
-+    """How a seed viewer is shown: `display_names`' answer for that Plex id (friendly name, else the
-+    latest username, else Seerr's), else the name recorded with this play."""
-+    if plex_user_id is not None and plex_user_id in names:
-+        return names[plex_user_id]
-+    return recorded or "a Plex account (name unknown)"
-diff --git a/src/recommender/profile.py b/src/recommender/profile.py
-index 8f2bdea..f22167d 100644
---- a/src/recommender/profile.py
-+++ b/src/recommender/profile.py
-@@ -83,6 +83,7 @@ class SeedViewer:
-     engagement: float            # decayed engagement with this title (before per-user normalization)
-     finished: bool
-     share: float = 0.0           # this viewer's contribution to the seed's strength (shares sum to it, with the owner's)
-+    display_name: str | None = None   # Tautulli's friendly name, for display only (never a key; T24b)
- 
- 
- @dataclass
-@@ -196,13 +197,16 @@ def build_profiles(snap: dict, tmdb: Tmdb, *, half_life_days: float = 240, user_
-         by_lane[lane_of_details(mt, det(mt, tid))][user][(mt, tid)] = w
- 
-     user_ids = {p["user"]: p.get("user_id") for p in snap["plays"]}
-+    display = {p["user"]: p["friendly_name"] for p in snap["plays"] if p.get("friendly_name")}
-     return {lane: _lane_profile(lane, eng, det, finished, user_cap, seeds_per_lane.get(lane, 15), snap["collected_at"],
--                                user_ids)
-+                                user_ids, display)
-             for lane, eng in by_lane.items()}
- 
- 
--def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, user_ids=None) -> TasteProfile:
-+def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, user_ids=None,
-+                  display=None) -> TasteProfile:
-     user_ids = user_ids or {}
-+    display = display or {}
-     shares = _cap_shares({u: math.sqrt(sum(t.values())) for u, t in eng.items()}, user_cap)
-     genres, langs, decades, media = defaultdict(float), defaultdict(float), defaultdict(float), defaultdict(float)
-     title_strength: dict[tuple[str, int], float] = defaultdict(float)
-@@ -239,7 +243,8 @@ def _lane_profile(lane, eng, det, finished, user_cap, n_seeds, generated_at, use
-             strength=round(title_strength[k], 5), finishers=len(finished.get(k, ())), engagers=engagers[k],
-             rank_score=round(rank[k], 5),
-             genres=[GENRE_NAMES.get(g, str(g)) for g in genres_of(d)], language=lang_bucket(d),
--            viewers=sorted((SeedViewer(user_name=u, plex_user_id=user_ids.get(u), engagement=round(t[k], 5),
-+            viewers=sorted((SeedViewer(user_name=u, plex_user_id=user_ids.get(u), display_name=display.get(u),
-+                                       engagement=round(t[k], 5),
-                                        finished=u in finished.get(k, ()),
-                                        share=round(shares[u] * t[k] / sum(t.values()), 6))
-                             for u, t in eng.items() if k in t and u != "__owner_rating__"),
-diff --git a/tests/test_db.py b/tests/test_db.py
-index c7dcce8..360c786 100644
---- a/tests/test_db.py
-+++ b/tests/test_db.py
-@@ -473,7 +473,7 @@ V4_COLUMNS = {
-     "seed": ["run_id", "lane", "media_type", "tmdb_id", "title", "year", "rank", "strength", "rank_score",
-              "finishers", "engagers", "genres", "excluded_by"],
-     "seed_user": ["run_id", "lane", "media_type", "tmdb_id", "plex_user_id", "user_name", "engagement", "finished",
--                  "share"],
-+                  "share", "display_name"],
-     "candidate": ["run_id", "lane", "media_type", "tmdb_id", "title", "year", "sources", "outcome", "drop_reason",
-                   "score", "base_score", "rank", "features", "multipliers", "mmr_penalty", "new_release", "reason",
-                   "pick_rank", "slot", "main_genre", "genres"],
-diff --git a/tests/test_friendly_names.py b/tests/test_friendly_names.py
++def _empty() -> dict[str, Any]:
++    return {"converted": 0, "not_converted": 0, "seen": 0, "pending": 0, "failed": 0, "pending_dates": []}
++
++
++def scoreboard_context(db: DB, *, now: float, window_days: int, disk_alert_tb: float,
++                       tag: str = "recommended") -> dict[str, Any]:
++    window = window_days * 86400
++    seen = {r[0] for r in db.conn.execute(
++        "SELECT DISTINCT rec_id FROM feedback WHERE source = 'digest' AND answer = 'seen' AND rec_id IS NOT NULL")}
++    groups: dict[tuple[str, str], dict[str, Any]] = {}
++
++    def add(kind: str, name: str, outcome: str, when: float | None) -> None:
++        g = groups.setdefault((kind, name), _empty())
++        if outcome == "pending":
++            g["pending"] += 1
++            if when:
++                g["pending_dates"].append(when)
++        else:
++            g[outcome] += 1
++
++    no_slot = 0
++    for r in db.conn.execute(
++            "SELECT rec.id, rec.lane, rec.media_type, rec.sources, rec.status, rec.added_at, rec.imported_at,"
++            " (SELECT c.slot FROM candidate c WHERE c.run_id = rec.run_id AND c.lane = rec.lane"
++            "  AND c.media_type = rec.media_type AND c.tmdb_id = rec.tmdb_id) AS slot,"
++            " EXISTS (SELECT 1 FROM candidate c WHERE c.run_id = rec.run_id AND c.lane = rec.lane"
++            "  AND c.media_type = rec.media_type AND c.tmdb_id = rec.tmdb_id) AS has_lineage"
++            " FROM recommendation rec"):
++        status = r["status"]
++        if status == "converted":
++            outcome, when = "converted", None
++        elif status == "not_converted":
++            outcome, when = ("seen" if r["id"] in seen else "not_converted"), None   # M7.3: not a miss
++        elif status == "failed_download":
++            outcome, when = "failed", None
++        elif status == "imported" and r["imported_at"]:
++            outcome, when = "pending", r["imported_at"] + window
++        else:                                       # added, not imported yet: resolves 60 days after import
++            outcome, when = "pending", None
++        add("overall", "All picks", outcome, when)
++        add("library", LIBRARIES.get(r["lane"], r["lane"]), outcome, when)
++        for src in _sources(r["sources"]):
++            add("source", src, outcome, when)
++        if r["slot"] == "new_release":
++            # the baseline is movies measured by a 50 % finish, so only movie slot picks are compared to it
++            if r["media_type"] == "movie":
++                add("new_release", "New-release slot (movies)", outcome, when)
++            else:
++                add("new_release_tv", "New-release slot (TV)", outcome, when)
++        elif not r["has_lineage"]:
++            no_slot += 1
++    rows = {k: _rate(v, now) for k, v in groups.items()}
++    order = ("overall", "library", "new_release", "new_release_tv", "source")
++    table = [{"kind": k[0], "name": k[1], **v} for k, v in sorted(rows.items(), key=lambda kv: (order.index(kv[0][0]), kv[0][1]))]
++    raw = db.conn.execute("SELECT value FROM kv WHERE key = ?", (BASELINE_KEY,)).fetchone()
++    baseline = DESIGN_BASELINE
++    try:
++        measured = json.loads(raw[0]) if raw else None
++        if isinstance(measured, dict) and measured.get("rate_in_window_pct") is not None:
++            baseline = {**measured, "source": "the engine's weekly measurement",
++                        "measured": _day(measured["at"]) if measured.get("at") else None,
++                        "too_few": (measured.get("resolved") or 0) < TOO_FEW}
++    except (ValueError, TypeError):
++        pass
++    return {"rows": table, "baseline": baseline, "too_few": TOO_FEW, "window_days": window_days,
++            "no_slot": no_slot,
++            "disk": disk_context(db, disk_alert_tb, tag)}
++
++
++def disk_context(db: DB, alert_tb: float, tag: str = "recommended") -> dict[str, Any]:
++    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
++    if row is None:
++        return {"known": False, "note": "no snapshot yet"}
++    snap = db.load_snapshot(row["run_id"])
++    by_tag = {tag: 0, PAST_TAG: 0}
++    total = 0
++    for item in snap.get("radarr", []) + snap.get("sonarr", []):
++        tags = set(item.get("tags") or [])
++        size = int(item.get("size") or 0)
++        hit = [t for t in by_tag if t in tags]
++        for t in hit:
++            by_tag[t] += size
++        if hit:
++            total += size                         # each item once, even if it carries both tags
++    alert = alert_tb * 1e12
++    return {"known": True, "collected": snap.get("collected_at", "")[:10],
++            "by_tag": {k: round(v / 1e12, 3) for k, v in by_tag.items()}, "total_tb": round(total / 1e12, 3),
++            "alert_tb": alert_tb, "pct": round(100 * total / alert, 1), "over": total >= alert}
++
++
++def taste_context(db: DB) -> dict[str, Any]:
++    run = db.conn.execute("SELECT r.id, r.started_at FROM run r WHERE r.kind = 'run' AND EXISTS"
++                          " (SELECT 1 FROM profile p WHERE p.run_id = r.id) ORDER BY r.id DESC LIMIT 1").fetchone()
++    if run is None:
++        return {"lanes": [], "run": None, "note": "no live run with a recorded profile yet"}
++    lanes = []
++    for p in db.conn.execute("SELECT lane, body FROM profile WHERE run_id = ? ORDER BY lane", (run["id"],)):
++        gaps = []
++        try:
++            body = json.loads(p["body"])
++            genres = sorted(((str(g), float(w)) for g, w in (body.get("genres") or {}).items()), key=lambda kv: -kv[1])[:10]
++            users = body.get("users_counted")
++        except (ValueError, TypeError, AttributeError):
++            genres, users = [], None
++            gaps.append("this lane's profile couldn't be read")
++        # seeds come from the seed table (typed columns), not the profile JSON
++        seeds = [dict(r) for r in db.conn.execute(
++            "SELECT title, year, strength, finishers, engagers FROM seed WHERE run_id = ? AND lane = ?"
++            " AND excluded_by IS NULL ORDER BY rank LIMIT 15", (run["id"], p["lane"]))]
++        excluded = [{"title": e["title"], "why": e["excluded_by"]} for e in db.conn.execute(
++            "SELECT title, excluded_by FROM seed WHERE run_id = ? AND lane = ? AND excluded_by IS NOT NULL ORDER BY title",
++            (run["id"], p["lane"]))]
++        lanes.append({"lane": p["lane"], "library": LIBRARIES.get(p["lane"], p["lane"]), "seeds": seeds,
++                      "genres": [{"name": g, "pct": round(100 * w, 1)} for g, w in genres], "excluded": excluded,
++                      "users_counted": users, "gaps": gaps})
++    return {"lanes": lanes, "run": {"id": run["id"], "started": _day(run["started_at"])},
++            "kids_rule": _kids_rule(db, run["id"])}
++
++
++def _kids_rule(db: DB, run_id: int) -> str:
++    """Say what the run actually did about kids titles (the exclusion arrives with T29)."""
++    row = db.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run_id,)).fetchone()
++    try:
++        applied = row is not None and "kids" in json.loads(row[0])
++    except ValueError:
++        applied = False
++    if applied:
++        return "Titles labelled maintainerr_keep_kids were left out of seeds (the standing rule)."
++    return "Kids titles (maintainerr_keep_kids) aren't left out of seeds yet: that standing rule arrives with owner rules."
++
++
++def register(app, templates, db: DB, cfg, clock) -> None:
++    @app.get("/scoreboard")
++    def scoreboard(request: Request):
++        ctx = scoreboard_context(db, now=clock(), window_days=cfg.lifecycle.conversion_window_days,
++                                 disk_alert_tb=cfg.console.disk_alert_tb, tag=cfg.output.tags[0])
++        return templates.TemplateResponse(request, "scoreboard.html", ctx)
++
++    @app.get("/taste")
++    def taste(request: Request):
++        return templates.TemplateResponse(request, "taste.html", taste_context(db))
+diff --git a/src/recommender/console/static/console.css b/src/recommender/console/static/console.css
+index 048961c..eb50029 100644
+--- a/src/recommender/console/static/console.css
++++ b/src/recommender/console/static/console.css
+@@ -26,3 +26,6 @@ tr.top td { font-weight: 600; }
+   th, td { padding: 4px 6px; }
+ }
+ .pager { display: flex; gap: 16px; }
++.cols { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
++@media (max-width: 600px) { .cols { grid-template-columns: 1fr; } }
++nav a { margin-right: 12px; }
+diff --git a/src/recommender/console/templates/base.html b/src/recommender/console/templates/base.html
+index 30e5539..6fa0067 100644
+--- a/src/recommender/console/templates/base.html
++++ b/src/recommender/console/templates/base.html
+@@ -11,7 +11,7 @@
+ <body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>
+   <header>
+     <a class="brand" href="/">Recommender console</a>
+-    <nav><a href="/picks">Picks</a></nav>
++    <nav><a href="/picks">Picks</a> <a href="/scoreboard">Scoreboard</a> <a href="/taste">Taste</a></nav>
+   </header>
+   <main>
+     {% block content %}{% endblock %}
+diff --git a/src/recommender/console/templates/scoreboard.html b/src/recommender/console/templates/scoreboard.html
 new file mode 100644
-index 0000000..4a2c603
+index 0000000..af64ab9
 --- /dev/null
-+++ b/tests/test_friendly_names.py
-@@ -0,0 +1,319 @@
-+"""T24b: viewers are shown by their Tautulli friendly names (owner decision 2026-12-01); picks unchanged."""
++++ b/src/recommender/console/templates/scoreboard.html
+@@ -0,0 +1,29 @@
++{% extends "base.html" %}
++{% block title %}Scoreboard · Recommender console{% endblock %}
++{% block content %}
++<h1>Scoreboard</h1>
++<p class="muted">Watch rate: picks someone finished within {{ window_days }} days of import, out of the picks whose window is over.
++  Baseline: {{ baseline.rate_in_window_pct }}% ({{ baseline.get("group", "Kometa-added movies") }}, {{ baseline.source }}{% if baseline.resolved %}, {{ baseline.resolved }} resolved{% endif %}{% if baseline.get("measured") %}, measured {{ baseline.measured }}{% endif %}){% if baseline.get("too_few") %} <span class="gap">too few to read</span>{% endif %}.
++  It covers movies only, so only movie picks from the new-release slot are compared to it.</p>
++<div class="scroll"><table>
++  <thead><tr><th></th><th>Watch rate</th><th>Resolved</th><th>Converted</th><th>Not converted</th><th>Seen it</th><th>Pending</th><th>Failed</th></tr></thead>
++  <tbody>{% for r in rows %}
++    <tr class="{{ 'top' if r.kind == 'overall' }}">
++      <td>{{ r.name }}{% if r.kind == "new_release" %} <span class="muted">vs {{ baseline.rate_in_window_pct }}% baseline</span>{% endif %}</td>
++      <td>{% if r.rate is none %}<span class="gap">no resolved picks yet</span>{% else %}{{ r.rate }}%{% if r.too_few %} <span class="gap">too few to read</span>{% endif %}{% endif %}</td>
++      <td>{{ r.resolved }}</td><td>{{ r.converted }}</td><td>{{ r.not_converted }}</td><td>{{ r.seen }}</td>
++      <td>{{ r.pending }}{% if r.pending_until == "the next run" %} <span class="muted">(resolves at the next run)</span>{% elif r.pending_until %} <span class="muted">(next {{ r.next_resolves }}, last until {{ r.pending_until }})</span>{% elif r.pending %} <span class="muted">(waiting for import)</span>{% endif %}</td>
++      <td>{{ r.failed }}</td>
++    </tr>{% endfor %}
++  </tbody>
++</table></div>
++{% if not rows %}<p>No picks yet.</p>{% endif %}
++{% if no_slot %}<p class="gap">Slot not recorded for {{ no_slot }} picks (made before lineage was recorded): they're not in the new-release rows.</p>{% endif %}
++<p class="muted">Resolved = converted + not converted, with "too few to read" under {{ too_few }}. "Seen it" picks (answered in the digest) that weren't watched here aren't counted as misses.</p>
 +
++<h2>Disk</h2>
++{% if disk.known %}
++<p>{{ disk.total_tb }} TB of {{ disk.alert_tb }} TB ({{ disk.pct }}%){% if disk.over %} <strong class="notlive">over the alert threshold</strong>{% endif %}
++  <span class="muted">· {% for tag, tb in disk.by_tag.items() %}{{ tag }} {{ tb }} TB{% if not loop.last %}, {% endif %}{% endfor %} · as of {{ disk.collected }}</span></p>
++{% else %}<p class="gap">{{ disk.note }}</p>{% endif %}
++{% endblock %}
+diff --git a/src/recommender/console/templates/taste.html b/src/recommender/console/templates/taste.html
+new file mode 100644
+index 0000000..9b72f98
+--- /dev/null
++++ b/src/recommender/console/templates/taste.html
+@@ -0,0 +1,18 @@
++{% extends "base.html" %}
++{% block title %}Taste profile · Recommender console{% endblock %}
++{% block content %}
++<h1>Taste profile</h1>
++{% if run %}<p class="muted">From <a href="/runs/{{ run.id }}">run {{ run.id }}</a> ({{ run.started }}). {{ kids_rule }}</p>{% else %}<p class="gap">{{ note }}</p>{% endif %}
++{% for l in lanes %}
++<h2>{{ l.library }}</h2>
++{% if l.users_counted %}<p class="muted">{{ l.users_counted }} viewers counted.</p>{% endif %}
++{% for g in l.gaps %}<p class="gap">{{ g }}</p>{% endfor %}
++<div class="cols">
++  <div><h3>Top seeds</h3><ol>{% for s in l.seeds %}<li>{{ s.title }}{% if s.year %} ({{ s.year }}){% endif %} <span class="muted">· strength {{ "%.3f"|format(s.strength) if s.strength is number else "not recorded" }} · {{ s.finishers }} finished, {{ s.engagers }} engaged</span></li>{% endfor %}</ol></div>
++  <div><h3>Genres</h3><ul>{% for g in l.genres %}<li>{{ g.name }} <span class="muted">{{ g.pct }}%</span></li>{% endfor %}</ul></div>
++</div>
++<h3>Left out of seeds</h3>
++{% if l.excluded %}<ul>{% for e in l.excluded %}<li>{{ e.title }} <span class="muted">· {{ e.why }}</span></li>{% endfor %}</ul>
++{% else %}<p class="muted">Nothing this run.</p>{% endif %}
++{% endfor %}
++{% endblock %}
+diff --git a/src/recommender/console/web.py b/src/recommender/console/web.py
+index 7beded4..39e30dd 100644
+--- a/src/recommender/console/web.py
++++ b/src/recommender/console/web.py
+@@ -209,6 +209,8 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None =
+     register_picks(app, templates, db, time.time)
+     from .graph import register as register_graph
+     register_graph(app, templates, db)
++    from .metrics import register as register_metrics
++    register_metrics(app, templates, db, cfg, time.time)
+ 
+     # Starlette: the last middleware added runs first. Host check, then headers, then CSRF.
+     app.add_middleware(CsrfMiddleware, tokens=tokens)
+diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
+index 5c4db39..3c139a6 100644
+--- a/src/recommender/lineage.py
++++ b/src/recommender/lineage.py
+@@ -203,3 +203,37 @@ def viewer_name(names: dict[int, str], plex_user_id: int | None, recorded: str |
+     if plex_user_id is not None and plex_user_id in names:
+         return names[plex_user_id]
+     return recorded or "a Plex account (name unknown)"
++
++
++BASELINE_KEY = "baseline_watch_rate"
++BASELINE_EVERY_S = 6 * 86400
++
++
++def record_baseline(db, snap: dict, radarr, *, window_days: int, now: float | None = None) -> str | None:
++    """The scoreboard's baseline (M1.7): the watch rate of Kometa-added movies (`pmm` tag), measured
++    the way picks are (within `window_days` of import). Weekly, best effort: a failure is logged and
++    returned for the report, never raised (the run itself succeeded)."""
++    import time
++
++    from .baseline import watch_rate
++    now = now or time.time()
++    try:
++        raw = db.conn.execute("SELECT value FROM kv WHERE key = ?", (BASELINE_KEY,)).fetchone()
++        if raw and now - json.loads(raw[0]).get("at", 0) < BASELINE_EVERY_S:
++            return None
++        movies = [m for m in snap.get("radarr", []) if (m.get("has_file") or m.get("file_added")) and "pmm" in m.get("tags", [])]
++        if not movies:
++            return None
++        r = watch_rate(movies, snap["plays"], radarr, db, window_days, now=now)
++        value = json.dumps({"at": now, "group": "Kometa-added movies (pmm tag)", "window_days": window_days,
++                            "resolved": r["resolved"], "converted": r["converted_in_window"],
++                            "rate_in_window_pct": r["rate_in_window_pct"]})
++        FeedbackStore(db).write_now(lambda c: c.execute(
++            "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
++            (BASELINE_KEY, value)), busy_ms=2000)
++    except Exception as e:  # noqa: BLE001 - best effort
++        if db.conn.in_transaction:            # e.g. first_import's cache write timed out mid-transaction
++            db.conn.rollback()
++        log.warning("baseline not recorded: %s", e)
++        return f"baseline not recorded: {type(e).__name__}"
++    return None
+diff --git a/tests/test_metrics.py b/tests/test_metrics.py
+new file mode 100644
+index 0000000..6c1e18e
+--- /dev/null
++++ b/tests/test_metrics.py
+@@ -0,0 +1,505 @@
++"""T25: the scoreboard (M1.7, M7.3) and the taste profile (M1.8)."""
++
++import datetime as dt
++import json
 +import time
-+from types import SimpleNamespace
 +
-+from cycle_fixture import TODAY, fixture_transport, llm_suggestions, recommended, snapshot
-+from test_replay import cfg
++from fastapi.testclient import TestClient
++from test_replay import recorded_run
++from test_web import BASE, _cfg, _secrets
 +
-+from recommender import collect as collect_mod
-+from recommender.clients.tmdb import Tmdb
++from recommender.console.main import build
++from recommender.console.metrics import DESIGN_BASELINE, TOO_FEW, scoreboard_context, taste_context
 +from recommender.db import DB
-+from recommender.explain import explain
-+from recommender.lineage import display_names, persist_cycle, viewer_name
-+from recommender.pipeline import run_cycle
-+from recommender.reasons import display_reason
++from recommender.feedback.schedule import TZ
++from recommender.lineage import BASELINE_KEY, record_baseline
 +
-+FRIENDLY = {u: ("Priya" if u == "priya" else f"{u.title()} F") for u in {p["user"] for p in snapshot()["plays"]}}
-+
-+
-+def friendly_snapshot():
-+    snap = snapshot()
-+    for p in snap["plays"]:
-+        p["friendly_name"] = FRIENDLY.get(p["user"])
-+    return snap
++NOW = dt.datetime(2026, 12, 1, 12, 0, tzinfo=TZ).timestamp()
++DAY = 86400
 +
 +
-+def record(tmp_path, snap, d=None):
-+    d = d or DB(tmp_path / "engine.db")
++def rec(d, run, lane, tmdb, status, imported=None, sources='["seed_recs"]'):
++    return d.conn.execute(
++        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features, added_at,"
++        " imported_at, status) VALUES (?, ?, ?, ?, ?, 0.5, ?, '{}', ?, ?, ?)",
++        (run, lane, "tv" if "tv" in lane else "movie", tmdb, f"T{tmdb}", sources, NOW - 90 * DAY, imported, status)).lastrowid
++
++
++def ctx(d, **kw):
++    return scoreboard_context(d, now=NOW, window_days=60, disk_alert_tb=2.5, **kw)
++
++
++def row(c, kind, name=None):
++    return next(r for r in c["rows"] if r["kind"] == kind and (name is None or r["name"] == name))
++
++
++def test_watch_rate_60d_counts_and_too_few(tmp_path):
++    d = DB(tmp_path / "e.db")
 +    run = d.start_run("run")
-+    d.save_snapshot(run, snap)
-+    res = run_cycle(cfg(), snap, Tmdb("k", d, transport=fixture_transport([]), retries=0), d, None, today=TODAY,
-+                    recommended=recommended(), llm_suggestions=llm_suggestions())
-+    persist_cycle(d, run, res, cfg=cfg(), snapshot_run_id=run, trigger="manual")
-+    return d, run, res
-+
-+
-+def picks(res):
-+    return {r.lane: [(p.c.tmdb_id, p.score) for p in r.picks] for r in res}
-+
-+
-+def test_picks_are_unchanged_by_friendly_names(tmp_path):
-+    _, _, plain = record(tmp_path, snapshot())
-+    _, _, named = record(tmp_path / "b", friendly_snapshot(), DB((tmp_path / "b").mkdir() or tmp_path / "b" / "e.db"))
-+    assert picks(plain) == picks(named) and any(picks(plain).values())
-+
-+
-+def test_seed_viewers_recorded_and_shown_by_friendly_name(tmp_path):
-+    d, run, _ = record(tmp_path, friendly_snapshot())
-+    rows = d.conn.execute("SELECT DISTINCT user_name, display_name FROM seed_user WHERE run_id = ?", (run,)).fetchall()
-+    assert rows and all(r["display_name"] == FRIENDLY[r["user_name"]] for r in rows)
-+    c = d.conn.execute("SELECT c.media_type, c.tmdb_id FROM candidate c JOIN candidate_seed s ON s.run_id = c.run_id"
-+                       " AND s.lane = c.lane AND s.cand_tmdb_id = c.tmdb_id WHERE c.run_id = ? AND c.outcome = 'picked'"
-+                       " LIMIT 1", (run,)).fetchone()
-+    seeds = explain(d, run_id=run, media_type=c[0], tmdb_id=c[1])["seeds"]
-+    shown = {n for s in seeds for n in s["finished_by"] + s["engaged_by"]}
-+    assert shown and shown <= set(FRIENDLY.values())                  # never the usernames
-+    top = max(seeds, key=lambda s: s["weight"])
-+    if top["finished_by"]:                                           # the reason names the top seed's finishers
-+        reason = display_reason(seeds, "stored", max_len=200)
-+        assert any(n in reason for n in FRIENDLY.values()) and not any(u in reason.split() for u in FRIENDLY)
-+
-+
-+def test_older_runs_get_friendly_names_from_later_data(tmp_path):
-+    """A run recorded before friendly names (or a backfill) shows them once any later run has them."""
-+    d, old, _ = record(tmp_path, snapshot())
-+    assert d.conn.execute("SELECT COUNT(*) FROM seed_user WHERE run_id = ? AND display_name IS NOT NULL", (old,)).fetchone()[0] == 0
-+    record(tmp_path, friendly_snapshot(), d)                         # the next run carries friendly names
-+    c = d.conn.execute("SELECT c.media_type, c.tmdb_id FROM candidate c JOIN candidate_seed s ON s.run_id = c.run_id"
-+                       " AND s.lane = c.lane AND s.cand_tmdb_id = c.tmdb_id WHERE c.run_id = ? AND c.outcome = 'picked'"
-+                       " LIMIT 1", (old,)).fetchone()
-+    seeds = explain(d, run_id=old, media_type=c[0], tmdb_id=c[1])["seeds"]
-+    names = {n for s in seeds for n in s["finished_by"]}
-+    assert names and names <= set(FRIENDLY.values())
-+
-+
-+def test_viewer_name_uses_the_lookup_then_the_recorded_name():
-+    names = {7: "Priya"}
-+    assert viewer_name(names, 7, "priya_r93") == "Priya"
-+    assert viewer_name(names, 8, "kai_l") == "kai_l"                 # no friendly name known: the username
-+    assert viewer_name(names, None, None) == "a Plex account (name unknown)"
-+
-+
-+def test_responders_shown_by_friendly_name(tmp_path):
-+    d, run, _ = record(tmp_path, friendly_snapshot())
-+    uid = d.conn.execute("SELECT plex_user_id FROM seed_user WHERE run_id = ? AND user_name = 'priya'", (run,)).fetchone()[0]
-+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (?, 'priya_seerr', '9', 'seerr')", (uid,))
-+    assert display_names(d)[uid] == "Priya"                          # the friendly name beats Seerr's
-+    c = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()
-+    rid = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                         " added_at, status) VALUES (?, ?, ?, ?, ?, 0.5, '[]', '{}', ?, 'added')",
-+                         (run, c["lane"], c["media_type"], c["tmdb_id"], c["title"], time.time())).lastrowid
-+    now = time.time()
-+    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer, created_at, updated_at)"
-+                   " VALUES ('dm', 1, ?, '9', ?, 'loved', ?, ?)", (rid, uid, now, now))
++    for i in range(3):
++        rec(d, run, "movie", 100 + i, "converted", NOW - 80 * DAY)
++    for i in range(2):
++        rec(d, run, "tv", 200 + i, "not_converted", NOW - 80 * DAY, sources='["trending"]')
 +    d.conn.commit()
-+    assert explain(d, rec_id=rid)["feedback"][0]["viewer"] == "Priya"
-+    from recommender.console.graph import pick_graph
-+    labels = {n["data"]["label"] for n in pick_graph(d, rid)["nodes"] if n["data"]["kind"] == "viewer"}
-+    assert "Priya" in labels and "priya" not in labels and "priya_seerr" not in labels
++    c = ctx(d)
++    overall = row(c, "overall")
++    assert (overall["converted"], overall["not_converted"], overall["resolved"], overall["rate"]) == (3, 2, 5, 60.0)
++    assert overall["too_few"] and TOO_FEW == 10
++    assert row(c, "library", "Movies")["rate"] == 100.0 and row(c, "library", "TV")["rate"] == 0.0
++    assert row(c, "source", "trending this week")["not_converted"] == 2
++    for i in range(6):                                              # 11 resolved: readable
++        rec(d, run, "movie", 300 + i, "converted", NOW - 80 * DAY)
++    d.conn.commit()
++    assert not row(ctx(d), "overall")["too_few"]
 +
 +
-+def test_collect_keeps_the_friendly_name(tmp_path, monkeypatch):
-+    """The snapshot's plays carry Tautulli's friendly_name next to the username."""
-+    row = {"user_id": 7, "user": "priya_r93", "friendly_name": "Priya", "date": 1, "percent_complete": 100,
-+           "watched_status": 1, "rating_key": 5, "media_type": "movie", "title": "T", "grandparent_title": "",
-+           "play_duration": 6000, "duration": 6000, "parent_media_index": None, "media_index": None}
-+    empty = SimpleNamespace(tags=lambda: {}, movies=lambda: [], series=lambda: [], exclusions=lambda: [])
-+    clients = SimpleNamespace(plex=SimpleNamespace(section_items=lambda sid: []), radarr=empty, sonarr=empty,
-+                              seerr=SimpleNamespace(requests=lambda: []), provider=None, tmdb=None,
-+                              tautulli=SimpleNamespace(history=lambda sid, after: [dict(row)]))
-+    monkeypatch.setattr(collect_mod.Resolver, "resolve_play",
-+                        lambda self, p: SimpleNamespace(tmdb_id=99, media_type="movie", source="test"))
-+    c = cfg()
-+    c.plex_sections = {"1": "movies"}
-+    snap = collect_mod.collect(c, clients, DB(tmp_path / "e.db"))
-+    assert [(p["user"], p["friendly_name"]) for p in snap["plays"]] == [("priya_r93", "Priya")]
-+
-+
-+# ---- first-pass additions by the test engineer ----
-+
-+import pytest
-+
-+from recommender import archive
-+from recommender.archive import Recorder
-+from recommender.explain import replay
-+from recommender.feedback.digest_render import safe
-+from recommender.llm import build_prompt
-+from recommender.profile import build_profiles
-+
-+
-+def _picked(d, run):
-+    return d.conn.execute("SELECT c.media_type, c.tmdb_id FROM candidate c WHERE c.run_id = ? AND c.outcome = 'picked'"
-+                          " AND EXISTS (SELECT 1 FROM candidate_seed s WHERE s.run_id = c.run_id AND s.lane = c.lane"
-+                          " AND s.cand_tmdb_id = c.tmdb_id)", (run,)).fetchall()
-+
-+
-+def test_replay_identical_with_friendly_names(tmp_path):
-+    """A recorded run whose snapshot carries friendly names replays to the same picks."""
-+    snap = friendly_snapshot()
-+    d = DB(tmp_path / "engine.db")
-+    snap_run = d.start_run("collect")
-+    d.save_snapshot(snap_run, snap)
++def test_pending_until_date(tmp_path):
++    d = DB(tmp_path / "e.db")
 +    run = d.start_run("run")
-+    tmdb = Tmdb("k", d, transport=fixture_transport([]), retries=0)
-+    rec = Recorder()
-+    tmdb.recorder = rec
-+    live = run_cycle(cfg(), snap, tmdb, d, None, today=TODAY, recommended=recommended(), llm_suggestions=llm_suggestions())
-+    tmdb.recorder = None
-+    persist_cycle(d, run, live, cfg=cfg(), snapshot_run_id=snap_run, trigger="manual")
-+    archive.save(d, run, rec)
-+    d.finish_run(run, "ok")
-+    res = replay(d, run)
-+    assert res.identical, res.diff()
-+    assert all(v["recorded"] for v in res.lanes.values())
++    imp = dt.datetime(2026, 11, 20, 9, 0, tzinfo=TZ).timestamp()
++    rec(d, run, "movie", 1, "imported", imp)
++    rec(d, run, "movie", 2, "imported", imp + 5 * DAY)
++    rec(d, run, "movie", 3, "added")                                # not imported yet
++    d.conn.commit()
++    r = row(ctx(d), "overall")
++    assert r["pending"] == 3 and r["resolved"] == 0 and r["rate"] is None
++    assert r["next_resolves"] == "Tue 19 Jan 2027" and r["pending_until"] == "Sun 24 Jan 2027"
 +
 +
-+def test_old_snapshot_without_friendly_name_key(tmp_path):
-+    """Snapshots from before T24b have no friendly_name key: no crash, display_name NULL, usernames shown."""
-+    assert all("friendly_name" not in p for p in snapshot()["plays"])
-+    d, run, _ = record(tmp_path, snapshot())
-+    assert d.conn.execute("SELECT COUNT(*) FROM seed_user WHERE run_id = ?", (run,)).fetchone()[0] > 0
-+    assert d.conn.execute("SELECT COUNT(*) FROM seed_user WHERE display_name IS NOT NULL").fetchone()[0] == 0
-+    c = _picked(d, run)[0]
-+    seeds = explain(d, run_id=run, media_type=c[0], tmdb_id=c[1])["seeds"]
-+    shown = {n for s in seeds for n in s["finished_by"] + s["engaged_by"]}
-+    assert shown and shown <= set(FRIENDLY)                           # the recorded usernames
++def test_seen_it_separate(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    a = rec(d, run, "movie", 1, "not_converted", NOW - 80 * DAY)
++    rec(d, run, "movie", 2, "not_converted", NOW - 80 * DAY)
++    rec(d, run, "movie", 3, "converted", NOW - 80 * DAY)
++    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, answer, created_at, updated_at)"
++                   " VALUES ('digest', 1, ?, '9', 'seen', 0, 0)", (a,))
++    d.conn.commit()
++    r = row(ctx(d), "overall")
++    assert (r["seen"], r["not_converted"], r["resolved"], r["rate"]) == (1, 1, 2, 50.0)   # seen isn't a miss
 +
 +
-+def test_llm_prompt_never_contains_friendly_names(tmp_path):
++def test_new_release_slot_vs_baseline(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    c0 = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1", (run,)).fetchone()
++    d.conn.execute("UPDATE candidate SET slot = 'new_release' WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
++                   (run, c0["lane"], c0["tmdb_id"]))
++    d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                   " added_at, imported_at, status) VALUES (?, ?, ?, ?, 'NR', 0.5, '[]', '{}', 0, 1, 'converted')",
++                   (run, c0["lane"], c0["media_type"], c0["tmdb_id"]))
++    d.conn.commit()
++    c = ctx(d)
++    assert row(c, "new_release")["converted"] == 1
++    assert c["baseline"]["rate_in_window_pct"] == DESIGN_BASELINE["rate_in_window_pct"]   # none recorded yet
++    d.conn.execute("INSERT INTO kv VALUES (?, ?)", (BASELINE_KEY, json.dumps({"at": NOW, "rate_in_window_pct": 38.2,
++                                                                               "resolved": 120})))
++    d.conn.commit()
++    assert ctx(d)["baseline"]["rate_in_window_pct"] == 38.2
++
++
++def test_disk_vs_threshold(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("collect")
++    tb = 10 ** 12
++    d.save_snapshot(run, {"collected_at": "2026-11-30T16:00:00+00:00", "plays": [],
++                          "radarr": [{"tags": ["recommended"], "size": int(1.2 * tb)},
++                                     {"tags": ["recommended-past"], "size": int(0.5 * tb)},
++                                     {"tags": ["pmm"], "size": 5 * tb}],
++                          "sonarr": [{"tags": ["recommended"], "size": int(0.4 * tb)}]})
++    c = ctx(d)["disk"]
++    assert c["by_tag"] == {"recommended": 1.6, "recommended-past": 0.5} and c["total_tb"] == 2.1
++    assert c["pct"] == 84.0 and not c["over"]
++    over = scoreboard_context(d, now=NOW, window_days=60, disk_alert_tb=2.0)["disk"]
++    assert over["over"]
++    assert scoreboard_context(DB(tmp_path / "empty.db"), now=NOW, window_days=60, disk_alert_tb=2.5)["disk"]["known"] is False
++
++
++def test_excluded_seeds_shown_with_reason(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    s = d.conn.execute("SELECT * FROM seed WHERE run_id = ? LIMIT 1", (run,)).fetchone()
++    d.conn.execute("UPDATE seed SET excluded_by = 'kids title (maintainerr_keep_kids)' WHERE run_id = ? AND lane = ?"
++                   " AND tmdb_id = ?", (run, s["lane"], s["tmdb_id"]))
++    d.conn.commit()
++    t = taste_context(d)
++    lane = next(l for l in t["lanes"] if l["lane"] == s["lane"])
++    assert lane["excluded"] == [{"title": s["title"], "why": "kids title (maintainerr_keep_kids)"}]
++    assert lane["seeds"] and lane["genres"] and t["run"]["id"] == run
++    assert "aren't left out of seeds yet" in t["kids_rule"]          # honest until T29 applies it
++    assert taste_context(DB(tmp_path / "empty.db"))["lanes"] == []
++
++
++def test_pages_render(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    rec(d, run, "movie", 999999, "converted", NOW - 80 * DAY)
++    d.conn.commit()
++    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
++    c = TestClient(app, base_url=BASE)
++    page = c.get("/scoreboard").text
++    assert "Watch rate" in page and "too few to read" in page and "40.6%" in page
++    taste = c.get("/taste").text
++    assert "Top seeds" in taste and "Genres" in taste and "maintainerr_keep_kids" in taste
++
++
++class FakeRadarr:
++    def __init__(self, fail=False):
++        self.fail = fail
++
++    def movie_history(self, movie_id):
++        if self.fail:
++            raise ConnectionError("radarr down")
++        return [{"eventType": "downloadFolderImported", "date": "2026-08-01T00:00:00Z"}]
++
++
++def test_engine_records_the_baseline_weekly_and_best_effort(tmp_path):
++    d = DB(tmp_path / "e.db")
++    snap = {"radarr": [{"id": i, "tmdb_id": 10 + i, "tags": ["pmm"], "has_file": True, "file_added": None} for i in range(4)],
++            "plays": [{"media_type": "movie", "tmdb_id": 10, "percent_complete": 90,
++                       "date": dt.datetime(2026, 8, 10, tzinfo=dt.timezone.utc).timestamp(), "user": "u"}]}
++    assert record_baseline(d, snap, FakeRadarr(), window_days=60, now=NOW) is None
++    v = json.loads(d.conn.execute("SELECT value FROM kv WHERE key = ?", (BASELINE_KEY,)).fetchone()[0])
++    assert (v["resolved"], v["converted"], v["rate_in_window_pct"]) == (4, 1, 25.0)
++    calls = []
++    assert record_baseline(d, snap, type("R", (), {"movie_history": lambda s, m: calls.append(m) or []})(),
++                           window_days=60, now=NOW + DAY) is None
++    assert calls == []                                              # measured less than a week ago: skipped
++    d2 = DB(tmp_path / "f.db")
++    msg = record_baseline(d2, snap, FakeRadarr(fail=True), window_days=60, now=NOW)
++    assert msg and msg.startswith("baseline not recorded")          # reported, never raised
++    assert d2.conn.execute("SELECT 1 FROM kv WHERE key = ?", (BASELINE_KEY,)).fetchone() is None
++
++
++def test_dry_runs_never_record_the_baseline(tmp_path, monkeypatch):
++    from recommender import cli
++    from test_lineage import _fake_run_once_env
++    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    called = []
++    monkeypatch.setattr(cli, "record_baseline", lambda *a, **k: called.append(1))
++    cli.run_once(c, d, clients, secrets, dry_run=True, no_llm=True)
++    assert called == []
++    cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True)
++    assert called == [1]
++
++
++# ---- first-pass additions (test engineer) ----
++
++def _seen(d, rec_id):
++    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, answer, created_at, updated_at)"
++                   " VALUES ('digest', 1, ?, '9', 'seen', 0, 0)", (rec_id,))
++
++
++def test_multi_source_pick_counts_under_each_source(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    rec(d, run, "movie", 1, "converted", NOW - 80 * DAY, sources='["seed_recs", "trending"]')
++    d.conn.commit()
++    c = ctx(d)
++    assert row(c, "source", "trending this week")["converted"] == 1
++    assert sum(1 for r in c["rows"] if r["kind"] == "source" and r["converted"] == 1) == 2
++    assert row(c, "overall")["converted"] == 1                      # but once overall
++
++
++def test_failed_download_not_in_rate(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    rec(d, run, "movie", 1, "converted", NOW - 80 * DAY)
++    rec(d, run, "movie", 2, "failed_download")
++    d.conn.commit()
++    r = row(ctx(d), "overall")
++    assert (r["failed"], r["resolved"], r["rate"]) == (1, 1, 100.0)
++
++
++def test_converted_and_seen_stays_converted(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    a = rec(d, run, "movie", 1, "converted", NOW - 80 * DAY)
++    _seen(d, a)
++    d.conn.commit()
++    r = row(ctx(d), "overall")
++    assert (r["converted"], r["seen"], r["resolved"]) == (1, 0, 1)
++
++
++def test_seen_from_non_digest_source_is_still_a_miss(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    a = rec(d, run, "movie", 1, "not_converted", NOW - 80 * DAY)
++    d.conn.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, answer, created_at, updated_at)"
++                   " VALUES ('web', 1, ?, '9', 'seen', 0, 0)", (a,))
++    d.conn.commit()
++    r = row(ctx(d), "overall")
++    assert (r["seen"], r["not_converted"]) == (0, 1)
++
++
++def test_too_few_boundary_exactly_10(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    for i in range(9):
++        rec(d, run, "movie", i, "converted", NOW - 80 * DAY)
++    d.conn.commit()
++    assert row(ctx(d), "overall")["too_few"]
++    rec(d, run, "movie", 99, "not_converted", NOW - 80 * DAY)
++    d.conn.commit()
++    r = row(ctx(d), "overall")
++    assert r["resolved"] == 10 and not r["too_few"] and r["rate"] == 90.0
++
++
++def test_pending_date_across_dst(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    # imported 23:30 Chicago on 2026-01-10 (CST); +60 days of seconds lands after the March DST change,
++    # still on 11 Mar local (23:30 CST + 60*86400s = 00:30 CDT 12 Mar would be wrong if naive; accept the real clock value)
++    imp = dt.datetime(2026, 1, 10, 23, 30, tzinfo=TZ).timestamp()
++    rec(d, run, "movie", 1, "imported", imp)
++    d.conn.commit()
++    later = scoreboard_context(d, now=imp, window_days=60, disk_alert_tb=2.5)   # asked before it resolves
++    got = row(later, "overall")["pending_until"]
++    want = dt.datetime.fromtimestamp(imp + 60 * DAY, TZ).strftime("%a %d %b %Y")
++    assert got == want
++    assert row(ctx(d), "overall")["pending_until"] == "the next run"   # window over, lifecycle not yet run
++
++
++def test_pending_dates_from_two_imports_next_and_last(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    rec(d, run, "movie", 1, "imported", NOW - 10 * DAY)
++    rec(d, run, "movie", 2, "imported", NOW - 1 * DAY)
++    d.conn.commit()
++    r = row(ctx(d), "overall")
++    assert r["next_resolves"] != r["pending_until"]
++
++
++def test_disk_item_with_both_tags_counted_once_in_the_total(tmp_path):
++    """An item carrying both tags shows under both tag lines but counts once in the total."""
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("collect")
++    tb = 10 ** 12
++    d.save_snapshot(run, {"collected_at": "2026-11-30T16:00:00+00:00", "plays": [],
++                          "radarr": [{"tags": ["recommended", "recommended-past"], "size": tb}], "sonarr": []})
++    c = ctx(d)["disk"]
++    assert c["by_tag"] == {"recommended": 1.0, "recommended-past": 1.0}
++    assert c["total_tb"] == 1.0
++
++
++def test_disk_missing_or_null_size_and_tags(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("collect")
++    d.save_snapshot(run, {"collected_at": "2026-11-30T16:00:00+00:00", "plays": [],
++                          "radarr": [{"tags": ["recommended"]}, {"tags": ["recommended"], "size": None}, {"size": 5}],
++                          "sonarr": [{"tags": None, "size": 7}]})
++    c = ctx(d)["disk"]
++    assert c["known"] and c["total_tb"] == 0.0 and not c["over"]
++
++
++def test_disk_threshold_boundary_is_over(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("collect")
++    d.save_snapshot(run, {"collected_at": "2026-11-30T16:00:00+00:00", "plays": [],
++                          "radarr": [{"tags": ["recommended"], "size": int(2.5e12)}], "sonarr": []})
++    assert ctx(d)["disk"]["over"] and ctx(d)["disk"]["pct"] == 100.0
++
++
++def test_disk_alert_threshold_must_be_positive():
++    import pytest
++    from pydantic import ValidationError
++
++    from recommender.config import Config
++    with pytest.raises(ValidationError):
++        Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
++                               "console": {"disk_alert_tb": 0}})
++
++
++def test_malformed_baseline_kv_falls_back_to_design(tmp_path):
++    d = DB(tmp_path / "e.db")
++    d.conn.execute("INSERT INTO kv VALUES (?, ?)", (BASELINE_KEY, "{not json"))
++    d.conn.commit()
++    assert ctx(d)["baseline"]["rate_in_window_pct"] == DESIGN_BASELINE["rate_in_window_pct"]
++
++
++def test_taste_malformed_profile_body_skipped(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    lanes = [r["lane"] for r in d.conn.execute("SELECT lane FROM profile WHERE run_id = ?", (run,))]
++    d.conn.execute("UPDATE profile SET body = '{broken' WHERE run_id = ? AND lane = ?", (run, lanes[0]))
++    d.conn.commit()
++    t = taste_context(d)
++    broken = next(l for l in t["lanes"] if l["lane"] == lanes[0])
++    assert broken["gaps"] == ["this lane's profile couldn't be read"] and broken["genres"] == []
++    assert broken["seeds"]                                          # seeds come from the seed table regardless
++
++
++def test_taste_ignores_dry_run_profiles(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    d.conn.execute("UPDATE run SET kind = 'dry-run' WHERE id = ?", (run,))
++    d.conn.commit()
++    assert taste_context(d)["lanes"] == []
++
++
++def test_scoreboard_html_for_group_with_no_rate_and_pending(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    rec(d, run, "movie", 1, "imported", NOW - 5 * DAY)
++    rec(d, run, "movie", 2, "added")
++    d.conn.commit()
++    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
++    page = TestClient(app, base_url=BASE).get("/scoreboard").text
++    assert "no resolved picks yet" in page
++    assert "next " in page and "last until" in page
++    assert "None%" not in page
++
++
++def test_scoreboard_html_empty_db(tmp_path):
++    d = DB(tmp_path / "e.db")
++    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
++    c = TestClient(app, base_url=BASE)
++    assert c.get("/scoreboard").status_code == 200 and "No picks yet" in c.get("/scoreboard").text
++    assert c.get("/taste").status_code == 200
++
++
++def test_baseline_exactly_six_days_old_is_remeasured(tmp_path):
++    d = DB(tmp_path / "e.db")
++    snap = {"radarr": [{"id": 1, "tmdb_id": 11, "tags": ["pmm"], "has_file": True, "file_added": None}], "plays": []}
++    d.conn.execute("INSERT INTO kv VALUES (?, ?)", (BASELINE_KEY, json.dumps({"at": NOW - 6 * DAY})))
++    d.conn.commit()
++    calls = []
++    fake = type("R", (), {"movie_history": lambda s, m: calls.append(m) or []})()
++    assert record_baseline(d, snap, fake, window_days=60, now=NOW) is None
++    assert calls == [1]
++    d.conn.execute("UPDATE kv SET value = ? WHERE key = ?", (json.dumps({"at": NOW - 6 * DAY + 1}), BASELINE_KEY))
++    d.conn.commit()
++    calls.clear()
++    record_baseline(d, snap, fake, window_days=60, now=NOW)
++    assert calls == []
++
++
++def test_baseline_no_pmm_movies_is_a_noop(tmp_path):
++    d = DB(tmp_path / "e.db")
++    snap = {"radarr": [{"id": 1, "tmdb_id": 11, "tags": ["recommended"], "has_file": True}], "plays": []}
++    assert record_baseline(d, snap, FakeRadarr(), window_days=60, now=NOW) is None
++    assert d.conn.execute("SELECT 1 FROM kv WHERE key = ?", (BASELINE_KEY,)).fetchone() is None
++
++
++def test_baseline_failure_message_has_no_exception_text(tmp_path):
++    d = DB(tmp_path / "e.db")
++    snap = {"radarr": [{"id": 1, "tmdb_id": 11, "tags": ["pmm"], "has_file": True}], "plays": []}
++    class Boom:
++        def movie_history(self, m):
++            raise ConnectionError("http://10.0.0.5:7878/api?apikey=SECRET")
++    msg = record_baseline(d, snap, Boom(), window_days=60, now=NOW)
++    assert msg and "SECRET" not in msg and "10.0.0.5" not in msg
++
++
++def test_run_report_shows_baseline_failure(tmp_path, monkeypatch):
++    from recommender import cli
++    from test_lineage import _fake_run_once_env
++    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    monkeypatch.setattr(cli, "record_baseline", lambda *a, **k: "baseline not recorded: ConnectionError")
++    out = cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True)
++    report = open(out["report"]).read() if isinstance(out, dict) and "report" in out else ""
++    assert "baseline not recorded: ConnectionError" in report
++
++
++
++# --- T25 review fixes -----------------------------------------------------------------------------
++def test_tv_new_release_picks_are_not_compared_to_the_movie_baseline(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    for lane in ("movie", "tv"):
++        c0 = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked' AND lane = ? LIMIT 1",
++                            (run, lane)).fetchone()
++        d.conn.execute("UPDATE candidate SET slot = 'new_release' WHERE run_id = ? AND lane = ? AND tmdb_id = ?",
++                       (run, lane, c0["tmdb_id"]))
++        d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                       " added_at, imported_at, status) VALUES (?, ?, ?, ?, 'x', 0.5, '[]', '{}', 0, 1, 'converted')",
++                       (run, lane, c0["media_type"], c0["tmdb_id"]))
++    d.conn.commit()
++    c = ctx(d)
++    assert row(c, "new_release")["converted"] == 1 and row(c, "new_release")["name"] == "New-release slot (movies)"
++    assert row(c, "new_release_tv")["converted"] == 1
++
++
++def test_picks_without_slot_data_are_a_shown_gap(tmp_path):
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    rec(d, run, "movie", 1, "converted", NOW - 80 * DAY)              # no candidate row: made before lineage
++    d.conn.commit()
++    c = ctx(d)
++    assert c["no_slot"] == 1 and not [r for r in c["rows"] if r["kind"].startswith("new_release")]
++
++
++def test_baseline_without_a_rate_falls_back_and_shows_its_date(tmp_path):
++    d = DB(tmp_path / "e.db")
++    d.conn.execute("INSERT INTO kv VALUES (?, ?)", (BASELINE_KEY, json.dumps({"at": NOW, "rate_in_window_pct": None,
++                                                                               "resolved": 0})))
++    d.conn.commit()
++    assert ctx(d)["baseline"]["rate_in_window_pct"] == 40.6
++    d.conn.execute("UPDATE kv SET value = ? WHERE key = ?", (json.dumps({"at": NOW, "rate_in_window_pct": 30.0,
++                                                                         "resolved": 4}), BASELINE_KEY))
++    d.conn.commit()
++    b = ctx(d)["baseline"]
++    assert b["measured"] == "Tue 01 Dec 2026" and b["too_few"]
++
++
++def test_taste_survives_a_wrong_shaped_profile(tmp_path):
++    d, run, _ = recorded_run(tmp_path)
++    lane = d.conn.execute("SELECT lane FROM profile WHERE run_id = ? LIMIT 1", (run,)).fetchone()[0]
++    for body in ('["a list"]', '{"genres": {"Drama": "lots"}}'):
++        d.conn.execute("UPDATE profile SET body = ? WHERE run_id = ? AND lane = ?", (body, run, lane))
++        d.conn.commit()
++        t = taste_context(d)
++        assert next(l for l in t["lanes"] if l["lane"] == lane)["gaps"]
++
++
++def test_baseline_failure_rolls_back_the_open_transaction(tmp_path):
++    """first_import's cache write times out mid-transaction: record_baseline itself rolls it back."""
++    import sqlite3
++    d = DB(tmp_path / "e.db")
++    snap = {"radarr": [{"id": 1, "tmdb_id": 11, "tags": ["pmm"], "has_file": True, "file_added": None}], "plays": []}
++
++    def locked_cache_put(key, value):
++        d.conn.execute("INSERT INTO kv VALUES ('half', 'written')")    # the implicit BEGIN is now open
++        raise sqlite3.OperationalError("database is locked")
++    d.cache_put = locked_cache_put
++    msg = record_baseline(d, snap, FakeRadarr(), window_days=60, now=NOW)
++    assert msg == "baseline not recorded: OperationalError"
++    assert not d.conn.in_transaction
++    assert d.conn.execute("SELECT 1 FROM kv WHERE key = 'half'").fetchone() is None
++
++
++def test_baseline_runs_after_the_archive_is_saved(tmp_path, monkeypatch):
++    from recommender import archive, cli
++    from test_lineage import _fake_run_once_env
++    c, d, clients, secrets = _fake_run_once_env(tmp_path, monkeypatch)
++    order = []
++    real = archive.record_run
++    monkeypatch.setattr(archive, "record_run", lambda *a, **k: order.append("archive") or real(*a, **k))
++    monkeypatch.setattr(cli, "record_baseline", lambda *a, **k: order.append("baseline") or "baseline not recorded: X")
++    s = cli.run_once(c, d, clients, secrets, dry_run=False, no_llm=True)
++    assert order == ["archive", "baseline"] and "baseline not recorded" in s["lineage"]
++
++
++def test_record_baseline_uses_the_per_movie_import_cache(tmp_path):
++    d = DB(tmp_path / "e.db")
++    snap = {"radarr": [{"id": i, "tmdb_id": 10 + i, "tags": ["pmm"], "has_file": True, "file_added": None} for i in range(3)],
++            "plays": []}
++    calls = []
++
++    class Counting(FakeRadarr):
++        def movie_history(self, movie_id):
++            calls.append(movie_id)
++            return super().movie_history(movie_id)
++    record_baseline(d, snap, Counting(), window_days=60, now=NOW)
++    assert sorted(calls) == [0, 1, 2]
++    record_baseline(d, snap, Counting(), window_days=60, now=NOW + 7 * DAY)   # past the weekly gate
++    assert sorted(calls) == [0, 1, 2]                                # every import date came from the cache
++
++
++def test_scoreboard_html_shows_resolved_pending_and_disk(tmp_path):
 +    d = DB(tmp_path / "engine.db")
-+    snap = friendly_snapshot()
-+    for p in snap["plays"]:
-+        p["friendly_name"] = "ZZQ-" + p["user"]
-+    profiles = build_profiles(snap, Tmdb("k", d, transport=fixture_transport([]), retries=0))
-+    assert profiles
-+    assert any(v.display_name for pr in profiles.values() for s in pr.seeds for v in s.viewers)   # non-vacuous
-+    for lane, pr in profiles.items():
-+        prompt = build_prompt(lane, pr, 5)
-+        assert "ZZQ" not in prompt
-+        assert not any(u in prompt for u in FRIENDLY if len(u) > 3 and f"{u} " in prompt)
-+
-+
-+def test_hostile_friendly_name_is_escaped_in_the_digest_text(tmp_path):
-+    d, run, _ = record(tmp_path, friendly_snapshot())
-+    hostile = "**Bo** @everyone"
-+    d.conn.execute("UPDATE seed_user SET display_name = ?", (hostile,))
++    run = d.start_run("collect")
++    d.save_snapshot(run, {"collected_at": "2026-11-30T16:00:00+00:00", "plays": [],
++                          "radarr": [{"tags": ["recommended"], "size": int(3e12)}], "sonarr": []})
++    live = d.start_run("run")
++    rec(d, live, "movie", 1, "converted", NOW - 80 * DAY)
++    rec(d, live, "movie", 2, "imported", NOW - 5 * DAY)
 +    d.conn.commit()
-+    for c in _picked(d, run):
-+        seeds = explain(d, run_id=run, media_type=c[0], tmdb_id=c[1])["seeds"]
-+        raw = display_reason(seeds, "stored", max_len=500)
-+        if hostile in raw or "Bo" in raw:
-+            out = safe(raw)
-+            assert "@everyone" not in out and "**Bo**" not in out
-+            return
-+    pytest.fail("no pick reason named a viewer")
-+
-+
-+def test_shared_friendly_name_is_still_two_graph_nodes(tmp_path):
-+    from recommender.console.graph import pick_graph
-+    d, run, _ = record(tmp_path, friendly_snapshot())
-+    d.conn.execute("UPDATE seed_user SET display_name = 'Sam'")
-+    d.conn.commit()
-+    ids = {r[0] for r in d.conn.execute("SELECT plex_user_id FROM seed_user WHERE run_id = ?", (run,))}
-+    assert len(ids) >= 2
-+    c = d.conn.execute("SELECT * FROM candidate WHERE run_id = ? AND outcome = 'picked'", (run,)).fetchall()
-+    best = 0
-+    for cand in c:
-+        rid = d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                             " added_at, status) VALUES (?, ?, ?, ?, ?, 0.5, '[]', '{}', ?, 'added')",
-+                             (run, cand["lane"], cand["media_type"], cand["tmdb_id"], cand["title"], time.time())).lastrowid
-+        viewers = [n["data"] for n in pick_graph(d, rid)["nodes"] if n["data"]["kind"] == "viewer"]
-+        if len(viewers) >= 2:
-+            assert all(v["label"] == "Sam" for v in viewers)
-+            assert len({v["id"] for v in viewers}) == len(viewers)
-+            best = len(viewers)
-+            break
-+    assert best >= 2, "no pick had two viewers to compare"
-+
-+
-+def test_latest_friendly_name_wins_when_it_changes(tmp_path):
-+    d, first, _ = record(tmp_path, friendly_snapshot())
-+    snap = snapshot()
-+    for p in snap["plays"]:
-+        p["friendly_name"] = "Priya Renamed" if p["user"] == "priya" else FRIENDLY.get(p["user"])
-+    record(tmp_path, snap, d)
-+    uid = d.conn.execute("SELECT plex_user_id FROM seed_user WHERE user_name = 'priya' LIMIT 1").fetchone()[0]
-+    assert display_names(d)[uid] == "Priya Renamed"
-+    c = _picked(d, first)[0]                                         # the older run shows the newer name
-+    seeds = explain(d, run_id=first, media_type=c[0], tmdb_id=c[1])["seeds"]
-+    shown = {n for s in seeds for n in s["finished_by"] + s["engaged_by"]}
-+    assert "Priya" not in shown
-+
-+
-+@pytest.mark.parametrize("value", ["", None])
-+def test_empty_friendly_name_is_none(tmp_path, monkeypatch, value):
-+    row = {"user_id": 7, "user": "priya_r93", "friendly_name": value, "date": 1, "percent_complete": 100,
-+           "watched_status": 1, "rating_key": 5, "media_type": "movie", "title": "T", "grandparent_title": "",
-+           "play_duration": 6000, "duration": 6000, "parent_media_index": None, "media_index": None}
-+    empty = SimpleNamespace(tags=lambda: {}, movies=lambda: [], series=lambda: [], exclusions=lambda: [])
-+    clients = SimpleNamespace(plex=SimpleNamespace(section_items=lambda sid: []), radarr=empty, sonarr=empty,
-+                              seerr=SimpleNamespace(requests=lambda: []), provider=None, tmdb=None,
-+                              tautulli=SimpleNamespace(history=lambda sid, after: [dict(row)]))
-+    monkeypatch.setattr(collect_mod.Resolver, "resolve_play",
-+                        lambda self, p: SimpleNamespace(tmdb_id=99, media_type="movie", source="test"))
-+    c = cfg()
-+    c.plex_sections = {"1": "movies"}
-+    snap = collect_mod.collect(c, clients, DB(tmp_path / "e.db"))
-+    assert snap["plays"][0]["friendly_name"] is None
-+
-+
-+def test_profile_empty_friendly_name_ignored():
-+    """build_profiles treats a falsy friendly_name as absent (display_name stays None)."""
-+    snap = snapshot()
-+    for p in snap["plays"]:
-+        p["friendly_name"] = ""
-+    from tempfile import TemporaryDirectory
-+    from pathlib import Path
-+    with TemporaryDirectory() as t:
-+        d = DB(Path(t) / "e.db")
-+        profiles = build_profiles(snap, Tmdb("k", d, transport=fixture_transport([]), retries=0))
-+        assert all(v.display_name is None for pr in profiles.values() for s in pr.seeds for v in s.viewers)
-+
-+
-+
-+def test_precedence_without_friendly_names_uses_the_username_not_seerr(tmp_path):
-+    """No friendly name recorded yet: the play's username, never Seerr's string (it can be an email)."""
-+    d, run, _ = record(tmp_path, snapshot())
-+    uid = d.conn.execute("SELECT plex_user_id FROM seed_user WHERE run_id = ? AND user_name = 'priya'", (run,)).fetchone()[0]
-+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (?, 'priya@example.com', '9', 'seerr')", (uid,))
-+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (999, 'NoPlays', '8', 'seerr')")
-+    d.conn.commit()
-+    names = display_names(d)
-+    assert names[uid] == "priya" and names[999] == "NoPlays"           # Seerr only for people without plays
-+
-+
-+def test_one_person_named_once_after_a_username_change(tmp_path):
-+    d, run, _ = record(tmp_path, friendly_snapshot())
-+    row = d.conn.execute("SELECT * FROM seed_user WHERE run_id = ? AND finished = 1 LIMIT 1", (run,)).fetchone()
-+    d.conn.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name, engagement, finished,"
-+                   " share, display_name) VALUES (?, ?, ?, ?, ?, 'old_handle', 0.1, 0, 0.0, ?)",
-+                   (run, row["lane"], row["media_type"], row["tmdb_id"], row["plex_user_id"], row["display_name"]))
-+    d.conn.commit()
-+    c = d.conn.execute("SELECT c.media_type, c.tmdb_id FROM candidate c JOIN candidate_seed s ON s.run_id = c.run_id"
-+                       " AND s.lane = c.lane AND s.cand_tmdb_id = c.tmdb_id AND s.seed_tmdb_id = ? WHERE c.run_id = ?"
-+                       " AND c.lane = ? LIMIT 1", (row["tmdb_id"], run, row["lane"])).fetchone()
-+    seed = next(s for s in explain(d, run_id=run, media_type=c[0], tmdb_id=c[1])["seeds"] if s["tmdb_id"] == row["tmdb_id"])
-+    everyone = seed["finished_by"] + seed["engaged_by"]
-+    assert everyone.count(row["display_name"]) == 1 and row["display_name"] in seed["finished_by"]
-+
-+
-+def test_latest_name_follows_the_data_not_the_run_id(tmp_path):
-+    """A dry run over an old snapshot (a higher run id, older data) doesn't bring back an old name."""
-+    d, newer, _ = record(tmp_path, friendly_snapshot())
-+    uid = d.conn.execute("SELECT plex_user_id FROM seed_user WHERE run_id = ? AND user_name = 'priya'", (newer,)).fetchone()[0]
-+    old_snap_run = d.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (1, 'collect', 'ok')").lastrowid
-+    d.conn.execute("UPDATE run SET id = 0 WHERE id = ?", (old_snap_run,))            # an older snapshot
-+    dry = d.conn.execute("INSERT INTO run (started_at, kind, status, snapshot_run_id) VALUES (2, 'dry-run', 'ok', 0)").lastrowid
-+    d.conn.execute("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name, finished, display_name)"
-+                   " VALUES (?, 'movie', 'movie', 1, ?, 'priya', 1, 'Old Priya')", (dry, uid))
-+    d.conn.commit()
-+    assert dry > newer and display_names(d)[uid] == "Priya"
-+
-+
-+def test_collect_maps_a_missing_or_empty_friendly_name_to_none(tmp_path, monkeypatch):
-+    for value in (None, ""):
-+        row = {"user_id": 7, "user": "u", "date": 1, "percent_complete": 100, "watched_status": 1, "rating_key": 5,
-+               "media_type": "movie", "title": "T", "grandparent_title": "", "play_duration": 1, "duration": 1,
-+               "parent_media_index": None, "media_index": None}
-+        if value is not None:
-+            row["friendly_name"] = value
-+        empty = SimpleNamespace(tags=lambda: {}, movies=lambda: [], series=lambda: [], exclusions=lambda: [])
-+        clients = SimpleNamespace(plex=SimpleNamespace(section_items=lambda sid: []), radarr=empty, sonarr=empty,
-+                                  seerr=SimpleNamespace(requests=lambda: []), provider=None, tmdb=None,
-+                                  tautulli=SimpleNamespace(history=lambda sid, after, r=row: [dict(r)]))
-+        monkeypatch.setattr(collect_mod.Resolver, "resolve_play",
-+                            lambda self, p: SimpleNamespace(tmdb_id=99, media_type="movie", source="test"))
-+        c = cfg()
-+        c.plex_sections = {"1": "movies"}
-+        assert collect_mod.collect(c, clients, DB(tmp_path / f"e{value!r}.db"))["plays"][0]["friendly_name"] is None
-diff --git a/tests/test_pipeline_golden.py b/tests/test_pipeline_golden.py
-index 0e37c5b..5adfee0 100644
---- a/tests/test_pipeline_golden.py
-+++ b/tests/test_pipeline_golden.py
-@@ -285,7 +285,8 @@ def test_profile_to_dict_with_viewers_is_plain_and_prompt_is_unchanged():
-         json.dumps(d)                                           # plain data, serialisable
-         assert all(isinstance(s["viewers"], list) for s in d["seeds"])
-         assert any(s["viewers"] for s in d["seeds"])
--        assert set(d["seeds"][0]["viewers"][0]) == {"user_name", "plex_user_id", "engagement", "finished", "share"}
-+        assert set(d["seeds"][0]["viewers"][0]) == {"user_name", "plex_user_id", "engagement", "finished", "share",
-+                                                    "display_name"}
-         stripped = dataclasses.replace(
-             r.profile, seeds=[dataclasses.replace(s, viewers=[]) for s in r.profile.seeds])
-         prompt = build_prompt(r.lane, r.profile, 10)
++    from recommender.console.main import build as b
++    page = TestClient(b(_cfg(tmp_path), _secrets(), d)[0], base_url=BASE).get("/scoreboard").text
++    assert "<th>Resolved</th>" in page and "over the alert threshold" in page and "3.0 TB of 2.5 TB" in page
++    assert "last until" in page and "Slot not recorded for 2 picks" in page
 diff --git a/tests/test_web_perf.py b/tests/test_web_perf.py
-index 09dbf3f..bf333d3 100644
+index bf333d3..fc1a2d7 100644
 --- a/tests/test_web_perf.py
 +++ b/tests/test_web_perf.py
-@@ -30,8 +30,8 @@ def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
-             for s in range(25):
-                 sid = 900000 + s
-                 seeds.append((run, lane, mt, sid, f"Seed {s}", 2000, s + 1, 0.1, 0.1, 2, 3, "[]", None))
--                for u in ("alex", "jo", "kai"):
--                    seed_users.append((run, lane, mt, sid, 1, u, 0.5, 1, 0.3))
-+                for ui, u in enumerate(("alex", "jo", "kai")):
-+                    seed_users.append((run, lane, mt, sid, ui + 1, u, 0.5, 1, 0.3, u.title()))
-             for i in range(candidates_per_lane):
-                 tid = week * 100000 + li * 10000 + i
-                 outcome = "picked" if i < cap else "ranked" if i < 300 else "dropped"
-@@ -45,7 +45,7 @@ def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
-                         edges.append((run, lane, mt, tid, 900000 + s, "forward", 0.01))
-         c.executemany("INSERT INTO seed VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", seeds)
-         c.executemany("INSERT INTO seed_user (run_id, lane, media_type, tmdb_id, plex_user_id, user_name, engagement,"
--                      " finished, share) VALUES (?,?,?,?,?,?,?,?,?)", seed_users)
-+                      " finished, share, display_name) VALUES (?,?,?,?,?,?,?,?,?,?)", seed_users)
-         c.executemany("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, year, sources, outcome,"
-                       " drop_reason, score, base_score, rank, features, multipliers, mmr_penalty, new_release, reason,"
-                       " pick_rank, slot, main_genre, genres) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", cand)
-@@ -58,8 +58,9 @@ def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
-                     " features, added_at, imported_at, status) VALUES (?, ?, ?, ?, ?, 2020, 0.5, '[]', 'Because', '{}',"
-                     " ?, ?, 'imported')", (run, lane, mt, tid, f"Title {tid}", started, started + 86400)).lastrowid
-                 for u in range(5):
--                    c.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, answer, created_at,"
--                              " updated_at) VALUES ('digest', ?, ?, ?, 'want', ?, ?)", (week, rec_id, str(u), started, started))
-+                    c.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer,"
-+                              " created_at, updated_at) VALUES ('digest', ?, ?, ?, ?, 'want', ?, ?)",
-+                              (week, rec_id, str(u), (u % 3) + 1 if u < 3 else None, started, started))
+@@ -61,6 +61,20 @@ def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
+                     c.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer,"
+                               " created_at, updated_at) VALUES ('digest', ?, ?, ?, ?, 'want', ?, ?)",
+                               (week, rec_id, str(u), (u % 3) + 1 if u < 3 else None, started, started))
++    # a prod-sized snapshot (two years of plays, the whole library) and the latest run's profiles: the
++    # scoreboard parses the snapshot and the taste page reads the profiles on every request
++    snap_run = c.execute("INSERT INTO run (started_at, kind, status) VALUES (?, 'collect', 'ok')", (t0 + 364 * 86400,)).lastrowid
++    snap = {"collected_at": "2026-11-30T16:00:00+00:00",
++            "plays": [{"user": f"u{k % 25}", "user_id": k % 25, "tmdb_id": k % 3000, "media_type": "movie",
++                       "percent_complete": 90, "date": t0 + k * 900, "friendly_name": f"U{k % 25}"} for k in range(30000)],
++            "radarr": [{"id": k, "tmdb_id": k, "tags": ["recommended"] if k % 10 == 0 else ["pmm"], "size": 8 * 10 ** 9}
++                       for k in range(2000)],
++            "sonarr": [{"id": k, "tags": ["recommended-past"] if k % 7 == 0 else [], "size": 30 * 10 ** 9} for k in range(500)]}
++    c.execute("INSERT INTO snapshot VALUES (?, ?)", (snap_run, json.dumps(snap)))
++    for lane, mt, cap in LANES:
++        c.execute("INSERT INTO profile (run_id, lane, body) VALUES (?, ?, ?)",
++                  (run, lane, json.dumps({"genres": {f"G{g}": 1 / 20 for g in range(20)}, "users_counted": 25,
++                                          "seeds": [{"title": f"Seed {s}"} for s in range(25)]})))
      for i in range(20):                                             # dry runs and previews: full candidate sets
          kind = "dry-run" if i % 2 else "preview"
          started = t0 + i * 3 * 86400 + 3600
+@@ -87,10 +101,12 @@ def test_pages_under_2s_synthetic_year(tmp_path):
+     client = TestClient(app, base_url=BASE)
+     tid = d.conn.execute("SELECT tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'ranked' LIMIT 1", (run,)).fetchone()[0]
+     assert "Preview title" in client.get("/picks?live=0").text      # the not-live list is really exercised
++    assert "TB of" in client.get("/scoreboard").text and "Top seeds" in client.get("/taste").text   # the real paths
+     for path in ("/", "/picks", "/picks?lane=tv&status=imported", "/picks?live=0", "/picks?live=0&lane=tv",
+                  f"/picks/{rec_id}",
+                  f"/runs/{run}", f"/runs/{run}/why/movie/{tid}", f"/api/graph?rec={rec_id}",
+-                 f"/api/graph?rec={rec_id}&widen=week", f"/api/graph?run={run}", f"/graph?rec={rec_id}"):
++                 f"/api/graph?rec={rec_id}&widen=week", f"/api/graph?run={run}", f"/graph?rec={rec_id}",
++                 "/scoreboard", "/taste"):
+         t = time.perf_counter()
+         r = client.get(path)
+         took = time.perf_counter() - t

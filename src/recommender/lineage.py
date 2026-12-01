@@ -203,3 +203,37 @@ def viewer_name(names: dict[int, str], plex_user_id: int | None, recorded: str |
     if plex_user_id is not None and plex_user_id in names:
         return names[plex_user_id]
     return recorded or "a Plex account (name unknown)"
+
+
+BASELINE_KEY = "baseline_watch_rate"
+BASELINE_EVERY_S = 6 * 86400
+
+
+def record_baseline(db, snap: dict, radarr, *, window_days: int, now: float | None = None) -> str | None:
+    """The scoreboard's baseline (M1.7): the watch rate of Kometa-added movies (`pmm` tag), measured
+    the way picks are (within `window_days` of import). Weekly, best effort: a failure is logged and
+    returned for the report, never raised (the run itself succeeded)."""
+    import time
+
+    from .baseline import watch_rate
+    now = now or time.time()
+    try:
+        raw = db.conn.execute("SELECT value FROM kv WHERE key = ?", (BASELINE_KEY,)).fetchone()
+        if raw and now - json.loads(raw[0]).get("at", 0) < BASELINE_EVERY_S:
+            return None
+        movies = [m for m in snap.get("radarr", []) if (m.get("has_file") or m.get("file_added")) and "pmm" in m.get("tags", [])]
+        if not movies:
+            return None
+        r = watch_rate(movies, snap["plays"], radarr, db, window_days, now=now)
+        value = json.dumps({"at": now, "group": "Kometa-added movies (pmm tag)", "window_days": window_days,
+                            "resolved": r["resolved"], "converted": r["converted_in_window"],
+                            "rate_in_window_pct": r["rate_in_window_pct"]})
+        FeedbackStore(db).write_now(lambda c: c.execute(
+            "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (BASELINE_KEY, value)), busy_ms=2000)
+    except Exception as e:  # noqa: BLE001 - best effort
+        if db.conn.in_transaction:            # e.g. first_import's cache write timed out mid-transaction
+            db.conn.rollback()
+        log.warning("baseline not recorded: %s", e)
+        return f"baseline not recorded: {type(e).__name__}"
+    return None

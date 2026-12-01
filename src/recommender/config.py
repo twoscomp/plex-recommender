@@ -159,6 +159,7 @@ class Console(BaseModel):
     # The deployment names (NPM host, Swarm service name for the health probe) are set in
     # config.yaml, so a missing one fails loudly (400) at deploy rather than silently.
     allowed_hosts: list[str] = Field(default_factory=lambda: ["localhost", "127.0.0.1"])
+    disk_alert_tb: float = Field(2.5, gt=0)   # the scoreboard's disk alert for recommended + recommended-past (M1.7)
 
     @property
     def host_port(self) -> tuple[str, int]:

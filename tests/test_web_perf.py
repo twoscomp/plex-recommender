@@ -61,6 +61,20 @@ def synthetic_year(d: DB, candidates_per_lane: int = 650) -> tuple[int, int]:
                     c.execute("INSERT INTO feedback (source, ref_id, rec_id, discord_user_id, plex_user_id, answer,"
                               " created_at, updated_at) VALUES ('digest', ?, ?, ?, ?, 'want', ?, ?)",
                               (week, rec_id, str(u), (u % 3) + 1 if u < 3 else None, started, started))
+    # a prod-sized snapshot (two years of plays, the whole library) and the latest run's profiles: the
+    # scoreboard parses the snapshot and the taste page reads the profiles on every request
+    snap_run = c.execute("INSERT INTO run (started_at, kind, status) VALUES (?, 'collect', 'ok')", (t0 + 364 * 86400,)).lastrowid
+    snap = {"collected_at": "2026-11-30T16:00:00+00:00",
+            "plays": [{"user": f"u{k % 25}", "user_id": k % 25, "tmdb_id": k % 3000, "media_type": "movie",
+                       "percent_complete": 90, "date": t0 + k * 900, "friendly_name": f"U{k % 25}"} for k in range(30000)],
+            "radarr": [{"id": k, "tmdb_id": k, "tags": ["recommended"] if k % 10 == 0 else ["pmm"], "size": 8 * 10 ** 9}
+                       for k in range(2000)],
+            "sonarr": [{"id": k, "tags": ["recommended-past"] if k % 7 == 0 else [], "size": 30 * 10 ** 9} for k in range(500)]}
+    c.execute("INSERT INTO snapshot VALUES (?, ?)", (snap_run, json.dumps(snap)))
+    for lane, mt, cap in LANES:
+        c.execute("INSERT INTO profile (run_id, lane, body) VALUES (?, ?, ?)",
+                  (run, lane, json.dumps({"genres": {f"G{g}": 1 / 20 for g in range(20)}, "users_counted": 25,
+                                          "seeds": [{"title": f"Seed {s}"} for s in range(25)]})))
     for i in range(20):                                             # dry runs and previews: full candidate sets
         kind = "dry-run" if i % 2 else "preview"
         started = t0 + i * 3 * 86400 + 3600
@@ -87,10 +101,12 @@ def test_pages_under_2s_synthetic_year(tmp_path):
     client = TestClient(app, base_url=BASE)
     tid = d.conn.execute("SELECT tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'ranked' LIMIT 1", (run,)).fetchone()[0]
     assert "Preview title" in client.get("/picks?live=0").text      # the not-live list is really exercised
+    assert "TB of" in client.get("/scoreboard").text and "Top seeds" in client.get("/taste").text   # the real paths
     for path in ("/", "/picks", "/picks?lane=tv&status=imported", "/picks?live=0", "/picks?live=0&lane=tv",
                  f"/picks/{rec_id}",
                  f"/runs/{run}", f"/runs/{run}/why/movie/{tid}", f"/api/graph?rec={rec_id}",
-                 f"/api/graph?rec={rec_id}&widen=week", f"/api/graph?run={run}", f"/graph?rec={rec_id}"):
+                 f"/api/graph?rec={rec_id}&widen=week", f"/api/graph?run={run}", f"/graph?rec={rec_id}",
+                 "/scoreboard", "/taste"):
         t = time.perf_counter()
         r = client.get(path)
         took = time.perf_counter() - t

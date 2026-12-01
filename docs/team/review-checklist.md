@@ -56,6 +56,9 @@ when a new class of bug gets past the first review.
 
 - [ ] People are keyed by a stable id (Plex user id), never by a display name: names differ between sources (Tautulli, Seerr) and collide between people; ids never reach unauthenticated output. Aggregations keep every row (no `setdefault` dropping the second answer). Lesson (T24).
 
+- [ ] A comparison against a baseline uses the same population and the same rule as the baseline (movies vs movies, the same finish rule); a page never states behaviour the engine doesn't have yet. Lesson (T25).
+- [ ] Once a schema version is deployed, changes go in a new version; never edit a deployed one (v4 freezes at the T17 deploy). Lesson (T17 runbook).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Taste profile · Recommender console{% endblock %}
+{% block content %}
+<h1>Taste profile</h1>
+{% if run %}<p class="muted">From <a href="/runs/{{ run.id }}">run {{ run.id }}</a> ({{ run.started }}). {{ kids_rule }}</p>{% else %}<p class="gap">{{ note }}</p>{% endif %}
+{% for l in lanes %}
+<h2>{{ l.library }}</h2>
+{% if l.users_counted %}<p class="muted">{{ l.users_counted }} viewers counted.</p>{% endif %}
+{% for g in l.gaps %}<p class="gap">{{ g }}</p>{% endfor %}
+<div class="cols">
+  <div><h3>Top seeds</h3><ol>{% for s in l.seeds %}<li>{{ s.title }}{% if s.year %} ({{ s.year }}){% endif %} <span class="muted">· strength {{ "%.3f"|format(s.strength) if s.strength is number else "not recorded" }} · {{ s.finishers }} finished, {{ s.engagers }} engaged</span></li>{% endfor %}</ol></div>
+  <div><h3>Genres</h3><ul>{% for g in l.genres %}<li>{{ g.name }} <span class="muted">{{ g.pct }}%</span></li>{% endfor %}</ul></div>
+</div>
+<h3>Left out of seeds</h3>
+{% if l.excluded %}<ul>{% for e in l.excluded %}<li>{{ e.title }} <span class="muted">· {{ e.why }}</span></li>{% endfor %}</ul>
+{% else %}<p class="muted">Nothing this run.</p>{% endif %}
+{% endfor %}
+{% endblock %}

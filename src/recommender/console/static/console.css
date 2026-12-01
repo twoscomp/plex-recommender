@@ -26,3 +26,6 @@ tr.top td { font-weight: 600; }
   th, td { padding: 4px 6px; }
 }
 .pager { display: flex; gap: 16px; }
+.cols { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+@media (max-width: 600px) { .cols { grid-template-columns: 1fr; } }
+nav a { margin-right: 12px; }
