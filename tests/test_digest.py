@@ -48,6 +48,8 @@ class World:
         self.create_then_fail = False  # the message is created, but the caller sees a timeout
         self.history_error = None
         self.deleted_nonces = set()
+        self.edits = []
+        self.edit_error = None
 
     async def send(self, view=None, nonce=None, allowed_mentions=None):
         assert allowed_mentions is not None and allowed_mentions.to_dict() == discord.AllowedMentions.none().to_dict()
@@ -76,6 +78,12 @@ class World:
         for m in msgs[:limit] if limit is not None else msgs:
             yield SimpleNamespace(id=m["id"], author=SimpleNamespace(id=m.get("author", BOT)), components=_ns(m["components"]))
 
+    async def edit(self, cid, mid, view, allowed_mentions):
+        assert allowed_mentions is not None and allowed_mentions.to_dict() == discord.AllowedMentions.none().to_dict()
+        if self.edit_error:
+            raise self.edit_error
+        self.edits.append((cid, mid, view, self.clock()))
+
     def delete(self, nonce):
         """Someone deletes the digest: later sends with its nonce get NotFound (Unknown Message)."""
         self.messages = [m for m in self.messages if m["nonce"] != nonce]
@@ -94,8 +102,12 @@ class Holder:
 
         async def fetch_channel(cid):
             raise http_error(discord.NotFound, 404, "Unknown Channel", code=10003)
+        def get_partial_messageable(cid):
+            return SimpleNamespace(get_partial_message=lambda mid: SimpleNamespace(
+                edit=lambda view=None, allowed_mentions=None: w.edit(cid, mid, view, allowed_mentions)))
         return SimpleNamespace(user=SimpleNamespace(id=BOT), fetch_channel=fetch_channel,
-                               get_channel=lambda cid: channel if cid == int(CHANNEL) else None)
+                               get_channel=lambda cid: channel if cid == int(CHANNEL) else None,
+                               get_partial_messageable=get_partial_messageable)
 
 
 def cfg(tmp_path, **discord_over):
@@ -694,3 +706,555 @@ def test_unchanged_health_writes_nothing(env, monkeypatch):
     monkeypatch.setattr(svc.store, "write_now", lambda fn, **k: calls.append(fn))
     svc.refresh_health(env.clock["t"])
     assert calls == []
+
+
+
+# --- T20: answers, edits and closing ---------------------------------------------------------------
+from recommender.feedback.digest_render import UNLINKED_NOTE  # noqa: E402
+
+ALEX, SAM, KAI = 111111111111111111, 222222222222222222, 333333333333333333
+
+
+class Interaction:
+    def __init__(self, user, values=None):
+        self.user = SimpleNamespace(id=user)
+        self.data = {"values": values} if values is not None else {}
+        self.deferred = None
+        self.private = []                                           # followup sends: (text, view, ephemeral)
+        self.edited = []
+        outer = self
+
+        class Response:
+            async def defer(self, ephemeral=False, thinking=False):
+                outer.deferred = (ephemeral, thinking)
+        self.response = Response()
+
+        class Followup:
+            async def send(self, content=None, view=None, ephemeral=False):
+                outer.private.append((content, view, ephemeral))
+        self.followup = Followup()
+
+    async def edit_original_response(self, view=None):
+        self.edited.append(view)
+
+
+def posted(env, picks=3):
+    rid = add_run(env.d, picks=picks)
+    run_pass(env.service())
+    d = digest_rows(env.d)[0]
+    recs = [r[0] for r in env.d.conn.execute("SELECT rec_id FROM digest_pick WHERE digest_id = ? ORDER BY position", (d["id"],))]
+    return d["id"], recs, rid
+
+
+def link(env, discord_id, plex_id, name, flagged=None):
+    env.d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, flagged) VALUES (?, ?, ?, 'seerr', ?)",
+                       (plex_id, name, str(discord_id), flagged))
+    env.d.conn.commit()
+
+
+def answer(env, svc, user, did, rec, value):
+    i = Interaction(user, [value])
+    asyncio.run(svc.handle_select(i, f"{did}:{rec}"))
+    return i
+
+
+def text_of(view):
+    return "\n".join(x.content for x in view.walk_children() if isinstance(x, discord.ui.TextDisplay))
+
+
+def feedback_rows(env):
+    return [tuple(r) for r in env.d.conn.execute(
+        "SELECT ref_id, rec_id, discord_user_id, plex_user_id, answer FROM feedback WHERE source = 'digest' ORDER BY id")]
+
+
+def test_select_answer_stores_and_confirms(env):
+    did, recs, _ = posted(env)
+    link(env, ALEX, 7, "alex")
+    i = answer(env, env.service(), ALEX, did, recs[0], "want")
+    assert i.deferred == (True, True)                               # private, within 3 s
+    assert feedback_rows(env) == [(did, recs[0], str(ALEX), 7, "want")]
+    (content, view, ephemeral), = i.private
+    assert ephemeral and content is None
+    t = text_of(view)
+    assert "your answer: **Want it**" in t and "Mon 21 Dec" in t and UNLINKED_NOTE not in t
+    from recommender.console.bot import DigestChangeButton
+    buttons = [x for x in view.walk_children() if isinstance(x, DigestChangeButton)]
+    assert [b.item.custom_id for b in buttons] == [f"dgc:{did}:{recs[0]}:{k}" for k in ("seen", "want", "not_for_me")]
+    assert [b.item.style for b in buttons][1] == discord.ButtonStyle.primary      # the current answer stands out
+    assert env.d.conn.execute("SELECT dirty FROM digest WHERE id = ?", (did,)).fetchone()[0] >= 1
+    assert env.world.sends == [f"dg{digest_rows(env.d)[0]['run_id']}"]   # no channel message from answering
+
+
+def test_latest_answer_replaces(env):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    answer(env, svc, ALEX, did, recs[0], "want")
+    env.clock["t"] += 10
+    answer(env, svc, ALEX, did, recs[0], "seen")
+    assert [r[4] for r in feedback_rows(env)] == ["seen"]
+    c = svc.content(did)
+    assert c.picks[0].counts == {"seen": 1}
+
+
+def test_change_button_edits_the_private_confirmation(env):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    answer(env, svc, ALEX, did, recs[0], "want")
+    i = Interaction(ALEX)
+    asyncio.run(svc.handle_change(i, f"{did}:{recs[0]}:not_for_me"))
+    assert i.deferred == (False, False) and i.private == [] and len(i.edited) == 1
+    assert "**Not for me**" in text_of(i.edited[0]) and [r[4] for r in feedback_rows(env)] == ["not_for_me"]
+
+
+def test_confirmation_ephemeral_no_other_answers(env):
+    did, recs, _ = posted(env)
+    link(env, SAM, 8, "sam")
+    svc = env.service()
+    answer(env, svc, SAM, did, recs[0], "seen")
+    answer(env, svc, KAI, did, recs[0], "not_for_me")
+    i = answer(env, svc, ALEX, did, recs[0], "want")
+    t = text_of(i.private[0][1])
+    for leak in ("sam", "Sam", str(SAM), "Seen", "seen 1", "Not for me", "not for me"):
+        assert leak not in t
+    assert all(e for _, _, e in i.private)
+
+
+def test_unlinked_note(env):
+    did, recs, _ = posted(env)
+    i = answer(env, env.service(), KAI, did, recs[1], "seen")
+    assert UNLINKED_NOTE in text_of(i.private[0][1])
+
+
+def test_linked_vs_anonymous_storage(env):
+    did, recs, _ = posted(env)
+    link(env, ALEX, 7, "alex")
+    link(env, SAM, 8, "sam", flagged="not_me")                      # flagged: counted, but anonymously
+    svc = env.service()
+    for user in (ALEX, SAM, KAI):
+        answer(env, svc, user, did, recs[0], "want")
+    assert {(r[2], r[3]) for r in feedback_rows(env)} == {(str(ALEX), 7), (str(SAM), None), (str(KAI), None)}
+    assert svc.content(did).picks[0].counts == {"want": 3}          # counts include unlinked responders
+
+
+def test_dirty_edit_within_60s(env):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    answer(env, svc, ALEX, did, recs[0], "want")
+    assert asyncio.run(svc.edit_pass()) == 1
+    (_, mid, view, _), = env.world.edits
+    assert "want 1" in text_of(view)
+    env.clock["t"] += 20
+    answer(env, svc, SAM, did, recs[0], "seen")
+    assert asyncio.run(svc.edit_pass()) == 0                         # at most one edit a minute
+    env.clock["t"] += 41
+    assert asyncio.run(svc.edit_pass()) == 1                         # within 61 s of the answer
+    assert "seen 1 · want 1" in text_of(env.world.edits[-1][2])
+    assert asyncio.run(svc.edit_pass()) == 0                         # nothing new: no edit
+
+
+def test_edit_failure_retried_and_deleted_post_never_reposted(env):
+    did, recs, rid = posted(env)
+    svc = env.service()
+    answer(env, svc, ALEX, did, recs[0], "want")
+    env.world.edit_error = http_error(discord.DiscordServerError, 503)
+    asyncio.run(svc.edit_pass())
+    assert env.d.conn.execute("SELECT dirty FROM digest WHERE id = ?", (did,)).fetchone()[0] >= 1   # retried later
+    env.world.edit_error = http_error(discord.NotFound, 404, "Unknown Message", code=10008)
+    env.clock["t"] += 61
+    asyncio.run(svc.edit_pass())
+    assert digest_rows(env.d)[0]["state"] == "deleted"
+    assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "deleted"
+    env.clock["t"] += 3600
+    run_pass(env.service())
+    assert len(env.world.sends) == 1                                 # never reposted
+
+
+def test_close_removes_controls_freezes_counts(env):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    answer(env, svc, ALEX, did, recs[0], "want")
+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 1
+    asyncio.run(svc.edit_pass())
+    assert digest_rows(env.d)[0]["state"] == "closed"
+    view = env.world.edits[-1][2]
+    assert not [x for x in view.walk_children() if isinstance(x, discord.ui.Select)]
+    assert "Responses closed Mon 21 Dec" in text_of(view) and "want 1" in text_of(view)
+    answer(env, svc, SAM, did, recs[0], "seen")                       # too late: not stored
+    assert svc.content(did).picks[0].counts == {"want": 1}
+
+
+def test_answer_after_close_rejected(env):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 5          # past closing, before the loop closed it
+    i = answer(env, svc, ALEX, did, recs[0], "want")
+    assert feedback_rows(env) == [] and "closed on Mon 21 Dec" in i.private[0][0] and i.private[0][2]
+    i = Interaction(ALEX)
+    asyncio.run(svc.handle_change(i, f"{did}:{recs[0]}:seen"))        # an old private picker
+    assert feedback_rows(env) == [] and "closed" in text_of(i.edited[0])
+
+
+@pytest.mark.parametrize("rest,value", [("x:y", "want"), ("99:1", "want"), ("{did}:999999", "want"), ("{did}:{rec}", "love")])
+def test_bad_controls_get_a_private_note(env, rest, value):
+    did, recs, _ = posted(env)
+    i = Interaction(ALEX, [value])
+    asyncio.run(env.service().handle_select(i, rest.format(did=did, rec=recs[0])))
+    assert feedback_rows(env) == [] and i.private[0][2] and "isn't active" in i.private[0][0]
+
+
+def test_unsaved_answer_is_never_confirmed(env, monkeypatch):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    monkeypatch.setattr(svc.store, "save_or_queue", lambda label, fn: SimpleNamespace(saved=False))
+    i = answer(env, svc, ALEX, did, recs[0], "want")
+    assert "didn't save" in i.private[0][0]
+
+
+def test_console_wires_answers_and_the_edit_loop(tmp_path):
+    from recommender.config import ConsoleSecrets
+    from recommender.console import main
+    secrets = ConsoleSecrets.model_validate({"seerr_api_key": "x", "tautulli_api_key": "x", "plex_token": "x",
+                                            "tmdb_api_key": "x", "discord_bot_token": "t"})
+    app, supervisor, _ = main.build(cfg(tmp_path), secrets, DB(tmp_path / "engine.db"))
+    assert "digest_edit" in supervisor.states()
+    assert set(app.state.bot.handlers) >= {"dm", "dg", "dgc"}
+
+
+
+def test_answer_during_an_edit_keeps_it_dirty(env, monkeypatch):
+    """`dirty` counts changes: an answer that lands while an edit is in flight gets its own edit."""
+    did, recs, _ = posted(env)
+    svc = env.service()
+    answer(env, svc, ALEX, did, recs[0], "want")
+    real = svc.content
+
+    def content_then_answer(digest_id):
+        out = real(digest_id)
+        answer(env, svc, SAM, did, recs[0], "seen")                   # arrives mid-edit
+        return out
+    monkeypatch.setattr(svc, "content", content_then_answer)
+    asyncio.run(svc.edit_pass())
+    assert env.d.conn.execute("SELECT dirty FROM digest WHERE id = ?", (did,)).fetchone()[0] > 0
+    monkeypatch.setattr(svc, "content", real)
+    env.clock["t"] += 61
+    asyncio.run(svc.edit_pass())
+    assert "seen 1 · want 1" in text_of(env.world.edits[-1][2])
+
+
+def test_crash_before_recording_the_edit_keeps_closing_owed(env, monkeypatch):
+    """The process dies after closing is decided but before the edit is recorded: it's still owed."""
+    did, recs, _ = posted(env)
+    svc = env.service()
+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 1
+    monkeypatch.setattr(svc, "_edited", lambda *a: (_ for _ in ()).throw(SystemExit("crash")))
+    with pytest.raises(SystemExit):
+        asyncio.run(svc.edit_pass())
+    row = digest_rows(env.d)[0]
+    assert row["state"] == "closed" and row["dirty"] > 0               # the closing edit is retried
+
+
+# --- T20 tester additions ---------------------------------------------------------------------------
+def second_digest(env):
+    """A second run's digest (a later Monday). Returns (digest_id, rec_ids)."""
+    rid = add_run(env.d, finished=MON + 7 * 86400 + 600)
+    env.clock["t"] = MON + 7 * 86400 + 900
+    run_pass(env.service())
+    d = [r for r in digest_rows(env.d) if r["run_id"] == rid][0]
+    recs = [r[0] for r in env.d.conn.execute("SELECT rec_id FROM digest_pick WHERE digest_id = ? ORDER BY position", (d["id"],))]
+    return d["id"], recs
+
+
+def test_pick_from_another_digest_is_refused(env):
+    did1, recs1, _ = posted(env)
+    did2, recs2 = second_digest(env)
+    i = answer(env, env.service(), ALEX, did1, recs2[0], "want")      # mixed ids: rec belongs to digest 2
+    assert feedback_rows(env) == [] and "isn't active" in i.private[0][0]
+    i = Interaction(ALEX)
+    asyncio.run(env.service().handle_change(i, f"{did2}:{recs1[0]}:want"))
+    assert feedback_rows(env) == [] and i.private == [] and "isn't active" in text_of(i.edited[0])   # edits the reply
+
+
+def test_confirmation_for_a_late_answerer_shows_only_their_own(env):
+    did, recs, _ = posted(env)
+    link(env, ALEX, 7, "alex")
+    svc = env.service()
+    for user, v in ((SAM, "seen"), (KAI, "not_for_me")):
+        answer(env, svc, user, did, recs[0], v)
+    i = answer(env, svc, ALEX, did, recs[0], "want")
+    t = text_of(i.private[0][1])
+    assert "alex" not in t and str(ALEX) not in t and "2" not in t.replace("Mon 21 Dec", "").replace(str(recs[0]), "")
+
+
+def test_closed_digest_view_has_no_action_row_and_status_edits_continue(env):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 1
+    asyncio.run(svc.edit_pass())
+    assert digest_rows(env.d)[0]["state"] == "closed"
+    assert not [x for x in env.world.edits[-1][2].walk_children() if isinstance(x, discord.ui.ActionRow)]
+    env.d.conn.execute("UPDATE recommendation SET status = 'playable' WHERE id = ?", (recs[0],))
+    env.d.conn.execute("UPDATE digest SET dirty = dirty + 1 WHERE id = ?", (did,))     # what T21 will do
+    env.d.conn.commit()
+    env.clock["t"] += 61
+    assert asyncio.run(svc.edit_pass()) == 1                          # a closed digest is still editable
+    assert not [x for x in env.world.edits[-1][2].walk_children() if isinstance(x, discord.ui.ActionRow)]
+
+
+def test_two_digests_edit_in_the_same_pass(env):
+    did1, recs1, _ = posted(env)
+    did2, recs2 = second_digest(env)
+    svc = env.service()
+    answer(env, svc, ALEX, did1, recs1[0], "want")
+    answer(env, svc, ALEX, did2, recs2[0], "seen")
+    env.clock["t"] += 61
+    assert asyncio.run(svc.edit_pass()) == 2
+    assert {e[1] for e in env.world.edits[-2:]} == {r["message_id"] and int(r["message_id"]) for r in digest_rows(env.d)}
+    assert [r["dirty"] for r in digest_rows(env.d)] == [0, 0]
+
+
+def test_not_ready_bot_still_closes_in_the_db_and_edits_later(env):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 1
+    env.world.ready = False
+    assert asyncio.run(svc.edit_pass()) == 0
+    row = digest_rows(env.d)[0]
+    assert row["state"] == "closed" and row["dirty"] > 0 and env.world.edits == []
+    env.world.ready = True
+    assert asyncio.run(svc.edit_pass()) == 1
+    assert digest_rows(env.d)[0]["dirty"] == 0
+    assert asyncio.run(svc.edit_pass()) == 0                          # closing isn't counted twice
+
+
+def test_change_button_after_the_digest_was_deleted(env):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    answer(env, svc, ALEX, did, recs[0], "want")
+    env.world.edit_error = http_error(discord.NotFound, 404, "Unknown Message", code=10008)
+    asyncio.run(svc.edit_pass())
+    assert digest_rows(env.d)[0]["state"] == "deleted"
+    i = Interaction(ALEX)
+    asyncio.run(svc.handle_change(i, f"{did}:{recs[0]}:seen"))
+    assert [r[4] for r in feedback_rows(env)] == ["want"] and i.private == [] and "isn't active" in text_of(i.edited[0])
+
+
+def test_not_found_other_than_unknown_message_is_a_plain_failure(env):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    answer(env, svc, ALEX, did, recs[0], "want")
+    env.world.edit_error = http_error(discord.NotFound, 404, "Unknown Channel", code=10003)
+    asyncio.run(svc.edit_pass())
+    row = digest_rows(env.d)[0]
+    assert row["state"] == "posted" and row["dirty"] > 0 and row["last_edit_at"] is not None
+
+
+def test_answering_does_not_touch_a_deleted_digests_dirty(env):
+    did, recs, _ = posted(env)
+    env.d.conn.execute("UPDATE digest SET state = 'deleted' WHERE id = ?", (did,))
+    env.d.conn.commit()
+    i = answer(env, env.service(), ALEX, did, recs[0], "want")
+    assert feedback_rows(env) == [] and "isn't active" in i.private[0][0]
+
+
+
+# --- T20 review fixes -----------------------------------------------------------------------------
+@pytest.mark.parametrize("exc,refused", [(http_error(discord.Forbidden, 403, "Missing Permissions"), True),
+                                         (http_error(discord.NotFound, 404, "Unknown Channel", code=10003), True),
+                                         (http_error(discord.DiscordServerError, 503), False)])
+def test_lasting_edit_failure_is_visible_and_never_deleted(env, exc, refused):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    answer(env, svc, ALEX, did, recs[0], "want")
+    env.world.edit_error = exc
+    asyncio.run(svc.edit_pass())
+    row = digest_rows(env.d)[0]
+    assert row["state"] == "posted" and row["dirty"] > 0 and row["edit_failed_at"] == env.clock["t"]
+    assert (row["retry_after"] is not None) == refused              # refusals hourly, others a minute later
+    run_pass(svc)
+    assert sticky(env) is None                                      # one failure isn't an outage yet
+    env.clock["t"] += 16 * 60
+    asyncio.run(svc.edit_pass())
+    run_pass(svc)
+    assert sticky(env)                                              # failing for 15+ min: on /healthz
+    env.world.edit_error = None                                     # fixed
+    env.clock["t"] += 3600
+    asyncio.run(svc.edit_pass())
+    run_pass(svc)
+    row = digest_rows(env.d)[0]
+    assert row["dirty"] == 0 and row["edit_failed_at"] is None and sticky(env) is None
+    assert "want 1" in text_of(env.world.edits[-1][2])
+
+
+def test_malformed_edit_stops_with_a_reason(env):
+    did, recs, rid = posted(env)
+    svc = env.service()
+    answer(env, svc, ALEX, did, recs[0], "want")
+    env.world.edit_error = http_error(discord.HTTPException, 400, "Invalid Form Body")
+    asyncio.run(svc.edit_pass())
+    row = digest_rows(env.d)[0]
+    assert row["dirty"] == 0 and row["error"].startswith("edits stopped: edit rejected")
+    assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "edits_stopped"
+    env.clock["t"] += 3600
+    asyncio.run(svc.edit_pass())
+    run_pass(svc)
+    assert len(env.world.edits) == 0 and sticky(env) is None        # stopped; no endless alert
+
+
+def test_edits_give_up_30_days_after_closing(env):
+    did, recs, rid = posted(env)
+    svc = env.service()
+    env.world.edit_error = http_error(discord.Forbidden, 403)
+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 31 * 86400
+    asyncio.run(svc.edit_pass())                                    # closes, then the closing edit fails
+    row = digest_rows(env.d)[0]
+    assert row["state"] == "closed" and row["dirty"] == 0 and "gave up" in row["error"]
+    assert env.d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (rid,)).fetchone()[0] == "edits_stopped"
+
+
+def test_failed_closing_edit_lands_later(env):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    env.clock["t"] = digest_rows(env.d)[0]["closes_at"] + 1
+    env.world.edit_error = http_error(discord.DiscordServerError, 502)
+    asyncio.run(svc.edit_pass())
+    assert env.world.edits == []
+    env.world.edit_error = None
+    env.clock["t"] += 61
+    asyncio.run(svc.edit_pass())
+    view = env.world.edits[-1][2]
+    assert not [x for x in view.walk_children() if isinstance(x, discord.ui.Select)] and "Responses closed" in text_of(view)
+
+
+def test_one_bad_digest_doesnt_stall_the_others(env, monkeypatch):
+    did1, _, _ = posted(env)
+    did2, recs2 = second_digest(env)
+    svc = env.service()
+    answer(env, svc, ALEX, did1, posted_recs(env, did1)[0], "want")
+    answer(env, svc, ALEX, did2, recs2[0], "want")
+    real = svc.content
+    monkeypatch.setattr(svc, "content", lambda d: (_ for _ in ()).throw(TypeError("bad row")) if d == did1 else real(d))
+    assert asyncio.run(svc.edit_pass()) == 1                         # digest 2 still edited
+    assert [r for r in digest_rows(env.d) if r["id"] == did1][0]["edit_failed_at"] is not None
+
+
+def test_answer_closing_between_check_and_write_isnt_stored(env, monkeypatch):
+    did, recs, _ = posted(env)
+    svc = env.service()
+    real = svc._pick
+
+    def pick_then_close(digest_id, rec_id):
+        out = real(digest_id, rec_id)
+        env.d.conn.execute("UPDATE digest SET state = 'closed' WHERE id = ?", (digest_id,))   # the loop closes it
+        env.d.conn.commit()
+        return out
+    monkeypatch.setattr(svc, "_pick", pick_then_close)
+    i = answer(env, svc, ALEX, did, recs[0], "want")
+    assert feedback_rows(env) == [] and "closed on" in i.private[0][0]   # told the truth, counts stay frozen
+
+
+def test_queued_answer_replays_once_and_respects_closing(env):
+    """The DB is busy: the answer is queued (the viewer is confirmed) and lands on replay; a replay
+    after closing is skipped, so frozen counts stay frozen."""
+    import sqlite3
+
+    did, recs, _ = posted(env)
+    svc = env.service()
+    holder = sqlite3.connect(env.tmp / "engine.db")
+    holder.execute("BEGIN IMMEDIATE")
+    from recommender import db as dbmod
+    try:
+        dbmod.BUSY_TIMEOUT_S, old = 0.1, dbmod.BUSY_TIMEOUT_S
+        i = answer(env, svc, ALEX, did, recs[0], "want")
+    finally:
+        dbmod.BUSY_TIMEOUT_S = old
+        holder.rollback()
+        holder.close()
+    assert i.private and i.private[0][1] is not None                 # confirmed (queued counts as saved)
+    assert feedback_rows(env) == [] and svc.store.pending() == 1      # really queued, not written
+    svc.store.flush()
+    svc.store.flush()                                                # a second replay changes nothing
+    assert [r[4] for r in feedback_rows(env)] == ["want"] and svc.content(did).picks[0].counts == {"want": 1}
+
+
+def test_answer_on_a_posting_digest_is_kept_and_shown_once_adopted(env):
+    add_run(env.d)
+    env.world.create_then_fail = True                               # the post is live; the row says posting
+    run_pass(env.service())
+    did = digest_rows(env.d)[0]["id"]
+    rec = env.d.conn.execute("SELECT rec_id FROM digest_pick WHERE digest_id = ? ORDER BY position", (did,)).fetchone()[0]
+    svc = env.service()
+    i = answer(env, svc, ALEX, did, rec, "want")
+    assert feedback_rows(env) and i.private[0][1] is not None
+    env.clock["t"] += 30
+    run_pass(svc)                                                    # adopted
+    env.clock["t"] += 61
+    asyncio.run(svc.edit_pass())
+    assert "want 1" in text_of(env.world.edits[-1][2])
+
+
+@pytest.mark.parametrize("state", ["failed", "deleted"])
+def test_answer_on_a_failed_or_deleted_digest_gets_a_note(env, state):
+    did, recs, _ = posted(env)
+    env.d.conn.execute("UPDATE digest SET state = ? WHERE id = ?", (state, did))
+    env.d.conn.commit()
+    i = answer(env, env.service(), ALEX, did, recs[0], "want")
+    assert feedback_rows(env) == [] and "isn't active" in i.private[0][0]
+
+
+def test_closing_check_takes_no_write_lock_when_nothing_is_due(env, monkeypatch):
+    posted(env)
+    svc = env.service()
+    calls = []
+    monkeypatch.setattr(svc.store, "write_now", lambda fn, **k: calls.append(fn))
+    assert svc._close_due(env.clock["t"]) == 0 and calls == []
+
+
+def posted_recs(env, did):
+    return [r[0] for r in env.d.conn.execute("SELECT rec_id FROM digest_pick WHERE digest_id = ? ORDER BY position", (did,))]
+
+
+def test_queued_answer_replayed_after_closing_is_skipped(env):
+    import sqlite3
+
+    from recommender import db as dbmod
+    did, recs, _ = posted(env)
+    svc = env.service()
+    holder = sqlite3.connect(env.tmp / "engine.db")
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        dbmod.BUSY_TIMEOUT_S, old = 0.1, dbmod.BUSY_TIMEOUT_S
+        answer(env, svc, ALEX, did, recs[0], "want")
+    finally:
+        dbmod.BUSY_TIMEOUT_S = old
+        holder.rollback()
+        holder.close()
+    assert svc.store.pending() == 1
+    env.d.conn.execute("UPDATE digest SET state = 'closed' WHERE id = ?", (did,))     # it closed meanwhile
+    env.d.conn.commit()
+    svc.store.flush()
+    assert feedback_rows(env) == [] and svc.store.pending() == 0      # skipped: the frozen counts hold
+    assert svc.late_answers_skipped == 1                              # and counted
+
+
+
+def test_stopped_edits_are_terminal_and_reported_once(env):
+    report = env.tmp / "reports" / "run.md"
+    report.parent.mkdir()
+    report.write_text("# Run\n")
+    rid = add_run(env.d, report=report)
+    run_pass(env.service())
+    did = digest_rows(env.d)[0]["id"]
+    recs = posted_recs(env, did)
+    svc = env.service()
+    answer(env, svc, ALEX, did, recs[0], "want")
+    env.world.edit_error = http_error(discord.HTTPException, 400, "Invalid Form Body")
+    asyncio.run(svc.edit_pass())
+    first = tuple(env.d.conn.execute("SELECT status, at FROM run_followup WHERE run_id = ?", (rid,)).fetchone())
+    for user in (SAM, KAI):                                         # more answers, more passes
+        env.clock["t"] += 120
+        answer(env, svc, user, did, recs[0], "seen")
+        asyncio.run(svc.edit_pass())
+    text = report.read_text()
+    assert text.count("Digest edits stopped") == 1 and "stopped: edits stopped" not in text
+    assert first[0] == "edits_stopped"
+    assert tuple(env.d.conn.execute("SELECT status, at FROM run_followup WHERE run_id = ?", (rid,)).fetchone()) == first

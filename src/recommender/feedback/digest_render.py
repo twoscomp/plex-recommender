@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 import discord
 
-from ..console.bot import DigestSelect
+from ..console.bot import DigestChangeButton, DigestSelect
 
 MAX_PICKS = 8
 MAX_TEXT = 4000
@@ -179,3 +179,35 @@ def build_digest(c: DigestContent) -> discord.ui.LayoutView:
 def text_length(view: discord.ui.LayoutView) -> int:
     """Characters across all Text Displays (Discord's 4,000 limit counts these)."""
     return view.content_length()
+
+
+# --- the private confirmation (M6.10) --------------------------------------------------------------
+ANSWER_LABEL = {key: label for key, label, _ in ANSWERS}
+UNLINKED_NOTE = ("-# Your answer is counted anonymously: this Discord account isn't linked to a Plex account. "
+                 "To link it, save your Discord ID in Seerr (your profile, Settings, Notifications, Discord), "
+                 "or ask the server owner.")
+
+
+def confirmation_text(title: str, answer: str, closes_on: dt.date, *, linked: bool) -> str:
+    """Only the responder sees this: the title, their answer, until when it can change. Never who
+    else answered or how (M6.10)."""
+    lines = [f"**{safe_cut(title or '?', TITLE_MAX)}** · your answer: **{ANSWER_LABEL.get(answer, answer)}**",
+             f"You can change it until {_day(closes_on)}."]
+    if not linked:
+        lines.append(UNLINKED_NOTE)
+    return "\n".join(lines)
+
+
+def build_confirmation(digest_id: int, rec_id: int, title: str, answer: str, closes_on: dt.date, *,
+                       linked: bool) -> discord.ui.LayoutView:
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.TextDisplay(confirmation_text(title, answer, closes_on, linked=linked)))
+    view.add_item(discord.ui.ActionRow(*[
+        DigestChangeButton(f"{digest_id}:{rec_id}:{key}", label=label,
+                           style=discord.ButtonStyle.primary if key == answer else discord.ButtonStyle.secondary)
+        for key, label, _ in ANSWERS]))
+    return view
+
+
+def closed_text(closes_on: dt.date) -> str:
+    return f"Responses for this digest closed on {_day(closes_on)}, so that answer wasn't saved."

@@ -287,6 +287,7 @@ SCHEMA = [
     ALTER TABLE digest ADD COLUMN attempted_at REAL;       -- start of the current send epoch (T19)
     ALTER TABLE digest ADD COLUMN claimed_at REAL;         -- when the digest row was claimed (T19)
     ALTER TABLE digest ADD COLUMN retry_after REAL;        -- a refusal or unreadable history: not before (T19)
+    ALTER TABLE digest ADD COLUMN edit_failed_at REAL;     -- first failure of the owed edit since the last success (T20)
     ALTER TABLE digest_pick ADD COLUMN reason TEXT;        -- the display reason, fixed at post time (T19)
     """,
 ]

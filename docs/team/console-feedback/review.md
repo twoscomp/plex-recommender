@@ -1,20 +1,20 @@
-# Review: T19 idempotent digest posting
+# Review: T20 digest answers, edits and closing
 
-**Final verdict: PASS** (same reviewer, two re-checks; suite 746/746)
+**Final verdict: PASS** (same reviewer, two re-checks; suite 787/787)
 
 ## First review: CHANGES REQUESTED (all fixed)
-1. **[blocker] The nonce window slid:** every same-nonce retry moved `attempted_at`, so during a few minutes of outage the history scan never ran and a second digest could be created once Discord's real window had passed. **Fixed:** an epoch model; `attempted_at` is set only at the claim and after a scan finds nothing. Test `test_nonce_window_doesnt_slide_during_an_outage` (a mutation restoring the slide fails it).
-2. **[major] NotFound from a wrong or deleted channel was marked `deleted`** (silent, never alerted). **Fixed:** `_classify(repeat=)`; deleted only for a repeat send that isn't Unknown Channel; channel errors are fixable refusals.
-3. **[major] History read the 50 oldest messages after the run:** a busy Activity Feed could hide the digest. **Fixed:** `limit=None`, `after` = the epoch start minus 2 min (a mutation to 50 fails the busy-channel test).
-4. **[major] A digest stuck `posting` gave no signal.** **Fixed:** the sticky is recomputed every pass (overdue posting, a pending refusal, an overdue unclaimed run, or the latest outcome failed); `digest_post` is in LOOP_MAX_AGE.
-5. **[major] 401/403 were terminal.** **Fixed:** refused → retried hourly via a history re-read; posts once fixed; gives up after 24 h. 429 (a Cloudflare ban) is treated the same; malformed 4xx stays terminal.
-Minors fixed: anything unclassified waits; the client is re-taken before each use; an unreadable lineage falls back to the stored reason; retries use the stored channel; `_finish` and `_update` are guarded by `state='posting'`; the report append logs rejections; `_custom_ids` is tested on real discord.py objects.
+1. **[major] Lasting edit failures were invisible and endless:** every per-digest error was caught, so `/healthz` stayed green while counts and the closing edit never landed (a post with live selects answering "closed"), retried every minute forever. **Fixed:** edits classified like posts (Unknown Message → deleted; refused → hourly; unknown → a minute later; malformed → stopped); `edit_failed_at` raises the sticky after 15 min and clears on success; edits stop 30 days after closing; the reason is recorded once in run_followup and the report; `content()` is inside the per-digest try.
+2. [minor] The open/closed check ran outside the write. **Fixed:** re-checked inside the transaction (direct writes tell the viewer; queued replays after closing are skipped and counted).
+3. [minor] Answers on a `posting` digest (post already live) were dropped. **Fixed:** stored and shown once adopted; failed or deleted digests give a note.
+4. [minor] `_close_due` took a write lock every 30 s. **Fixed:** read first.
+5. [minor] One bad digest stalled all edits. **Fixed:** per-digest isolation.
 
-## Re-check: PASS (two minors fixed)
-Disabling the digest clears the alert; the 24 h give-up takes a last look and adopts the post if it's there. Also: `refresh_health` writes only on a change; the /healthz text is "digest: not posted or failed (see the run report)".
+## Re-check: PASS (three minors fixed)
+Stopped edits are terminal (never retried by later answers or status bumps; reported once); the /healthz text covers edit failures ("digest: not posted, failed, or edits failing (see the console)"); late replays are counted.
 
-## Second re-check: PASS, no findings.
+## Second re-check: PASS
+Cosmetic notes applied: the report line is no longer doubled; the run_followup assertion now checks status and time are unchanged.
 
-Carried: T17 (`<SHA>` at or after T19; v4 gained digest columns), T22 (bot permissions in the channel incl. Read Message History; `reports/` write access; stop-first updates). Checklist: two new lines (idempotency windows from creation; classify errors by context).
+Carried: T22 (Components V2 on the followup replacing the thinking message; the done-when reworded to "within 5 min, at most one edit per 60 s"). Checklist: two new lines (lasting failures in catch-all loops; open/closed re-checks inside the write, including replays).
 
-The tester's first pass: PASS (727) with three mutation checks on adoption.
+The tester's first pass: PASS (772) with a mutation check on the dirty counter.

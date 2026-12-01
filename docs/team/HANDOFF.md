@@ -1,14 +1,14 @@
 # Handoff: where feature work paused (2026-11-30)
 
-> **Current state (2026-12-01, after T19):**
-> - Committed to `main`, each through the gate: T1–T8, T10–T19 (T19 idempotent digest posting). All engine-side code is done; it ships together in T17 after the 7 Dec run. The T17 runbook is written (`runbook-T17.md`, 15 read-only "To confirm" items), and nothing is executed.
-> - T19 (idempotent digest posting) is committed. Next: T20 (digest answers, edits and closing).
+> **Current state (2026-12-01, after T20):**
+> - Committed to `main`, each through the gate: T1–T8, T10–T20 (T20 digest answers, edits and closing). All engine-side code is done; it ships together in T17 after the 7 Dec run. The T17 runbook is written (`runbook-T17.md`, 15 read-only "To confirm" items), and nothing is executed.
+> - Next: T21 (playable status and Watch on Plex), then T22 [OPS] (digest goes live).
 > - **Waiting on the owner:**
 >   - the T9 actions: the Discord token in nuc8-1 `.env`, the invite, the guild and channel IDs, OK for the read-only checks, and the freeze kill-switch answer;
 >   - O1 (copy the 29 Nov backup off nuc8-2) and O1b (a backup right after the 7 Dec run);
 >   - OK for an optional early read-only backfill dry run;
 >   - which viewer names the reasons use (plan, "Decisions for the owner"; needed before T22).
-> - Next code tasks: T20 (digest answers, edits and closing), then T21 (playable status). Carried notes are in `tasks.md` ("From the Tn review").
+> - Carried notes are in `tasks.md` ("From the Tn review").
 
 > **Update 2026-11-30 (later):** the console + viewer-feedback feature has passed the spec and plan stages. The owner answered all open questions (`docs/team/console-feedback/owner-answers.md`) and approved `spec.md` and `plan.md`. Build follows `docs/team/console-feedback/tasks.md` from T1, one task at a time, with the tester and reviewer gating each. The "Where work paused", "Next steps" and "Open questions" sections below are history. Privacy fix item: superseded (owner answer 8). New owner actions: O1 (copy the 29 Nov backup off nuc8-2) and O1b (backup right after the 7 Dec run), see plan §5.
 

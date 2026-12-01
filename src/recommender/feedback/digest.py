@@ -1,4 +1,19 @@
-"""The weekly digest: exactly one post per qualifying run (M6.1, M6.3, G1, G3; plan §2.6). T19: posting.
+"""The weekly digest (plan §2.6): posting (T19), answers, edits and closing (T20).
+
+T20, answers (M6.8–M6.13): the select `dg:<digest>:<rec>` (and the private change buttons
+`dgc:<digest>:<rec>:<answer>`) is deferred privately at once, then the answer is stored, one per
+person per pick (the latest replaces the earlier one), with the Plex account if this Discord user is
+linked (else anonymously), and the digest is marked dirty. The private confirmation shows the title,
+the answer, change buttons and the closing date, never anyone else's answers. The `digest_edit` loop
+applies dirty edits at most once per 60 s per digest (counts within 5 min), and at `closes_at` closes
+the post: state `closed`, controls removed, counts frozen (answers after that aren't stored and get a
+private "responses closed" note; the check is repeated inside the write). Answers on a digest still
+`posting` (its post may already be live) are stored and shown once it's adopted. Edit errors: Unknown
+Message → `deleted`; a refusal (403, a missing channel) is retried hourly, other failures a minute
+later, and an edit failing for 15 min shows on /healthz; a malformed edit, or edits still failing 30
+days after closing, stop with a recorded reason (run_followup, the report).
+
+T19, posting: exactly one post per qualifying run (M6.1, M6.3, G1, G3).
 
 Qualifying run: `kind='run'`, `status='ok'`, `run_trigger IN ('schedule','manual')` (never
 `!= 'topoff'`: a run whose lineage failed twice has NULL), at least one pick added, finished after
@@ -37,6 +52,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -51,9 +67,11 @@ from ..console.bot import BotHolder
 from ..console.health import DIGEST_FAILED_KEY, clear_digest_failed, mark_digest_failed
 from ..db import DB
 from ..reasons import display_reason, pick_reason
-from .digest_render import DigestContent, DigestPick, build_digest, escaped_len
+from .digest_render import (ANSWER_LABEL, DigestContent, DigestPick, build_confirmation, build_digest,
+                            closed_text, escaped_len)
 from .schedule import TZ
-from .store import FeedbackStore, kv_get, kv_set
+from .identity import has_flag
+from .store import FeedbackStore, kv_get, kv_set, save_answer
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +82,12 @@ REFUSAL_RETRY_S = 3600        # a fixable refusal (permission, channel, ban) is 
 OVERDUE_S = 3600              # M6.1: posted within the hour of the run finishing
 GIVE_UP_S = 24 * 3600         # a digest still `posting` a day after its claim is `failed`
 UNKNOWN_CHANNEL = 10003
+UNKNOWN_MESSAGE = 10008
+EDITS_GIVE_UP_S = 30 * 86400    # status edits continue until 30 days after closing (M6.7); then stop
+EDIT_ALERT_S = 15 * 60         # an edit failing this long is visible on /healthz
+EDIT_EVERY_S = 60             # at most one edit per digest per minute (M6.11: within 5 min)
+UNSAVED = "Sorry, that didn't save. Please try again in a minute."
+NOT_THIS = "That control isn't active any more."
 STATUS_FROM_REC = {"failed_download": "not_coming"}
 
 
@@ -109,10 +133,198 @@ def _custom_ids(components) -> list[str]:
     return out
 
 
-class DigestService:
+# --- T20: answers, edits and closing --------------------------------------------------------------
+
+class _Answers:
+    """Mixed into DigestService (kept apart for reading)."""
+
+    def _linked_plex(self, discord_id: str) -> int | None:
+        """The Plex account of a linked Discord user, or None (unlinked, or flagged as "not me")."""
+        row = self.db.conn.execute("SELECT plex_user_id, flagged FROM identity WHERE discord_user_id = ?",
+                                   (discord_id,)).fetchone()
+        return row["plex_user_id"] if row and not has_flag(row["flagged"], "not_me") else None
+
+    def _pick(self, digest_id: int, rec_id: int) -> sqlite3.Row | None:
+        return self.db.conn.execute(
+            "SELECT d.state, d.closes_at, rec.title, rec.media_type, rec.tmdb_id FROM digest d"
+            " JOIN digest_pick dp ON dp.digest_id = d.id JOIN recommendation rec ON rec.id = dp.rec_id"
+            " WHERE d.id = ? AND dp.rec_id = ?", (digest_id, rec_id)).fetchone()
+
+    async def handle_select(self, interaction: discord.Interaction, rest: str) -> None:
+        """The post's "Your take…" select: a private confirmation, never a channel message."""
+        await interaction.response.defer(ephemeral=True, thinking=True)   # first: within 3 s
+        values = (interaction.data or {}).get("values") or []
+        await self._answer(interaction, rest, values[0] if values else "", edit=False)
+
+    async def handle_change(self, interaction: discord.Interaction, rest: str) -> None:
+        """A change button on the private confirmation: edits that confirmation in place."""
+        await interaction.response.defer()                                  # an update of the ephemeral message
+        did, _, answer = rest.rpartition(":")
+        await self._answer(interaction, did, answer, edit=True)
+
+    async def _answer(self, interaction: discord.Interaction, rest: str, answer: str, *, edit: bool) -> None:
+        m = re.fullmatch(r"([0-9]{1,18}):([0-9]{1,18})", rest)
+        if not m or answer not in ANSWER_LABEL:
+            await self._say(interaction, NOT_THIS, edit=edit)
+            return
+        digest_id, rec_id = int(m.group(1)), int(m.group(2))
+        pick = await asyncio.to_thread(self._pick, digest_id, rec_id)
+        if pick is None or pick["state"] not in ("posting", "posted", "closed"):
+            if pick is not None:
+                log.info("digest %s: an answer on a %s digest wasn't stored", digest_id, pick["state"])
+            await self._say(interaction, NOT_THIS, edit=edit)
+            return
+        now = self.clock()
+        closes_on = dt.datetime.fromtimestamp(pick["closes_at"], TZ).date()
+        if pick["state"] == "closed" or now >= pick["closes_at"]:            # M6.12: not stored
+            await self._say(interaction, closed_text(closes_on), edit=edit)
+            return
+        discord_id = str(interaction.user.id)
+        plex = await asyncio.to_thread(self._linked_plex, discord_id)
+
+        stored = {"ok": None}
+
+        def write(c: sqlite3.Connection) -> None:          # idempotent: safe to replay from the retry queue
+            # re-checked inside the transaction: the digest may have closed since the click was read,
+            # and frozen counts must stay frozen (a replay after closing is skipped)
+            open_ = c.execute("SELECT 1 FROM digest WHERE id = ? AND state IN ('posting', 'posted') AND closes_at > ?",
+                              (digest_id, now)).fetchone()
+            stored["ok"] = bool(open_)
+            if not open_:
+                self.late_answers_skipped += 1           # counted: the viewer may have been confirmed (queued)
+                log.warning("digest %s: an answer arriving after closing wasn't stored", digest_id)
+                return
+            save_answer(c, source="digest", ref_id=digest_id, rec_id=rec_id, discord_user_id=discord_id,
+                        plex_user_id=plex, answer=answer, now=now, media_type=pick["media_type"],
+                        tmdb_id=pick["tmdb_id"])
+            c.execute("UPDATE digest SET dirty = dirty + 1 WHERE id = ?", (digest_id,))
+        res = await asyncio.to_thread(self.store.save_or_queue, f"digest answer {digest_id}:{rec_id}", write)
+        if not res.saved:
+            await interaction.followup.send(UNSAVED, ephemeral=True)
+            return
+        if res.written and stored["ok"] is False:            # it closed between the check and the write
+            await self._say(interaction, closed_text(closes_on), edit=edit)
+            return
+        view = build_confirmation(digest_id, rec_id, pick["title"], answer, closes_on, linked=plex is not None)
+        if edit:
+            await interaction.edit_original_response(view=view)
+        else:
+            await interaction.followup.send(view=view, ephemeral=True)
+
+    async def _say(self, interaction: discord.Interaction, text: str, *, edit: bool) -> None:
+        if edit:
+            await interaction.edit_original_response(view=_text_view(text))
+        else:
+            await interaction.followup.send(text, ephemeral=True)
+
+    # --- the edit loop ------------------------------------------------------------------------------
+    def _close_due(self, now: float) -> int:
+        """Close digests whose time has come: state `closed` and dirty, so the edit removes the controls.
+        Read first: no write lock unless something is due (the engine may hold it on a Monday)."""
+        if not self.db.conn.execute("SELECT 1 FROM digest WHERE state = 'posted' AND closes_at <= ? LIMIT 1",
+                                    (now,)).fetchone():
+            return 0
+        return self.store.write_now(lambda c: c.execute(
+            "UPDATE digest SET state = 'closed', dirty = dirty + 1 WHERE state = 'posted' AND closes_at <= ?",
+            (now,)).rowcount)
+
+    def _due_edits(self, now: float) -> list[sqlite3.Row]:
+        return self.db.conn.execute(
+            "SELECT * FROM digest WHERE state IN ('posted', 'closed') AND dirty > 0 AND message_id IS NOT NULL"
+            " AND (last_edit_at IS NULL OR last_edit_at <= ?) AND (retry_after IS NULL OR retry_after <= ?)"
+            " AND (error IS NULL OR error NOT LIKE 'edits stopped:%')"      # stopped is terminal (T20 review)
+            " ORDER BY id", (now - EDIT_EVERY_S, now)).fetchall()
+
+    def _edited(self, digest_id: int, seen: int, now: float) -> None:
+        """After a successful edit: clean only if nothing changed meanwhile (`dirty` counts changes, so an
+        answer during the edit leaves it dirty, and a crash before this keeps it dirty)."""
+        self.store.write_now(lambda c: c.execute(
+            "UPDATE digest SET dirty = CASE WHEN dirty = ? THEN 0 ELSE dirty END, last_edit_at = ?,"
+            " edit_failed_at = NULL, retry_after = NULL, error = NULL WHERE id = ?", (seen, now, digest_id)))
+
+    def _edit_failed(self, d: sqlite3.Row, now: float, what: str, *, refused: bool) -> None:
+        """Still owed: retried a minute later (unknown outcomes) or hourly (refusals). `edit_failed_at`
+        makes a lasting failure visible on /healthz; past EDITS_GIVE_UP_S after closing it stops."""
+        if now > d["closes_at"] + EDITS_GIVE_UP_S:
+            self._edits_stopped(d, f"edits gave up 30 days after closing ({what})")
+            return
+        self.store.write_now(lambda c: c.execute(
+            "UPDATE digest SET last_edit_at = ?, edit_failed_at = COALESCE(edit_failed_at, ?), error = ?,"
+            " retry_after = ? WHERE id = ?", (now, now, f"edit failed: {what}",
+                                              now + REFUSAL_RETRY_S if refused else None, d["id"])))
+
+    def _edits_stopped(self, d: sqlite3.Row, reason: str) -> None:
+        """A terminal edit failure: recorded and reported once; the digest is never edited again (later
+        answers or status changes don't retry it), and no alert lasts."""
+        now = self.clock()
+        reason = f"edits stopped: {reason}"
+
+        def write(c: sqlite3.Connection) -> None:
+            c.execute("UPDATE digest SET dirty = 0, edit_failed_at = NULL, retry_after = NULL, error = ? WHERE id = ?",
+                      (reason, d["id"]))
+            c.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'digest', 'edits_stopped',"
+                      " ?, ?) ON CONFLICT (run_id, kind) DO UPDATE SET status = excluded.status, detail = excluded.detail,"
+                      " at = excluded.at", (d["run_id"], reason, now))
+        self.store.write_now(write)
+        self._append_report(d["run_id"], f"Digest {reason}")      # "Digest edits stopped: <why>"
+
+    async def edit_pass(self) -> int:
+        """Apply due edits (counts, closing; T21 adds statuses). Returns how many were edited."""
+        now = self.clock()
+        await asyncio.to_thread(self._close_due, now)
+        client = self.holder.ready_client()
+        if client is None:
+            return 0
+        done = 0
+        for d in await asyncio.to_thread(self._due_edits, now):
+            seen = d["dirty"]                       # read before the content: later answers count as new
+            try:
+                content = await asyncio.to_thread(self.content, d["id"])
+                view = build_digest(content)
+                msg = client.get_partial_messageable(int(d["channel_id"])).get_partial_message(int(d["message_id"]))
+                await msg.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+            except Exception as e:  # noqa: BLE001 - classified; one digest never stalls the others
+                what = f"{type(e).__name__}" + (f" {e.status}" if isinstance(e, discord.HTTPException) else "")
+                if isinstance(e, discord.NotFound) and getattr(e, "code", None) == UNKNOWN_MESSAGE:
+                    await asyncio.to_thread(self._mark_deleted, d["id"], d["run_id"])   # deleted: never repost
+                    continue
+                kind = _classify(e, repeat=False)
+                if kind == "malformed":             # it won't get better by retrying
+                    await asyncio.to_thread(self._edits_stopped, d, f"edit rejected ({what})")
+                else:
+                    await asyncio.to_thread(self._edit_failed, d, now, what, refused=kind == "refused")
+                log.warning("digest %s edit failed (%s, %s)", d["id"], what, kind)
+                continue
+            await asyncio.to_thread(self._edited, d["id"], seen, now)
+            done += 1
+        return done
+
+    def _mark_deleted(self, digest_id: int, run_id: int) -> None:
+        now = self.clock()
+
+        def write(c: sqlite3.Connection) -> bool:
+            if c.execute("UPDATE digest SET state = 'deleted', dirty = 0, error = 'the post was deleted'"
+                         " WHERE id = ? AND state IN ('posted', 'closed')", (digest_id,)).rowcount == 0:
+                return False
+            c.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'digest', 'deleted', ?, ?)"
+                      " ON CONFLICT (run_id, kind) DO UPDATE SET status = excluded.status, detail = excluded.detail,"
+                      " at = excluded.at", (run_id, "the post was deleted; not reposted", now))
+            return True
+        if self.store.write_now(write):
+            self._append_report(run_id, "Digest deleted: the post was deleted; not reposted")
+
+
+def _text_view(text: str) -> discord.ui.LayoutView:
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.TextDisplay(text))
+    return view
+
+
+class DigestService(_Answers):
     def __init__(self, *, db: DB, store: FeedbackStore, cfg: Config, holder: BotHolder,
                  clock: Callable[[], float] = time.time):
         self.db, self.store, self.cfg, self.holder, self.clock = db, store, cfg, holder, clock
+        self.late_answers_skipped = 0             # answers replayed after closing (the counts stay frozen)
 
     # --- reads (worker threads) -------------------------------------------------------------------
     def _launch(self, now: float) -> float:
@@ -192,6 +404,7 @@ class DigestService:
                 error: str | None = None) -> None:
         def write(c: sqlite3.Connection) -> bool:
             if state == "posted":
+                # dirty is kept: answers stored while it was `posting` (its post already live) get an edit
                 cur = c.execute("UPDATE digest SET state = 'posted', message_id = ?, posted_at = ?, error = NULL,"
                                 " retry_after = NULL WHERE id = ? AND state = 'posting'", (message_id, now, digest_id))
             else:
@@ -243,6 +456,11 @@ class DigestService:
             (now - OVERDUE_S, LAUNCH_KEY)).fetchone()
         if unclaimed:
             return f"run {unclaimed[0]}: not posted within the hour"
+        stuck = c.execute("SELECT run_id, error FROM digest WHERE state IN ('posted', 'closed') AND dirty > 0"
+                          " AND edit_failed_at IS NOT NULL AND edit_failed_at < ? ORDER BY run_id LIMIT 1",
+                          (now - EDIT_ALERT_S,)).fetchone()
+        if stuck:
+            return f"run {stuck[0]}: {stuck[1]}"
         # `deleted` isn't an outcome here: a posted-then-deleted digest neither raises nor clears the alert
         latest = c.execute("SELECT state, run_id, error FROM digest WHERE state IN ('posted', 'failed', 'closed')"
                            " ORDER BY run_id DESC LIMIT 1").fetchone()

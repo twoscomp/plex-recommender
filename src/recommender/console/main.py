@@ -2,7 +2,7 @@
 
 The Discord client runs on this loop too (off without a token). Background loops:
 feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
-dm_expire (T8) and digest_post (T19), with a bot token.
+dm_expire (T8), digest_post (T19) and digest_edit (T20), with a bot token.
 Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
 """
 
@@ -74,6 +74,9 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
         # digest_enabled and digest_channel_id gate every post (a no-op pass otherwise)
         digests = DigestService(db=db, store=store, cfg=cfg, holder=holder)
         supervisor.every("digest_post", 60, digests.post_pass, initial_delay=120)
+        supervisor.every("digest_edit", 30, digests.edit_pass, initial_delay=150)
+        holder.handlers["dg"] = digests.handle_select
+        holder.handlers["dgc"] = digests.handle_change
         app.state.digests = digests
     return app, supervisor, health
 

@@ -47,6 +47,9 @@ when a new class of bug gets past the first review.
 - [ ] Idempotency windows (nonces, dedup keys) are measured from when the thing was *created*, never from the latest retry; a retry must not move the window. A search for "did it happen?" reads everything since the first attempt (no small `limit` on a busy channel). Lesson (T19).
 - [ ] An error code is classified by context: Discord's NotFound means "deleted" only for a repeat of an earlier send, and a missing channel is a fixable refusal (alert, retry), never a silent terminal state. Lesson (T19).
 
+- [ ] A loop that catches per-item errors still makes a *lasting* failure visible (a sticky or a health condition with an age), gives it an end (terminal reason recorded once), and isolates items (one bad item never stalls the rest). Lesson (T20): Discord edit refusals were swallowed forever with /healthz green.
+- [ ] "Open/closed" checks that guard a write are repeated inside the write's transaction, including for writes replayed from a retry queue. Lesson (T20).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.
