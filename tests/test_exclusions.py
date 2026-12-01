@@ -262,7 +262,8 @@ def test_dry_run_applies_and_reports_exclusions(tmp_path, monkeypatch):
     assert isinstance(seen["exclusions"], SeedExclusions) and seen["exclusions"].kids
     assert "## Seeds left out" in report and "kids rule NOT applied" not in report
     inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
-    assert inputs["v"] == 2 and inputs["kids"] == [[played["media_type"], played["tmdb_id"]]]
+    assert inputs["v"] == 3 and inputs["owner_rules"] == {"blocks": [], "pins": []}   # T30: format 3
+    assert inputs["kids"] == [[played["media_type"], played["tmdb_id"]]]
     why = d.conn.execute("SELECT DISTINCT excluded_by FROM seed WHERE run_id = ? AND excluded_by IS NOT NULL",
                          (run,)).fetchall()
     assert [r[0] for r in why] == [KIDS_REASON]

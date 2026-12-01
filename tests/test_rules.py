@@ -26,6 +26,9 @@ def det(tid, mt="movie", *, anime=False, tvdb=None, adult=False, title=None):
     d["title" if mt == "movie" else "name"] = title or f"T{tid}"
     if mt == "tv":
         d["external_ids"] = {"tvdb_id": 10_000 + tid if tvdb is None else tvdb}
+        d.update(status="Ended", last_episode_to_air={"season_number": 1, "episode_number": 8})   # season 1 aired
+    else:
+        d["release_date"] = "2000-01-01"                                                        # long released
     return d
 
 
@@ -813,7 +816,7 @@ def test_replay_really_uses_the_recorded_exclusions(tmp_path):
     d.finish_run(run, "ok")
     assert replay(d, run).identical
     _edit_inputs(d, run, lambda i: i.update(seed_exclusions={"titles": [["movie", "x", "y"]]}))
-    with pytest.raises(ReplayUnavailable, match="seed exclusions don't load"):
+    with pytest.raises(ReplayUnavailable, match="seed exclusions or owner rules don't load"):
         replay(d, run)                                           # malformed: exit 2, never a traceback
     _edit_inputs(d, run, lambda i: (i.update(v=1), i.pop("seed_exclusions"), i.pop("kids"), i.pop("rules")))
     try:
@@ -830,3 +833,21 @@ def test_items_without_their_play_key_never_share_an_id_map_entry(tmp_path):
     assert r.resolve_item({"ratingKey": 2, "title": "Second", "year": 2002}, "movie") is None   # not 111
     assert r.resolve_item({"title": "Show"}, "tv") is None
     assert d.conn.execute("SELECT COUNT(*) FROM id_map").fetchone()[0] == 0     # nothing cached under ''
+
+
+
+def test_unreleased_pin_refused_at_save_when_context_has_a_date(d):
+    """T30 review: an unreleased pin would be added, never download, and count as a failed pick."""
+    import datetime as dt
+    c = ctx(today=dt.date(2026, 12, 1), grace_days=30)
+    soon = det(1)
+    soon.update(release_date="2027-05-01")
+    with pytest.raises(RuleRefused, match="not released yet"):
+        save(d, pin(1), c, details=soon)
+    airing = det(2, "tv")
+    airing.update(status="Returning Series", last_episode_to_air={"season_number": 1, "episode_number": 2},
+                  seasons=[{"season_number": 1, "episode_count": 10}])
+    with pytest.raises(RuleRefused, match="not released yet"):
+        save(d, pin(2, lane="tv"), c, details=airing)
+    save(d, block(1), c, details=soon)                           # only pins
+    save(d, pin(3), c)                                           # released long ago

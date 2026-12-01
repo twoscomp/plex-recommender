@@ -9,7 +9,7 @@ import datetime as dt
 import logging
 import math
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .clients.tmdb import Tmdb
 from .config import Config
@@ -34,7 +34,7 @@ class Scored:
     rank: int | None = None              # 1-based position by score among the lane's survivors
     pick_rank: int | None = None         # 1-based pick order, if picked
     mmr_penalty: float | None = None     # diversity penalty when picked (0 for reserved slots); None if not picked
-    slot: str | None = None              # how it was picked: new_release | mmr
+    slot: str | None = None              # how it was picked: new_release | mmr | pin
 
 
 # --- exclusion sets from the snapshot ------------------------------------------------
@@ -167,7 +167,10 @@ def reason_for(s_feats: dict, c: Candidate, seed_titles: dict[int, tuple[str, in
 
 
 def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: Tmdb, ex: Exclusions,
-               cfg: Config, today: dt.date) -> tuple[list[Scored], Counter]:
+               cfg: Config, today: dt.date, *, blocked: set[tuple[str, int]] | frozenset = frozenset(),
+               out_norms: dict | None = None) -> tuple[list[Scored], Counter]:
+    """Filter and score a lane's candidates. `blocked`: titles an owner rule blocks (dropped `owner_block`,
+    first, M3.1a). `out_norms`, if given, receives the lane's normalization constants (for `score_pins`)."""
     f, sc = cfg.filters, cfg.scoring
     drops: Counter = Counter()
     survivors: list[tuple[Candidate, dict]] = []
@@ -178,6 +181,8 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
 
     for c in cands:
         # cheap checks first (no TMDB call)
+        if c.key in blocked:
+            drop(c, "owner_block"); continue
         if c.adult:
             drop(c, "adult"); continue
         if c.key in ex.have:
@@ -222,76 +227,92 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
                 drop(c, "not_released"); continue
         survivors.append((c, d))
 
-    # Reverse affinity: does the candidate's own TMDB recommendation list contain the server's
-    # favourites? Gives titles found by discover/trending/LLM the same footing as seed_recs ones.
     seed_rank = {(s.media_type, s.tmdb_id): s.rank_score for s in profile.seeds}
     for c, _ in survivors:
-        recs = tmdb.recommendations(c.media_type, c.tmdb_id, 1)
-        hits = [(pos, r["id"]) for pos, r in enumerate(recs) if (c.media_type, r["id"]) in seed_rank]
-        if not recs or not hits:
-            continue
-        norm = sum(1 / (1 + pos / 20) for pos in range(len(recs)))
-        for pos, sid in hits:
-            share = seed_rank[(c.media_type, sid)] * (1 / (1 + pos / 20)) / norm
-            c.seed_affinity += share
-            c.seeds[sid] = c.seeds.get(sid, 0) + share
-            c.seeds_rev[sid] = c.seeds_rev.get(sid, 0) + share
-
-    seed_titles = {s.tmdb_id: (s.title, s.engagers) for s in profile.seeds}
-    seed_engagers = {s.tmdb_id: s.engagers for s in profile.seeds}
-    # sqrt compresses the gap between the strongest favourite's recommendations and the rest
-    top_aff = max((math.sqrt(c.seed_affinity) for c, _ in survivors), default=0) or 1
-    votes = sorted((d.get("vote_count") or c.vote_count) for c, d in survivors)
-    m = sc.bayes_m or max(50.0, float(votes[len(votes) // 2]) if votes else 50.0)
-    top_votes = max((math.log1p(v) for v in votes), default=0) or 1
-    breadth_raw = {c.key: math.log1p(sum(seed_engagers.get(k, 0) for k in c.seeds)) for c, _ in survivors}
-    top_breadth = max(breadth_raw.values(), default=0) or 1
-    top_genre = next(iter(profile.genres), None)
-
-    lo, hi = sc.saturation_votes.get(lane, [3000, 20000])
-    a0, a1 = sc.saturation_age_years
-
-    def released_on(c: Candidate, d: dict) -> dt.date | None:
-        if c.media_type == "movie":
-            days = [dt.date.fromisoformat(rd["release_date"][:10])
-                    for ctry in (d.get("release_dates") or {}).get("results", [])
-                    for rd in ctry.get("release_dates", []) if rd.get("type") in (4, 5)]
-            if days:
-                return min(days)
-        date = d.get("release_date") or d.get("first_air_date")
-        return dt.date.fromisoformat(date) if date else None
-
-    out = []
-    for c, d in survivors:
-        g = genres_of(d)
-        y = year_of(d) or today.year
-        nvotes = d.get("vote_count") or c.vote_count
-        q = bayes(d.get("vote_average") or c.vote_average, nvotes, m, sc.bayes_c)
-        feats = {
-            "seed_affinity": math.sqrt(c.seed_affinity) / top_aff,
-            "taste": taste_match(g, lang_bucket(d), profile),
-            "quality": min(1.0, max(0.0, (q - 5) / 4)),
-            "breadth": breadth_raw[c.key] / top_breadth,
-            "freshness": 0.5 ** (max(0, today.year - y) / 4),
-            # hidden gem: fewer votes (less likely seen elsewhere), but only as much as the quality earns
-            "discovery": (1 - math.log1p(nvotes) / top_votes) * min(1.0, max(0.0, (q - 5) / 4)),
-        }
-        rel = released_on(c, d)
-        age = (today - rel).days / 365.25 if rel else 99
-        vote_ramp = min(1.0, max(0.0, math.log(max(nvotes, 1) / lo) / math.log(hi / lo)))
-        feats["saturation"] = vote_ramp * min(1.0, max(0.0, (age - a0) / (a1 - a0)))
-        window = cfg.discover.new_release_days_movie if c.media_type == "movie" else cfg.discover.new_release_days_tv
-        is_new = (rel is not None and 0 <= (today - rel).days <= window) or "anticipated" in c.sources
-        score = sum(sc.weights.get(k, 0) * v for k, v in feats.items())
-        main_genre = next((GENRE_NAMES[x] for x in g if GENRE_NAMES.get(x) in profile.genres), top_genre)
-        out.append(Scored(c=c, details=d, features={k: round(v, 4) for k, v in feats.items()},
-                          score=round(score, 5), reason=reason_for(feats, c, seed_titles, main_genre),
-                          genres=[GENRE_NAMES.get(x, str(x)) for x in g], new_release=is_new,
-                          main_genre=main_genre))
+        _reverse_affinity(c, tmdb, seed_rank)
+    norms = _norms(survivors, profile, sc, lane)
+    out = [_score(c, d, norms, profile, cfg, today) for c, d in survivors]
     out.sort(key=lambda s: (-s.score, s.c.tmdb_id))
     for i, s in enumerate(out, 1):
         s.rank = i
+    if out_norms is not None:
+        out_norms.update(norms)
     return out, drops
+
+
+def _reverse_affinity(c: Candidate, tmdb: Tmdb, seed_rank: dict[tuple[str, int], float]) -> None:
+    """Does the candidate's own TMDB recommendation list contain the server's favourites? Gives titles
+    found by discover/trending/LLM the same footing as seed_recs ones."""
+    recs = tmdb.recommendations(c.media_type, c.tmdb_id, 1)
+    hits = [(pos, r["id"]) for pos, r in enumerate(recs) if (c.media_type, r["id"]) in seed_rank]
+    if not recs or not hits:
+        return
+    norm = sum(1 / (1 + pos / 20) for pos in range(len(recs)))
+    for pos, sid in hits:
+        share = seed_rank[(c.media_type, sid)] * (1 / (1 + pos / 20)) / norm
+        c.seed_affinity += share
+        c.seeds[sid] = c.seeds.get(sid, 0) + share
+        c.seeds_rev[sid] = c.seeds_rev.get(sid, 0) + share
+
+
+def _norms(survivors: list[tuple[Candidate, dict]], profile: TasteProfile, sc, lane: str) -> dict:
+    """The lane-wide constants every feature is normalized by, from the regular survivors only (a pin
+    scored afterwards uses these, so it never moves another title's score)."""
+    seed_engagers = {s.tmdb_id: s.engagers for s in profile.seeds}
+    votes = sorted((d.get("vote_count") or c.vote_count) for c, d in survivors)
+    breadth_raw = [math.log1p(sum(seed_engagers.get(k, 0) for k in c.seeds)) for c, _ in survivors]
+    return {
+        "seed_titles": {s.tmdb_id: (s.title, s.engagers) for s in profile.seeds},
+        "seed_engagers": seed_engagers,
+        # sqrt compresses the gap between the strongest favourite's recommendations and the rest
+        "top_aff": max((math.sqrt(c.seed_affinity) for c, _ in survivors), default=0) or 1,
+        "m": sc.bayes_m or max(50.0, float(votes[len(votes) // 2]) if votes else 50.0),
+        "top_votes": max((math.log1p(v) for v in votes), default=0) or 1,
+        "top_breadth": max(breadth_raw, default=0) or 1,
+        "top_genre": next(iter(profile.genres), None),
+        "sat": sc.saturation_votes.get(lane, [3000, 20000]),
+    }
+
+
+def _released_on(c: Candidate, d: dict) -> dt.date | None:
+    if c.media_type == "movie":
+        days = [dt.date.fromisoformat(rd["release_date"][:10])
+                for ctry in (d.get("release_dates") or {}).get("results", [])
+                for rd in ctry.get("release_dates", []) if rd.get("type") in (4, 5)]
+        if days:
+            return min(days)
+    date = d.get("release_date") or d.get("first_air_date")
+    return dt.date.fromisoformat(date) if date else None
+
+
+def _score(c: Candidate, d: dict, n: dict, profile: TasteProfile, cfg: Config, today: dt.date) -> Scored:
+    sc = cfg.scoring
+    g = genres_of(d)
+    y = year_of(d) or today.year
+    nvotes = d.get("vote_count") or c.vote_count
+    q = bayes(d.get("vote_average") or c.vote_average, nvotes, n["m"], sc.bayes_c)
+    feats = {
+        "seed_affinity": math.sqrt(c.seed_affinity) / n["top_aff"],
+        "taste": taste_match(g, lang_bucket(d), profile),
+        "quality": min(1.0, max(0.0, (q - 5) / 4)),
+        "breadth": math.log1p(sum(n["seed_engagers"].get(k, 0) for k in c.seeds)) / n["top_breadth"],
+        "freshness": 0.5 ** (max(0, today.year - y) / 4),
+        # hidden gem: fewer votes (less likely seen elsewhere), but only as much as the quality earns
+        "discovery": (1 - math.log1p(nvotes) / n["top_votes"]) * min(1.0, max(0.0, (q - 5) / 4)),
+    }
+    lo, hi = n["sat"]
+    a0, a1 = sc.saturation_age_years
+    rel = _released_on(c, d)
+    age = (today - rel).days / 365.25 if rel else 99
+    vote_ramp = min(1.0, max(0.0, math.log(max(nvotes, 1) / lo) / math.log(hi / lo)))
+    feats["saturation"] = vote_ramp * min(1.0, max(0.0, (age - a0) / (a1 - a0)))
+    window = cfg.discover.new_release_days_movie if c.media_type == "movie" else cfg.discover.new_release_days_tv
+    is_new = (rel is not None and 0 <= (today - rel).days <= window) or "anticipated" in c.sources
+    score = sum(sc.weights.get(k, 0) * v for k, v in feats.items())
+    main_genre = next((GENRE_NAMES[x] for x in g if GENRE_NAMES.get(x) in profile.genres), n["top_genre"])
+    return Scored(c=c, details=d, features={k: round(v, 4) for k, v in feats.items()},
+                  score=round(score, 5), reason=reason_for(feats, c, n["seed_titles"], main_genre),
+                  genres=[GENRE_NAMES.get(x, str(x)) for x in g], new_release=is_new, main_genre=main_genre)
 
 
 def _similarity(a: Scored, b: Scored) -> float:
@@ -326,3 +347,98 @@ def select(scored: list[Scored], cap: int, diversity_lambda: float, new_release_
 def _jaccard(a: list[str], b: list[str]) -> float:
     sa, sb = set(a), set(b)
     return len(sa & sb) / len(sa | sb) if sa | sb else 0.0
+
+
+# --- pins (T30, M3.1b, M3.2) ------------------------------------------------------------------------
+
+def pin_candidate(lane: str, media_type: str, tmdb_id: int, d: dict) -> Candidate:
+    """A pinned title outside the candidate pool, built from its TMDB details."""
+    return Candidate(tmdb_id=tmdb_id, media_type=media_type, lane=lane,
+                     title=d.get("title") or d.get("name") or "?", year=year_of(d), genre_ids=genres_of(d),
+                     language=d.get("original_language") or "", vote_average=d.get("vote_average") or 0.0,
+                     vote_count=d.get("vote_count") or 0, popularity=d.get("popularity") or 0.0,
+                     adult=bool(d.get("adult")), sources={"pin"})
+
+
+def score_pins(lane: str, pins: list[tuple[int, tuple[str, int]]], ranked: list[Scored], cands: list[Candidate],
+               profile: TasteProfile, tmdb: Tmdb, ex: Exclusions, cfg: Config, today: dt.date, norms: dict, *,
+               blocked: set | frozenset = frozenset(), kids: set | None = None) -> list[dict]:
+    """Each pin of this lane, scored, or skipped with the hard rule it fails at run time
+    (`rules.pin_refusal`, the same function as at save time). A pin that survived the filters keeps its own
+    Scored; one a soft filter dropped, or one outside the pool, is scored with the lane's own constants
+    (`norms`), so no other title's score moves. Nothing is changed on a pool candidate here: `apply_pins`
+    does that, only for a pin it actually applies. `kids` None = the labels are unknown."""
+    from .rules import pin_refusal
+    by_key = {s.c.key: s for s in ranked}
+    pool = {c.key: c for c in cands}
+    seed_rank = {(s.media_type, s.tmdb_id): s.rank_score for s in profile.seeds}
+    out = []
+    for rule_id, key in pins:
+        res = {"rule_id": rule_id, "key": key, "scored": None, "skip": None, "new": False}
+        out.append(res)
+        if key in by_key:                     # survived the filters: only the kids rule is left to check
+            if kids is None or key in kids:
+                res["skip"] = "kids_unknown" if kids is None else "kids"
+            else:
+                res["scored"] = by_key[key]
+            continue
+        mt, tid = key
+        d = tmdb.details(mt, tid)
+        why = pin_refusal(key, lane, d, have=ex.have, have_tvdb=ex.have_tvdb, recommended=ex.recommended, kids=kids,
+                          blocked=blocked, today=today, grace_days=cfg.filters.theatrical_grace_days)
+        if why:
+            res["skip"] = why
+            continue
+        orig = pool.get(key)
+        if orig is None:
+            c = pin_candidate(lane, mt, tid, d)
+            res["new"] = True
+        else:                                 # a working copy: the original keeps its drop until applied
+            c = replace(orig, sources=set(orig.sources), seeds=dict(orig.seeds), seeds_fwd=dict(orig.seeds_fwd),
+                        seeds_rev=dict(orig.seeds_rev), drop_reason=None)
+            res["orig"], res["was_dropped"] = orig, orig.drop_reason
+        _reverse_affinity(c, tmdb, seed_rank)
+        res["scored"] = _score(c, d, norms, profile, cfg, today)
+    return out
+
+
+def apply_pins(picks: list[Scored], pinned: list[dict], cap: int) -> list[Scored]:
+    """Each scored pin that isn't already a pick takes the lowest-scored non-pin pick's slot (that pick is
+    `displaced_by_pin`), or a free slot while the lane is under its cap: the count never exceeds the cap
+    (M3.2). Sets each result's `effect`: pinned | already_pick | skipped:<rule>."""
+    picks = list(picks)
+    pin_keys = {res["key"] for res in pinned if res["scored"] is not None}
+    for res in pinned:
+        s = res["scored"]
+        if s is None:
+            res["effect"] = f"skipped:{res['skip']}"
+            continue
+        if any(p.c.key == s.c.key for p in picks):
+            res["effect"] = "already_pick"
+            continue
+        victims = [p for p in picks if p.c.key not in pin_keys]   # never another pin, applied or already a pick
+        if len(picks) >= cap:
+            if not victims:
+                res["effect"] = "skipped:lane_full_of_pins"
+                continue
+            victim = min(victims, key=lambda p: (p.score, -p.c.tmdb_id))
+            i = picks.index(victim)
+            victim.slot = victim.pick_rank = victim.mmr_penalty = None
+            victim.c.drop_reason = "displaced_by_pin"
+            res["displaced"] = victim.c.key
+            picks[i] = s
+        else:
+            picks.append(s)
+        if res.get("orig") is not None:       # a pool candidate: the copy's lineage goes onto the recorded one
+            orig = res["orig"]
+            orig.seed_affinity, orig.seeds, orig.seeds_rev = s.c.seed_affinity, s.c.seeds, s.c.seeds_rev
+            orig.drop_reason = None
+            s.c = orig
+        s.c.sources.add("pin")
+        if not s.reason:                      # no seed edge to explain it: never an empty reason for viewers
+            s.reason = "Picked by the owner"
+        s.slot, s.mmr_penalty = "pin", 0.0
+        res["effect"] = "pinned"
+    for i, p in enumerate(picks, 1):
+        p.pick_rank = i
+    return picks

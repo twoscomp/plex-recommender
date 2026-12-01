@@ -20,7 +20,8 @@ class Stop(BaseException):                                    # escapes serve's 
     pass
 
 
-def simulate(tmp_path, monkeypatch, start, *, days=3.0, dry_run=False, runs=(), schedule=None, fail=False):
+def simulate(tmp_path, monkeypatch, start, *, days=3.0, dry_run=False, runs=(), schedule=None, fail=False,
+             summary=None):
     """Run `serve` on a fake clock from `start` for `days`; returns (run times, kuma messages, db)."""
     c = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
                                "dry_run": dry_run, **({"schedule": schedule} if schedule else {})})
@@ -44,7 +45,7 @@ def simulate(tmp_path, monkeypatch, start, *, days=3.0, dry_run=False, runs=(), 
         db.conn.execute("INSERT INTO run (started_at, kind, status) VALUES (?, ?, 'ok')",
                         (clock["now"].timestamp(), "dry-run" if dry else "run"))
         db.conn.commit()
-        return {"lanes": {}, "added": []}
+        return dict(summary) if summary else {"lanes": {}, "added": []}
 
     monkeypatch.setattr(cli, "_setup", lambda args: (c, d, SimpleNamespace()))
     monkeypatch.setattr(cli.Secrets, "from_env", classmethod(lambda cls: SimpleNamespace(kuma_push_url="")))

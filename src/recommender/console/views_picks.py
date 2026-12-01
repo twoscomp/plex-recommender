@@ -66,7 +66,7 @@ def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True
     else:
         sql = ("SELECT c.run_id, c.lane, c.media_type, c.tmdb_id, c.title, c.year, c.score, c.sources, c.reason,"
                " r.kind, r.started_at FROM candidate c JOIN run r ON r.id = c.run_id"
-               f" WHERE c.outcome = 'picked' AND r.kind IN ({','.join('?' * len(NOT_LIVE_KINDS))})")
+               f" WHERE c.outcome IN ('picked', 'pinned') AND r.kind IN ({','.join('?' * len(NOT_LIVE_KINDS))})")
         args = list(NOT_LIVE_KINDS)
         if lane:
             sql += " AND c.lane = ?"
@@ -103,7 +103,7 @@ def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
             "SELECT c.lane, c.media_type, c.tmdb_id, c.title, c.year, c.score, c.pick_rank, rec.id AS rec_id,"
             " rec.status AS rec_status FROM candidate c LEFT JOIN recommendation rec ON rec.run_id = c.run_id"
             " AND rec.lane = c.lane AND rec.media_type = c.media_type AND rec.tmdb_id = c.tmdb_id"
-            " WHERE c.run_id = ? AND c.outcome = 'picked' ORDER BY c.lane, c.pick_rank", (run_id,)):
+            " WHERE c.run_id = ? AND c.outcome IN ('picked', 'pinned') ORDER BY c.lane, c.pick_rank", (run_id,)):
         picks.append({"library": LIBRARIES.get(c["lane"], c["lane"]), "title": c["title"], "year": c["year"],
                       "score": c["score"],
                       "added": c["rec_status"].replace("_", " ") if c["rec_status"] else

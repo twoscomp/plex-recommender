@@ -13,7 +13,7 @@ from .discover import Candidate, discover_lane
 from .lanes import LANES
 from .llm import LlmSource
 from .profile import TasteProfile, build_profiles
-from .score import Scored, build_exclusions, score_lane, select
+from .score import Scored, apply_pins, build_exclusions, score_lane, score_pins, select
 
 log = logging.getLogger(__name__)
 
@@ -34,26 +34,34 @@ class LaneResult:
     # the cycle-wide inputs actually used (shared by the cycle's lanes): persist these, don't re-read
     # them after the run (by then this run's own picks are in `recommendation`)
     inputs: dict = field(default_factory=dict)
+    # owner pins of this lane and what each did (T30; T31 records the effects): rule_id, key, effect, ...
+    pins: list[dict] = field(default_factory=list)
 
     def outcomes(self) -> list[tuple[Candidate, str, Scored | None]]:
-        """(candidate, picked | ranked | dropped, its Scored if it survived the filters)."""
+        """(candidate, picked | pinned | ranked | dropped, its Scored if it survived the filters or was pinned)."""
         scored = {s.c.key: s for s in self.ranked}
-        picked = {s.c.key for s in self.picks}
+        picks = {s.c.key: s for s in self.picks}
+        pinned = {p["key"] for p in self.pins if p.get("effect") == "pinned"}
         out = []
         for c in self.all_candidates:
-            s = scored.get(c.key)
-            out.append((c, "picked" if c.key in picked else "ranked" if s else "dropped", s))
+            if c.key in picks:
+                out.append((c, "pinned" if c.key in pinned else "picked", picks[c.key]))
+            else:
+                s = scored.get(c.key)
+                out.append((c, "ranked" if s else "dropped", s))
         return out
 
 
 def run_cycle(cfg: Config, snap: dict, tmdb: Tmdb, db: DB, llm: LlmSource | None,
               today: dt.date | None = None, *, recommended: set[tuple[str, int]] | None = None,
-              llm_suggestions: dict[str, list[dict]] | None = None, exclusions=None) -> list[LaneResult]:
+              llm_suggestions: dict[str, list[dict]] | None = None, exclusions=None,
+              pick_rules=None) -> list[LaneResult]:
     """One cycle over a snapshot. Inputs that would otherwise come from live state can be passed
     explicitly, so a replay of an old run uses that run's inputs: `recommended` (keys picked before;
     default: the DB's) and `llm_suggestions` (resolved suggestions per lane; default: ask `llm`).
     `exclusions` (rules.SeedExclusions): seeds left out (kids rule, owner seed rules); None = none, as
-    for runs recorded before T29. Live runs pass `rules.load_seed_exclusions`, a replay the recorded ones."""
+    for runs recorded before T29. Live runs pass `rules.load_seed_exclusions`, a replay the recorded ones.
+    `pick_rules` (rules.PickRules): blocks dropped in scoring, pins applied after `select` (T30); None = none."""
     today = today or dt.date.fromisoformat(snap["collected_at"][:10])
     h = cfg.history
     profiles = build_profiles(snap, tmdb, half_life_days=h.half_life_days, user_cap=h.user_cap,
@@ -63,6 +71,10 @@ def run_cycle(cfg: Config, snap: dict, tmdb: Tmdb, db: DB, llm: LlmSource | None
     inputs = {"today": today.isoformat(), "recommended": sorted(recommended)}
     if exclusions is not None:
         inputs.update(exclusions.to_inputs())
+    if pick_rules is not None:
+        inputs.update(pick_rules.to_inputs())
+    blocked = frozenset(pick_rules.blocks) if pick_rules is not None else frozenset()
+    kids = set(exclusions.kids) if exclusions is not None and exclusions.kids is not None else None
     results = []
     for lane in LANES:
         lane_cfg = cfg.output.lanes.get(lane)
@@ -77,13 +89,32 @@ def run_cycle(cfg: Config, snap: dict, tmdb: Tmdb, db: DB, llm: LlmSource | None
             sugg, llm_stats = llm.suggestions(lane, profile) if llm else ([], {"error": "disabled"})
         overflow: list[Candidate] = []
         cands = discover_lane(lane, profile, tmdb, cfg, sugg, today, overflow=overflow)
-        ranked, drops = score_lane(lane, cands, profile, tmdb, ex, cfg, today)
+        norms: dict = {}
+        ranked, drops = score_lane(lane, cands, profile, tmdb, ex, cfg, today, blocked=blocked, out_norms=norms)
         picks = select(ranked, lane_cfg.cap, cfg.scoring.diversity_lambda, lane_cfg.new_release_slots)
+        pins: list[dict] = []
+        if pick_rules is not None and pick_rules.pins_for(lane):
+            pins = score_pins(lane, pick_rules.pins_for(lane), ranked, cands + overflow, profile, tmdb, ex, cfg, today,
+                              norms, blocked=blocked, kids=kids)
+            picks = apply_pins(picks, pins, lane_cfg.cap)
+            overflow += [p["scored"].c for p in pins if p.get("new") and p.get("effect") == "pinned"]
+            for p in pins:                    # a soft-dropped title that was pinned is no longer a drop
+                if p.get("effect") == "pinned" and p.get("was_dropped"):
+                    drops[p["was_dropped"]] -= 1
+                    if drops[p["was_dropped"]] <= 0:
+                        del drops[p["was_dropped"]]
         llm_stats["survived_filters"] = sum("llm" in s.c.sources for s in ranked)
         llm_stats["picked"] = sum("llm" in s.c.sources for s in picks)
         log.info("lane %s: %d candidates -> %d after filters -> %d picks", lane, len(cands), len(ranked), len(picks))
         results.append(LaneResult(lane, profile, picks, ranked, dict(drops), len(cands), llm_stats,
-                                  all_candidates=cands + overflow, suggestions=sugg, inputs=inputs))
+                                  all_candidates=cands + overflow, suggestions=sugg, inputs=inputs,
+                                  pins=[{k: v for k, v in p.items() if k not in ("scored", "orig")} for p in pins]))
+    if pick_rules is not None and results:  # pins of a lane this config doesn't run: reported, never silent
+        ran = {r.lane for r in results}
+        for rid, pin_lane, key in sorted(pick_rules.pins):
+            if pin_lane not in ran:
+                results[0].pins.append({"rule_id": rid, "key": key, "lane": pin_lane, "skip": "lane_not_configured",
+                                        "effect": "skipped:lane_not_configured", "new": False})
     return results
 
 

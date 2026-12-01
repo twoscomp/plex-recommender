@@ -65,6 +65,9 @@ def run_inputs(results: list[Any]) -> dict:
         for k in ("seed_exclusions", "kids", "rules", "rule_notes"):
             if k in shared:
                 out[k] = shared[k]
+    if "owner_rules" in shared:               # v3: blocks and pins (rules.PickRules.to_inputs(), T30)
+        out["v"] = 3
+        out["owner_rules"] = shared["owner_rules"]
     return out
 
 

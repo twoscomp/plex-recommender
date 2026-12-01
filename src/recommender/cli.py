@@ -11,7 +11,7 @@ from .config import ConsoleSecrets, Secrets, load_config, load_dotenv
 from .db import DB
 from . import archive
 from .lineage import record_baseline, record_lineage
-from .rules import load_seed_exclusions
+from .rules import load_pick_rules, load_seed_exclusions
 from .llm import LlmSource
 from .pipeline import run_cycle
 from .profile import build_profiles, render
@@ -106,7 +106,12 @@ def cmd_dry_run(args) -> int:
         llm = None if args.no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
         c.tmdb.recorder = rec
         excl = load_seed_exclusions(db.conn, snap)
-        results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl)
+        try:
+            pick = load_pick_rules(db.conn)
+        except Exception as e:  # noqa: BLE001 - a dry run shows the cycle without them, and says so
+            pick = None
+            excl.notes.append(f"owner rules NOT applied: blocks and pins couldn't be loaded ({type(e).__name__})")
+        results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl, pick_rules=pick)
     except Exception:
         db.finish_run(run_id, "failed")
         raise
@@ -142,7 +147,7 @@ def _rule_notes_text(excl) -> str:
 
 def _rules_suffix(s: dict) -> str:
     """For the Kuma message: owner rules or the kids rule NOT applied."""
-    bad = [n.split(":")[0] for n in s.get("rule_notes", []) if "NOT applied" in n]
+    bad = list(dict.fromkeys(n.split(":")[0] for n in s.get("rule_notes", []) if "NOT applied" in n))
     return f"; {', '.join(bad)}" if bad else ""
 
 
@@ -170,11 +175,17 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
         llm = None if no_llm else LlmSource(cfg, secrets.litellm_api_key, db, c.tmdb, recorder=rec)
         c.tmdb.recorder = rec
         excl = load_seed_exclusions(db.conn, snap)   # fail-open per part: notes say what wasn't applied (G1)
+        try:                                  # blocks fail closed: unknown blocks -> nothing is added
+            pick = load_pick_rules(db.conn, with_pins=trigger != "topoff")   # topoff ignores pins
+        except Exception as e:  # noqa: BLE001 - reported; the cycle still runs (report, lineage)
+            pick = None
+            excl.notes.append(f"owner rules NOT applied: blocks couldn't be loaded ({type(e).__name__}), "
+                              f"so nothing was added")
         try:
-            results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl)
+            results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl, pick_rules=pick)
         finally:
             c.tmdb.recorder = None
-        added = [] if dry_run else act.add_picks(cfg, results, c.radarr, c.sonarr, db, run_id, pre)
+        added = [] if dry_run or pick is None else act.add_picks(cfg, results, c.radarr, c.sonarr, db, run_id, pre)
     except Exception as e:
         db.finish_run(run_id, "failed", {"error": str(e)})
         raise
@@ -195,7 +206,9 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
     out.parent.mkdir(exist_ok=True)
     out.write_text(text)
     summary = {"added": added, "lifecycle": life, "report": str(out), "lineage": lineage_err or "recorded",
-               "rule_notes": list(excl.notes),
+               "rule_notes": list(excl.notes), "blocks_unknown": pick is None,
+               "pins": [{"lane": r.lane, **{k: (list(v) if isinstance(v, tuple) else v) for k, v in p.items()}}
+                        for r in results for p in r.pins],
                "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,
                                               "sources": sorted(p.c.sources), "features": p.features,
                                               "reason": p.reason} for p in r.picks],
@@ -215,7 +228,8 @@ def cmd_run(args) -> int:
         _kuma(secrets.kuma_push_url, "down", f"failed: {e}")
         raise
     picks = sum(len(v["picks"]) for v in s["lanes"].values())
-    _kuma(secrets.kuma_push_url, "up", f"{'dry run, ' if dry else ''}{len(s['added'])} added, {picks} picked{_rules_suffix(s)}")
+    _kuma(secrets.kuma_push_url, "down" if s.get("blocks_unknown") and not dry else "up",
+          f"{'dry run, ' if dry else ''}{len(s['added'])} added, {picks} picked{_rules_suffix(s)}")
     return 0
 
 
@@ -231,7 +245,8 @@ def cmd_topoff(args) -> int:
         log.info("topoff %s: have %d, target %d -> %d more", lane, have, want, l.cap)
     dry = cfg.dry_run or args.dry_run            # like `run`: config dry_run wins
     s = run_once(cfg, db, c, secrets, dry, trigger="topoff")
-    _kuma(secrets.kuma_push_url, "up", f"topoff{' (dry run)' if dry else ''}: {len(s['added'])} added")
+    _kuma(secrets.kuma_push_url, "down" if s.get("blocks_unknown") and not dry else "up",
+          f"topoff{' (dry run)' if dry else ''}: {len(s['added'])} added{_rules_suffix(s)}")
     return 0
 
 
@@ -312,7 +327,7 @@ def cmd_serve(args) -> int:
         try:
             s = run_once(cfg, db, c, secrets, cfg.dry_run, trigger="schedule")
             picks = sum(len(v["picks"]) for v in s["lanes"].values())
-            _kuma(secrets.kuma_push_url, "up",
+            _kuma(secrets.kuma_push_url, "down" if s.get("blocks_unknown") and not cfg.dry_run else "up",
                   f"{note}{'dry run, ' if cfg.dry_run else ''}{len(s['added'])} added, {picks} picked{_rules_suffix(s)}")
         except Exception as e:  # noqa: BLE001 - keep the service alive; Kuma alerts
             log.exception("run failed")

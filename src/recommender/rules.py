@@ -88,15 +88,20 @@ class Context:
     kids: frozenset[tuple[str, int]] = frozenset()
     caps: dict[str, int] = field(default_factory=dict)
     kids_known: bool = True
+    today: Any = None                   # dt.date for the release check (None in unit tests: not checked)
+    grace_days: int = 0
 
 
 def context_from(db, cfg) -> Context:
+    import datetime as dt
+
     from .score import build_exclusions
     caps = {name: lane.cap for name, lane in cfg.output.lanes.items()}
     recommended = db.recommended_keys()
     row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
     if row is None:
-        return Context(recommended=recommended, caps=caps, kids_known=False)
+        return Context(recommended=recommended, caps=caps, kids_known=False, today=dt.date.today(),
+                       grace_days=cfg.filters.theatrical_grace_days)
     snap = db.load_snapshot(row["run_id"])
     kids_keys = _kids_keys(snap)
     ex = build_exclusions(snap, recommended, cfg.filters.watched_pct)
@@ -105,7 +110,8 @@ def context_from(db, cfg) -> Context:
     excluded_tvdb = set(lists.get("tv_tvdb", []))
     return Context(have=set(ex.have) - excluded, have_tvdb=set(ex.have_tvdb) - excluded_tvdb, excluded=excluded,
                    excluded_tvdb=excluded_tvdb, recommended=recommended, kids=frozenset(kids_keys or ()), caps=caps,
-                   kids_known=kids_keys is not None)
+                   kids_known=kids_keys is not None, today=dt.date.today(),
+                   grace_days=cfg.filters.theatrical_grace_days)
 
 
 def _kids_keys(snap: dict) -> list[tuple[str, int]] | None:
@@ -217,24 +223,65 @@ def validate(new: dict[str, Any], rules: list[Rule], ctx: Context, details: dict
     if len(pins) >= ctx.caps[lane]:
         raise RuleRefused(f"{LANE_WORDS[lane]} already has {len(pins)} pin(s), its weekly count: a pin takes a slot, "
                           f"never adds one")
-    tvdb = (details.get("external_ids") or {}).get("tvdb_id") if r["media_type"] == "tv" else None
+    code = pin_refusal(key, lane, details, have=ctx.have, have_tvdb=ctx.have_tvdb, recommended=ctx.recommended,
+                       kids=ctx.kids if ctx.kids_known else None, excluded=ctx.excluded,
+                       excluded_tvdb=ctx.excluded_tvdb, today=ctx.today, grace_days=ctx.grace_days)
+    if code:
+        raise RuleRefused(PIN_REFUSALS[code])
+    return r
+
+
+PIN_REFUSALS = {
+    "tmdb_missing": "TMDB doesn't know this title",
+    "adult": "TMDB marks this title adult: it's never picked",
+    "lane_mismatch": "the title no longer belongs in this lane",
+    "owner_block": "an owner rule blocks this title",
+    "excluded": "on the Radarr/Sonarr exclusion list: remove it there first",
+    "already_have": "already on the server, or requested in Seerr",
+    "recommended_before": "already recommended before",
+    "kids": "labelled maintainerr_keep_kids: kids titles are never picked",
+    "kids_unknown": "the kids labels are unknown in the latest snapshot, so a kids title can't be ruled out: "
+                    "try again after the next collect",
+    "no_tvdb_id": "TMDB has no TVDB id for this show, so Sonarr can't add it",
+    "not_released": "not released yet: Radarr/Sonarr couldn't get it, and it would show as a failed pick",
+}
+
+
+def pin_refusal(key: tuple[str, int], lane: str, details: dict | None, *, have, have_tvdb, recommended,
+                kids, blocked=frozenset(), excluded=frozenset(), excluded_tvdb=frozenset(),
+                today=None, grace_days: int = 0) -> str | None:
+    """The engine's hard rules for a pin, shared by save time (`validate`) and run time (`score.score_pins`):
+    the first one it fails (a PIN_REFUSALS key), or None. `kids` None = the labels are unknown (refused).
+    Soft filters (votes, ratings, genres, runtime, watched, franchise) don't apply to a pin; release does
+    (a movie must be released, a show's season 1 must have aired), when `today` is given."""
+    from .score import movie_released, season1_aired
+    mt = key[0]
+    if not details:
+        return "tmdb_missing"
+    tvdb = (details.get("external_ids") or {}).get("tvdb_id") if mt == "tv" else None
     tvdb = tvdb if isinstance(tvdb, int) and not isinstance(tvdb, bool) and tvdb > 0 else None
     if details.get("adult"):
-        raise RuleRefused("TMDB marks this title adult: it's never picked")
-    if key in ctx.excluded or (tvdb is not None and tvdb in ctx.excluded_tvdb):
-        raise RuleRefused("on the Radarr/Sonarr exclusion list: remove it there first")
-    if key in ctx.have or (tvdb is not None and tvdb in ctx.have_tvdb):
-        raise RuleRefused("already on the server, or requested in Seerr")
-    if key in ctx.recommended:
-        raise RuleRefused("already recommended before")
-    if key in ctx.kids:
-        raise RuleRefused("labelled maintainerr_keep_kids: kids titles are never picked")
-    if not ctx.kids_known:
-        raise RuleRefused("the kids labels are unknown in the latest snapshot, so a kids title can't be ruled out: "
-                          "try again after the next collect")
-    if r["media_type"] == "tv" and tvdb is None:
-        raise RuleRefused("TMDB has no TVDB id for this show, so Sonarr can't add it")
-    return r
+        return "adult"
+    if lane_of_details(mt, details) != lane:
+        return "lane_mismatch"
+    if key in blocked:
+        return "owner_block"
+    if key in excluded or (tvdb is not None and tvdb in excluded_tvdb):
+        return "excluded"
+    if key in have or (tvdb is not None and tvdb in have_tvdb):
+        return "already_have"
+    if key in recommended:
+        return "recommended_before"
+    if kids is None:
+        return "kids_unknown"
+    if key in kids:
+        return "kids"
+    if mt == "tv" and tvdb is None:
+        return "no_tvdb_id"
+    if today is not None and not (movie_released(details, today, grace_days) if mt == "movie"
+                                  else season1_aired(details)):
+        return "not_released"
+    return None
 
 
 def add_rule(conn: sqlite3.Connection, new: dict[str, Any], ctx: Context, now: float,
@@ -332,3 +379,38 @@ def load_seed_exclusions(conn: sqlite3.Connection, snap: dict) -> SeedExclusions
         elif r.genre_id is not None:
             ex.genres.setdefault(r.genre_id, f"owner rule {r.id} (genre exclusion: {r.genre or r.genre_id})")
     return ex
+
+
+# --- blocks and pins for a run (T30) -------------------------------------------------------------------
+
+@dataclass
+class PickRules:
+    """The run's blocks and pins. Loaded strictly: if the rules can't be read the caller adds nothing
+    (a blocked title could otherwise be added: blocks fail closed, unlike seed exclusions)."""
+    blocks: dict[tuple[str, int], int] = field(default_factory=dict)        # key -> rule id
+    pins: list[tuple[int, str, tuple[str, int]]] = field(default_factory=list)   # (rule id, lane, key)
+
+    def pins_for(self, lane: str) -> list[tuple[int, tuple[str, int]]]:
+        return [(rid, key) for rid, l, key in sorted(self.pins) if l == lane]
+
+    def to_inputs(self) -> dict[str, Any]:
+        return {"owner_rules": {"blocks": sorted([m, t, rid] for (m, t), rid in self.blocks.items()),
+                                "pins": sorted([rid, lane, m, t] for rid, lane, (m, t) in self.pins)}}
+
+    @classmethod
+    def from_inputs(cls, inputs: dict[str, Any]) -> "PickRules":
+        o = inputs["owner_rules"]
+        return cls(blocks={(m, int(t)): int(rid) for m, t, rid in o["blocks"]},
+                   pins=[(int(rid), lane, (m, int(t))) for rid, lane, m, t in o["pins"]])
+
+
+def load_pick_rules(conn: sqlite3.Connection, *, with_pins: bool = True) -> PickRules:
+    """The active blocks and (unless `with_pins` is False: topoff ignores pins) the active pins. Raises if
+    the rules can't be read."""
+    out = PickRules()
+    for r in active_rules(conn):
+        if r.kind == "block":
+            out.blocks[r.key] = r.id
+        elif r.kind == "pin" and with_pins and r.lane:
+            out.pins.append((r.id, r.lane, r.key))
+    return out

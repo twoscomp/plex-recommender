@@ -64,6 +64,8 @@ when a new class of bug gets past the first review.
 
 - [ ] Two code paths that identify the same thing (a kids title for DMs and for seeds; a play and a library item) resolve it the same way, through one function; a cache key built from an optional field is never written when the field is empty. Lesson (T29).
 
+- [ ] An override applied in order (pins, rules) is checked for order dependence: protect everything the override covers, not only what this step applied; a dry "probe" step never mutates shared objects before the outcome is decided. Every new value of an enumerated field (a source, an outcome) is added to every map that renders it, with a safe fallback. Lesson (T30).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

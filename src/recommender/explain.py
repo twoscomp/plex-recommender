@@ -27,16 +27,16 @@ from .archive import ArchiveMiss, ArchiveTmdb
 from .config import Config
 from .db import DB
 from .lineage import ENGINE_SECTIONS, display_names, recorded_picks, viewer_name
-from .rules import SeedExclusions
+from .rules import PickRules, SeedExclusions
 from .pipeline import run_cycle
 from .lanes import LANES
 
-INPUTS_VERSIONS = (1, 2)    # 2 adds the seed exclusions (T29)
+INPUTS_VERSIONS = (1, 2, 3)    # 2 adds the seed exclusions (T29), 3 blocks and pins (T30)
 NO_LINEAGE_GAPS = ["seed weights not recorded for this run", "runners-up not recorded for this run",
                    "drop reasons not recorded for this run"]
 SOURCE_WORDS = {"seed_recs": "recommended from a seed title", "discover": "highly rated in a favourite genre",
                 "new_release": "a new release", "trending": "trending this week", "llm": "suggested by the LLM",
-                "anticipated": "admitted as an anticipated sequel"}
+                "anticipated": "admitted as an anticipated sequel", "pin": "pinned by the owner"}
 
 
 class ReplayUnavailable(Exception):
@@ -82,6 +82,8 @@ def replay_inputs(db: DB, run_id: int) -> tuple[Config, dict, dict, dict[str, An
         raise ReplayUnavailable(f"run {run_id}: inputs format {v!r} not understood (expected one of {INPUTS_VERSIONS})")
     if v == 2 and not isinstance(inputs.get("seed_exclusions"), dict):
         raise ReplayUnavailable(f"run {run_id}: inputs format 2 without its seed exclusions")
+    if v == 3 and not isinstance(inputs.get("owner_rules"), dict):
+        raise ReplayUnavailable(f"run {run_id}: inputs format 3 without its owner rules")
     for key in ("today", "recommended", "lanes", "llm"):
         if inputs.get(key) is None:
             raise ReplayUnavailable(f"run {run_id}: recorded inputs lack {key!r} (a recording bug)")
@@ -111,9 +113,11 @@ def replay_inputs(db: DB, run_id: int) -> tuple[Config, dict, dict, dict[str, An
         raise ReplayUnavailable(f"run {run_id}: its snapshot (run {run['snapshot_run_id']}) is gone") from None
     try:                                      # v2: the seed exclusions the run applied (T29)
         excl = SeedExclusions.from_inputs(inputs) if "seed_exclusions" in inputs else None
+        pick = PickRules.from_inputs(inputs) if "owner_rules" in inputs else None
     except (TypeError, ValueError, KeyError) as e:
-        raise ReplayUnavailable(f"run {run_id}: its recorded seed exclusions don't load ({type(e).__name__})") from None
-    inputs = {**inputs, "today": today, "_exclusions": excl}
+        raise ReplayUnavailable(f"run {run_id}: its recorded seed exclusions or owner rules don't load "
+                                f"({type(e).__name__})") from None
+    inputs = {**inputs, "today": today, "_exclusions": excl, "_pick_rules": pick}
     return cfg, inputs, snap, archive.load(db, run_id)
 
 
@@ -123,7 +127,7 @@ def replay(db: DB, run_id: int) -> ReplayResult:
         results = run_cycle(cfg, snap, ArchiveTmdb(bodies), db, None, today=inputs["today"],
                             recommended={(m, int(t)) for m, t in inputs["recommended"]},
                             llm_suggestions={lane: v["suggestions"] for lane, v in inputs["llm"].items()},
-                            exclusions=inputs["_exclusions"])
+                            exclusions=inputs["_exclusions"], pick_rules=inputs["_pick_rules"])
     except ArchiveMiss as e:
         raise ReplayUnavailable(f"run {run_id}: the archive lacks a response the replay needed ({e})") from None
     out = ReplayResult(run_id=run_id, identical=True)
@@ -137,7 +141,8 @@ def replay(db: DB, run_id: int) -> ReplayResult:
             recorded = original.get(lane, [])
         else:
             recorded = [r[0] for r in db.conn.execute(
-                "SELECT tmdb_id FROM candidate WHERE run_id = ? AND lane = ? AND outcome = 'picked' ORDER BY pick_rank",
+                "SELECT tmdb_id FROM candidate WHERE run_id = ? AND lane = ? AND outcome IN ('picked', 'pinned')"
+                " ORDER BY pick_rank",
                 (run_id, lane))]
         out.lanes[lane] = {"recorded": recorded, "replayed": replayed.get(lane, [])}
         if recorded != replayed.get(lane, []):
@@ -206,7 +211,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
     else:
         cand = db.conn.execute(
             "SELECT * FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
-            " ORDER BY CASE outcome WHEN 'picked' THEN 0 WHEN 'ranked' THEN 1 ELSE 2 END, lane",
+            " ORDER BY CASE outcome WHEN 'picked' THEN 0 WHEN 'pinned' THEN 0 WHEN 'ranked' THEN 1 ELSE 2 END, lane",
             (run_id, media_type, tmdb_id)).fetchone()
     has_lineage = run["lineage"] in ("native", "backfill")
     gaps = list(json.loads(run["lineage_gaps"] or "[]")) if run["lineage"] else []
@@ -261,7 +266,9 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
         title=cand["title"] or out["title"], lane=lane, outcome=outcome,
         sources=_sources(json.loads(cand["sources"] or "[]")),
         features=_features(feats, weights) if feats else f"not scored: {dropped}",
-        rank={"rank": cand["rank"], "of": ranked_total} if cand["rank"] else f"not ranked: {dropped}",
+        rank={"rank": cand["rank"], "of": ranked_total} if cand["rank"] else (
+            "not ranked: pinned by an owner rule (it wasn't among the scored titles)" if outcome == "pinned"
+            else f"not ranked: {dropped}"),
         main_genre=cand["main_genre"] or ("none" if feats else f"not scored: {dropped}"),
         genres=(json.loads(cand["genres"]) or "none") if cand["genres"] else ("none" if feats else f"not scored: {dropped}"),
         seeds=_seeds(db, run_id, lane, media_type, tmdb_id),
@@ -286,7 +293,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
         out["reason"] = f"no reason: {dropped}"
     elif outcome == "ranked":
         out["reason"] = "no reason: ranked but not picked"
-    if outcome == "picked":
+    if outcome in ("picked", "pinned"):
         out["pick"] = {"order": cand["pick_rank"], "slot": cand["slot"] or "mmr",
                        "diversity_penalty": cand["mmr_penalty"] if cand["mmr_penalty"] is not None else 0.0}
         if rec is None and run["kind"] != "dry-run":
