@@ -33,6 +33,9 @@ from .pipeline import run_cycle
 from .lanes import LANES
 
 INPUTS_VERSIONS = (1, 2, 3)    # 2 adds the seed exclusions (T29), 3 blocks and pins (T30)
+# The seeds message when lineage was recorded and no seed title led to the pick (the explainer's facts tell
+# this apart from "seed weights not recorded", T5 review).
+NO_SEEDS = "no seed titles led here"
 NO_LINEAGE_GAPS = ["seed weights not recorded for this run", "runners-up not recorded for this run",
                    "drop reasons not recorded for this run"]
 SOURCE_WORDS = {"seed_recs": "recommended from a seed title", "discover": "highly rated in a favourite genre",
@@ -321,7 +324,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
     out["rules"] = _rules(db, run_id, (media_type, tmdb_id), lane)
     if not out["seeds"]:                        # never blank (M1.5): say why there are none
         src = out["sources"]
-        out["seeds"] = "no seed titles led here: found by " + (
+        out["seeds"] = NO_SEEDS + ": found by " + (
             ", ".join(x["meaning"] for x in src) if isinstance(src, list) else "an unrecorded source")
     if not out["runners_up"]:
         out["runners_up"] = "no runners-up in this lane (every ranked title was picked)"

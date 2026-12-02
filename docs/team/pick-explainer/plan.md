@@ -50,7 +50,7 @@ tasks: tasks.md (14 tasks, T1-T14; numbers are local to this feature: say "PE-T3
 |---|---|
 | `explain.py` (changed) | `rules` filled from `run_rule` + `owner_rule` (kind, created date, effect; **never `note`**). New `FEATURE_WORDS` and `SLOT_WORDS` (plain labels, one map shared by the page, the facts and the checker). The why page's feature table shows label + key. `KEYS` unchanged |
 | `clients/tmdb.py` (changed) | `details_key(media_type, tmdb_id)`: the one place the details cache key (with its `append_to_response`) is built, used by `Tmdb.details` and by the cache-only reader. `cached_details(view, mt, id)` reads engine then `console:` rows, **any age, never the network** (E1.3) |
-| `explainer/facts.py` (new) | `build_facts(db, explain_dict, tmdb_view) -> Facts`: the allowlisted payload (§2.3.1), stable refs (S1-S3, R1-R5), computed fields (shared genres per seed, `chosen_over_higher_ranked`, top factor), `facts_hash` (§2.3.2), the "Based on" list (E3.2). `what_it_is(...)` for E1 |
+| `explainer/facts.py` (new) | `build_facts(db, explain_dict) -> {payload, facts_hash, based_on}` (TMDB text from the cache via `what_it_is`, never a fetch): the allowlisted payload (§2.3.1), stable refs (S1-S3, R1-R5), computed fields (shared genres per seed, `chosen_over_higher_ranked`, top factor), `facts_hash` (§2.3.2), the "Based on" list (E3.2). `what_it_is(...)` for E1 |
 | `explainer/render.py` (new) | Token table and rendering: tokens → text with the record's verb (§2.3.3). Max 3 names per seed, then "and N others" (shares `reasons.py`'s rule) |
 | `explainer/check.py` (new) | `check_why(fields, facts, viewers) -> Verdict` and `check_about(text, facts, viewers) -> Verdict`; failure reasons are short codes (§2.3.4) |
 | `explainer/prompt.py` (new) | `PROMPT_VERSION`; why prompt (facts JSON + token rules + 2 examples); About prompt (title, original title, year, kind only) |
@@ -113,7 +113,7 @@ Built from `explain()`'s dict (what the why page shows) plus the TMDB cache and 
 
 - `pick`: title, year, kind (film/series), library (plain), genres, TMDB overview, original language. The template `reason` is also sent, for consistency.
 - `run`: live / dry run / preview, trigger in words, date (day only).
-- `selection`: rank N of M, pick order in its library, slot in words (`SLOT_WORDS`), diversity penalty (rounded), `chosen_over_higher_ranked` (runners-up R-refs ranked above it but not picked, computed from candidate ranks), top factor (plain label of the feature table's first row), top 3 features with label, value and contribution (2 decimals).
+- `selection`: rank N of M, pick order in its library, slot in words (`SLOT_WORDS`), diversity penalty (rounded), `chosen_over_higher_ranked` (runners-up R-refs ranked above it but not picked, computed from candidate ranks), top factor (plain label of the first feature row with a **positive** contribution; none when weights weren't recorded: a penalty or a raw value is never the reason), top 3 features with label, value and contribution (2 decimals).
 - `sources`: each in words (`SOURCE_WORDS`). For `llm`: the nomination note from `run_input.inputs.llm[lane].suggestions[].why` where `result.id` matches, or "not recorded".
 - `seeds` (top 3 by weight; `others_count` for the rest): ref S1-S3, title, year, weight (rounded), link kind (`forward` = "recommended from it on TMDB", `reverse` = "its TMDB recommendations include it", both; verified in `discover.py`/`score.py`), finished_by and engaged_by (friendly names, as the page shows them), genres, TMDB overview, `shared_genres` with the pick (computed).
 - `runners_up`: R1-R5 title and rank.
@@ -123,7 +123,7 @@ Built from `explain()`'s dict (what the why page shows) plus the TMDB cache and 
 
 #### 2.3.2 Facts version (E5.4, E5.5)
 
-`facts_hash` = sha256 of the canonical JSON (sorted keys) of the payload's **engine part**: everything above except the TMDB overviews and genres, which are stored in `based_on` as sent. A 30-day TMDB refresh doesn't mark the why part outdated. A rule effect recorded later, a corrected backfill, a renamed viewer or a pruned preview does. On every view the hash is recomputed from the current `explain()`. A mismatch shows the stored why part marked "Written from an older version of the facts" and queues a replacement (§2.4). It's never shown as current.
+`facts_hash` = sha256 of the canonical JSON (sorted keys) of the payload's **engine part**: everything above except the TMDB overviews and genres, which are stored in `based_on` as sent. A 30-day TMDB refresh doesn't mark the why part outdated. A rule effect recorded later, a corrected backfill, a renamed viewer or a pruned preview does. On every view the hash is recomputed from the current `explain()`. Every word map (feature, slot, source, link, trigger, run words, `rules.effect_words`) is in the engine part, so a wording edit marks every stored explanation older and requeues all live picks (about 40 today) against the daily limit: accepted, but word edits are batched. A mismatch shows the stored why part marked "Written from an older version of the facts" and queues a replacement (§2.4). It's never shown as current.
 
 #### 2.3.3 What the model returns, and rendering (E2.2, E2.4, E2.6, E2.9)
 
