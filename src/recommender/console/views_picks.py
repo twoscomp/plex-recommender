@@ -26,6 +26,10 @@ from ..feedback.schedule import TZ
 LIBRARIES = {"movie": "Movies", "tv": "TV", "anime_tv": "Anime", "anime_movie": "Anime Movies"}
 STATUSES = ("added", "imported", "converted", "not_converted", "failed_download")
 NOT_LIVE_KINDS = ("dry-run", "preview")
+# The picks list's order, also used by the why page's Previous / Next (E8.1): one constant each, so they agree.
+# Callers must use the aliases r (run), rec (recommendation) and c (candidate).
+LIVE_ORDER = "r.started_at DESC, rec.lane, rec.score DESC, rec.id"
+NOT_LIVE_ORDER = "r.started_at DESC, c.run_id, c.lane, c.pick_rank, c.tmdb_id"
 PAGE = 500                                           # a year of live picks is ~400 rows; older ones page on
 MAX_ID = 2 ** 63 - 1                                 # SQLite's integer range (larger ids are a 422, not a 500)
 
@@ -57,7 +61,7 @@ def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True
         if status:
             sql += " AND rec.status = ?"
             args.append(status)
-        for r in db.conn.execute(sql + " ORDER BY r.started_at DESC, rec.lane, rec.score DESC, rec.id LIMIT ? OFFSET ?",
+        for r in db.conn.execute(sql + f" ORDER BY {LIVE_ORDER} LIMIT ? OFFSET ?",
                                  (*args, PAGE + 1, (page - 1) * PAGE)):
             rows.append({"href": f"/picks/{r['id']}", "week": _day(r["started_at"]), "run_id": r["run_id"],
                          "library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
@@ -72,7 +76,7 @@ def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True
         if lane:
             sql += " AND c.lane = ?"
             args.append(lane)
-        for r in db.conn.execute(sql + " ORDER BY r.started_at DESC, c.run_id, c.lane, c.pick_rank, c.tmdb_id"
+        for r in db.conn.execute(sql + f" ORDER BY {NOT_LIVE_ORDER}"
                                        " LIMIT ? OFFSET ?",
                                  (*args, PAGE + 1, (page - 1) * PAGE)):
             rows.append({"href": f"/runs/{r['run_id']}/why/{r['media_type']}/{r['tmdb_id']}",
@@ -92,7 +96,36 @@ def why_context(db: DB, *, rec_id: int | None = None, run_id: int | None = None,
     d = explain(db, rec_id=rec_id, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
     return {"x": d, "not_live": d["run_kind"] in NOT_LIVE_KINDS,
             "library": LIBRARIES.get(d["lane"], d["lane"]),
-            "tmdb": what_it_is(db, d["media_type"], d["tmdb_id"])}      # "From TMDB": cache only, never a fetch
+            "tmdb": what_it_is(db, d["media_type"], d["tmdb_id"]),      # "From TMDB": cache only, never a fetch
+            "nav": neighbours(db, d)}
+
+
+def neighbours(db: DB, d: dict[str, Any]) -> dict[str, Any] | None:
+    """Previous / Next within the pick's run, in the picks list's order (E8.1, E8.2): a live pick's neighbours are
+    the run's `recommendation` rows (LIVE_ORDER); a dry-run or preview pick's are the run's candidate picks
+    (NOT_LIVE_ORDER). Plain links; the label says where this pick sits ("Movies · run 12 · 3 of 7")."""
+    run_id = d["run_id"]
+    if d["run_kind"] not in NOT_LIVE_KINDS:
+        if d.get("rec_id") is None:
+            return None                                # a live pick that wasn't added isn't in the picks list
+        rows = [(r["id"], f"/picks/{r['id']}", r["lane"], r["title"] or "unknown title") for r in db.conn.execute(
+            f"SELECT rec.id, rec.lane, rec.title FROM recommendation rec JOIN run r ON r.id = rec.run_id"
+            f" WHERE rec.run_id = ? ORDER BY {LIVE_ORDER}", (run_id,))]
+        me = d["rec_id"]
+    else:
+        rows = [((c["lane"], c["media_type"], c["tmdb_id"]), f"/runs/{run_id}/why/{c['media_type']}/{c['tmdb_id']}",
+                 c["lane"], c["title"] or "unknown title")
+                for c in db.conn.execute(
+                    f"SELECT c.media_type, c.tmdb_id, c.lane, c.title FROM candidate c JOIN run r ON r.id = c.run_id"
+                    f" WHERE c.run_id = ? AND c.outcome IN ('picked', 'pinned') ORDER BY {NOT_LIVE_ORDER}", (run_id,))]
+        me = (d["lane"], d["media_type"], d["tmdb_id"])
+    ids = [r[0] for r in rows]
+    if me not in ids:
+        return None                                    # not a pick of this run (a runner-up or dropped title)
+    i = ids.index(me)
+    link = lambda k: {"href": rows[k][1], "title": rows[k][3]}                     # noqa: E731
+    return {"prev": link(i - 1) if i > 0 else None, "next": link(i + 1) if i + 1 < len(rows) else None,
+            "label": f"{LIBRARIES.get(rows[i][2], rows[i][2])} · run {run_id} · {i + 1} of {len(rows)}"}
 
 
 def run_context(db: DB, run_id: int) -> dict[str, Any] | None:

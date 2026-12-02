@@ -2,6 +2,10 @@
 {% block title %}Why {{ x.title }} · Recommender console{% endblock %}
 {% macro show(v) %}{% if v is string %}<span class="gap">{{ v }}</span>{% else %}{{ v }}{% endif %}{% endmacro %}
 {% block content %}
+{% if nav %}<nav class="pager"><span class="muted">{{ nav.label }}</span>
+  {% if nav.prev %}<a href="{{ nav.prev.href }}" rel="prev">← Previous: {{ nav.prev.title }}</a>{% endif %}
+  {% if nav.next %}<a href="{{ nav.next.href }}" rel="next">Next: {{ nav.next.title }} →</a>{% endif %}
+</nav>{% endif %}
 <h1>{{ x.title }} ({% if x.year is number %}{{ x.year }}{% else %}{{ show(x.year) }}{% endif %})</h1>
 {% if not_live %}<p class="notlive">Not live: this is from a {{ x.run_kind }}. Nothing was added.</p>{% endif %}
 <p class="muted">{{ library }} · <a href="/runs/{{ x.run_id }}">run {{ x.run_id }}</a> ({{ x.run_kind }}, {{ x.run_trigger }}, {{ x.run_started }}) · lineage {{ x.lineage }} · {{ x.outcome }}{% if x.drop_reason != "not dropped" %}: {{ x.drop_reason }}{% endif %}</p>
@@ -22,7 +26,7 @@
 <div class="scroll"><table>
   <thead><tr><th>Feature</th><th>Value</th><th>Weight</th><th>Contribution</th></tr></thead>
   <tbody>{% for f in x.features %}
-    <tr class="{{ 'top' if loop.first }}"><td>{{ f.label or f.feature }} <span class="muted">({{ f.feature }})</span></td><td>{{ "%.3f"|format(f.value) }}</td>
+    <tr class="{{ 'top' if loop.first }}"><td>{{ f.label or f.feature }} <span class="muted">({{ f.feature }})</span></td><td>{{ "%.3f"|format(f.value) if f.value is number else "not recorded" }}</td>
       <td>{{ f.weight if f.weight is not none else "not recorded" }}</td>
       <td>{{ "%.4f"|format(f.contribution) if f.contribution is not none else "" }}</td></tr>
   {% endfor %}</tbody>
@@ -44,7 +48,7 @@
 
 <h2>Runners-up</h2>
 {% if x.runners_up is string %}<p>{{ show(x.runners_up) }}</p>{% else %}
-<ol>{% for r in x.runners_up %}<li value="{{ r.rank }}">{{ r.title }} ({{ "%.3f"|format(r.score) }})</li>{% endfor %}</ol>{% endif %}
+<ol>{% for r in x.runners_up %}<li value="{{ r.rank }}">{{ r.title }} ({{ "%.3f"|format(r.score) if r.score is number else "not scored" }})</li>{% endfor %}</ol>{% endif %}
 
 <h2>Added</h2>
 {% if x.added is string %}<p>{{ show(x.added) }}</p>{% else %}<p>{{ x.added.status.replace("_", " ") }} · {{ x.added.added_at }}</p>{% endif %}

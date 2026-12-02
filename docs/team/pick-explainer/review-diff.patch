@@ -1,369 +1,407 @@
-diff --git a/src/recommender/clients/tmdb.py b/src/recommender/clients/tmdb.py
-index b394de9..be78559 100644
---- a/src/recommender/clients/tmdb.py
-+++ b/src/recommender/clients/tmdb.py
-@@ -45,16 +45,27 @@ class Tmdb(BaseClient):
-             self.recorder.add(key, body)
-         return body
- 
-+    @staticmethod
-+    def details_path(media_type: str, tmdb_id: int) -> tuple[str, dict]:
-+        extra = "external_ids,release_dates,keywords" if media_type == "movie" else "external_ids,content_ratings,keywords"
-+        return f"/{media_type}/{tmdb_id}", {"append_to_response": extra}
-+
-+    @classmethod
-+    def details_key(cls, media_type: str, tmdb_id: int) -> str:
-+        """The cache key `details` reads and writes: the one place it's built for readers of the cache too."""
-+        path, params = cls.details_path(media_type, tmdb_id)
-+        return cls.cache_key(path, **params)
-+
-     def details(self, media_type: str, tmdb_id: int) -> dict:
-         """movie|tv details with external ids and release dates; cached 30 days."""
-         """Returns {} for IDs TMDB no longer knows (merged or deleted entries); that answer is cached too."""
--        extra = "external_ids,release_dates,keywords" if media_type == "movie" else "external_ids,content_ratings,keywords"
-+        path, params = self.details_path(media_type, tmdb_id)
-         try:
--            return self.cached(f"/{media_type}/{tmdb_id}", 30 * DAY, append_to_response=extra)
-+            return self.cached(path, 30 * DAY, **params)
-         except ApiError as e:
-             if "HTTP 404" not in str(e):
-                 raise
--            self.db.cache_put(self.cache_key(f"/{media_type}/{tmdb_id}", append_to_response=extra), {})
-+            self.db.cache_put(self.cache_key(path, **params), {})
-             return {}
- 
-     def find_by_imdb(self, imdb_id: str) -> dict:
-@@ -147,3 +158,14 @@ class ConsoleCacheView:
- 
-     def __getattr__(self, name: str) -> Any:
-         return getattr(self._db, name)
-+
-+
-+def cached_details(db: Any, media_type: str, tmdb_id: int) -> dict | None:
-+    """A title's TMDB details from the cache only, at any age: the fresher of the engine's row and the
-+    console's own (`console:` prefix), since an old pick's engine row can be months older. Never fetches.
-+    None when neither has it; {} when TMDB said it doesn't know the id."""
-+    key = Tmdb.details_key(media_type, tmdb_id)
-+    conn = getattr(db, "_db", db).conn
-+    row = conn.execute("SELECT body FROM http_cache WHERE key IN (?, ?) ORDER BY fetched_at DESC, key = ? DESC LIMIT 1",
-+                       (key, CONSOLE_PREFIX + key, key)).fetchone()     # a tie goes to the engine's row
-+    return json.loads(row[0]) if row else None
+diff --git a/src/recommender/console/static/console.css b/src/recommender/console/static/console.css
+index 20cb3f8..53dcb55 100644
+--- a/src/recommender/console/static/console.css
++++ b/src/recommender/console/static/console.css
+@@ -34,3 +34,4 @@ form.inline { display: inline; }
+ form.result { display: block; margin: .4rem 0; }
+ .cols.two { grid-template-columns: 1fr 1fr; }
+ @media (max-width: 600px) { .cols.two { grid-template-columns: 1fr; } }
++nav.pager { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; margin-bottom: .5rem; }
 diff --git a/src/recommender/console/templates/picks_why.html b/src/recommender/console/templates/picks_why.html
-index 1eaaa8d..6d31aab 100644
+index 6d31aab..3b7ddef 100644
 --- a/src/recommender/console/templates/picks_why.html
 +++ b/src/recommender/console/templates/picks_why.html
-@@ -8,6 +8,12 @@
- <p class="reason">{{ x.reason }}</p>
- {% if x.rec_id %}<p><a href="/graph?rec={{ x.rec_id }}">Lineage graph</a></p>{% endif %}
+@@ -2,6 +2,10 @@
+ {% block title %}Why {{ x.title }} · Recommender console{% endblock %}
+ {% macro show(v) %}{% if v is string %}<span class="gap">{{ v }}</span>{% else %}{{ v }}{% endif %}{% endmacro %}
+ {% block content %}
++{% if nav %}<nav class="pager"><span class="muted">{{ nav.label }}</span>
++  {% if nav.prev %}<a href="{{ nav.prev.href }}" rel="prev">← Previous: {{ nav.prev.title }}</a>{% endif %}
++  {% if nav.next %}<a href="{{ nav.next.href }}" rel="next">Next: {{ nav.next.title }} →</a>{% endif %}
++</nav>{% endif %}
+ <h1>{{ x.title }} ({% if x.year is number %}{{ x.year }}{% else %}{{ show(x.year) }}{% endif %})</h1>
+ {% if not_live %}<p class="notlive">Not live: this is from a {{ x.run_kind }}. Nothing was added.</p>{% endif %}
+ <p class="muted">{{ library }} · <a href="/runs/{{ x.run_id }}">run {{ x.run_id }}</a> ({{ x.run_kind }}, {{ x.run_trigger }}, {{ x.run_started }}) · lineage {{ x.lineage }} · {{ x.outcome }}{% if x.drop_reason != "not dropped" %}: {{ x.drop_reason }}{% endif %}</p>
+@@ -22,7 +26,7 @@
+ <div class="scroll"><table>
+   <thead><tr><th>Feature</th><th>Value</th><th>Weight</th><th>Contribution</th></tr></thead>
+   <tbody>{% for f in x.features %}
+-    <tr class="{{ 'top' if loop.first }}"><td>{{ f.label or f.feature }} <span class="muted">({{ f.feature }})</span></td><td>{{ "%.3f"|format(f.value) }}</td>
++    <tr class="{{ 'top' if loop.first }}"><td>{{ f.label or f.feature }} <span class="muted">({{ f.feature }})</span></td><td>{{ "%.3f"|format(f.value) if f.value is number else "not recorded" }}</td>
+       <td>{{ f.weight if f.weight is not none else "not recorded" }}</td>
+       <td>{{ "%.4f"|format(f.contribution) if f.contribution is not none else "" }}</td></tr>
+   {% endfor %}</tbody>
+@@ -44,7 +48,7 @@
  
-+<h2>From TMDB</h2>
-+{% if tmdb.missing %}<p class="gap">{{ tmdb.missing }}</p>{% else %}
-+{% if tmdb.line %}<p class="muted">{{ tmdb.line }}</p>{% endif %}
-+<p>{% if tmdb.overview %}{{ tmdb.overview }}{% else %}<span class="gap">TMDB has no description for this title.</span>{% endif %}</p>
-+{% endif %}
-+
- <h2>Score</h2>
- <p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·
-   rank {% if x.rank is mapping %}{{ x.rank.rank }} of {{ x.rank.of }}{% else %}{{ show(x.rank) }}{% endif %}
+ <h2>Runners-up</h2>
+ {% if x.runners_up is string %}<p>{{ show(x.runners_up) }}</p>{% else %}
+-<ol>{% for r in x.runners_up %}<li value="{{ r.rank }}">{{ r.title }} ({{ "%.3f"|format(r.score) }})</li>{% endfor %}</ol>{% endif %}
++<ol>{% for r in x.runners_up %}<li value="{{ r.rank }}">{{ r.title }} ({{ "%.3f"|format(r.score) if r.score is number else "not scored" }})</li>{% endfor %}</ol>{% endif %}
+ 
+ <h2>Added</h2>
+ {% if x.added is string %}<p>{{ show(x.added) }}</p>{% else %}<p>{{ x.added.status.replace("_", " ") }} · {{ x.added.added_at }}</p>{% endif %}
 diff --git a/src/recommender/console/views_picks.py b/src/recommender/console/views_picks.py
-index 0083176..18f33d9 100644
+index 18f33d9..1723f30 100644
 --- a/src/recommender/console/views_picks.py
 +++ b/src/recommender/console/views_picks.py
-@@ -20,6 +20,7 @@ from fastapi import HTTPException, Path, Query, Request
- 
- from ..db import DB
- from ..explain import SOURCE_WORDS, explain
-+from ..explainer.facts import what_it_is
- from ..feedback.schedule import TZ
- 
+@@ -26,6 +26,10 @@ from ..feedback.schedule import TZ
  LIBRARIES = {"movie": "Movies", "tv": "TV", "anime_tv": "Anime", "anime_movie": "Anime Movies"}
-@@ -86,10 +87,12 @@ def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True
+ STATUSES = ("added", "imported", "converted", "not_converted", "failed_download")
+ NOT_LIVE_KINDS = ("dry-run", "preview")
++# The picks list's order, also used by the why page's Previous / Next (E8.1): one constant each, so they agree.
++# Callers must use the aliases r (run), rec (recommendation) and c (candidate).
++LIVE_ORDER = "r.started_at DESC, rec.lane, rec.score DESC, rec.id"
++NOT_LIVE_ORDER = "r.started_at DESC, c.run_id, c.lane, c.pick_rank, c.tmdb_id"
+ PAGE = 500                                           # a year of live picks is ~400 rows; older ones page on
+ MAX_ID = 2 ** 63 - 1                                 # SQLite's integer range (larger ids are a 422, not a 500)
  
- def why_context(db: DB, *, rec_id: int | None = None, run_id: int | None = None, media_type: str | None = None,
-                 tmdb_id: int | None = None) -> dict[str, Any]:
--    """`explain`'s dict, untouched (KEYS), plus `not_live` for dry runs and previews."""
-+    """`explain`'s dict, untouched (KEYS), plus `not_live` for dry runs and previews, the library's name and
-+    `tmdb` ("From TMDB", read from the cache only)."""
+@@ -57,7 +61,7 @@ def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True
+         if status:
+             sql += " AND rec.status = ?"
+             args.append(status)
+-        for r in db.conn.execute(sql + " ORDER BY r.started_at DESC, rec.lane, rec.score DESC, rec.id LIMIT ? OFFSET ?",
++        for r in db.conn.execute(sql + f" ORDER BY {LIVE_ORDER} LIMIT ? OFFSET ?",
+                                  (*args, PAGE + 1, (page - 1) * PAGE)):
+             rows.append({"href": f"/picks/{r['id']}", "week": _day(r["started_at"]), "run_id": r["run_id"],
+                          "library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
+@@ -72,7 +76,7 @@ def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True
+         if lane:
+             sql += " AND c.lane = ?"
+             args.append(lane)
+-        for r in db.conn.execute(sql + " ORDER BY r.started_at DESC, c.run_id, c.lane, c.pick_rank, c.tmdb_id"
++        for r in db.conn.execute(sql + f" ORDER BY {NOT_LIVE_ORDER}"
+                                        " LIMIT ? OFFSET ?",
+                                  (*args, PAGE + 1, (page - 1) * PAGE)):
+             rows.append({"href": f"/runs/{r['run_id']}/why/{r['media_type']}/{r['tmdb_id']}",
+@@ -92,7 +96,36 @@ def why_context(db: DB, *, rec_id: int | None = None, run_id: int | None = None,
      d = explain(db, rec_id=rec_id, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
      return {"x": d, "not_live": d["run_kind"] in NOT_LIVE_KINDS,
--            "library": LIBRARIES.get(d["lane"], d["lane"])}
-+            "library": LIBRARIES.get(d["lane"], d["lane"]),
-+            "tmdb": what_it_is(db, d["media_type"], d["tmdb_id"])}      # "From TMDB": cache only, never a fetch
+             "library": LIBRARIES.get(d["lane"], d["lane"]),
+-            "tmdb": what_it_is(db, d["media_type"], d["tmdb_id"])}      # "From TMDB": cache only, never a fetch
++            "tmdb": what_it_is(db, d["media_type"], d["tmdb_id"]),      # "From TMDB": cache only, never a fetch
++            "nav": neighbours(db, d)}
++
++
++def neighbours(db: DB, d: dict[str, Any]) -> dict[str, Any] | None:
++    """Previous / Next within the pick's run, in the picks list's order (E8.1, E8.2): a live pick's neighbours are
++    the run's `recommendation` rows (LIVE_ORDER); a dry-run or preview pick's are the run's candidate picks
++    (NOT_LIVE_ORDER). Plain links; the label says where this pick sits ("Movies · run 12 · 3 of 7")."""
++    run_id = d["run_id"]
++    if d["run_kind"] not in NOT_LIVE_KINDS:
++        if d.get("rec_id") is None:
++            return None                                # a live pick that wasn't added isn't in the picks list
++        rows = [(r["id"], f"/picks/{r['id']}", r["lane"], r["title"] or "unknown title") for r in db.conn.execute(
++            f"SELECT rec.id, rec.lane, rec.title FROM recommendation rec JOIN run r ON r.id = rec.run_id"
++            f" WHERE rec.run_id = ? ORDER BY {LIVE_ORDER}", (run_id,))]
++        me = d["rec_id"]
++    else:
++        rows = [((c["lane"], c["media_type"], c["tmdb_id"]), f"/runs/{run_id}/why/{c['media_type']}/{c['tmdb_id']}",
++                 c["lane"], c["title"] or "unknown title")
++                for c in db.conn.execute(
++                    f"SELECT c.media_type, c.tmdb_id, c.lane, c.title FROM candidate c JOIN run r ON r.id = c.run_id"
++                    f" WHERE c.run_id = ? AND c.outcome IN ('picked', 'pinned') ORDER BY {NOT_LIVE_ORDER}", (run_id,))]
++        me = (d["lane"], d["media_type"], d["tmdb_id"])
++    ids = [r[0] for r in rows]
++    if me not in ids:
++        return None                                    # not a pick of this run (a runner-up or dropped title)
++    i = ids.index(me)
++    link = lambda k: {"href": rows[k][1], "title": rows[k][3]}                     # noqa: E731
++    return {"prev": link(i - 1) if i > 0 else None, "next": link(i + 1) if i + 1 < len(rows) else None,
++            "label": f"{LIBRARIES.get(rows[i][2], rows[i][2])} · run {run_id} · {i + 1} of {len(rows)}"}
  
  
  def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
 diff --git a/tests/test_web_picks.py b/tests/test_web_picks.py
-index 02fe7f6..287045b 100644
+index 287045b..3f9f0a7 100644
 --- a/tests/test_web_picks.py
 +++ b/tests/test_web_picks.py
-@@ -388,3 +388,200 @@ def test_paging_order_is_total_even_with_equal_scores(tmp_path):
-     d.conn.commit()
-     seen = [r["title"] for p in (1, 2) for r in picks_context(d, now=time.time(), page=p)["rows"]]
-     assert len(seen) == len(set(seen)) == PAGE + 20
+@@ -1,6 +1,7 @@
+ """T23: the picks list, why page and run page (M1.2–M1.5, M1.10, M6.14)."""
+ 
+ import json
++import re
+ import time
+ 
+ import pytest
+@@ -585,3 +586,281 @@ def test_t3_tie_goes_to_the_engine_row_and_bad_bodies_are_logged(tmp_path, caplo
+     _put_details(d, "movie", 6, {"genres": [{"name": "no id"}]})
+     what_it_is(d, "movie", 6)
+     assert any("movie 6 can't be read" in r.getMessage() for r in caplog.records)
 +
 +
-+# --- pick-explainer T3: "From TMDB" (cache only) --------------------------------------------------------
-+_json = json
++# --- pick-explainer T4: Previous / Next ---------------------------------------------------------------
 +
 +
-+def _why_env(tmp_path, monkeypatch=None):
-+    from test_replay import cfg as rcfg, recorded_run
-+    from test_web import BASE as B, HOST as H, _secrets as sec
-+
-+    from recommender.console.main import build as b
-+    d, run, live = recorded_run(tmp_path)
-+    c = rcfg()
-+    c.data_dir = tmp_path
-+    c.console.allowed_hosts = [H]
-+    app = b(c, sec(), d)[0]
-+
-+    class NoNetwork:                                              # any TMDB call fails the test
-+        def __getattr__(self, name):
-+            raise AssertionError(f"TMDB called on a page view: {name}")
-+    app.state.tmdb = NoNetwork()
-+    if monkeypatch is not None:   # and none of our HTTP clients (TMDB, Plex, Discord...) may send anything;
-+        from recommender.clients.base import BaseClient   # (the test client is httpx itself, so not httpx.Client)
-+        monkeypatch.setattr(BaseClient, "_request", lambda *a, **k: (_ for _ in ()).throw(AssertionError("HTTP on a page view")))
-+    from fastapi.testclient import TestClient as TC
-+    return d, run, live, TC(app, base_url=B)
++def _walk(client, start, rel="next", cap=50):
++    """Follow Next (or Previous) links from `start`; returns the hrefs visited and the labels. Bounded, so a
++    cycle fails the test instead of hanging it."""
++    hrefs, labels, href = [], [], start
++    while href:
++        assert len(hrefs) < cap, "the pager cycles"
++        page = client.get(href).text
++        hrefs.append(href)
++        m = re.search(r'<span class="muted">([^<]*· run [^<]*)</span>', page)
++        labels.append(m.group(1) if m else None)
++        nxt = re.search(rf'<a href="([^"]+)" rel="{rel}">', page)
++        href = nxt.group(1) if nxt else None
++    return hrefs, labels
 +
 +
-+def _put_details(d, mt, tid, body, console=False, fetched_at=0):
-+    from recommender.clients.tmdb import CONSOLE_PREFIX, Tmdb
-+    key = (CONSOLE_PREFIX if console else "") + Tmdb.details_key(mt, tid)
-+    d.conn.execute("INSERT OR REPLACE INTO http_cache (key, body, fetched_at) VALUES (?, ?, ?)",
-+                   (key, _json.dumps(body), fetched_at))
-+    d.conn.commit()
-+
-+
-+def test_what_it_is_from_cache_no_network(tmp_path, monkeypatch):
-+    d, run, live, client = _why_env(tmp_path, monkeypatch)
-+    p = live[0].picks[0].c
-+    _put_details(d, p.media_type, p.tmdb_id, {"overview": "A heist goes wrong.", "release_date": "2019-05-01",
-+                                              "genres": [{"id": 80}], "runtime": 118, "original_language": "ko"})
-+    page = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
-+    assert "From TMDB" in page and "A heist goes wrong." in page and "118 min" in page and "Korean" in page and "Crime" in page
-+    assert "2019 · Crime · 118 min · Korean" in page
-+
-+
-+def test_overview_verbatim(tmp_path):
-+    d, run, live, client = _why_env(tmp_path)
-+    p = live[0].picks[0].c
-+    text = 'Two "friends" & a <dog> — 1950s Tokyo.'
-+    _put_details(d, p.media_type, p.tmdb_id, {"overview": text})
-+    page = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
-+    assert "Two &#34;friends&#34; &amp; a &lt;dog&gt; — 1950s Tokyo." in page        # verbatim, escaped
-+
-+
-+def test_no_overview_message_page_unaffected(tmp_path):
-+    d, run, live, client = _why_env(tmp_path)
-+    p = live[0].picks[0].c
-+    d.conn.execute("DELETE FROM http_cache")
-+    d.conn.commit()
-+    r = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}")
-+    assert r.status_code == 200 and "No TMDB description stored for this title." in r.text and "Score" in r.text
-+    _put_details(d, p.media_type, p.tmdb_id, {"genres": []})
-+    assert "TMDB has no description" in client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
-+    _put_details(d, p.media_type, p.tmdb_id, {})
-+    assert "doesn&#39;t know this title" in client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
-+
-+
-+def test_details_key_same_as_tmdb_details(tmp_path):
-+    from cycle_fixture import fixture_transport
-+
-+    from recommender.clients.tmdb import CONSOLE_PREFIX, ConsoleCacheView, Tmdb, cached_details
++def _live_run(tmp_path):
 +    from recommender.db import DB
-+    d = DB(tmp_path / "e.db")
-+    t = Tmdb("k", d, transport=fixture_transport([]), retries=0)
-+    t.details("movie", 1001)
-+    assert d.conn.execute("SELECT 1 FROM http_cache WHERE key = ?", (Tmdb.details_key("movie", 1001),)).fetchone()
-+    d.conn.execute("UPDATE http_cache SET fetched_at = 0")         # any age
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    d.finish_run(run, "ok")
++    ids = [add_rec(d, run, lane, tmdb, f"T{tmdb}", "added", score=score) for lane, tmdb, score in
++           (("movie", 1, 0.4), ("tv", 2, 0.9), ("movie", 3, 0.8), ("anime_movie", 4, 0.5), ("movie", 5, 0.8))]
 +    d.conn.commit()
-+    assert cached_details(d, "movie", 1001)["id"] == 1001
-+    Tmdb("k", ConsoleCacheView(d), transport=fixture_transport([]), retries=0).details("tv", 2001)
-+    assert d.conn.execute("SELECT 1 FROM http_cache WHERE key = ?", (CONSOLE_PREFIX + Tmdb.details_key("tv", 2001),)).fetchone()
-+    assert cached_details(d, "tv", 2001)["id"] == 2001              # the console's own row is found too
-+    assert cached_details(d, "movie", 999999) is None
++    return d, run, ids
 +
 +
-+def test_runtime_or_seasons_and_language_name(tmp_path):
-+    from recommender.db import DB
-+    from recommender.explainer.facts import what_it_is
-+    d = DB(tmp_path / "e.db")
-+    _put_details(d, "tv", 7, {"first_air_date": "2020-01-01", "number_of_seasons": 3, "original_language": "xx",
-+                              "genres": [{"id": 18}]})
-+    w = what_it_is(d, "tv", 7)
-+    assert (w["seasons"], w["language"], w["year"], "runtime" in w) == (3, "No language", 2020, False)   # TMDB's "xx"
-+    _put_details(d, "tv", 6, {"original_language": "qq"})
-+    assert what_it_is(d, "tv", 6)["language"] == "qq"                         # a truly unknown code, shown as is
-+    _put_details(d, "tv", 8, {"seasons": [{"season_number": 0}, {"season_number": 1}, {"season_number": 2}]})
-+    assert what_it_is(d, "tv", 8)["seasons"] == 2                  # specials don't count
-+    _put_details(d, "movie", 9, {"runtime": 0, "original_language": "ja"})
-+    w = what_it_is(d, "movie", 9)
-+    assert w["runtime"] is None and w["language"] == "Japanese"
++def test_prev_next_matches_picks_list_order_live(tmp_path):
++    from recommender.console.views_picks import picks_context
++    d, run, ids = _live_run(tmp_path)
++    _, client = client_for(tmp_path, d)
++    listed = [r["href"] for r in picks_context(d, now=time.time())["rows"] if r["run_id"] == run]
++    hrefs, labels = _walk(client, listed[0])
++    assert hrefs == listed                                         # exactly the picks list's order
++    assert labels[0] == f"Anime Movies · run {run} · 1 of 5" and labels[-1].endswith("5 of 5")
 +
 +
-+def test_t3_fresher_row_wins_and_empty_vs_missing(tmp_path):
-+    from recommender.db import DB
-+    from recommender.explainer.facts import what_it_is
-+    d = DB(tmp_path / "e.db")
-+    _put_details(d, "movie", 5, {"overview": "console text"}, console=True, fetched_at=10)
-+    assert what_it_is(d, "movie", 5)["overview"] == "console text"          # console row alone is used, any age
-+    _put_details(d, "movie", 5, {"overview": "old engine text"}, fetched_at=5)
-+    assert what_it_is(d, "movie", 5)["overview"] == "console text"          # the fresher row wins
-+    _put_details(d, "movie", 5, {"overview": "new engine text"}, fetched_at=20)
-+    assert what_it_is(d, "movie", 5)["overview"] == "new engine text"
-+    _put_details(d, "movie", 6, {})                                         # TMDB doesn't know the id
-+    assert "doesn't know" in what_it_is(d, "movie", 6)["missing"]
-+    assert what_it_is(d, "movie", 77)["missing"] == "No TMDB description stored for this title."
-+    _put_details(d, "movie", 9, {}, fetched_at=1)                           # a stale "unknown" never hides a later answer
-+    _put_details(d, "movie", 9, {"overview": "x"}, console=True, fetched_at=2)
-+    assert what_it_is(d, "movie", 9)["overview"] == "x"
-+
-+
-+def test_t3_tv_page_shows_seasons_and_year(tmp_path, monkeypatch):
-+    d, run, live, client = _why_env(tmp_path, monkeypatch)
-+    tv = next(r for r in live if r.lane == "tv").picks[0].c
-+    for n, words in ((1, "1 season"), (3, "3 seasons")):
-+        _put_details(d, tv.media_type, tv.tmdb_id, {"first_air_date": "2018-04-01", "number_of_seasons": n,
-+                                                    "genres": [{"id": 18}], "original_language": "en"})
-+        page = client.get(f"/runs/{run}/why/{tv.media_type}/{tv.tmdb_id}").text
-+        assert f"2018 · Drama · {words} · English" in page and "1 seasons" not in page
-+
-+
-+def test_t3_malformed_body_keeps_the_page(tmp_path, monkeypatch):
-+    d, run, live, client = _why_env(tmp_path, monkeypatch)
-+    p = live[0].picks[0].c
-+    _put_details(d, p.media_type, p.tmdb_id, {"genres": [{"name": "no id"}], "overview": "x"})
-+    r = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}")
-+    assert r.status_code == 200 and "can&#39;t be read" in r.text and "Score" in r.text
-+
-+
-+def test_t3_tv_seasons_listed_year_languages(tmp_path):
-+    from recommender.db import DB
-+    from recommender.explainer.facts import LANGUAGES, language_name, what_it_is
-+    d = DB(tmp_path / "e.db")
-+    _put_details(d, "tv", 1, {"seasons": [{"season_number": 1}, {"season_number": 2}, {"season_number": 3}]})
-+    w = what_it_is(d, "tv", 1)
-+    assert w["seasons"] == 3 and "runtime" not in w and w["year"] is None
-+    _put_details(d, "tv", 2, {"seasons": [{"season_number": 0}]})
-+    assert what_it_is(d, "tv", 2)["seasons"] is None                        # only specials: no count
-+    _put_details(d, "movie", 3, {"release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [
-+        {"release_date": "2001-03-04T00:00:00.000Z"}]}]}})
-+    assert what_it_is(d, "movie", 3)["year"] is None                        # year_of reads release_date only
-+    assert language_name("ja") == LANGUAGES["ja"] == "Japanese"
-+    assert language_name("zz") == "zz" and language_name("") is None and language_name(None) is None
-+    _put_details(d, "movie", 4, {"original_language": ""})
-+    assert what_it_is(d, "movie", 4)["language"] is None
-+
-+
-+def test_t3_script_overview_escaped_and_no_network_on_dry_run_and_rec_route(tmp_path):
-+    d, run, live, client = _why_env(tmp_path)
-+    p = live[0].picks[0].c
-+    _put_details(d, p.media_type, p.tmdb_id, {"overview": "<script>alert(1)</script><b>x</b>"})
-+    page = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
-+    assert "<script>alert(1)" not in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page and "<b>x</b>" not in page
-+    rid = d.conn.execute(
-+        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
-+        " added_at, status) VALUES (?, 'movie', ?, ?, 'Rec Route', 2020, 0.5, '[]', NULL, '{}', ?, 'added')",
-+        (run, p.media_type, p.tmdb_id, time.time())).lastrowid
-+    d.conn.commit()
-+    r = client.get(f"/picks/{rid}")                                         # rec_id route: cache only (NoNetwork tmdb)
-+    assert r.status_code == 200 and "&lt;script&gt;" in r.text and "From TMDB" in r.text
-+
-+
-+def test_t3_dry_run_pick_uses_cache_only(tmp_path):
++def test_prev_next_not_live(tmp_path):
 +    from test_replay import recorded_run
-+    from test_web_picks import client_for
 +    d, run, live = recorded_run(tmp_path, kind="dry-run")
-+    p = live[0].picks[0].c
-+    _put_details(d, p.media_type, p.tmdb_id, {"overview": "Dry text."})
-+    _, c = client_for(tmp_path, d)
-+    c.app.state.tmdb = None
-+    page = c.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
-+    assert "Not live" in page and "Dry text." in page
-+    d.conn.execute("DELETE FROM http_cache")
++    _, client = client_for(tmp_path, d)
++    from recommender.console.views_picks import picks_context
++    listed = [r["href"] for r in picks_context(d, now=time.time(), live=False)["rows"] if r["run_id"] == run]
++    assert len(listed) >= 2                                        # the walk really moves
++    hrefs, labels = _walk(client, listed[0])
++    assert hrefs == listed and all(l and f"run {run}" in l for l in labels)
++
++
++def test_ends_have_one_link(tmp_path):
++    d, run, ids = _live_run(tmp_path)
++    _, client = client_for(tmp_path, d)
++    from recommender.console.views_picks import picks_context
++    listed = [r["href"] for r in picks_context(d, now=time.time())["rows"] if r["run_id"] == run]
++    first, last = client.get(listed[0]).text, client.get(listed[-1]).text
++    assert 'rel="next"' in first and 'rel="prev"' not in first
++    assert 'rel="prev"' in last and 'rel="next"' not in last
++    middle = client.get(listed[2]).text
++    assert 'rel="prev"' in middle and 'rel="next"' in middle
++
++
++def test_position_label_run_library(tmp_path):
++    d, run, ids = _live_run(tmp_path)
++    _, client = client_for(tmp_path, d)
++    page = client.get(f"/picks/{ids[1]}").text                     # the TV pick
++    assert f"TV · run {run} · 5 of 5" in page
++
++
++def test_runner_up_has_no_pager(tmp_path):
++    from test_replay import recorded_run
++    d, run, live = recorded_run(tmp_path, kind="dry-run")
++    movie = next(r for r in live if r.lane == "movie")
++    runner = next(s.c for s in movie.ranked if s.c.key not in {p.c.key for p in movie.picks})
++    _, client = client_for(tmp_path, d)
++    page = client.get(f"/runs/{run}/why/{runner.media_type}/{runner.tmdb_id}").text
++    assert 'class="pager"' not in page
++
++
++def test_picks_list_and_pager_share_one_order():
++    import inspect
++
++    from recommender.console import views_picks
++    src = inspect.getsource(views_picks)
++    assert src.count("{LIVE_ORDER}") == 2 and src.count("{NOT_LIVE_ORDER}") == 2   # list and pager, nothing else
++
++
++# --- pick-explainer T4: tester's extra probes ------------------------------------------------------------
++def _cand(d, run, lane, tmdb, title, outcome, pick_rank, *, media="movie"):
++    d.conn.execute(
++        "INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, year, outcome, pick_rank, score, base_score,"
++        " features, multipliers, sources, genres) VALUES (?, ?, ?, ?, ?, 2024, ?, ?, 0.5, 0.5, '{}', '{}', '[]', '[]')", (run, lane, media, tmdb, title, outcome, pick_rank))
++
++
++def _links(page):
++    prev = re.search(r'<a href="([^"]+)" rel="prev">', page)
++    nxt = re.search(r'<a href="([^"]+)" rel="next">', page)
++    return (prev.group(1) if prev else None, nxt.group(1) if nxt else None)
++
++
++def test_t4_live_pick_via_run_route_navigates_recommendation_rows(tmp_path):
++    d, run, ids = _live_run(tmp_path)
++    _, client = client_for(tmp_path, d)
++    via_picks = client.get(f"/picks/{ids[2]}").text
++    via_run = client.get(f"/runs/{run}/why/movie/3").text
++    assert _links(via_run) == _links(via_picks) and _links(via_run) != (None, None)
++    assert all(h is None or h.startswith("/picks/") for h in _links(via_run))     # rec rows, not candidate URLs
++    assert re.search(r"· run \d+ · \d of 5", via_run)
++
++
++def test_t4_pinned_candidate_in_dry_run(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("dry-run")
++    d.finish_run(run, "ok")
++    _cand(d, run, "movie", 1, "A", "picked", 1)
++    _cand(d, run, "movie", 2, "B", "pinned", 2)
++    _cand(d, run, "movie", 3, "C", "picked", 3)
++    _cand(d, run, "movie", 4, "Runner", "ranked", None)
++    _cand(d, run, "movie", 5, "Displaced", "displaced_by_pin", None)
 +    d.conn.commit()
-+    assert "No TMDB description stored for this title." in c.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
++    _, client = client_for(tmp_path, d)
++    page = client.get(f"/runs/{run}/why/movie/2").text
++    assert _links(page) == (f"/runs/{run}/why/movie/1", f"/runs/{run}/why/movie/3")
++    assert f"Movies · run {run} · 2 of 3" in page
++    hrefs, _ = _walk(client, f"/runs/{run}/why/movie/1")
++    assert len(hrefs) == 3 and "movie/4" not in "".join(hrefs) and "movie/5" not in "".join(hrefs)
 +
 +
-+def test_t3_tie_goes_to_the_engine_row_and_bad_bodies_are_logged(tmp_path, caplog):
-+    from recommender.db import DB
-+    from recommender.explainer.facts import what_it_is
-+    d = DB(tmp_path / "e.db")
-+    _put_details(d, "movie", 5, {"overview": "console"}, console=True, fetched_at=7)
-+    _put_details(d, "movie", 5, {"overview": "engine"}, fetched_at=7)
-+    assert what_it_is(d, "movie", 5)["overview"] == "engine"
-+    _put_details(d, "movie", 6, {"genres": [{"name": "no id"}]})
-+    what_it_is(d, "movie", 6)
-+    assert any("movie 6 can't be read" in r.getMessage() for r in caplog.records)
-diff --git a/src/recommender/explainer/facts.py b/src/recommender/explainer/facts.py
-new file mode 100644
-index 0000000..5b3c2bc
---- /dev/null
-+++ b/src/recommender/explainer/facts.py
-@@ -0,0 +1,64 @@
-+"""The facts behind a pick, for the why page and (from T5) the explainer's prompt.
-+
-+`what_it_is`: the "From TMDB" section (E1.1–E1.3): TMDB's overview verbatim, the year, genres, runtime
-+(movie) or season count (show) and the original language by name. Read from the cache only
-+(`clients.tmdb.cached_details`, any age): a page view never fetches (G2).
-+"""
-+
-+from __future__ import annotations
-+
-+import logging
-+from typing import Any
-+
-+from ..clients.tmdb import cached_details
-+from ..profile import GENRE_NAMES, genres_of, year_of
-+
-+log = logging.getLogger(__name__)
-+
-+LANGUAGES = {
-+    "en": "English", "ja": "Japanese", "ko": "Korean", "zh": "Chinese", "cn": "Cantonese", "fr": "French",
-+    "es": "Spanish", "de": "German", "it": "Italian", "pt": "Portuguese", "hi": "Hindi", "ta": "Tamil",
-+    "te": "Telugu", "ml": "Malayalam", "th": "Thai", "id": "Indonesian", "tl": "Tagalog", "vi": "Vietnamese",
-+    "ru": "Russian", "pl": "Polish", "sv": "Swedish", "da": "Danish", "no": "Norwegian", "nb": "Norwegian",
-+    "fi": "Finnish", "nl": "Dutch", "tr": "Turkish", "ar": "Arabic", "he": "Hebrew", "fa": "Persian",
-+    "el": "Greek", "cs": "Czech", "hu": "Hungarian", "ro": "Romanian", "uk": "Ukrainian", "is": "Icelandic",
-+    "xx": "No language",                                                   # TMDB's code for wordless films
-+}
-+NO_DETAILS = "No TMDB description stored for this title."                 # spec E1.3, word for word
++def test_t4_single_pick_no_links_1_of_1(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    d.finish_run(run, "ok")
++    rid = add_rec(d, run, "movie", 1, "Only", "added")
++    d.conn.commit()
++    _, client = client_for(tmp_path, d)
++    page = client.get(f"/picks/{rid}").text
++    assert _links(page) == (None, None) and 'rel="prev"' not in page and 'rel="next"' not in page
++    assert f"Movies · run {run} · 1 of 1" in page
 +
 +
-+def language_name(code: str | None) -> str | None:
-+    if not code:
-+        return None
-+    return LANGUAGES.get(code, code)
++def test_t4_equal_scores_stable_by_id(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    d.finish_run(run, "ok")
++    ids = [add_rec(d, run, "movie", t, f"T{t}", "added", score=0.7) for t in (10, 11, 12, 13)]
++    d.conn.commit()
++    _, client = client_for(tmp_path, d)
++    hrefs, _ = _walk(client, f"/picks/{ids[0]}")
++    assert hrefs == [f"/picks/{i}" for i in ids]                   # ties break by recommendation id, ascending
 +
 +
-+def what_it_is(db: Any, media_type: str, tmdb_id: int) -> dict[str, Any]:
-+    """{"overview", "year", "genres", "runtime" | "seasons", "language"} from the cached details, or
-+    {"missing": message} when the cache has nothing (or TMDB doesn't know the title)."""
-+    try:
-+        return _what_it_is(cached_details(db, media_type, tmdb_id), media_type)
-+    except (TypeError, ValueError, KeyError, AttributeError) as e:   # a malformed stored body: the page still renders
-+        log.warning("stored TMDB details for %s %s can't be read (%s)", media_type, tmdb_id, type(e).__name__)
-+        return {"missing": "TMDB's stored details for this title can't be read."}
++def test_t4_equal_pick_rank_not_live_stable_by_tmdb_id(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("preview")
++    d.finish_run(run, "ok")
++    for t in (30, 10, 20):
++        _cand(d, run, "movie", t, f"T{t}", "picked", 1)
++    d.conn.commit()
++    _, client = client_for(tmp_path, d)
++    hrefs, _ = _walk(client, f"/runs/{run}/why/movie/10")
++    assert hrefs == [f"/runs/{run}/why/movie/{t}" for t in (10, 20, 30)]
 +
 +
-+def _what_it_is(d: Any, media_type: str) -> dict[str, Any]:
-+    if not d:
-+        return {"missing": NO_DETAILS if d is None else "TMDB doesn't know this title any more."}
-+    out: dict[str, Any] = {
-+        "overview": (d.get("overview") or "").strip() or None,
-+        "year": year_of(d),
-+        "genres": [GENRE_NAMES.get(g, str(g)) for g in genres_of(d)],
-+        "language": language_name(d.get("original_language")),
-+    }
-+    if media_type == "movie":
-+        out["runtime"] = d.get("runtime") or None
-+    else:
-+        out["seasons"] = d.get("number_of_seasons") or len([s for s in d.get("seasons") or [] if s.get("season_number")]) or None
-+    parts = [str(out["year"]) if out["year"] else None, ", ".join(out["genres"]) or None,
-+             f"{out['runtime']} min" if out.get("runtime") else None,
-+             (f"{out['seasons']} season" + ("s" if out["seasons"] != 1 else "")) if out.get("seasons") else None,
-+             out["language"]]
-+    out["line"] = " · ".join(p for p in parts if p)                # the muted line, without stray separators
-+    return out
++def test_t4_titles_escaped_in_links(tmp_path):
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    d.finish_run(run, "ok")
++    a = add_rec(d, run, "movie", 1, "<script>alert(1)</script>", "added", score=0.9)
++    b = add_rec(d, run, "movie", 2, 'Fish & "Chips" <b>', "added", score=0.8)
++    c = add_rec(d, run, "movie", 3, "<img src=x onerror=1>", "added", score=0.7)
++    d.conn.commit()
++    _, client = client_for(tmp_path, d)
++    page = client.get(f"/picks/{b}").text
++    assert "<script>alert(1)" not in page and "<img src=x" not in page
++    assert "Previous: &lt;script&gt;alert(1)&lt;/script&gt;" in page
++    assert "Next: &lt;img src=x onerror=1&gt;" in page
++
++
++def test_t4_live_run_without_candidate_rows(tmp_path):
++    d, run, ids = _live_run(tmp_path)                              # no candidate rows at all (pre-lineage)
++    assert d.conn.execute("SELECT COUNT(*) FROM candidate").fetchone()[0] == 0
++    _, client = client_for(tmp_path, d)
++    r = client.get(f"/picks/{ids[3]}")
++    assert r.status_code == 200 and "of 5" in r.text and _links(r.text) != (None, None)
++    from recommender.console.views_picks import picks_context
++    first = [r["href"] for r in picks_context(d, now=time.time())["rows"] if r["run_id"] == run][0]
++    hrefs, _ = _walk(client, first)
++    assert len(hrefs) == 5
++
++
++def test_t4_previous_followed_back_returns_to_start(tmp_path):
++    d, run, ids = _live_run(tmp_path)
++    _, client = client_for(tmp_path, d)
++    from recommender.console.views_picks import picks_context
++    listed = [r["href"] for r in picks_context(d, now=time.time())["rows"] if r["run_id"] == run]
++    start = listed[2]
++    nxt = _links(client.get(start).text)[1]
++    assert _links(client.get(nxt).text)[0] == start
++    prv = _links(client.get(start).text)[0]
++    assert _links(client.get(prv).text)[1] == start
++    # walking Next to the end, then Previous all the way, retraces the same list in reverse
++    href, back = listed[-1], [listed[-1]]
++    while _links(client.get(href).text)[0]:
++        href = _links(client.get(href).text)[0]
++        back.append(href)
++    assert back == listed[::-1]
++
++
++def test_t4_other_runs_do_not_leak_into_pager(tmp_path):
++    d, run1, ids1 = _live_run(tmp_path)
++    run2 = d.start_run("run")
++    d.finish_run(run2, "ok")
++    other = add_rec(d, run2, "movie", 99, "Other Run", "added")
++    d.conn.commit()
++    _, client = client_for(tmp_path, d)
++    from recommender.console.views_picks import picks_context
++    first = [r["href"] for r in picks_context(d, now=time.time())["rows"] if r["run_id"] == run1][0]
++    hrefs, _ = _walk(client, first)
++    assert f"/picks/{other}" not in hrefs and len(hrefs) == 5
++    assert "1 of 1" in client.get(f"/picks/{other}").text
++
++
++
++def test_t4_pager_stays_inside_its_run_and_previous_is_the_reverse(tmp_path):
++    from recommender.console.views_picks import picks_context
++    d, run, ids = _live_run(tmp_path)
++    other = d.start_run("run")                                     # a second live run with its own picks
++    d.finish_run(other, "ok")
++    for lane, tmdb in (("movie", 11), ("tv", 12)):
++        add_rec(d, other, lane, tmdb, f"T{tmdb}", "added")
++    d.conn.commit()
++    _, client = client_for(tmp_path, d)
++    listed = [r["href"] for r in picks_context(d, now=time.time())["rows"] if r["run_id"] == run]
++    hrefs, labels = _walk(client, listed[0])
++    assert hrefs == listed and all(l.endswith(" of 5") for l in labels)
++    back, _ = _walk(client, listed[-1], rel="prev")
++    assert back == list(reversed(listed))
++
++
++def test_t4_not_live_pager_stays_inside_its_run(tmp_path):
++    from test_replay import recorded_run
++
++    from recommender.console.views_picks import picks_context
++    d, run, live = recorded_run(tmp_path, kind="dry-run")
++    other = d.start_run("dry-run")
++    d.conn.execute("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, outcome, pick_rank, score)"
++                   " VALUES (?, 'movie', 'movie', 77777, 'Elsewhere', 'picked', 1, 0.5)", (other,))
++    d.conn.commit()
++    _, client = client_for(tmp_path, d)
++    listed = [r["href"] for r in picks_context(d, now=time.time(), live=False)["rows"] if r["run_id"] == run]
++    hrefs, _ = _walk(client, listed[0])
++    assert hrefs == listed and not any("77777" in h for h in hrefs)
++
++
++def test_t4_live_pick_not_added_has_no_pager(tmp_path):
++    """A pick of a live run that wasn't added (a failed add) isn't in the picks list: no position, no links."""
++    from test_replay import recorded_run
++    d, run, live = recorded_run(tmp_path)                          # a live run with no recommendation rows
++    p = live[0].picks[0].c
++    _, client = client_for(tmp_path, d)
++    page = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
++    assert 'class="pager"' not in page
++
++
++def test_t4_untitled_neighbour_and_unscored_runner_up(tmp_path):
++    from test_replay import recorded_run
++    d, run, live = recorded_run(tmp_path, kind="dry-run")
++    movie = next(r for r in live if r.lane == "movie")
++    first, second = movie.picks[0].c, movie.picks[1].c
++    d.conn.execute("UPDATE candidate SET title = NULL WHERE run_id = ? AND tmdb_id = ?", (run, second.tmdb_id))
++    d.conn.execute("UPDATE candidate SET score = NULL WHERE run_id = ? AND outcome = 'ranked' AND lane = 'movie'", (run,))
++    d.conn.commit()
++    _, client = client_for(tmp_path, d)
++    page = client.get(f"/runs/{run}/why/{first.media_type}/{first.tmdb_id}").text
++    assert "Next: unknown title" in page and "None" not in page.split("<h1>")[0]
++    assert "not scored" in page

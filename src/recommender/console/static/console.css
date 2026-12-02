@@ -34,3 +34,4 @@ form.inline { display: inline; }
 form.result { display: block; margin: .4rem 0; }
 .cols.two { grid-template-columns: 1fr 1fr; }
 @media (max-width: 600px) { .cols.two { grid-template-columns: 1fr; } }
+nav.pager { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; margin-bottom: .5rem; }

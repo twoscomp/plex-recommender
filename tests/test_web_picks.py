@@ -1,6 +1,7 @@
 """T23: the picks list, why page and run page (M1.2–M1.5, M1.10, M6.14)."""
 
 import json
+import re
 import time
 
 import pytest
@@ -585,3 +586,282 @@ def test_t3_tie_goes_to_the_engine_row_and_bad_bodies_are_logged(tmp_path, caplo
     _put_details(d, "movie", 6, {"genres": [{"name": "no id"}]})
     what_it_is(d, "movie", 6)
     assert any("movie 6 can't be read" in r.getMessage() for r in caplog.records)
+
+
+# --- pick-explainer T4: Previous / Next ---------------------------------------------------------------
+
+
+def _walk(client, start, rel="next", cap=50):
+    """Follow Next (or Previous) links from `start`; returns the hrefs visited and the labels. Bounded, so a
+    cycle fails the test instead of hanging it."""
+    hrefs, labels, href = [], [], start
+    while href:
+        assert len(hrefs) < cap, "the pager cycles"
+        page = client.get(href).text
+        hrefs.append(href)
+        m = re.search(r'<span class="muted">([^<]*· run [^<]*)</span>', page)
+        labels.append(m.group(1) if m else None)
+        nxt = re.search(rf'<a href="([^"]+)" rel="{rel}">', page)
+        href = nxt.group(1) if nxt else None
+    return hrefs, labels
+
+
+def _live_run(tmp_path):
+    from recommender.db import DB
+    d = DB(tmp_path / "engine.db")
+    run = d.start_run("run")
+    d.finish_run(run, "ok")
+    ids = [add_rec(d, run, lane, tmdb, f"T{tmdb}", "added", score=score) for lane, tmdb, score in
+           (("movie", 1, 0.4), ("tv", 2, 0.9), ("movie", 3, 0.8), ("anime_movie", 4, 0.5), ("movie", 5, 0.8))]
+    d.conn.commit()
+    return d, run, ids
+
+
+def test_prev_next_matches_picks_list_order_live(tmp_path):
+    from recommender.console.views_picks import picks_context
+    d, run, ids = _live_run(tmp_path)
+    _, client = client_for(tmp_path, d)
+    listed = [r["href"] for r in picks_context(d, now=time.time())["rows"] if r["run_id"] == run]
+    hrefs, labels = _walk(client, listed[0])
+    assert hrefs == listed                                         # exactly the picks list's order
+    assert labels[0] == f"Anime Movies · run {run} · 1 of 5" and labels[-1].endswith("5 of 5")
+
+
+def test_prev_next_not_live(tmp_path):
+    from test_replay import recorded_run
+    d, run, live = recorded_run(tmp_path, kind="dry-run")
+    _, client = client_for(tmp_path, d)
+    from recommender.console.views_picks import picks_context
+    listed = [r["href"] for r in picks_context(d, now=time.time(), live=False)["rows"] if r["run_id"] == run]
+    assert len(listed) >= 2                                        # the walk really moves
+    hrefs, labels = _walk(client, listed[0])
+    assert hrefs == listed and all(l and f"run {run}" in l for l in labels)
+
+
+def test_ends_have_one_link(tmp_path):
+    d, run, ids = _live_run(tmp_path)
+    _, client = client_for(tmp_path, d)
+    from recommender.console.views_picks import picks_context
+    listed = [r["href"] for r in picks_context(d, now=time.time())["rows"] if r["run_id"] == run]
+    first, last = client.get(listed[0]).text, client.get(listed[-1]).text
+    assert 'rel="next"' in first and 'rel="prev"' not in first
+    assert 'rel="prev"' in last and 'rel="next"' not in last
+    middle = client.get(listed[2]).text
+    assert 'rel="prev"' in middle and 'rel="next"' in middle
+
+
+def test_position_label_run_library(tmp_path):
+    d, run, ids = _live_run(tmp_path)
+    _, client = client_for(tmp_path, d)
+    page = client.get(f"/picks/{ids[1]}").text                     # the TV pick
+    assert f"TV · run {run} · 5 of 5" in page
+
+
+def test_runner_up_has_no_pager(tmp_path):
+    from test_replay import recorded_run
+    d, run, live = recorded_run(tmp_path, kind="dry-run")
+    movie = next(r for r in live if r.lane == "movie")
+    runner = next(s.c for s in movie.ranked if s.c.key not in {p.c.key for p in movie.picks})
+    _, client = client_for(tmp_path, d)
+    page = client.get(f"/runs/{run}/why/{runner.media_type}/{runner.tmdb_id}").text
+    assert 'class="pager"' not in page
+
+
+def test_picks_list_and_pager_share_one_order():
+    import inspect
+
+    from recommender.console import views_picks
+    src = inspect.getsource(views_picks)
+    assert src.count("{LIVE_ORDER}") == 2 and src.count("{NOT_LIVE_ORDER}") == 2   # list and pager, nothing else
+
+
+# --- pick-explainer T4: tester's extra probes ------------------------------------------------------------
+def _cand(d, run, lane, tmdb, title, outcome, pick_rank, *, media="movie"):
+    d.conn.execute(
+        "INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, year, outcome, pick_rank, score, base_score,"
+        " features, multipliers, sources, genres) VALUES (?, ?, ?, ?, ?, 2024, ?, ?, 0.5, 0.5, '{}', '{}', '[]', '[]')", (run, lane, media, tmdb, title, outcome, pick_rank))
+
+
+def _links(page):
+    prev = re.search(r'<a href="([^"]+)" rel="prev">', page)
+    nxt = re.search(r'<a href="([^"]+)" rel="next">', page)
+    return (prev.group(1) if prev else None, nxt.group(1) if nxt else None)
+
+
+def test_t4_live_pick_via_run_route_navigates_recommendation_rows(tmp_path):
+    d, run, ids = _live_run(tmp_path)
+    _, client = client_for(tmp_path, d)
+    via_picks = client.get(f"/picks/{ids[2]}").text
+    via_run = client.get(f"/runs/{run}/why/movie/3").text
+    assert _links(via_run) == _links(via_picks) and _links(via_run) != (None, None)
+    assert all(h is None or h.startswith("/picks/") for h in _links(via_run))     # rec rows, not candidate URLs
+    assert re.search(r"· run \d+ · \d of 5", via_run)
+
+
+def test_t4_pinned_candidate_in_dry_run(tmp_path):
+    d = DB(tmp_path / "engine.db")
+    run = d.start_run("dry-run")
+    d.finish_run(run, "ok")
+    _cand(d, run, "movie", 1, "A", "picked", 1)
+    _cand(d, run, "movie", 2, "B", "pinned", 2)
+    _cand(d, run, "movie", 3, "C", "picked", 3)
+    _cand(d, run, "movie", 4, "Runner", "ranked", None)
+    _cand(d, run, "movie", 5, "Displaced", "displaced_by_pin", None)
+    d.conn.commit()
+    _, client = client_for(tmp_path, d)
+    page = client.get(f"/runs/{run}/why/movie/2").text
+    assert _links(page) == (f"/runs/{run}/why/movie/1", f"/runs/{run}/why/movie/3")
+    assert f"Movies · run {run} · 2 of 3" in page
+    hrefs, _ = _walk(client, f"/runs/{run}/why/movie/1")
+    assert len(hrefs) == 3 and "movie/4" not in "".join(hrefs) and "movie/5" not in "".join(hrefs)
+
+
+def test_t4_single_pick_no_links_1_of_1(tmp_path):
+    d = DB(tmp_path / "engine.db")
+    run = d.start_run("run")
+    d.finish_run(run, "ok")
+    rid = add_rec(d, run, "movie", 1, "Only", "added")
+    d.conn.commit()
+    _, client = client_for(tmp_path, d)
+    page = client.get(f"/picks/{rid}").text
+    assert _links(page) == (None, None) and 'rel="prev"' not in page and 'rel="next"' not in page
+    assert f"Movies · run {run} · 1 of 1" in page
+
+
+def test_t4_equal_scores_stable_by_id(tmp_path):
+    d = DB(tmp_path / "engine.db")
+    run = d.start_run("run")
+    d.finish_run(run, "ok")
+    ids = [add_rec(d, run, "movie", t, f"T{t}", "added", score=0.7) for t in (10, 11, 12, 13)]
+    d.conn.commit()
+    _, client = client_for(tmp_path, d)
+    hrefs, _ = _walk(client, f"/picks/{ids[0]}")
+    assert hrefs == [f"/picks/{i}" for i in ids]                   # ties break by recommendation id, ascending
+
+
+def test_t4_equal_pick_rank_not_live_stable_by_tmdb_id(tmp_path):
+    d = DB(tmp_path / "engine.db")
+    run = d.start_run("preview")
+    d.finish_run(run, "ok")
+    for t in (30, 10, 20):
+        _cand(d, run, "movie", t, f"T{t}", "picked", 1)
+    d.conn.commit()
+    _, client = client_for(tmp_path, d)
+    hrefs, _ = _walk(client, f"/runs/{run}/why/movie/10")
+    assert hrefs == [f"/runs/{run}/why/movie/{t}" for t in (10, 20, 30)]
+
+
+def test_t4_titles_escaped_in_links(tmp_path):
+    d = DB(tmp_path / "engine.db")
+    run = d.start_run("run")
+    d.finish_run(run, "ok")
+    a = add_rec(d, run, "movie", 1, "<script>alert(1)</script>", "added", score=0.9)
+    b = add_rec(d, run, "movie", 2, 'Fish & "Chips" <b>', "added", score=0.8)
+    c = add_rec(d, run, "movie", 3, "<img src=x onerror=1>", "added", score=0.7)
+    d.conn.commit()
+    _, client = client_for(tmp_path, d)
+    page = client.get(f"/picks/{b}").text
+    assert "<script>alert(1)" not in page and "<img src=x" not in page
+    assert "Previous: &lt;script&gt;alert(1)&lt;/script&gt;" in page
+    assert "Next: &lt;img src=x onerror=1&gt;" in page
+
+
+def test_t4_live_run_without_candidate_rows(tmp_path):
+    d, run, ids = _live_run(tmp_path)                              # no candidate rows at all (pre-lineage)
+    assert d.conn.execute("SELECT COUNT(*) FROM candidate").fetchone()[0] == 0
+    _, client = client_for(tmp_path, d)
+    r = client.get(f"/picks/{ids[3]}")
+    assert r.status_code == 200 and "of 5" in r.text and _links(r.text) != (None, None)
+    from recommender.console.views_picks import picks_context
+    first = [r["href"] for r in picks_context(d, now=time.time())["rows"] if r["run_id"] == run][0]
+    hrefs, _ = _walk(client, first)
+    assert len(hrefs) == 5
+
+
+def test_t4_previous_followed_back_returns_to_start(tmp_path):
+    d, run, ids = _live_run(tmp_path)
+    _, client = client_for(tmp_path, d)
+    from recommender.console.views_picks import picks_context
+    listed = [r["href"] for r in picks_context(d, now=time.time())["rows"] if r["run_id"] == run]
+    start = listed[2]
+    nxt = _links(client.get(start).text)[1]
+    assert _links(client.get(nxt).text)[0] == start
+    prv = _links(client.get(start).text)[0]
+    assert _links(client.get(prv).text)[1] == start
+    # walking Next to the end, then Previous all the way, retraces the same list in reverse
+    href, back = listed[-1], [listed[-1]]
+    while _links(client.get(href).text)[0]:
+        href = _links(client.get(href).text)[0]
+        back.append(href)
+    assert back == listed[::-1]
+
+
+def test_t4_other_runs_do_not_leak_into_pager(tmp_path):
+    d, run1, ids1 = _live_run(tmp_path)
+    run2 = d.start_run("run")
+    d.finish_run(run2, "ok")
+    other = add_rec(d, run2, "movie", 99, "Other Run", "added")
+    d.conn.commit()
+    _, client = client_for(tmp_path, d)
+    from recommender.console.views_picks import picks_context
+    first = [r["href"] for r in picks_context(d, now=time.time())["rows"] if r["run_id"] == run1][0]
+    hrefs, _ = _walk(client, first)
+    assert f"/picks/{other}" not in hrefs and len(hrefs) == 5
+    assert "1 of 1" in client.get(f"/picks/{other}").text
+
+
+
+def test_t4_pager_stays_inside_its_run_and_previous_is_the_reverse(tmp_path):
+    from recommender.console.views_picks import picks_context
+    d, run, ids = _live_run(tmp_path)
+    other = d.start_run("run")                                     # a second live run with its own picks
+    d.finish_run(other, "ok")
+    for lane, tmdb in (("movie", 11), ("tv", 12)):
+        add_rec(d, other, lane, tmdb, f"T{tmdb}", "added")
+    d.conn.commit()
+    _, client = client_for(tmp_path, d)
+    listed = [r["href"] for r in picks_context(d, now=time.time())["rows"] if r["run_id"] == run]
+    hrefs, labels = _walk(client, listed[0])
+    assert hrefs == listed and all(l.endswith(" of 5") for l in labels)
+    back, _ = _walk(client, listed[-1], rel="prev")
+    assert back == list(reversed(listed))
+
+
+def test_t4_not_live_pager_stays_inside_its_run(tmp_path):
+    from test_replay import recorded_run
+
+    from recommender.console.views_picks import picks_context
+    d, run, live = recorded_run(tmp_path, kind="dry-run")
+    other = d.start_run("dry-run")
+    d.conn.execute("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, outcome, pick_rank, score)"
+                   " VALUES (?, 'movie', 'movie', 77777, 'Elsewhere', 'picked', 1, 0.5)", (other,))
+    d.conn.commit()
+    _, client = client_for(tmp_path, d)
+    listed = [r["href"] for r in picks_context(d, now=time.time(), live=False)["rows"] if r["run_id"] == run]
+    hrefs, _ = _walk(client, listed[0])
+    assert hrefs == listed and not any("77777" in h for h in hrefs)
+
+
+def test_t4_live_pick_not_added_has_no_pager(tmp_path):
+    """A pick of a live run that wasn't added (a failed add) isn't in the picks list: no position, no links."""
+    from test_replay import recorded_run
+    d, run, live = recorded_run(tmp_path)                          # a live run with no recommendation rows
+    p = live[0].picks[0].c
+    _, client = client_for(tmp_path, d)
+    page = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
+    assert 'class="pager"' not in page
+
+
+def test_t4_untitled_neighbour_and_unscored_runner_up(tmp_path):
+    from test_replay import recorded_run
+    d, run, live = recorded_run(tmp_path, kind="dry-run")
+    movie = next(r for r in live if r.lane == "movie")
+    first, second = movie.picks[0].c, movie.picks[1].c
+    d.conn.execute("UPDATE candidate SET title = NULL WHERE run_id = ? AND tmdb_id = ?", (run, second.tmdb_id))
+    d.conn.execute("UPDATE candidate SET score = NULL WHERE run_id = ? AND outcome = 'ranked' AND lane = 'movie'", (run,))
+    d.conn.commit()
+    _, client = client_for(tmp_path, d)
+    page = client.get(f"/runs/{run}/why/{first.media_type}/{first.tmdb_id}").text
+    assert "Next: unknown title" in page and "None" not in page.split("<h1>")[0]
+    runners = page.split("Runners-up", 1)[1].split("</ol>", 1)[0]
+    assert "(not scored)" in runners                               # the runner-up's own score line
