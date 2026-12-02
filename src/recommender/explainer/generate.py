@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -39,13 +40,21 @@ class AboutResult:
     label: str = ""
 
 
+Timeout = float | Callable[[], float]               # a fixed per-call timeout, or the unit's remaining time (T8)
+MIN_RETRY_S = 10.0                                  # the corrective retry runs only with at least this much time left
+
+
+def _t(timeout_s: Timeout) -> float:
+    return max(0.0, timeout_s() if callable(timeout_s) else timeout_s)
+
+
 def _fields(a: Answer) -> dict[str, Any]:
     return a.data if isinstance(a.data, dict) else {}
 
 
-def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout_s: float) -> WhyResult:
+def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout_s: Timeout) -> WhyResult:
     msgs = prompt.why_messages(payload)
-    first = llm.ask(msgs, timeout_s=timeout_s)
+    first = llm.ask(msgs, timeout_s=_t(timeout_s))
     if not first.ok:
         return WhyResult("no_answer", kind=first.kind, calls=1)
     found = check.findings_why(_fields(first), payload, names)
@@ -53,7 +62,9 @@ def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout
         return WhyResult("ok", fields=_fields(first), segments=render.render_why(_fields(first), payload),
                          model=first.model, label=first.label, calls=1)
     codes = sorted({c for c, _ in found})
-    second = llm.ask(prompt.retry_messages(msgs, first.raw, check.describe_findings(found)), timeout_s=timeout_s)
+    if callable(timeout_s) and _t(timeout_s) < MIN_RETRY_S:   # a unit's deadline with no time left for a retry
+        return WhyResult("withheld", codes=codes, kind="timeout", model=first.model, label=first.label, calls=1)
+    second = llm.ask(prompt.retry_messages(msgs, first.raw, check.describe_findings(found)), timeout_s=_t(timeout_s))
     if not second.ok:
         return WhyResult("withheld", codes=codes, kind=second.kind, model=first.model, label=first.label, calls=2)
     again = check.check_why(_fields(second), payload, names)
@@ -63,8 +74,8 @@ def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout
                      codes=codes, model=second.model, label=second.label, calls=2)
 
 
-def write_about(llm: LiteLlm, facts: dict[str, Any], names: set[str], *, timeout_s: float) -> AboutResult:
-    a = llm.ask(prompt.about_messages(facts), timeout_s=timeout_s)
+def write_about(llm: LiteLlm, facts: dict[str, Any], names: set[str], *, timeout_s: Timeout) -> AboutResult:
+    a = llm.ask(prompt.about_messages(facts), timeout_s=_t(timeout_s))
     if not a.ok:
         return AboutResult("no_answer", kind=a.kind)
     codes = check.check_about(a.data, year=facts.get("year"), names=names)

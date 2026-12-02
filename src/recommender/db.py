@@ -333,9 +333,11 @@ SCHEMA = [
         why_text        TEXT,                   -- rendered; NULL unless ok
         why_failures    TEXT,                   -- JSON list of check codes (withheld)
         why_model       TEXT,                   -- LiteLLM's reported model, or NULL
+        why_label       TEXT,                   -- the page's words for who answered (model field or api-base host)
         about_status    TEXT NOT NULL,          -- ok | unknown_film | withheld | no_answer | off
         about_text      TEXT,
         about_model     TEXT,
+        about_label     TEXT,
         based_on        TEXT NOT NULL,          -- JSON: the facts payload sent (audit, flags)
         first_shown_at  REAL,                   -- set once when the why part is first rendered
         about_shown_at  REAL                    -- set once when the About part is first rendered (it can be off)

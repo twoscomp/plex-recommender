@@ -1,1099 +1,1356 @@
-diff --git a/config.example.yaml b/config.example.yaml
-index bb09dd3..9357bbe 100644
---- a/config.example.yaml
-+++ b/config.example.yaml
-@@ -41,3 +41,10 @@ feedback:                   # how viewer answers move scores (used from T35)
-   min_responses: 8
-   clamp: [0.7, 1.3]
-   answer_weight: 0.5
-+explain:                    # console only: written explanations on the why page (pick-explainer)
-+  enabled: false            # the master switch; also needs LITELLM_API_KEY (the shared home-ai key) and urls.litellm
-+  model: home-ai            # the only model name ever sent; LiteLLM routes and falls back to the cloud itself
-+  timeout_s: 60             # one call, when a pick is opened (at most 190)
-+  batch_timeout_s: 180      # one call, after the Monday run and for the backfill (at most 190)
-+  batch_window_h: 2         # how long after a run its picks are written
-+  daily_limit: 100          # explanations (units) per Chicago day, 1 to 100
-diff --git a/src/recommender/config.py b/src/recommender/config.py
-index 90d5633..348c50f 100644
---- a/src/recommender/config.py
-+++ b/src/recommender/config.py
-@@ -121,12 +121,14 @@ class Secrets(BaseModel):
+diff --git a/src/recommender/db.py b/src/recommender/db.py
+index 8aaa3be..35b2bbc 100644
+--- a/src/recommender/db.py
++++ b/src/recommender/db.py
+@@ -333,9 +333,11 @@ SCHEMA = [
+         why_text        TEXT,                   -- rendered; NULL unless ok
+         why_failures    TEXT,                   -- JSON list of check codes (withheld)
+         why_model       TEXT,                   -- LiteLLM's reported model, or NULL
++        why_label       TEXT,                   -- the page's words for who answered (model field or api-base host)
+         about_status    TEXT NOT NULL,          -- ok | unknown_film | withheld | no_answer | off
+         about_text      TEXT,
+         about_model     TEXT,
++        about_label     TEXT,
+         based_on        TEXT NOT NULL,          -- JSON: the facts payload sent (audit, flags)
+         first_shown_at  REAL,                   -- set once when the why part is first rendered
+         about_shown_at  REAL                    -- set once when the About part is first rendered (it can be off)
+diff --git a/src/recommender/explainer/generate.py b/src/recommender/explainer/generate.py
+index 799fb58..c589385 100644
+--- a/src/recommender/explainer/generate.py
++++ b/src/recommender/explainer/generate.py
+@@ -9,6 +9,7 @@
+ 
+ from __future__ import annotations
+ 
++from collections.abc import Callable
+ from dataclasses import dataclass, field
+ from typing import Any
+ 
+@@ -39,13 +40,21 @@ class AboutResult:
+     label: str = ""
  
  
- class ConsoleSecrets(BaseModel):
--    """The console's secrets. No Radarr, Sonarr or LiteLLM keys, so the console can't add titles."""
--    tmdb_api_key: str
--    tautulli_api_key: str
--    plex_token: str
--    seerr_api_key: str
--    discord_bot_token: str = ""   # absent: the bot stays off, the console still runs
-+    """The console's secrets. No Radarr or Sonarr keys, so the console can't add titles. The LiteLLM key is the
-+    engine's shared `home-ai` key (owner decision 2026-12-01), optional: absent, the explainer stays off."""
-+    tmdb_api_key: str = Field(repr=False)          # repr=False: a logged or printed object never shows a key
-+    tautulli_api_key: str = Field(repr=False)
-+    plex_token: str = Field(repr=False)
-+    seerr_api_key: str = Field(repr=False)
-+    discord_bot_token: str = Field("", repr=False)   # absent: the bot stays off, the console still runs
-+    litellm_api_key: str = Field("", repr=False)     # absent: the explainer stays off, the console still runs
- 
-     @classmethod
-     def from_env(cls) -> "ConsoleSecrets":
-@@ -194,6 +196,22 @@ class Summaries(BaseModel):
-     enabled: bool = False
- 
- 
-+class Explain(BaseModel):
-+    """The console's pick explainer (pick-explainer). Console only: the engine ignores this section.
-+    Every request names `model` (`home-ai`): LiteLLM's routing picks the provider and falls back to the cloud
-+    itself, so there's no fallback model here. Off when `enabled` is false, `urls.litellm` is empty or the console
-+    has no LiteLLM key."""
-+    enabled: bool = False                               # the master switch (plan §2.8); prod turns it on at deploy
-+    model: str = "home-ai"
-+    timeout_s: float = Field(60, gt=0, le=190)          # one call, on demand (E4.3)
-+    batch_timeout_s: float = Field(180, gt=0, le=190)   # one call, post-run batch and backfill
-+    batch_window_h: float = Field(2, gt=0, le=24)       # the post-run batch window (plan §2.5)
-+    daily_limit: int = Field(100, ge=1, le=100)         # units (one pick's generation) per Chicago day (E7.1)
-+    # A unit is at most 3 calls; 3 x 190 s stays under the attempt sweep (explainer.store.STALE_S, 600 s). The
-+    # sweep also runs only when the single worker claims its next unit, so a running unit is never swept (T1).
-+    # Note: once an engine image with this class ships (T12), a bad value here stops the engine loading too.
++Timeout = float | Callable[[], float]               # a fixed per-call timeout, or the unit's remaining time (T8)
++MIN_RETRY_S = 10.0                                  # the corrective retry runs only with at least this much time left
 +
 +
- class Feedback(BaseModel):
-     min_responses: int = 8
-     clamp: list[float] = Field(default_factory=lambda: [0.7, 1.3])
-@@ -219,6 +237,7 @@ class Config(BaseModel):
-     discord: Discord = Discord()
-     summaries: Summaries = Summaries()
-     feedback: Feedback = Feedback()
-+    explain: Explain = Explain()
- 
-     @property
-     def db_path(self) -> Path:
-diff --git a/src/recommender/explainer/check.py b/src/recommender/explainer/check.py
-index 3e62013..7f35b04 100644
---- a/src/recommender/explainer/check.py
-+++ b/src/recommender/explainer/check.py
-@@ -35,8 +35,8 @@ CODE_WORDS = {
-     "token_absent": "it used a placeholder for a fact these records don't have",
-     "digit": "it typed a number instead of using a placeholder",
-     "number_word": "it wrote a number, an order or a rank as a word instead of using a placeholder",
--    "viewer_free": "it named a viewer outside the placeholders that give their recorded verb",
--    "people": "it talked about people in its own words (only the viewer placeholders may)",
-+    "viewer_free": "it named a viewer (the page adds who finished the seed titles; never name anyone)",
-+    "people": "it talked about people (the page adds who finished the seed titles; don't mention people at all)",
-     "verb": "it used a viewing or feeling verb (finish, watch, love, enjoy...) in its own words",
-     "title_free": "it wrote a title, a name or outside knowledge itself (titles come only from placeholders)",
-     "claim": "it claimed a source, slot, pin, rule, variety, strength, time or 'too/also' these records don't have",
-diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
-index 53db892..96c49fa 100644
---- a/src/recommender/lineage.py
-+++ b/src/recommender/lineage.py
-@@ -39,10 +39,11 @@ def config_json(cfg: Config) -> str:
++def _t(timeout_s: Timeout) -> float:
++    return max(0.0, timeout_s() if callable(timeout_s) else timeout_s)
++
++
+ def _fields(a: Answer) -> dict[str, Any]:
+     return a.data if isinstance(a.data, dict) else {}
  
  
- # The config sections that decide picks. The hash covers only these, so console-only or deployment
--# settings (discord, console, summaries, feedback, data_dir, dry_run, urls) don't look like a change.
-+# settings (discord, console, summaries, feedback, explain, data_dir, dry_run, urls) don't look like a change.
- ENGINE_SECTIONS = ("plex_sections", "history", "llm", "discover", "filters", "scoring", "output", "lifecycle")
- # Everything else in Config, deliberately left out of the hash (a new top-level field must be put in one list).
--NON_ENGINE_SECTIONS = ("dry_run", "data_dir", "urls", "schedule", "console", "discord", "summaries", "feedback")
-+NON_ENGINE_SECTIONS = ("dry_run", "data_dir", "urls", "schedule", "console", "discord", "summaries", "feedback",
-+                       "explain")
+-def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout_s: float) -> WhyResult:
++def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout_s: Timeout) -> WhyResult:
+     msgs = prompt.why_messages(payload)
+-    first = llm.ask(msgs, timeout_s=timeout_s)
++    first = llm.ask(msgs, timeout_s=_t(timeout_s))
+     if not first.ok:
+         return WhyResult("no_answer", kind=first.kind, calls=1)
+     found = check.findings_why(_fields(first), payload, names)
+@@ -53,7 +62,9 @@ def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout
+         return WhyResult("ok", fields=_fields(first), segments=render.render_why(_fields(first), payload),
+                          model=first.model, label=first.label, calls=1)
+     codes = sorted({c for c, _ in found})
+-    second = llm.ask(prompt.retry_messages(msgs, first.raw, check.describe_findings(found)), timeout_s=timeout_s)
++    if callable(timeout_s) and _t(timeout_s) < MIN_RETRY_S:   # a unit's deadline with no time left for a retry
++        return WhyResult("withheld", codes=codes, kind="timeout", model=first.model, label=first.label, calls=1)
++    second = llm.ask(prompt.retry_messages(msgs, first.raw, check.describe_findings(found)), timeout_s=_t(timeout_s))
+     if not second.ok:
+         return WhyResult("withheld", codes=codes, kind=second.kind, model=first.model, label=first.label, calls=2)
+     again = check.check_why(_fields(second), payload, names)
+@@ -63,8 +74,8 @@ def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout
+                      codes=codes, model=second.model, label=second.label, calls=2)
  
  
- def config_hash(cfg: Config) -> str:
-diff --git a/tests/test_web.py b/tests/test_web.py
-index 39f1568..fcd9920 100644
---- a/tests/test_web.py
-+++ b/tests/test_web.py
-@@ -162,8 +162,10 @@ def test_console_secrets_need_no_arr_keys(monkeypatch):
-     for name in ("TMDB_API_KEY", "TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
-         monkeypatch.setenv(name, "x")
-     s = ConsoleSecrets.from_env()
--    assert s.discord_bot_token == ""
--    assert not {"radarr_api_key", "sonarr_api_key", "litellm_api_key", "kuma_push_url"} & set(ConsoleSecrets.model_fields)
-+    assert s.discord_bot_token == "" and s.litellm_api_key == ""   # both optional: bot and explainer stay off
-+    assert not {"radarr_api_key", "sonarr_api_key", "kuma_push_url"} & set(ConsoleSecrets.model_fields)
-+    # the LiteLLM key is the shared home-ai key (owner decision 2026-12-01): optional, never required
-+    assert not ConsoleSecrets.model_fields["litellm_api_key"].is_required()
-     with pytest.raises(SystemExit):   # the engine's Secrets still needs them
-         Secrets.from_env()
+-def write_about(llm: LiteLlm, facts: dict[str, Any], names: set[str], *, timeout_s: float) -> AboutResult:
+-    a = llm.ask(prompt.about_messages(facts), timeout_s=timeout_s)
++def write_about(llm: LiteLlm, facts: dict[str, Any], names: set[str], *, timeout_s: Timeout) -> AboutResult:
++    a = llm.ask(prompt.about_messages(facts), timeout_s=_t(timeout_s))
+     if not a.ok:
+         return AboutResult("no_answer", kind=a.kind)
+     codes = check.check_about(a.data, year=facts.get("year"), names=names)
+diff --git a/src/recommender/explainer/store.py b/src/recommender/explainer/store.py
+index 3f40887..76f123f 100644
+--- a/src/recommender/explainer/store.py
++++ b/src/recommender/explainer/store.py
+@@ -20,8 +20,8 @@ from ..feedback.schedule import TZ
  
-diff --git a/src/recommender/explainer/client.py b/src/recommender/explainer/client.py
+ STALE_S = 600
+ EXPLANATION_COLUMNS = ("run_id", "media_type", "tmdb_id", "facts_hash", "prompt_version", "origin", "created_at",
+-                       "why_status", "why_template", "why_text", "why_failures", "why_model", "about_status",
+-                       "about_text", "about_model", "based_on")
++                       "why_status", "why_template", "why_text", "why_failures", "why_model", "why_label",
++                       "about_status", "about_text", "about_model", "about_label", "based_on")
+ 
+ 
+ def day_start(now: float) -> float:
+diff --git a/src/recommender/explainer/service.py b/src/recommender/explainer/service.py
 new file mode 100644
-index 0000000..d3da2c6
+index 0000000..e4c313c
 --- /dev/null
-+++ b/src/recommender/explainer/client.py
-@@ -0,0 +1,149 @@
-+"""The explainer's LiteLLM client (plan §2.4). One model name, `explain.model` (`home-ai`), on every request:
-+no model list, no fallback chain, no retry against another model. LiteLLM's routing picks the provider and
-+falls back to the cloud itself.
++++ b/src/recommender/explainer/service.py
+@@ -0,0 +1,341 @@
++"""ExplainService: the queue, the daily limit and storage (plan §2.4). One worker, one model call at a time.
 +
-+`LiteLlm.ask(messages, timeout_s=...)` sends one non-streaming JSON-mode chat completion and returns an
-+`Answer`: the parsed JSON object and the answering model's label, or a "no answer" kind (timeout, unreachable,
-+auth, rate_limited, budget, server_error, bad_request, bad_json); it never raises. Errors are logged as status
-+and kind only: never the body, the prompt or the key.
++- `request(run_id, media_type, tmdb_id, origin)` queues a unit: rewrite and on_demand first, then backfill and
++  batch; one entry per pick (a second request only raises its priority). Nothing checks the desktop: a click
++  always queues, and LiteLLM's routing decides who answers (owner, 2026-12-01).
++- `work_pass()` drains the queue in the supervisor's thread (the supervisor runs a loop's passes one at a time,
++  so this is the single worker). Each unit: the facts (T5) → claim a unit under the daily limit (one
++  BEGIN IMMEDIATE) → why with at most one corrective retry → About (unless switched off, or too little time is
++  left) → one `write_now` that stores the explanation and finishes the attempt. Only complete, checked text is stored (E4.4): when the
++  why call gets no answer nothing is stored and the page shows the facts with Try again. A withheld why part is
++  stored as withheld (never as ok) and counted (X2).
++- `job(...)`: the in-memory state the page polls (queued with N ahead, writing, limit, no_answer).
++- `shown(...)`: what the why page shows: the current stored explanation (latest row), whether its facts are
++  older than today's (`stale`), and, when a Rewrite came back withheld or without an answer, the previous ok
++  why part for the same facts (T1 note: a failed rewrite never hides a good explanation).
++- `write_missing()`: queues every live pick with no explanation row yet, at most today's remaining units (an
++  explanation from older facts is replaced when its page is opened, E5.5).
++- `about_on()` / `set_about(on)`: the About switch, `kv.explain_about`, on by default (E1.8).
 +
-+`timeout_s` bounds the call: the connect gets at most 10 s, the wait for the response and each read at most
-+what's left, and the body is read in chunks and abandoned once the deadline passes. httpx can't enforce one
-+total, so a slow connect plus a slow first byte can stretch a call past `timeout_s` (at most about 2x); the
-+attempt sweep runs only when the single worker claims its next unit, so it never sweeps a unit still running.
-+The service (T8) passes each call the unit's remaining time.
++Each unit has one deadline: an on-demand unit gets `timeout_s` in all (E4.3, the page polls for 75 s), a batch
++unit three batch timeouts. The required why part runs first (its retry only if 10 s are left), then About with
++what remains; each call gets the time remaining (T7 note).
 +
-+A JSON answer wrapped in code fences or prose is unwrapped (the outermost {...}); bodies over 1 MB are refused.
++Failures on our side never discard the owner's intent (checklist): a busy database at the claim puts the unit
++back in the queue and ends the pass (the next pass retries); three unit errors in a row raise from the pass,
++so the supervisor backs off and shows the error, and the rest stays queued. A busy
++save waits the connection's 30 s, then records `not_saved`. A model failure (`no_answer`) blocks re-queueing on
++opening for 10 minutes (the batch retry rule, T9); failures on our side (busy, error, not_saved) never block.
 +"""
 +
 +from __future__ import annotations
 +
-+import json
 +import logging
++import sqlite3
++import threading
 +import time
-+from dataclasses import dataclass
++from collections.abc import Callable
++from dataclasses import dataclass, replace
 +from typing import Any
 +
-+import httpx
-+
-+from .labels import model_label
++from ..db import DB
++from ..explain import explain
++from ..feedback.store import FeedbackStore, is_busy, kv_get, kv_set
++from . import check, generate, prompt, render, store
++from .client import LiteLlm
++from .facts import build_facts
 +
 +log = logging.getLogger(__name__)
 +
-+NO_ANSWER_KINDS = ("timeout", "unreachable", "auth", "rate_limited", "budget", "server_error", "bad_request", "bad_json")
-+_BUDGET_WORDS = ("budget", "exceeded your", "max_budget", "spend")
-+MAX_BODY = 1_000_000
-+CONNECT_S = 10.0
-+_clock = time.monotonic                             # patched in tests
++PRIORITY = {"rewrite": 0, "on_demand": 0, "backfill": 1, "batch": 1}
++ABOUT_KEY = "explain_about"
++BUSY_MS = 5000
++ABOUT_STATUS = {"ok": "ok", "unknown": "unknown_film", "withheld": "withheld", "no_answer": "no_answer"}
++NO_ANSWER_HOLD_S = 600                              # a model failure isn't retried on opening for 10 minutes
++OUR_SIDE = ("busy", "error", "not_saved")           # never block a retry
++MAX_ERRORS = 3                                      # unit errors in a row before a pass gives up
++Key = tuple[int, str, int]
 +
 +
 +@dataclass
-+class Answer:
-+    kind: str                                       # "ok" or one of NO_ANSWER_KINDS
-+    data: dict[str, Any] | None = None              # the model's JSON object (ok only)
-+    model: str | None = None                        # the response's `model` field, as LiteLLM reports it
-+    label: str = ""                                 # model_label(...) for the page
-+    raw: str = ""                                   # the model's text (ok only; for the corrective retry)
-+    status: int | None = None
-+
-+    @property
-+    def ok(self) -> bool:
-+        return self.kind == "ok"
++class Job:
++    state: str                                      # queued | writing | done | limit | no_answer | skipped
++    origin: str
++    seq: int
++    detail: str | None = None
++    finished_at: float | None = None                # clock() when it last finished
++    follow_up: str | None = None                    # a Rewrite asked while this unit was writing
 +
 +
-+class _Deadline(Exception):
-+    pass
++class _Requeue(Exception):
++    """Our side can't start the unit now (database busy): back in the queue, end the pass."""
 +
 +
-+class _TooBig(Exception):
-+    pass
++class ExplainService:
++    def __init__(self, db: DB, store_: FeedbackStore, cfg: Any, llm: LiteLlm, clock: Callable[[], float] = time.time,
++                 monotonic: Callable[[], float] = time.monotonic):
++        self.db, self.store, self.cfg, self.llm = db, store_, cfg, llm
++        self.clock, self.monotonic = clock, monotonic
++        self._lock = threading.Lock()
++        self._worker = threading.Lock()               # one unit at a time, whoever calls work_pass
++        self._jobs: dict[Key, Job] = {}
++        self._errors = 0                              # unit errors in a row, across passes (a success resets it)
++        self.save_busy_ms: int | None = None          # None: the connection's 30 s (tests shorten it)
++        self._seq = 0
 +
++    # --- the queue --------------------------------------------------------------------------------------
 +
-+def parse_object(content: str) -> dict[str, Any]:
-+    """The model's JSON object; one wrapped in ```json fences or a sentence is unwrapped (the outermost {...}),
-+    as the cloud fallback sometimes answers (R5). Raises ValueError for anything else."""
-+    try:
-+        data = json.loads(content)
-+    except ValueError:
-+        start, end = content.find("{"), content.rfind("}")
-+        if start < 0 or end <= start:
-+            raise
-+        data = json.loads(content[start:end + 1])
-+    if not isinstance(data, dict):
-+        raise ValueError("not an object")
-+    return data
++    def request(self, run_id: int, media_type: str, tmdb_id: int, origin: str = "on_demand") -> Job:
++        key = (run_id, media_type, tmdb_id)
++        with self._lock:
++            job = self._jobs.get(key)
++            if job and job.state in ("queued", "writing"):
++                if job.state == "queued" and origin == "rewrite" and job.origin != "rewrite":
++                    if PRIORITY[job.origin] > PRIORITY["rewrite"]:   # moving up: behind earlier clicks (FIFO)
++                        self._seq += 1
++                        job.seq = self._seq
++                    job.origin = "rewrite"              # a Rewrite always replaces a current row
++                elif job.state == "queued" and PRIORITY[origin] < PRIORITY[job.origin]:
++                    self._seq += 1                      # a click on a batch-queued pick moves it up, behind
++                    job.origin, job.seq = origin, self._seq   # earlier clicks (first in, first out)
++                elif job.state == "writing" and origin == "rewrite":
++                    job.follow_up = origin              # never drop a Rewrite: it runs after this unit
++                return replace(job)
++            self._seq += 1
++            job = self._jobs[key] = Job("queued", origin, self._seq)
++            return replace(job)
 +
++    def ahead(self, run_id: int, media_type: str, tmdb_id: int) -> int:
++        """How many units run before this one (the page's "N ahead")."""
++        with self._lock:
++            me = self._jobs.get((run_id, media_type, tmdb_id))
++            if not me or me.state != "queued":
++                return 0
++            mine = (PRIORITY[me.origin], me.seq)
++            return sum(1 for j in self._jobs.values() if j.state == "writing"
++                       or (j.state == "queued" and (PRIORITY[j.origin], j.seq) < mine))
 +
-+class LiteLlm:
-+    def __init__(self, base_url: str, api_key: str, model: str = "home-ai", transport: httpx.BaseTransport | None = None):
-+        self.url = base_url.rstrip("/") + "/chat/completions"
-+        self._key = api_key.strip()
-+        self.model = model
-+        self._http = httpx.Client(transport=transport)
++    def job(self, run_id: int, media_type: str, tmdb_id: int) -> Job | None:
++        """A copy taken under the lock (a page thread never sees a half-updated job)."""
++        with self._lock:
++            j = self._jobs.get((run_id, media_type, tmdb_id))
++            return replace(j) if j else None
 +
-+    def __repr__(self) -> str:                      # never the key
-+        return f"LiteLlm(url={self.url!r}, model={self.model!r})"
++    def _next(self) -> tuple[Key, Job] | None:
++        with self._lock:
++            queued = [(PRIORITY[j.origin], j.seq, k) for k, j in self._jobs.items() if j.state == "queued"]
++            if not queued:
++                return None
++            _, _, key = min(queued)
++            job = self._jobs[key]
++            job.state = "writing"
++            return key, job
 +
-+    def close(self) -> None:
-+        self._http.close()
++    def _set(self, key: Key, state: str, detail: str | None = None) -> None:
++        with self._lock:
++            job = self._jobs.get(key)
++            if not job:
++                return
++            if state == "queued":                       # back in the queue, keeping its place
++                job.state = "queued"
++                return
++            job.state, job.detail, job.finished_at = state, detail, self.clock()
++            if job.follow_up:                           # a Rewrite asked meanwhile
++                self._seq += 1
++                job.state, job.origin, job.seq, job.follow_up = "queued", job.follow_up, self._seq, None
 +
-+    def body(self, messages: list[dict[str, str]]) -> dict[str, Any]:
-+        return {"model": self.model, "messages": messages, "stream": False,
-+                "response_format": {"type": "json_object"}, "temperature": 0.2, "max_tokens": 4000,
-+                "chat_template_kwargs": {"enable_thinking": False}}
-+
-+    def ask(self, messages: list[dict[str, str]], *, timeout_s: float) -> Answer:
-+        deadline = _clock() + timeout_s
++    def work_pass(self) -> int:
++        """Drain the queue, one unit at a time. Returns the number of units handled."""
++        if not self._worker.acquire(blocking=False):
++            return 0                                  # another pass is draining the queue
 +        try:
-+            status, text, headers = self._post(self.body(messages), deadline)
-+        except (_Deadline, httpx.TimeoutException):
-+            return self._no("timeout")
-+        except _TooBig:
-+            return self._no("bad_json")
-+        except httpx.HTTPError:                     # connection refused, DNS, protocol errors
-+            return self._no("unreachable")
-+        if status in (401, 403):
-+            return self._no("auth", status)
-+        if status == 429:
-+            return self._no("rate_limited", status)
-+        if status >= 500:
-+            return self._no("server_error", status)
-+        if status >= 400:
-+            low = text.lower()
-+            return self._no("budget" if any(w in low for w in _BUDGET_WORDS) else "bad_request", status)
++            return self._drain()
++        finally:
++            self._worker.release()
++
++    def _drain(self) -> int:
++        n = 0
++        while (nxt := self._next()) is not None:
++            key, job = nxt
++            try:
++                state, detail = self._unit(key, job.origin)
++            except _Requeue:
++                self._set(key, "queued")
++                log.warning("explainer: database busy; %d unit(s) wait for the next pass", self.queued())
++                break
++            except Exception:                       # one bad pick never stops the worker...
++                log.exception("explainer: unit for run %s %s %s failed", *key)
++                state, detail = "no_answer", "error"
++            self._errors = self._errors + 1 if detail == "error" else 0
++            self._set(key, state, detail)
++            n += 1
++            if self._errors >= MAX_ERRORS:                # ...but a systematic failure stalls, it doesn't discard:
++                # raising makes the supervisor back off (5 s doubling to 600 s) and show the error
++                # (the streak carries over: after the backoff each pass tries one unit until one succeeds)
++                raise RuntimeError(f"explainer: {self._errors} units failed in a row; {self.queued()} left queued")
++        return n
++
++    def queued(self) -> int:
++        with self._lock:
++            return sum(1 for j in self._jobs.values() if j.state == "queued")
++
++    # --- one unit ---------------------------------------------------------------------------------------
++
++    def _deadline(self, origin: str) -> Callable[[], float]:
++        e = self.cfg.explain
++        total = e.timeout_s if PRIORITY[origin] == 0 else 3 * e.batch_timeout_s
++        end = self.monotonic() + total
++        per_call = e.timeout_s if PRIORITY[origin] == 0 else e.batch_timeout_s
++        return lambda: min(per_call, end - self.monotonic())
++
++    def _unit(self, key: Key, origin: str) -> tuple[str, str | None]:
++        run_id, mt, tid = key
++        if self._pruned(run_id):
++            return "skipped", "this preview's details were pruned"
++        if not self.is_pick(*key):                    # a runner-up or an unknown id never spends a unit
++            return "skipped", "not a pick of this run"
++        x = explain(self.db, run_id=run_id, media_type=mt, tmdb_id=tid)
++        facts = build_facts(self.db, x)
++        if origin != "rewrite" and self._current(key, facts["facts_hash"]):
++            return "done", "exists"                   # written meanwhile (a click raced the batch): no second unit
++        now = self.clock()
 +        try:
-+            resp = json.loads(text)
-+            content = resp["choices"][0]["message"]["content"]
-+            data = parse_object(content)
-+        except (ValueError, KeyError, IndexError, TypeError):
-+            return self._no("bad_json", status)
-+        model = resp.get("model") if isinstance(resp.get("model"), str) else None
-+        return Answer("ok", data=data, model=model, label=model_label(model, headers.get("x-litellm-model-api-base")),
-+                      raw=content, status=status)
++            attempt = self.store.write_now(lambda c: store.claim_attempt(
++                c, run_id=run_id, media_type=mt, tmdb_id=tid, origin=origin, now=now,
++                limit=self.cfg.explain.daily_limit), busy_ms=BUSY_MS)
++        except sqlite3.OperationalError as e:
++            if not is_busy(e):
++                raise
++            raise _Requeue from None
++        if attempt is None:
++            return "limit", str(store.day_start(now))  # blocks re-queueing for the rest of this Chicago day
++        try:
++            return self._write(key, origin, attempt, x, facts)
++        except Exception:
++            log.exception("explainer: unit for run %s %s %s failed after its claim", *key)
++            self._finish(attempt, "no_answer", 0, "error")
++            return "no_answer", "error"
 +
-+    def _post(self, body: dict[str, Any], deadline: float) -> tuple[int, str, httpx.Headers]:
-+        remaining = deadline - _clock()
-+        if remaining <= 0:
-+            raise _Deadline
-+        with self._http.stream("POST", self.url, json=body, headers={"Authorization": f"Bearer {self._key}"},
-+                               timeout=httpx.Timeout(remaining, connect=min(CONNECT_S, remaining))) as r:
-+            chunks, size = [], 0
-+            for chunk in r.iter_bytes():
-+                chunks.append(chunk)
-+                size += len(chunk)
-+                if size > MAX_BODY:
-+                    raise _TooBig
-+                if _clock() > deadline:
-+                    raise _Deadline
-+            return r.status_code, b"".join(chunks).decode("utf-8", "replace"), r.headers
++    def _write(self, key: Key, origin: str, attempt: int, x: dict, facts: dict) -> tuple[str, str | None]:
++        run_id, mt, tid = key
++        remaining = self._deadline(origin)
++        names = check.known_names(self.db, run_id) | {n for s in facts["payload"]["seeds"]
++                                                      for n in s["finished_by"] + s["engaged_by"]}
++        why = generate.write_why(self.llm, facts["payload"], names, timeout_s=remaining)   # the required part first
++        if why.status == "no_answer":
++            self._finish(attempt, "no_answer", why.calls, why.kind)
++            return "no_answer", why.kind
++        about = None
++        if self.about_on() and remaining() < generate.MIN_RETRY_S:   # too little time left: don't wake anything
++            about = generate.AboutResult("no_answer", kind="no_time")
++        elif self.about_on():
++            af = prompt.about_facts(self.db, mt, tid, x["title"], x["year"] if isinstance(x["year"], int) else None)
++            about = generate.write_about(self.llm, af, names, timeout_s=remaining)
++        calls = why.calls + (1 if about is not None and about.kind != "no_time" else 0)
++        row = {"run_id": run_id, "media_type": mt, "tmdb_id": tid, "facts_hash": facts["facts_hash"],
++               "prompt_version": prompt.PROMPT_VERSION, "origin": origin, "created_at": self.clock(),
++               "why_status": why.status, "why_template": why.fields if why.status == "ok" else None,
++               "why_text": render.plain(why.segments) if why.status == "ok" else None,
++               "why_failures": (why.codes + [f"retry:{c}" for c in why.retry_codes]) or None,
++               "why_model": why.model, "why_label": why.label or None,
++               "about_status": ABOUT_STATUS[about.status] if about else "off",
++               "about_text": about.text if about and about.status in ("ok", "unknown") else None,
++               "about_model": about.model if about else None, "about_label": (about.label or None) if about else None,
++               "based_on": facts["payload"]}
++        outcome = "ok" if why.status == "ok" else "withheld"
++        detail = [] if outcome == "ok" else [",".join(why.codes)]
++        if about and about.status in ("withheld", "no_answer"):   # nothing lost silently (X2b)
++            detail.append("about:" + (",".join(about.codes) or about.kind or about.status))
 +
-+    @staticmethod
-+    def _no(kind: str, status: int | None = None) -> Answer:
-+        log.warning("explainer: no answer from LiteLLM (%s%s)", kind, f", HTTP {status}" if status else "")
-+        return Answer(kind, status=status)
++        def write(c: sqlite3.Connection) -> int:
++            eid = store.save_explanation(c, row)
++            store.finish_attempt(c, attempt, outcome, calls, ";".join(detail) or None)
++            return eid
++        try:
++            self.store.write_now(write, busy_ms=self.save_busy_ms)   # no page waits on this thread
++        except sqlite3.OperationalError as e:
++            if not is_busy(e):
++                raise
++            # nothing half-written (the transaction rolled back); recorded as ours, not the model's
++            log.warning("explainer: database busy, explanation for run %s not saved", run_id)
++            self._finish(attempt, "not_saved", calls, "busy")
++            return "no_answer", "not_saved"
++        return "done", outcome
 +
++    def is_pick(self, run_id: int, media_type: str, tmdb_id: int) -> bool:
++        """A pick of its run: a recommendation row (live), or a picked or pinned candidate (any run kind)."""
++        return bool(self.db.conn.execute(
++            "SELECT 1 FROM recommendation WHERE run_id = ? AND media_type = ? AND tmdb_id = ? UNION ALL"
++            " SELECT 1 FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ? AND outcome IN ('picked', 'pinned')"
++            " LIMIT 1", (run_id, media_type, tmdb_id) * 2).fetchone())
 +
-+def explainer_active(cfg: Any, api_key: str) -> bool:
-+    """The explainer runs only when `explain.enabled`, a LiteLLM URL and a (non-blank) key are present; otherwise
-+    the why page is exactly as before, with no written part and no queue."""
-+    return bool(cfg.explain.enabled and cfg.urls.litellm and (api_key or "").strip())
-diff --git a/src/recommender/explainer/generate.py b/src/recommender/explainer/generate.py
++    def _current(self, key: Key, facts_hash: str) -> bool:
++        r = store.current_for(self.db.conn, *key)
++        return bool(r and r["facts_hash"] == facts_hash and r["prompt_version"] == prompt.PROMPT_VERSION)
++
++    def _finish(self, attempt: int, outcome: str, calls: int, detail: str | None) -> None:
++        try:
++            self.store.write_now(lambda c: store.finish_attempt(c, attempt, outcome, calls, detail), busy_ms=BUSY_MS)
++        except sqlite3.OperationalError as e:
++            if not is_busy(e):
++                raise
++            log.warning("explainer: database busy, attempt %s left to the sweep", attempt)
++
++    def _pruned(self, run_id: int) -> bool:
++        """A preview whose details were pruned (30 days): the facts are gone, so nothing is written (T10 note)."""
++        r = self.db.conn.execute("SELECT kind, lineage_gaps FROM run WHERE id = ?", (run_id,)).fetchone()
++        return bool(r and r["kind"] == "preview" and "pruned" in (r["lineage_gaps"] or ""))
++
++    # --- what the page shows ----------------------------------------------------------------------------
++
++    def shown(self, run_id: int, media_type: str, tmdb_id: int, facts_hash: str) -> dict[str, Any]:
++        """The current explanation for the page: {row, why_row, stale, job}. `why_row` is the row whose why part
++        to show: the latest, except that a rewrite that came back withheld keeps the previous ok text for the
++        same facts. `stale`: written from older facts or an older prompt (E5.5)."""
++        rows = [dict(r) for r in self.db.conn.execute(
++            "SELECT * FROM explanation WHERE run_id = ? AND media_type = ? AND tmdb_id = ? ORDER BY id DESC",
++            (run_id, media_type, tmdb_id))]
++        row = rows[0] if rows else None
++        why_row = row
++        if row and row["why_status"] != "ok" and row["origin"] == "rewrite":
++            why_row = next((r for r in rows[1:] if r["why_status"] == "ok" and r["facts_hash"] == row["facts_hash"]), row)
++        def old(r):
++            return bool(r and (r["facts_hash"] != facts_hash or r["prompt_version"] != prompt.PROMPT_VERSION))
++        return {"row": row, "why_row": why_row, "stale": old(row), "why_stale": old(why_row),
++                "job": self.job(run_id, media_type, tmdb_id)}
++
++    def open_pick(self, run_id: int, media_type: str, tmdb_id: int, facts_hash: str) -> dict[str, Any]:
++        """A why page opening: queue a unit when there is no current explanation, or it's stale (E4.2, E5.5)."""
++        s = self.shown(run_id, media_type, tmdb_id, facts_hash)
++        job = s["job"]
++        now = self.clock()
++        limited = job and job.state == "limit" and job.detail == str(store.day_start(now))
++        # a model failure waits 10 minutes (or Try again); a failure on our side never blocks (E5.1)
++        held = job and job.state == "no_answer" and job.detail not in OUR_SIDE \
++            and job.finished_at is not None and now - job.finished_at < NO_ANSWER_HOLD_S
++        if (s["row"] is None or s["stale"]) and not (job and job.state in ("queued", "writing")) \
++                and not limited and not held:
++            if not self._pruned(run_id):
++                s["job"] = self.request(run_id, media_type, tmdb_id, "on_demand")
++        return s
++
++    # --- bulk and switches ------------------------------------------------------------------------------
++
++    def write_missing(self, origin: str = "backfill") -> dict[str, int]:
++        """Queue every live pick without an explanation (newest run first), at most today's remaining units."""
++        left = max(0, self.cfg.explain.daily_limit - store.units_today(self.db.conn, self.clock()) - self.queued())
++        missing = [tuple(r) for r in self.db.conn.execute(
++            "SELECT rec.run_id, rec.media_type, rec.tmdb_id FROM recommendation rec JOIN run r ON r.id = rec.run_id"
++            " WHERE r.kind = 'run' AND NOT EXISTS (SELECT 1 FROM explanation e WHERE e.run_id = rec.run_id"
++            " AND e.media_type = rec.media_type AND e.tmdb_id = rec.tmdb_id)"
++            " ORDER BY r.started_at DESC, rec.lane, rec.score DESC, rec.id")]
++        todo = [k for k in missing if not ((j := self.job(*k)) and j.state in ("queued", "writing"))]
++        for key in todo[:left]:
++            self.request(*key, origin=origin)
++        return {"missing": len(missing), "queued": min(left, len(todo)), "over_limit": max(0, len(todo) - left)}
++
++    def about_on(self) -> bool:
++        return kv_get(self.db.conn, ABOUT_KEY) != "off"
++
++    def set_about(self, on: bool) -> None:
++        self.store.write_now(lambda c: kv_set(c, ABOUT_KEY, "on" if on else "off"), busy_ms=BUSY_MS)
+diff --git a/tests/test_explain_service.py b/tests/test_explain_service.py
 new file mode 100644
-index 0000000..799fb58
+index 0000000..e0ea69b
 --- /dev/null
-+++ b/src/recommender/explainer/generate.py
-@@ -0,0 +1,75 @@
-+"""One unit's model work (plan §2.4): the About call, the why call and at most one corrective retry, all to
-+`home-ai`, each checked. No storage here: the service (T8) claims the unit before and writes the result after.
++++ b/tests/test_explain_service.py
+@@ -0,0 +1,914 @@
++"""pick-explainer T8: the ExplainService queue, daily limit and storage. No network: a mock transport whose
++"model" writes a valid answer from the view it's sent (so the real prompt, checks and storage all run)."""
 +
-+- `write_why`: the why call; if the checks withhold it, one retry with the reasons and offending words; if that
-+  is withheld too, the why part is withheld with both sets of codes. No answer (timeout, error, budget...) on
-+  the first call means no text at all; on the retry, the first answer's codes stand (withheld).
-+- `write_about`: one call; `{"known": false}` renders the fixed sentence; a failing check withholds the part.
-+"""
-+
-+from __future__ import annotations
-+
-+from dataclasses import dataclass, field
-+from typing import Any
-+
-+from . import check, prompt, render
-+from .client import Answer, LiteLlm
-+
-+
-+@dataclass
-+class WhyResult:
-+    status: str                                     # ok | withheld | no_answer
-+    fields: dict[str, Any] | None = None            # the shown answer (ok)
-+    segments: list[render.Segment] = field(default_factory=list)
-+    codes: list[str] = field(default_factory=list)  # the first answer's failures
-+    retry_codes: list[str] = field(default_factory=list)
-+    kind: str | None = None                         # the no-answer kind
-+    model: str | None = None
-+    label: str = ""
-+    calls: int = 0
-+
-+
-+@dataclass
-+class AboutResult:
-+    status: str                                     # ok | unknown | withheld | no_answer
-+    text: str | None = None
-+    codes: list[str] = field(default_factory=list)
-+    kind: str | None = None
-+    model: str | None = None
-+    label: str = ""
-+
-+
-+def _fields(a: Answer) -> dict[str, Any]:
-+    return a.data if isinstance(a.data, dict) else {}
-+
-+
-+def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout_s: float) -> WhyResult:
-+    msgs = prompt.why_messages(payload)
-+    first = llm.ask(msgs, timeout_s=timeout_s)
-+    if not first.ok:
-+        return WhyResult("no_answer", kind=first.kind, calls=1)
-+    found = check.findings_why(_fields(first), payload, names)
-+    if not found:
-+        return WhyResult("ok", fields=_fields(first), segments=render.render_why(_fields(first), payload),
-+                         model=first.model, label=first.label, calls=1)
-+    codes = sorted({c for c, _ in found})
-+    second = llm.ask(prompt.retry_messages(msgs, first.raw, check.describe_findings(found)), timeout_s=timeout_s)
-+    if not second.ok:
-+        return WhyResult("withheld", codes=codes, kind=second.kind, model=first.model, label=first.label, calls=2)
-+    again = check.check_why(_fields(second), payload, names)
-+    if again:
-+        return WhyResult("withheld", codes=codes, retry_codes=again, model=second.model, label=second.label, calls=2)
-+    return WhyResult("ok", fields=_fields(second), segments=render.render_why(_fields(second), payload),
-+                     codes=codes, model=second.model, label=second.label, calls=2)
-+
-+
-+def write_about(llm: LiteLlm, facts: dict[str, Any], names: set[str], *, timeout_s: float) -> AboutResult:
-+    a = llm.ask(prompt.about_messages(facts), timeout_s=timeout_s)
-+    if not a.ok:
-+        return AboutResult("no_answer", kind=a.kind)
-+    codes = check.check_about(a.data, year=facts.get("year"), names=names)
-+    if codes:
-+        return AboutResult("withheld", codes=codes, model=a.model, label=a.label)
-+    if not a.data.get("known"):
-+        return AboutResult("unknown", text=render.ABOUT_UNKNOWN, model=a.model, label=a.label)
-+    return AboutResult("ok", text=render.render_about(a.data), model=a.model, label=a.label)
-diff --git a/src/recommender/explainer/labels.py b/src/recommender/explainer/labels.py
-new file mode 100644
-index 0000000..e87e0fb
---- /dev/null
-+++ b/src/recommender/explainer/labels.py
-@@ -0,0 +1,44 @@
-+"""Which model answered, in words for the page (plan §2.4, E3.1). Labels only: nothing here is ever a request
-+target (every request names `explain.model`, `home-ai`; LiteLLM picks the provider). Kept out of client.py so
-+the client holds no model name but the configured one."""
-+
-+from __future__ import annotations
-+
-+import ipaddress
-+from urllib.parse import urlparse
-+
-+UNKNOWN = "provider chosen by LiteLLM"
-+_LABELS = (("qwen", "the desktop model (Qwen 3.6)"), ("claude-haiku", "Claude Haiku 5.5 (cloud)"),
-+           ("haiku", "Claude Haiku 5.5 (cloud)"), ("gemini", "Gemini (cloud)"))
-+
-+
-+_HOSTS = (("anthropic.com", "Claude Haiku 5.5 (cloud)"), ("googleapis.com", "Gemini (cloud)"))
-+DESKTOP = "the desktop model (Qwen 3.6)"
-+
-+
-+def _host_label(api_base: str | None) -> str | None:
-+    """By the provider's host (T7 review): a cloud API by its domain; a private address or a LAN name (no dot,
-+    or .lan/.local/.home/.localdomain) is the desktop. No address is hard-coded."""
-+    if not api_base:
-+        return None
-+    host = (urlparse(api_base if "://" in api_base else "http://" + api_base).hostname or "").lower()
-+    for domain, label in _HOSTS:
-+        if host == domain or host.endswith("." + domain):
-+            return label
-+    try:
-+        if ipaddress.ip_address(host).is_private:
-+            return DESKTOP
-+    except ValueError:
-+        if host and ("." not in host or host.endswith((".lan", ".local", ".home", ".localdomain", ".internal"))):
-+            return DESKTOP
-+    return None
-+
-+
-+def model_label(model: str | None, api_base: str | None = None) -> str:
-+    """From the response's `model` field, else LiteLLM's `x-litellm-model-api-base` header. What LiteLLM
-+    reports for a fallback answer is unverified (R4): anything unrecognised gets the spec's wording."""
-+    text = (model or "").lower()
-+    for needle, label in _LABELS:
-+        if needle in text:
-+            return label
-+    return _host_label(api_base) or UNKNOWN
-diff --git a/src/recommender/explainer/prompt.py b/src/recommender/explainer/prompt.py
-new file mode 100644
-index 0000000..f3431da
---- /dev/null
-+++ b/src/recommender/explainer/prompt.py
-@@ -0,0 +1,142 @@
-+"""The explainer's prompts (plan §2.3.3, E1.4–E1.6, E2.1). `PROMPT_VERSION` is stored with every explanation.
-+
-+**Why** (`why_messages`): the model gets a *view* of the facts payload (T5), not the payload itself:
-+- every placeholder that exists for this pick, with the exact words it becomes (so it can build sentences that
-+  read well, and never needs to type a title, a number or a slot itself);
-+- the sources, the slot, whether a variety claim is allowed, whether lineage was recorded, the pick's kind,
-+  library, genres and language.
-+Left out on purpose: the template reason ("Because Sam and 4 others finished X": names and a verb the checks
-+withhold; the page shows it anyway), viewer names (code writes the viewer sentences), overviews, years, dates
-+and ids. The rules in the system prompt are the ones `check.py` enforces.
-+
-+**About** (`about_messages`): title, original title, year and kind only: no facts, no names, no overview, so
-+the model describes the film from its general knowledge, or says it doesn't know it.
-+
-+**Retry** (`retry_messages`): the first answer plus what was withheld and why, in plain words with the
-+offending words (`check.describe_findings`). One retry, to `home-ai` again.
-+"""
-+
-+from __future__ import annotations
-+
-+import json
-+from typing import Any
-+
-+from ..clients.tmdb import cached_details
-+from ..explain import SLOT_WORDS, SOURCE_WORDS
-+from . import render
-+
-+PROMPT_VERSION = 1                                  # stored with every explanation (explanation.prompt_version INT)
-+MAX_RULES = 3
-+
-+# Every word in NEVER_USE is withheld by check.py (a test keeps the two in step); the two source phrases that
-+# contain one ("trending this week", "highly rated in a favourite genre") are exempt there and here.
-+NEVER_USE = ("people, viewers, audience, household, family, friends, everyone, anyone, someone, they, them, their, who, "
-+             "you, your, we, our, here, crowd, following; watched, finished, started, requested, saw, seen, viewed, "
-+             "played, streamed, loved, liked, enjoyed, favourite (except in \"highly rated in a favourite genre\"); "
-+             "first, second, last, once, twice, top-ranked, recently, this week (except in \"trending this week\"), "
-+             "today; too, also, again, both, same, plus, as well, either; missing, not recorded; similar, like, alike, "
-+             "echoes; directed, starring, cast, stars, award, classic, cult, critics")
-+
-+EXAMPLE_SEEDS = ('{"main": "{pick} was picked mainly for {top_factor}.", "lineage": "{pick} {seed1_link}, and it '
-+                 '{seed1_shared}.", "selection": "It was {rank} and became {order}, in {slot}.", "gaps": null}')
-+EXAMPLE_NO_SEEDS = ('{"main": "{pick} is trending this week.", "lineage": null, "selection": "It was {rank} and became '
-+                    '{order}, in {slot}.", "gaps": null}')
-+EXAMPLE_GAPS = '{"main": "{pick} was {rank}.", "lineage": null, "selection": null, "gaps": "The records say: {gaps}."}'
-+
-+WHY_SYSTEM = f"""You explain, in a few plain sentences, why one film or series was picked for a shared Plex library. You work only from the recorded facts you are given.
-+
-+Return one JSON object: {{"main": "...", "lineage": "..." or null, "selection": "..." or null, "gaps": "..." or null}}
-+
-+How to write:
-+- Your own words only connect placeholders. Every title, rank, order, slot, link, shared genre, rule and missing record comes from a placeholder in the "placeholders" list. Copy placeholders exactly, with their braces, e.g. {{pick}}. Use only the placeholders listed; each is shown with the words it becomes, so write sentences that read well with those words.
-+- Name every source in "sources" with its exact words, e.g. "It is trending this week." or "It is highly rated in a favourite genre."; don't reword them.
-+- Never type a title, a name, a number, a date or a capitalised word other than a genre, a language, a library name, TMDB or LLM.
-+- Never write about people. The page adds who finished the seed titles itself.
-+- No outside knowledge: nothing about directors, actors, plot or reputation.
-+- Only say "variety" or "diverse" if "variety_allowed" is true. Only say "pinned" if "pinned_by_the_owner" is true. Only say "mainly" or "mostly" about {{top_factor}} or {{seed1}}.
-+- Never use these words: {NEVER_USE}.
-+
-+The fields:
-+- main: one sentence with the main reason. If {{top_factor}} is listed you may name it; name no other scoring factor.
-+- lineage: how the seed titles connect to the pick, as "{{pick}} {{seed1_link}}." and "It {{seed1_shared}}.". If there are no {{seedN}} placeholders, lineage is null and you never write "seed" or "lineage" or say what didn't lead to it (the page adds that sentence).
-+- selection: where it ranked and how it was chosen, using {{rank}}, {{order}}, "in {{slot}}", {{higher_ranked}}. null if none are listed.
-+- gaps: only when {{gaps}} is listed, exactly "The records say: {{gaps}}." Otherwise null. Never say anywhere else what is missing or not recorded.
-+
-+Each field is complete sentences ending with a full stop. No line breaks, lists, headings, quotes or emphasis. At most 120 words in total.
-+
-+Examples (the placeholders differ for each pick):
-+{EXAMPLE_SEEDS}
-+{EXAMPLE_NO_SEEDS}
-+{EXAMPLE_GAPS}"""
-+
-+ABOUT_SYSTEM = """You describe one film or series in two or three plain sentences, from your general knowledge: what it is, what kind of story it tells, its tone, and its director or creator if you are sure.
-+
-+Return one JSON object: {"known": true, "about": "..."} or, if you don't recognise this exact title and year, {"known": false, "about": null}. Never guess: a different film with the same title is worse than no description.
-+
-+At most 60 words, one paragraph, no placeholders, braces, lists or headings. Mention no year except its release year. Avoid these words even in their everyday sense: recommend, pick, picked, score, rank, rule, pinned, finished, trending, server, slot, seed, household, friends, group, viewers, Plex, LLM, engine."""
-+
-+RETRY_USER = """That answer was withheld, because:
-+{reasons}
-+Write it again from the same facts, following every rule. Return only the JSON object."""
-+
-+
-+def _candidate_tokens(payload: dict[str, Any]) -> list[str]:
-+    names = ["pick"]
-+    for i in range(1, len(payload["seeds"]) + 1):
-+        names += [f"seed{i}", f"seed{i}_link", f"seed{i}_shared"]
-+    names += [f"runner{i}" for i in range(1, len(payload["runners_up"]) + 1)]
-+    names += ["rank", "order", "top_factor", "slot", "higher_ranked", "llm_note", "gaps"]
-+    rules = payload["rules"] if isinstance(payload["rules"], list) else []
-+    names += [f"rule{i}" for i in range(1, min(len(rules), MAX_RULES) + 1)]
-+    return names
-+
-+
-+def placeholders(payload: dict[str, Any]) -> dict[str, str]:
-+    """Each placeholder that exists for this pick -> the words it becomes."""
-+    out = {}
-+    for name in _candidate_tokens(payload):
-+        value = render.token(name, payload)
-+        if isinstance(value, list):
-+            out["{" + name + "}"] = render.plain(value)
-+    return out
-+
-+
-+def why_view(payload: dict[str, Any]) -> dict[str, Any]:
-+    """What the model sees for the why part (see the module docstring for what's left out and why)."""
-+    sel = payload["selection"]
-+    penalty = sel["diversity_penalty"] if isinstance(sel["diversity_penalty"], (int, float)) else 0
-+    return {
-+        "placeholders": placeholders(payload),
-+        "sources": [s["source"] for s in payload["sources"]],
-+        "slot": sel["slot"] if isinstance(sel["pick_order"], int) else None,
-+        "variety_allowed": sel["slot"] == SLOT_WORDS["mmr"] and (bool(sel["chosen_over_higher_ranked"]) or penalty > 0),
-+        "pinned_by_the_owner": SOURCE_WORDS["pin"] in {s["source"] for s in payload["sources"]}
-+        or sel["slot"] == SLOT_WORDS["pin"],
-+        "seeds": [{"placeholder": "{" + f"seed{i}" + "}", "shared_genres": s["shared_genres"]}
-+                  for i, s in enumerate(payload["seeds"], 1)],
-+        "kind": payload["pick"]["kind"], "library": payload["pick"]["library"],
-+        "genres": payload["pick"]["genres"], "language": payload["pick"]["language"],
-+    }
-+
-+
-+def why_messages(payload: dict[str, Any]) -> list[dict[str, str]]:
-+    return [{"role": "system", "content": WHY_SYSTEM},
-+            {"role": "user", "content": json.dumps(why_view(payload), ensure_ascii=False, indent=1)}]
-+
-+
-+def about_facts(db: Any, media_type: str, tmdb_id: int, title: str, year: int | None) -> dict[str, Any]:
-+    """Title, original title, year and kind only (the original title from the TMDB cache, never a fetch)."""
-+    d = cached_details(db, media_type, tmdb_id) or {}
-+    original = d.get("original_title") or d.get("original_name") if isinstance(d, dict) else None
-+    return {"title": title, "original_title": original if original and original != title else None,
-+            "year": year, "kind": "film" if media_type == "movie" else "series"}
-+
-+
-+def about_messages(facts: dict[str, Any]) -> list[dict[str, str]]:
-+    return [{"role": "system", "content": ABOUT_SYSTEM},
-+            {"role": "user", "content": json.dumps(facts, ensure_ascii=False)}]
-+
-+
-+def retry_messages(messages: list[dict[str, str]], first_answer: str, reasons: list[str]) -> list[dict[str, str]]:
-+    return messages + [{"role": "assistant", "content": first_answer},
-+                       {"role": "user", "content": RETRY_USER.format(reasons="\n".join(f"- {r}" for r in reasons))}]
-diff --git a/tests/test_explain_client.py b/tests/test_explain_client.py
-new file mode 100644
-index 0000000..0d33f05
---- /dev/null
-+++ b/tests/test_explain_client.py
-@@ -0,0 +1,538 @@
-+"""pick-explainer T7: prompts, the LiteLLM client, config and the key. No network: a mock transport."""
-+
-+import inspect
++import datetime as dt
 +import json
 +import logging
++import sqlite3
++import threading
 +import time
 +
 +import httpx
 +import pytest
-+from test_explain_check import NAMES, facts
++from test_replay import recorded_run
 +
-+from recommender.config import ConsoleSecrets, Explain
-+from recommender.explainer import client as client_mod
-+from recommender.explainer import generate, prompt
-+from recommender.explainer.client import LiteLlm, explainer_active
-+from recommender.explainer.labels import model_label
-+
-+KEY = "sk-test-SECRET-KEY-1234"
-+GOOD_WHY = {"main": "{pick} came mostly from {top_factor}.", "lineage": "{pick} {seed1_link}, and it {seed1_shared}.",
-+            "selection": "It was {rank} and became {order}, in {slot}.", "gaps": None}
-+BAD_WHY = {"main": "{pick} is for Marisol, who loved {seed1}.", "lineage": None, "selection": None, "gaps": None}
-+
-+
-+class Recorder:
-+    """A mock transport: records each request and answers from a list of (status, body-or-callable)."""
-+
-+    def __init__(self, *answers):
-+        self.answers, self.requests = list(answers), []
-+
-+    def __call__(self, request: httpx.Request) -> httpx.Response:
-+        self.requests.append(request)
-+        status, body = self.answers.pop(0) if self.answers else (500, "no more answers")
-+        if callable(body):
-+            return body(request)
-+        if isinstance(body, dict):
-+            return httpx.Response(status, json=body)
-+        return httpx.Response(status, text=body)
-+
-+    def bodies(self):
-+        return [json.loads(r.content) for r in self.requests]
++from recommender.config import Explain
++from recommender.explain import explain
++from recommender.explainer import service as service_mod
++from recommender.explainer import store
++from recommender.explainer.client import LiteLlm
++from recommender.explainer.facts import build_facts
++from recommender.explainer.service import ExplainService
++from recommender.feedback.schedule import TZ
++from recommender.feedback.store import FeedbackStore
 +
 +
-+def chat(data, model="qwen3.6-35b-a3b"):
-+    content = data if isinstance(data, str) else json.dumps(data)
-+    return {"model": model, "choices": [{"message": {"content": content}}]}
++def answer_for(view: dict) -> dict:
++    """What a well-behaved model writes for this view: each source in its exact words, the link, the rank."""
++    ph = view["placeholders"]
++    main = " ".join(f"It is {s}." for s in view["sources"]) or "{pick} was picked."
++    return {"main": main, "lineage": "{pick} {seed1_link}." if "{seed1_link}" in ph else None,
++            "selection": "It was {rank}." if "{rank}" in ph else None,
++            "gaps": "The records say: {gaps}." if "{gaps}" in ph else None}
 +
 +
-+def llm(rec: Recorder) -> LiteLlm:
-+    return LiteLlm("http://litellm.test/v1/", KEY, "home-ai", transport=httpx.MockTransport(rec))
++class Model:
++    """A mock transport. `mode`: good | bad (withheld) | down (500) | slow_why (why times out) | about_bad."""
++
++    def __init__(self, mode="good"):
++        self.mode, self.requests, self.in_flight, self.max_in_flight = mode, [], 0, 0
++        self._lock = threading.Lock()
++
++    def __call__(self, request):
++        with self._lock:
++            self.in_flight += 1
++            self.max_in_flight = max(self.max_in_flight, self.in_flight)
++        try:
++            body = json.loads(request.content)
++            self.requests.append(body)
++            time.sleep(0.01)
++            system = body["messages"][0]["content"]
++            about = '"known"' in system
++            if self.mode == "down":
++                return httpx.Response(500, text="down")
++            if about and self.mode == "slow_about":
++                raise httpx.ReadTimeout("slow", request=request)
++            if about:
++                data = {"known": True, "about": "A quiet harbour mystery." if self.mode != "about_bad" else "Picked for this server."}
++            elif self.mode == "slow_why":
++                raise httpx.ReadTimeout("slow", request=request)
++            elif self.mode == "bad":
++                data = {"main": "{pick} is for Marisol, who loved it.", "lineage": None, "selection": None, "gaps": None}
++            else:
++                data = answer_for(json.loads(body["messages"][1]["content"]))
++            return httpx.Response(200, json={"model": "qwen3.6", "choices": [{"message": {"content": json.dumps(data)}}]})
++        finally:
++            with self._lock:
++                self.in_flight -= 1
 +
 +
-+def test_request_model_home_ai_json_mode_not_streaming():
-+    rec = Recorder((200, chat(GOOD_WHY)))
-+    a = llm(rec).ask(prompt.why_messages(facts("lineage")), timeout_s=5)
-+    assert a.ok and a.data == GOOD_WHY
-+    r = rec.requests[0]
-+    assert str(r.url) == "http://litellm.test/v1/chat/completions" and r.headers["authorization"] == f"Bearer {KEY}"
-+    b = rec.bodies()[0]
-+    assert b["model"] == "home-ai" and b["stream"] is False and b["response_format"] == {"type": "json_object"}
-+    assert b["temperature"] == 0.2 and b["max_tokens"] == 4000 and b["chat_template_kwargs"] == {"enable_thinking": False}
++class Cfg:
++    def __init__(self, **kw):
++        self.explain = Explain(enabled=True, **kw)
++        self.urls = type("U", (), {"litellm": "http://litellm.test/v1"})
 +
 +
-+def test_every_request_names_home_ai_only():
-+    """Why, the corrective retry and About: every body names home-ai; the client source holds no other model name."""
-+    rec = Recorder((200, chat(BAD_WHY)), (200, chat(GOOD_WHY)), (200, chat({"known": True, "about": "A quiet drama."})))
-+    c = llm(rec)
-+    w = generate.write_why(c, facts("lineage"), NAMES, timeout_s=5)
-+    generate.write_about(c, {"title": "T", "original_title": None, "year": 2021, "kind": "film"}, NAMES, timeout_s=5)
-+    assert w.status == "ok" and w.calls == 2
-+    assert [b["model"] for b in rec.bodies()] == ["home-ai"] * 3
-+    src = inspect.getsource(client_mod).lower()
-+    assert not any(m in src for m in ("qwen", "haiku", "gemini", "gpt", "claude", "sonnet", "llama"))
++def add_recs(d, run, live):
++    for lane in live:
++        for p in lane.picks:
++            c = p.c
++            d.conn.execute("INSERT OR IGNORE INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score,"
++                           " sources, reason, features, added_at, status) VALUES (?, ?, ?, ?, ?, 2020, 0.5, '[]', 'r', '{}',"
++                           " 1, 'added')", (run, lane.lane, c.media_type, c.tmdb_id, c.title))
++    d.conn.commit()
 +
 +
-+def test_request_body_has_no_feedback_or_ids():
-+    p = facts("lineage")
-+    p["pick"]["reason"] = "Because Marisol, Teodor and 3 others finished Paper Lanterns"
-+    rec = Recorder((200, chat(GOOD_WHY)))
-+    llm(rec).ask(prompt.why_messages(p), timeout_s=5)
-+    blob = rec.bodies()[0]["messages"][1]["content"]                 # the facts message (the rules name verbs to avoid)
-+    for banned in ("Marisol", "Teodor", "Linnea", "Ferdinand", "finished", "Because", "tmdb_id", "feedback", "plex",
-+                   "discord", "overview", "2021", "2026"):
-+        assert banned not in blob, banned
-+    assert "{seed1_link}" in blob and "is recommended from Paper Lanterns on TMDB" in blob   # tokens with their words
-+
-+
-+def test_about_prompt_has_no_overview_facts_or_names(tmp_path):
-+    from test_replay import recorded_run
-+
-+    from recommender.clients.tmdb import Tmdb
++@pytest.fixture
++def env(tmp_path):
 +    d, run, live = recorded_run(tmp_path)
-+    c = live[0].picks[0].c
-+    d.conn.execute("INSERT OR REPLACE INTO http_cache (key, body, fetched_at) VALUES (?, ?, 1)",
-+                   (Tmdb.details_key(c.media_type, c.tmdb_id),
-+                    json.dumps({"original_title": "Le Port Tranquille", "overview": "SECRET OVERVIEW"})))
-+    f = prompt.about_facts(d, c.media_type, c.tmdb_id, "The Quiet Harbour", 2021)
-+    assert f == {"title": "The Quiet Harbour", "original_title": "Le Port Tranquille", "year": 2021,
-+                 "kind": "film" if c.media_type == "movie" else "series"}
-+    blob = prompt.about_messages(f)[1]["content"]                    # the facts (the rules list words to avoid)
-+    for banned in ("SECRET OVERVIEW", "Marisol", "seed", "rank", "score", "trending"):
-+        assert banned not in blob, banned
-+
-+
-+def test_why_prompt_asks_for_tokens_not_knowledge():
-+    sys_prompt = prompt.why_messages(facts("lineage"))[0]["content"]
-+    for must in ("placeholders", "Copy placeholders exactly", "No outside knowledge", "Never write about people",
-+                 "Never type a title", '"main"', '"lineage"', '"selection"', '"gaps"', "full stop"):
-+        assert must in sys_prompt, must
-+    view = prompt.why_view(facts("lineage"))
-+    assert "{seed1_finished}" not in view["placeholders"] and "{seed1_engaged}" not in view["placeholders"]
-+    assert view["placeholders"]["{slot}"] == "the regular slot" and "{gaps}" not in view["placeholders"]
-+    assert prompt.why_view(facts("partial_lineage"))["placeholders"]["{gaps}"].startswith("seed weights not recorded")
-+
-+
-+@pytest.mark.parametrize("model,base,label", [
-+    ("qwen3.6-35b-a3b", None, "the desktop model (Qwen 3.6)"), ("claude-haiku-5-5", None, "Claude Haiku 5.5 (cloud)"),
-+    ("gemini-3-flash", None, "Gemini (cloud)"), (None, None, "provider chosen by LiteLLM"),
-+    ("home-ai", None, "provider chosen by LiteLLM"), ("home-ai", "http://desktop:8080/qwen", "the desktop model (Qwen 3.6)")])
-+def test_model_label_mapping(model, base, label):
-+    assert model_label(model, base) == label
-+
-+
-+def test_label_from_response_and_header():
-+    rec = Recorder((200, lambda r: httpx.Response(200, json=chat(GOOD_WHY, model="home-ai"),
-+                                                  headers={"x-litellm-model-api-base": "https://api.anthropic.com/claude-haiku"})))
-+    a = llm(rec).ask([{"role": "user", "content": "x"}], timeout_s=5)
-+    assert a.label == "Claude Haiku 5.5 (cloud)" and a.model == "home-ai"
-+
-+
-+def test_timeout_is_no_answer():
-+    def slow(request):
-+        raise httpx.ReadTimeout("slow", request=request)
-+    rec = Recorder((200, slow))
-+    a = llm(rec).ask([{"role": "user", "content": "x"}], timeout_s=1)
-+    assert a.kind == "timeout" and not a.ok and len(rec.requests) == 1
-+
-+
-+def test_total_deadline_enforced_on_a_trickling_body(monkeypatch):
-+    """httpx limits each read, not the total: a body that trickles past the deadline is abandoned."""
-+    clock = iter([0.0, 0.0, 0.5, 2.0, 3.0, 4.0, 5.0])
-+    monkeypatch.setattr(client_mod, "_clock", lambda: next(clock))
-+
-+    class Trickle(httpx.SyncByteStream):
-+        def __iter__(self):
-+            yield b'{"model": "x", '
-+            yield b'"choices": []}'
-+    rec = Recorder((200, lambda r: httpx.Response(200, stream=Trickle())))
-+    assert llm(rec).ask([{"role": "user", "content": "x"}], timeout_s=1).kind == "timeout"
-+
-+
-+@pytest.mark.parametrize("answer,kind", [
-+    ((401, {"error": "bad key"}), "auth"), ((403, "forbidden"), "auth"), ((429, "slow down"), "rate_limited"),
-+    ((500, "boom"), "server_error"), ((503, "down"), "server_error"),
-+    ((400, {"error": {"message": "Budget has been exceeded! Current cost: 5.1, Max budget: 5.0"}}), "budget"),
-+    ((400, {"error": {"message": "invalid request"}}), "bad_request"),
-+    ((200, chat("not json at all")), "bad_json"), ((200, chat("[1, 2]")), "bad_json"), ((200, {"no": "choices"}), "bad_json"),
-+])
-+def test_errors_classified_no_answer(answer, kind):
-+    rec = Recorder(answer, (200, chat(GOOD_WHY)))
-+    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
-+    assert (w.status, w.kind, w.calls) == ("no_answer", kind, 1)
-+    assert len(rec.requests) == 1                                   # no second request to anything
-+
-+
-+def test_unreachable_is_no_answer():
-+    def refuse(request):
-+        raise httpx.ConnectError("refused", request=request)
-+    rec = Recorder((200, refuse))
-+    assert llm(rec).ask([{"role": "user", "content": "x"}], timeout_s=5).kind == "unreachable"
-+
-+
-+def test_key_never_logged_or_in_exceptions(caplog):
-+    caplog.set_level(logging.DEBUG)
-+    for answer in ((401, {"error": f"bad key {KEY}"}), (500, f"echo {KEY}"), (200, chat("nope"))):
-+        a = llm(Recorder(answer)).ask([{"role": "user", "content": "x"}], timeout_s=5)
-+        assert KEY not in repr(a) and KEY not in str(a.__dict__)
-+    def boom(request):
-+        raise httpx.ConnectError(f"refused with {request.headers['authorization']}", request=request)
-+    llm(Recorder((200, boom))).ask([{"role": "user", "content": "x"}], timeout_s=5)
-+    assert KEY not in caplog.text and "sk-test" not in caplog.text
-+    assert KEY not in repr(llm(Recorder()))
-+
-+
-+def test_corrective_retry_once_one_unit():
-+    rec = Recorder((200, chat(BAD_WHY)), (200, chat(BAD_WHY)), (200, chat(GOOD_WHY)))
-+    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
-+    assert w.status == "withheld" and w.calls == 2 and len(rec.requests) == 2     # never a third call
-+    assert "viewer_free" in w.codes and "viewer_free" in w.retry_codes
-+    retry = rec.bodies()[1]["messages"]
-+    assert retry[-2]["role"] == "assistant" and "Marisol" in retry[-2]["content"]
-+    assert "withheld" in retry[-1]["content"] and "“Marisol”" in retry[-1]["content"]   # the offending word, quoted
-+    assert retry[:2] == rec.bodies()[0]["messages"]                                    # same facts, same rules
-+
-+
-+def test_retry_passes_and_no_answer_on_retry_keeps_the_codes():
-+    rec = Recorder((200, chat(BAD_WHY)), (200, chat(GOOD_WHY)))
-+    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
-+    assert w.status == "ok" and w.codes and w.segments and w.label == "the desktop model (Qwen 3.6)"
-+    rec = Recorder((200, chat(BAD_WHY)), (500, "down"))
-+    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
-+    assert (w.status, w.kind) == ("withheld", "server_error") and w.codes
-+
-+
-+def test_about_results():
-+    f = {"title": "The Quiet Harbour", "original_title": None, "year": 2021, "kind": "film"}
-+    for data, status in (({"known": True, "about": "A quiet harbour mystery."}, "ok"), ({"known": False}, "unknown"),
-+                         ({"known": True, "about": "Marisol picked it."}, "withheld")):
-+        r = generate.write_about(llm(Recorder((200, chat(data)))), f, NAMES, timeout_s=5)
-+        assert r.status == status, data
-+    assert generate.write_about(llm(Recorder((500, "x"))), f, NAMES, timeout_s=5).status == "no_answer"
-+
-+
-+def test_daily_limit_validated_le_100():
-+    assert Explain().daily_limit == 100
-+    for bad in (101, 0, -1):
-+        with pytest.raises(ValueError):
-+            Explain(daily_limit=bad)
-+    with pytest.raises(ValueError):
-+        Explain(batch_timeout_s=200)                 # 3 calls must fit inside the 600 s attempt sweep
-+    from recommender.explainer.store import STALE_S
-+    assert 3 * Explain.model_fields["batch_timeout_s"].metadata[1].le < STALE_S
-+
-+
-+def test_missing_key_explainer_off(monkeypatch):
-+    for k in ("TMDB_API_KEY", "TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
-+        monkeypatch.setenv(k, "x")
-+    monkeypatch.delenv("LITELLM_API_KEY", raising=False)
-+    s = ConsoleSecrets.from_env()
-+    assert s.litellm_api_key == ""
-+
-+    class Cfg:
-+        explain = Explain(enabled=True)
-+        urls = type("U", (), {"litellm": "http://litellm.test/v1"})
-+    assert not explainer_active(Cfg, s.litellm_api_key)
-+    monkeypatch.setenv("LITELLM_API_KEY", KEY)
-+    assert explainer_active(Cfg, ConsoleSecrets.from_env().litellm_api_key)
-+    Cfg.urls = type("U", (), {"litellm": ""})                        # no LiteLLM URL: off (T7 review)
-+    assert not explainer_active(Cfg, KEY)
-+    Cfg.urls = type("U", (), {"litellm": "http://litellm.test/v1"})
-+    Cfg.explain = Explain(enabled=False)
-+    assert not explainer_active(Cfg, KEY)
-+    assert Explain().enabled is False                               # the master switch is off by default (plan §2.8)
-+
-+
-+def test_engine_ignores_the_explain_section():
-+    import recommender.cli as cli
-+    import recommender.pipeline as pipeline
-+    for mod in (pipeline, cli):
-+        assert ".explain." not in inspect.getsource(mod) and "cfg.explain" not in inspect.getsource(mod)
-+
-+
-+def test_example_config_has_the_section():
-+    import yaml
-+
-+    from recommender.config import Config
-+    from pathlib import Path
-+    c = Config.model_validate(yaml.safe_load((Path(__file__).parent.parent / "config.example.yaml").read_text()))
-+    assert c.explain.model == "home-ai" and c.explain.daily_limit == 100 and not c.explain.enabled
-+    assert c.explain.batch_window_h == 2                            # the plan's name (§2.5, §2.8)
-+
-+
-+def test_prompt_version_exists():
-+    assert isinstance(prompt.PROMPT_VERSION, int) and prompt.PROMPT_VERSION >= 1     # explanation.prompt_version INT
-+
-+
-+def test_about_timeout_uses_the_given_deadline():
-+    started = time.monotonic()
-+    def slow(request):
-+        raise httpx.ConnectTimeout("t", request=request)
-+    r = generate.write_about(llm(Recorder((200, slow))), {"title": "T", "year": 2021}, NAMES, timeout_s=0.5)
-+    assert r.status == "no_answer" and r.kind == "timeout" and time.monotonic() - started < 5
-+
-+
-+# ---- T7 tester probes ----------------------------------------------------------------------------------------
-+
-+from test_explain_check import GOOD  # noqa: E402
-+
-+VARIANTS = ["lineage", "new_release", "new_release_ahead", "diversity", "llm", "discover", "trending", "anticipated",
-+            "pin", "multi_source", "title_it", "lineage_skipped_pin", "partial_lineage"]
-+MSG = [{"role": "user", "content": "x"}]
-+
-+
-+def test_response_without_model_field_is_ok_with_unknown_label():
-+    a = llm(Recorder((200, {"choices": [{"message": {"content": json.dumps(GOOD_WHY)}}]}))).ask(MSG, timeout_s=5)
-+    assert a.ok and a.model is None and a.label == "provider chosen by LiteLLM"
-+
-+
-+def test_non_string_model_field_does_not_crash():
-+    body = {"model": 7, "choices": [{"message": {"content": json.dumps(GOOD_WHY)}}]}
-+    a = llm(Recorder((200, body))).ask(MSG, timeout_s=5)
-+    assert a.ok and a.model is None
-+
-+
-+def test_json_wrapped_in_code_fences_is_unwrapped():
-+    """Fenced or prose-wrapped JSON (the cloud fallback, R5) is unwrapped to its outermost object (T7 review)."""
-+    for content in ("```json\n" + json.dumps(GOOD_WHY) + "\n```", "Here you go: " + json.dumps(GOOD_WHY) + " Thanks"):
-+        a = llm(Recorder((200, chat(content)))).ask(MSG, timeout_s=5)
-+        assert a.ok and a.data == GOOD_WHY
-+    assert llm(Recorder((200, chat("``` no object ```")))).ask(MSG, timeout_s=5).kind == "bad_json"
-+
-+
-+def test_200_with_error_object_is_no_answer():
-+    a = llm(Recorder((200, {"error": {"message": "upstream failed", "code": 500}}))).ask(MSG, timeout_s=5)
-+    assert not a.ok and a.kind == "bad_json"
-+
-+
-+def test_content_null_or_non_string_is_bad_json():
-+    for content in (None, 5, ["x"]):
-+        body = {"model": "m", "choices": [{"message": {"content": content}}]}
-+        assert llm(Recorder((200, body))).ask(MSG, timeout_s=5).kind == "bad_json"
-+    assert llm(Recorder((200, {"model": "m", "choices": []}))).ask(MSG, timeout_s=5).kind == "bad_json"
-+    assert llm(Recorder((200, "<html>proxy</html>"))).ask(MSG, timeout_s=5).kind == "bad_json"
-+
-+
-+def test_400_with_non_json_body_is_bad_request():
-+    assert llm(Recorder((400, "<html>Bad Request</html>"))).ask(MSG, timeout_s=5).kind == "bad_request"
-+    assert llm(Recorder((400, ""))).ask(MSG, timeout_s=5).kind == "bad_request"
-+
-+
-+def test_unicode_in_answer_round_trips():
-+    about = {"known": True, "about": "Un drame côtier tranquille à Marseille — 港の物語, with naïve charm."}
-+    a = llm(Recorder((200, chat(about)))).ask(MSG, timeout_s=5)
-+    assert a.ok and a.data == about
-+    raw = json.dumps(about, ensure_ascii=False).encode()          # raw UTF-8 on the wire, not \u escapes
-+    rec = Recorder((200, lambda r: httpx.Response(200, content=json.dumps(
-+        {"model": "m", "choices": [{"message": {"content": json.dumps(about, ensure_ascii=False)}}]},
-+        ensure_ascii=False).encode(), headers={"content-type": "application/json"})))
-+    assert llm(rec).ask(MSG, timeout_s=5).data == about and raw
-+    f = {"title": "Amélie — 日本", "original_title": "Le Fabuleux", "year": 2001, "kind": "film"}
-+    assert "Amélie" in prompt.about_messages(f)[1]["content"] and "\\u" not in prompt.about_messages(f)[1]["content"]
-+
-+
-+def test_deadline_with_slow_connect(monkeypatch):
-+    """A connect that eats the whole budget is a timeout, and the timeout httpx is given is the remaining time."""
-+    seen = {}
-+    def slow_connect(request):
-+        seen["timeout"] = request.extensions["timeout"]
-+        raise httpx.ConnectTimeout("connect", request=request)
-+    rec = Recorder((200, slow_connect))
-+    assert llm(rec).ask(MSG, timeout_s=3).kind == "timeout"
-+    assert 0 < seen["timeout"]["connect"] <= 3 and seen["timeout"]["read"] <= 3
-+    seen.clear()
-+    llm(Recorder((200, slow_connect))).ask(MSG, timeout_s=60)
-+    assert seen["timeout"]["connect"] == 10 and 59 < seen["timeout"]["read"] <= 60   # connect bounded at 10 s
-+    # already past the deadline before the request: no request is made at all
-+    monkeypatch.setattr(client_mod, "_clock", iter([0.0, 5.0]).__next__)
-+    rec2 = Recorder((200, chat(GOOD_WHY)))
-+    assert llm(rec2).ask(MSG, timeout_s=1).kind == "timeout" and rec2.requests == []
-+
-+
-+def test_retry_message_has_no_key_and_no_viewer_names():
-+    p = facts("lineage")
-+    rec = Recorder((200, chat(BAD_WHY)), (200, chat(GOOD_WHY)))
-+    generate.write_why(llm(rec), p, NAMES, timeout_s=5)
-+    retry_instruction = rec.bodies()[1]["messages"][-1]["content"]
-+    assert KEY not in json.dumps(rec.bodies())
-+    for n in ("Teodor", "Juniper", "Okonkwo", "Bea", "Linnea", "Ferdinand", "Rosalind"):
-+        assert n not in retry_instruction and n not in rec.bodies()[1]["messages"][1]["content"], n
-+    # the first answer is echoed back as the assistant turn: only the offending word the model itself produced
-+    assert "Marisol" in retry_instruction                       # describe_findings quotes the offending word
-+
-+
-+@pytest.mark.parametrize("variant", VARIANTS)
-+def test_why_view_for_every_facts_variant(variant):
-+    p = facts(variant)
-+    view = prompt.why_view(p)
-+    json.dumps(view)                                            # serialisable
-+    assert "{pick}" in view["placeholders"] and view["placeholders"]["{pick}"]
-+    for name in ("Marisol", "Teodor", "Linnea", "Ferdinand"):
-+        assert name not in json.dumps(view)
-+    assert all(v for v in view["placeholders"].values())
-+    assert len(view["seeds"]) == len(p["seeds"])
-+    assert prompt.why_messages(p)[1]["content"]
-+
-+
-+@pytest.mark.parametrize("name", ["lineage", "new_release", "diversity", "llm", "discover", "trending", "anticipated",
-+                                  "pin", "multi_source", "partial_lineage"])
-+def test_good_fixture_answers_pass_end_to_end(name):
-+    c = GOOD[name]
-+    p = facts(c["facts"])
-+    rec = Recorder((200, chat(c["fields"], model="home-ai")), (200, chat(BAD_WHY)))
-+    w = generate.write_why(llm(rec), p, NAMES, timeout_s=5)
-+    assert w.status == "ok" and w.calls == 1 and len(rec.requests) == 1 and w.segments and not w.codes
-+    assert w.fields == c["fields"]
-+
-+
-+def test_why_view_missing_pieces_no_names_no_years_no_reason():
-+    p = facts("lineage")
-+    p["pick"]["year"] = None
-+    p["pick"].pop("reason", None)
-+    p["pick"]["overview"] = ""
-+    for s in p["seeds"]:
-+        s["year"], s["finished_by"], s["engaged_by"] = None, [], []
-+    view = prompt.why_view(p)
-+    assert "{pick}" in view["placeholders"]
-+    assert "None" not in json.dumps(view["placeholders"])
-+
-+
-+def test_placeholders_all_render_to_words():
-+    p = facts("multi_source")
-+    p["rules"] = [{"kind": "pin", "date": "2026-12-02", "effect": "pinned by the owner"}]
-+    ph = prompt.placeholders(p)
-+    assert ph and all(isinstance(v, str) and v and "{" not in v for v in ph.values())
-+
-+
-+def _about_db(tmp_path):
-+    from test_replay import recorded_run
-+    d, run, live = recorded_run(tmp_path)
-+    c = live[0].picks[0].c
-+    return d, c
-+
-+
-+def test_about_facts_no_cache_row(tmp_path):
-+    d, c = _about_db(tmp_path)
-+    d.conn.execute("DELETE FROM http_cache")
-+    f = prompt.about_facts(d, c.media_type, c.tmdb_id, "The Quiet Harbour", 2021)
-+    assert f["original_title"] is None and f["title"] == "The Quiet Harbour" and f["year"] == 2021
-+
-+
-+def test_about_facts_empty_cache_body(tmp_path):
-+    from recommender.clients.tmdb import Tmdb
-+    d, c = _about_db(tmp_path)
-+    d.conn.execute("DELETE FROM http_cache")
-+    d.conn.execute("INSERT INTO http_cache (key, body, fetched_at) VALUES (?, '{}', 1)",
-+                   (Tmdb.details_key(c.media_type, c.tmdb_id),))
-+    f = prompt.about_facts(d, c.media_type, c.tmdb_id, "The Quiet Harbour", None)
-+    assert f["original_title"] is None and f["year"] is None
-+
-+
-+def test_about_facts_series_uses_original_name(tmp_path):
-+    from recommender.clients.tmdb import Tmdb
-+    d, c = _about_db(tmp_path)
-+    d.conn.execute("DELETE FROM http_cache")
-+    d.conn.execute("INSERT INTO http_cache (key, body, fetched_at) VALUES (?, ?, 1)",
-+                   (Tmdb.details_key("tv", 5), json.dumps({"original_name": "Orig", "overview": "SECRET"})))
-+    f = prompt.about_facts(d, "tv", 5, "Title", 2020)
-+    assert f == {"title": "Title", "original_title": "Orig", "year": 2020, "kind": "series"}
-+
-+
-+def test_litellm_key_whitespace(monkeypatch):
-+    """A blank key (whitespace only) means no key: the explainer stays off (T7 review)."""
-+    for k in ("TMDB_API_KEY", "TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
-+        monkeypatch.setenv(k, "x")
-+    monkeypatch.setenv("LITELLM_API_KEY", "   ")
-+    s = ConsoleSecrets.from_env()
-+    assert s.litellm_api_key == "   "
-+    cfg = type("C", (), {"explain": Explain(enabled=True), "urls": type("U", (), {"litellm": "http://l.test"})})
-+    assert explainer_active(cfg, s.litellm_api_key) is False
-+
-+
-+def test_engine_secrets_and_llm_untouched():
-+    """The engine's Secrets and Llm have exactly their old fields; the explain key lives only on ConsoleSecrets."""
-+    from recommender.config import Llm, Secrets
-+    assert list(Secrets.model_fields) == ["tmdb_api_key", "tautulli_api_key", "plex_token", "seerr_api_key",
-+                                          "radarr_api_key", "sonarr_api_key", "litellm_api_key", "kuma_push_url"]
-+    assert not any("explain" in f for f in Llm.model_fields)
-+    assert Secrets.model_fields["litellm_api_key"].default == ""
-+
-+
-+@pytest.mark.parametrize("answers", [
-+    [BAD_WHY, BAD_WHY, GOOD_WHY, GOOD_WHY],
-+    [BAD_WHY, GOOD_WHY, GOOD_WHY],
-+    [GOOD_WHY, GOOD_WHY],
-+    ["```not json", GOOD_WHY],
-+    [{"main": None}, {"main": None}, GOOD_WHY],
-+    [{}, {}, {}],
-+    [[1], [1]],
-+])
-+def test_write_why_never_more_than_two_calls(answers):
-+    rec = Recorder(*[(200, chat(a)) for a in answers])
-+    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
-+    assert w.calls <= 2 and len(rec.requests) <= 2
-+
-+
-+def test_write_why_wrong_shaped_fields_do_not_raise():
-+    for bad in ({"main": 5, "lineage": ["x"]}, {"main": {"a": 1}}, {"unexpected": "x"}):
-+        rec = Recorder((200, chat(bad)), (200, chat(bad)))
-+        w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
-+        assert w.status in ("withheld", "ok") and len(rec.requests) <= 2
-+
-+
-+
-+# --- T7 review ------------------------------------------------------------------------------------------
-+
-+def test_per_request_timeout_reaches_httpx():
-+    rec = Recorder((200, chat(GOOD_WHY)))
-+    llm(rec).ask(MSG, timeout_s=42)
-+    t = rec.requests[0].extensions["timeout"]
-+    assert 41 < t["read"] <= 42 and t["connect"] == 10            # never httpx's 5 s default
-+
-+
-+@pytest.mark.parametrize("base,label", [
-+    ("https://api.anthropic.com", "Claude Haiku 5.5 (cloud)"), ("https://generativelanguage.googleapis.com/v1", "Gemini (cloud)"),
-+    ("http://192.168.1.20:8080/v1", "the desktop model (Qwen 3.6)"), ("http://10.0.0.5/v1", "the desktop model (Qwen 3.6)"),
-+    ("http://desktop.lan:8080", "the desktop model (Qwen 3.6)"), ("http://gamingpc:8080", "the desktop model (Qwen 3.6)"),
-+    ("https://api.example.com", "provider chosen by LiteLLM"), ("8.8.8.8", "provider chosen by LiteLLM")])
-+def test_model_label_by_realistic_api_base(base, label):
-+    assert model_label("home-ai", base) == label
-+
-+
-+def test_prompt_examples_and_source_sentences_pass_the_checks():
-+    """The prompt and the checker stay in step: the examples, and each source's exact words, pass check_why."""
-+    from test_explain_check import facts as F
-+
-+    from recommender.explain import SOURCE_WORDS
-+    from recommender.explainer import check
-+    assert check.check_why(json.loads(prompt.EXAMPLE_SEEDS), F("lineage"), NAMES) == []
-+    assert check.check_why(json.loads(prompt.EXAMPLE_NO_SEEDS), F("trending"), NAMES) == []
-+    assert check.check_why(json.loads(prompt.EXAMPLE_GAPS), F("partial_lineage"), NAMES) == []
-+    variant = {"seed_recs": "lineage", "discover": "discover", "new_release": "new_release", "trending": "trending",
-+               "llm": "llm", "anticipated": "anticipated", "pin": "pin"}
-+    for key, words in SOURCE_WORDS.items():
-+        p = F(variant[key])
-+        fields = {"main": f"It is {words}.", "lineage": "{pick} {seed1_link}." if p["seeds"] else None}
-+        assert check.check_why(fields, p, NAMES) == [], key
-+
-+
-+def test_never_use_words_are_all_withheld():
-+    """Every word the prompt tells the model never to use is withheld by check.py (or the prompt lies)."""
-+    from test_explain_check import facts as F
-+
-+    from recommender.explainer import check
-+    assert check.check_why({"main": "{pick} {seed1_link}, it."}, F("lineage"), NAMES) == []   # the base passes
-+    words = [w.split(" (")[0].strip() for part in prompt.NEVER_USE.split(";") for w in part.split(",")]
-+    for w in filter(None, words):
-+        assert check.check_why({"main": f"{{pick}} {{seed1_link}}, {w} it.".replace(", , ", ", ")}, F("lineage"), NAMES), w
-+
-+
-+def test_view_has_no_misleading_flags():
-+    view = prompt.why_view(facts("new_release"))
-+    assert "no_seed_title_led_here" not in view and "seed_titles_recorded" not in view
-+
-+
-+
-+def test_console_secrets_never_print_keys():
-+    s = ConsoleSecrets(tmdb_api_key="x-secret-1", tautulli_api_key="x-secret-2", plex_token="x-secret-3",
-+                       seerr_api_key="x-secret-4", discord_bot_token="x-secret-5", litellm_api_key="x-secret-6")
-+    assert "x-secret" not in repr(s) and "x-secret" not in str(s)
++    add_recs(d, run, live)
++    return d, run, live
++
++
++def make(d, mode="good", clock=None, **cfg):
++    model = Model(mode)
++    llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(model))
++    svc = ExplainService(d, FeedbackStore(d), Cfg(**cfg), llm, clock=clock or time.time)
++    return svc, model
++
++
++def picks(live, n=None):
++    out = [(p.c.media_type, p.c.tmdb_id) for lane in live for p in lane.picks]
++    return out[:n] if n else out
++
++
++def fh(d, run, mt, tid):
++    return build_facts(d, explain(d, run_id=run, media_type=mt, tmdb_id=tid))["facts_hash"]
++
++
++def rows(d):
++    return [dict(r) for r in d.conn.execute("SELECT * FROM explanation ORDER BY id")]
++
++
++def test_about_and_why_one_row(env):
++    d, run, live = env
++    svc, model = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    assert svc.work_pass() == 1
++    [r] = rows(d)
++    assert r["why_status"] == "ok" and r["why_text"] and r["about_status"] == "ok" and r["about_text"]
++    assert r["origin"] == "on_demand" and r["prompt_version"] == 1 and r["facts_hash"] == fh(d, run, mt, tid)
++    assert [b["model"] for b in model.requests] == ["home-ai", "home-ai"]
++    a = d.conn.execute("SELECT outcome, calls FROM explanation_attempt").fetchone()
++    assert tuple(a) == ("ok", 2) and svc.job(run, mt, tid).state == "done"
++
++
++def test_one_call_at_a_time(env):
++    d, run, live = env
++    svc, model = make(d)
++    for mt, tid in picks(live, 4):
++        svc.request(run, mt, tid, "batch")
++    threads = [threading.Thread(target=svc.work_pass) for _ in range(3)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join()
++    assert model.max_in_flight == 1 and len(rows(d)) == 4
++
++
++def test_on_demand_before_batch_and_dedup(env):
++    d, run, live = env
++    svc, model = make(d)
++    (a, b, c) = picks(live, 3)
++    svc.request(run, *a, "batch")
++    svc.request(run, *b, "batch")
++    svc.request(run, *c, "on_demand")
++    svc.request(run, *a, "batch")                              # dedup: one entry per pick
++    assert svc.ahead(run, *c) == 0 and svc.ahead(run, *b) == 2
++    svc.request(run, *b, "on_demand")                          # a click moves a queued batch unit up,
++    assert svc.ahead(run, *c) == 0 and svc.ahead(run, *b) == 1   # behind earlier clicks (first in, first out)
++    svc.work_pass()
++    order = [(r["media_type"], r["tmdb_id"]) for r in rows(d)]
++    assert order == [c, b, a] and len(order) == 3
++
++
++def test_click_queues_without_any_desktop_check(env):
++    d, run, live = env
++    svc, model = make(d)
++    mt, tid = picks(live, 1)[0]
++    s = svc.open_pick(run, mt, tid, fh(d, run, mt, tid))
++    assert s["job"].state == "queued" and model.requests == []  # no probe, no call until the worker runs
++
++
++def test_no_answer_stores_nothing_and_page_state_is_facts_with_retry(env):
++    d, run, live = env
++    svc, model = make(d, mode="down")
++    mt, tid = picks(live, 1)[0]
++    svc.open_pick(run, mt, tid, fh(d, run, mt, tid))
++    svc.work_pass()
++    assert rows(d) == [] and svc.job(run, mt, tid).state == "no_answer"
++    assert [b["model"] for b in model.requests] == ["home-ai"]  # why first; no About after no answer, no other model
++    assert tuple(d.conn.execute("SELECT outcome FROM explanation_attempt").fetchone()) == ("no_answer",)
++    svc.open_pick(run, mt, tid, fh(d, run, mt, tid))           # reopening within 10 minutes doesn't retry
++    assert svc.job(run, mt, tid).state == "no_answer"
++    svc.request(run, mt, tid, "on_demand")                     # Try again does
++    assert svc.job(run, mt, tid).state == "queued"
++
++
++def test_withheld_not_stored_as_ok_and_counted(env):
++    d, run, live = env
++    svc, model = make(d, mode="bad")
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    [r] = rows(d)
++    assert r["why_status"] == "withheld" and r["why_text"] is None and r["why_template"] is None
++    failures = json.loads(r["why_failures"])
++    assert {"verb", "people", "title_free"} <= set(failures) and any(f.startswith("retry:") for f in failures)
++    assert len(model.requests) == 3                            # About, why, one retry
++    assert store.rates(d.conn, 0)["units"] == {"withheld": 1}            # counted for X2
++
++
++def test_timeout_midway_nothing_stored(env):
++    d, run, live = env
++    svc, model = make(d, mode="slow_why")
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    assert rows(d) == [] and svc.job(run, mt, tid).state == "no_answer"
++    assert svc.job(run, mt, tid).detail == "timeout"
++
++
++def chicago(y, m, day, h=12):
++    return dt.datetime(y, m, day, h, tzinfo=TZ).timestamp()
++
++
++def test_limit_chicago_day_then_facts(env):
++    d, run, live = env
++    now = [chicago(2026, 11, 1, 0) + 1800]                     # 00:30 on the DST change day (CDT -> CST)
++    svc, model = make(d, clock=lambda: now[0], daily_limit=2)
++    ps = picks(live, 4)
++    for mt, tid in ps[:3]:
++        svc.request(run, mt, tid)
++    svc.work_pass()
++    assert [svc.job(run, *p).state for p in ps[:3]] == ["done", "done", "limit"] and len(rows(d)) == 2
++    svc.open_pick(run, *ps[2], fh(d, run, *ps[2]))             # same day: no new unit
++    assert svc.job(run, *ps[2]).state == "limit"
++    now[0] = chicago(2026, 11, 1, 23) + 3000                   # 23:50 the same (25-hour) day: still the limit
++    svc.open_pick(run, *ps[2], fh(d, run, *ps[2]))
++    assert svc.job(run, *ps[2]).state == "limit"
++    now[0] = chicago(2026, 11, 2, 0) + 600                     # 00:10 next day: queued again
++    svc.open_pick(run, *ps[2], fh(d, run, *ps[2]))
++    svc.work_pass()
++    assert svc.job(run, *ps[2]).state == "done" and len(rows(d)) == 3
++
++
++def test_about_on_by_default(env):
++    d, run, live = env
++    svc, _ = make(d)
++    assert svc.about_on()
++
++
++def test_about_off_not_generated_not_shown(env):
++    d, run, live = env
++    svc, model = make(d)
++    svc.set_about(False)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    [r] = rows(d)
++    assert r["about_status"] == "off" and r["about_text"] is None and len(model.requests) == 1
++    assert not any('"known"' in b["messages"][0]["content"] for b in model.requests)
++    svc.set_about(True)
++    assert svc.about_on()
++
++
++def test_about_withheld_why_still_shown(env):
++    d, run, live = env
++    svc, _ = make(d, mode="about_bad")
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    [r] = rows(d)
++    assert r["about_status"] == "withheld" and r["about_text"] is None and r["why_status"] == "ok"
++
++
++def test_stale_marked_and_replaced(env):
++    d, run, live = env
++    svc, model = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    h0 = fh(d, run, mt, tid)
++    assert not svc.shown(run, mt, tid, h0)["stale"]
++    d.conn.execute("INSERT INTO owner_rule (id, kind, media_type, tmdb_id, title, created_at)"
++                   " VALUES (9, 'block', ?, ?, 'Y', 1796000000)", (mt, tid))
++    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect) VALUES (?, 9, 'applied_no_change')", (run,))
++    d.conn.commit()
++    h1 = fh(d, run, mt, tid)
++    assert h1 != h0
++    s = svc.open_pick(run, mt, tid, h1)
++    assert s["stale"] and s["row"]["facts_hash"] == h0 and s["job"].state == "queued"   # shown as older, replaced
++    svc.work_pass()
++    s = svc.shown(run, mt, tid, h1)
++    assert not s["stale"] and s["row"]["facts_hash"] == h1 and len(rows(d)) == 2
++
++
++def test_reused_across_restart(env):
++    d, run, live = env
++    svc, model = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    svc2, model2 = make(d)                                     # a restarted console
++    s = svc2.open_pick(run, mt, tid, fh(d, run, mt, tid))
++    assert s["row"] and not s["stale"] and s["job"] is None and model2.requests == []
++
++
++def test_rewrite_withheld_keeps_the_previous_ok_text(env):
++    d, run, live = env
++    svc, _ = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    bad, _ = make(d, mode="bad")
++    bad.request(run, mt, tid, "rewrite")
++    bad.work_pass()
++    s = svc.shown(run, mt, tid, fh(d, run, mt, tid))
++    assert s["row"]["why_status"] == "withheld" and s["why_row"]["why_status"] == "ok"
++
++
++class BusyOnSave(FeedbackStore):
++    def write_now(self, fn, busy_ms=None):
++        name = getattr(fn, "__name__", "")
++        if name == "write":
++            raise sqlite3.OperationalError("database is locked")
++        return super().write_now(fn, busy_ms)
++
++
++def test_write_busy_not_saved_logged_no_half_row(env, caplog):
++    d, run, live = env
++    model = Model()
++    llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(model))
++    svc = ExplainService(d, BusyOnSave(d), Cfg(), llm)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    with caplog.at_level(logging.WARNING):
++        svc.work_pass()
++    assert rows(d) == [] and "not saved" in caplog.text
++    assert tuple(d.conn.execute("SELECT outcome, detail FROM explanation_attempt").fetchone()) == ("not_saved", "busy")
++    assert (svc.job(run, mt, tid).state, svc.job(run, mt, tid).detail) == ("no_answer", "not_saved")
++
++
++def test_write_missing_queues_all_live_picks_once_within_limit(env):
++    d, run, live = env
++    svc, _ = make(d, daily_limit=3)
++    n = len(picks(live))
++    assert n > 3
++    r = svc.write_missing()
++    assert r == {"missing": n, "queued": 3, "over_limit": n - 3}
++    assert svc.write_missing()["queued"] == 0                  # already queued: never twice
++    svc.work_pass()
++    assert len(rows(d)) == 3
++    svc2, _ = make(d, daily_limit=100)
++    assert svc2.write_missing() == {"missing": n - 3, "queued": n - 3 - 0, "over_limit": 0}
++
++
++def test_dry_run_and_preview_picks_can_be_written_on_demand(tmp_path):
++    d, run, live = recorded_run(tmp_path, kind="dry-run")
++    svc, _ = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.open_pick(run, mt, tid, fh(d, run, mt, tid))
++    svc.work_pass()
++    assert len(rows(d)) == 1
++    assert svc.write_missing()["missing"] == 0                 # never batched: live picks only
++
++
++def test_pruned_preview_is_never_written(tmp_path):
++    d, run, live = recorded_run(tmp_path, kind="preview")
++    d.conn.execute("UPDATE run SET lineage_gaps = ? WHERE id = ?", (json.dumps(["details pruned after 30 days"]), run))
++    d.conn.commit()
++    svc, model = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    assert rows(d) == [] and model.requests == [] and svc.job(run, mt, tid).state == "skipped"
++
++
++def test_unit_deadline_shared_across_calls(env, monkeypatch):
++    """An on-demand unit gets timeout_s (60 s) in all; why goes first, About gets what's left (T8 review)."""
++    d, run, live = env
++    seen = []
++    real = LiteLlm.ask
++
++    def spy(self, messages, *, timeout_s):
++        seen.append(("about" if '"known"' in messages[0]["content"] else "why", timeout_s))
++        return real(self, messages, timeout_s=timeout_s)
++    monkeypatch.setattr(LiteLlm, "ask", spy)
++    t = [0.0]
++    svc, _ = make(d)
++    svc.monotonic = lambda: t[0]
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    real_why = service_mod.generate.write_why
++
++    def why_then_time_passes(*a, **k):
++        r = real_why(*a, **k)
++        t[0] += 50                                             # why took 50 s of the 60 s budget
++        return r
++    monkeypatch.setattr(service_mod.generate, "write_why", why_then_time_passes)
++    svc.work_pass()
++    assert seen[0] == ("why", 60) and seen[1][0] == "about" and seen[1][1] == pytest.approx(10)
++
++
++def test_batch_unit_deadline(env, monkeypatch):
++    d, run, live = env
++    seen = []
++    real = LiteLlm.ask
++    monkeypatch.setattr(LiteLlm, "ask", lambda self, m, *, timeout_s: (seen.append(timeout_s), real(self, m, timeout_s=timeout_s))[1])
++    svc, _ = make(d)
++    svc.request(run, *picks(live, 1)[0], "batch")
++    svc.work_pass()
++    assert seen and seen[0] == 180                             # per call; 3 x 180 s for the unit
++
++def test_a_failing_unit_never_stops_the_worker(env, monkeypatch):
++    d, run, live = env
++    svc, _ = make(d)
++    (a, b) = picks(live, 2)
++    svc.request(run, *a)
++    svc.request(run, *b)
++    real = service_mod.build_facts
++    calls = []
++
++    def boom_once(db, x):
++        calls.append(1)
++        if len(calls) == 1:
++            raise RuntimeError("bad facts")
++        return real(db, x)
++    monkeypatch.setattr(service_mod, "build_facts", boom_once)
++    assert svc.work_pass() == 2
++    assert svc.job(run, *a).state == "no_answer" and svc.job(run, *b).state == "done"
++
++
++# --- T8 tester probes ------------------------------------------------------------------------------------
++
++V6 = {"explanation", "explanation_flag", "explanation_attempt"}
++
++
++def dump(d):
++    """Every table's rows, except the v6 tables; kv without the explain_about key."""
++    out = {}
++    names = [r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
++    for n in sorted(set(names) - V6):
++        q = "SELECT * FROM kv WHERE key != 'explain_about'" if n == "kv" else f"SELECT * FROM {n}"
++        out[n] = [tuple(r) for r in d.conn.execute(q)]
++    return out
++
++
++def test_request_while_same_pick_writing_adds_no_second_unit(env, monkeypatch):
++    d, run, live = env
++    svc, model = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    real = service_mod.generate.write_about
++    seen = []
++
++    def about_with_clicks(*a, **k):
++        if not seen:                                            # once, during the first unit
++            seen.append(svc.job(run, mt, tid).state)
++            seen.append(svc.request(run, mt, tid, "on_demand").seq == svc.job(run, mt, tid).seq)   # a double click
++            seen.append(svc.job(run, mt, tid).origin)           # the writing unit's origin is unchanged
++            svc.request(run, mt, tid, "rewrite")                # a Rewrite mid-write is kept as a follow-up
++        return real(*a, **k)
++    monkeypatch.setattr(service_mod.generate, "write_about", about_with_clicks)
++    assert svc.work_pass() == 2                                 # the unit, then the follow-up rewrite
++    assert seen == ["writing", True, "on_demand"]
++    assert [r["origin"] for r in rows(d)] == ["on_demand", "rewrite"]
++    assert svc.job(run, mt, tid).state == "done" and svc.work_pass() == 0
++
++def test_non_picks_never_spend_a_unit(env):
++    """A runner-up, an id not in the run and an unknown run are skipped before the claim (T8 tester finding)."""
++    d, run, live = env
++    svc, model = make(d)
++    ps = set(picks(live))
++    ru = [tuple(r) for r in d.conn.execute("SELECT media_type, tmdb_id FROM candidate WHERE run_id = ?"
++                                           " AND outcome = 'ranked'", (run,))]
++    ru = [x for x in ru if x not in ps]
++    assert ru, "fixture has a runner-up"
++    for key in ((run, *ru[0]), (run, "movie", 999999999), (999, "movie", 1)):
++        svc.request(*key)
++    assert svc.work_pass() == 3
++    for key in ((run, *ru[0]), (run, "movie", 999999999), (999, "movie", 1)):
++        assert (svc.job(*key).state, svc.job(*key).detail) == ("skipped", "not a pick of this run")
++    assert rows(d) == [] and model.requests == [] and store.units_today(d.conn, time.time()) == 0
++
++def test_sweep_relabels_a_started_unit_after_10_minutes_and_it_still_counts(env):
++    """Intended (T8 decision): `sweep_stale` only relabels the
++    row (no_answer / stale), and `units_today` counts every attempt row of the day whatever its outcome, so a
++    unit left `started` 11 minutes ago still counts against today's limit. That fails safe (a unit that may
++    have made calls is never refunded), and E7.1 only asks for a cap."""
++    d, run, live = env
++    now = chicago(2026, 12, 2, 12)
++    d.conn.execute("INSERT INTO explanation_attempt (at, run_id, media_type, tmdb_id, origin, outcome)"
++                   " VALUES (?, ?, 'movie', 1, 'batch', 'started')", (now - 660, run))
++    d.conn.commit()
++    a, b = picks(live, 2)
++    svc, _ = make(d, clock=lambda: now, daily_limit=1)
++    svc.request(run, *a)
++    svc.work_pass()
++    assert svc.job(run, *a).state == "limit" and rows(d) == []
++    old = d.conn.execute("SELECT outcome, detail FROM explanation_attempt ORDER BY id").fetchone()
++    assert tuple(old) == ("no_answer", "stale")                             # swept by the claim that was refused
++    svc2, _ = make(d, clock=lambda: now, daily_limit=2)                      # one more unit of room
++    svc2.request(run, *b)
++    svc2.work_pass()
++    assert svc2.job(run, *b).state == "done" and len(rows(d)) == 1
++
++
++def test_swept_unit_from_yesterday_never_counts(env):
++    d, run, live = env
++    now = chicago(2026, 12, 2, 12)
++    d.conn.execute("INSERT INTO explanation_attempt (at, run_id, media_type, tmdb_id, origin, outcome)"
++                   " VALUES (?, ?, 'movie', 1, 'batch', 'started')", (now - 86400, run))
++    d.conn.commit()
++    svc, _ = make(d, clock=lambda: now, daily_limit=1)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    assert svc.job(run, mt, tid).state == "done"
++
++
++def test_started_5_minutes_ago_still_counts(env):
++    d, run, live = env
++    now = chicago(2026, 12, 2, 12)
++    svc, model = make(d, clock=lambda: now, daily_limit=1)
++    d.conn.execute("INSERT INTO explanation_attempt (at, run_id, media_type, tmdb_id, origin, outcome)"
++                   " VALUES (?, ?, 'movie', 1, 'batch', 'started')", (now - 300, run))
++    d.conn.commit()
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    assert svc.job(run, mt, tid).state == "limit" and model.requests == [] and rows(d) == []
++
++
++@pytest.mark.parametrize("limit", [1, 2, 3])
++def test_limit_exactly_at_daily_limit(env, limit):
++    d, run, live = env
++    svc, model = make(d, daily_limit=limit)
++    ps = picks(live, limit + 1)
++    for p in ps:
++        svc.request(run, *p)
++    svc.work_pass()
++    assert [svc.job(run, *p).state for p in ps] == ["done"] * limit + ["limit"]
++    assert len(rows(d)) == limit and len(model.requests) == 2 * limit        # the refused unit made no call
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation_attempt").fetchone()[0] == limit
++
++
++def test_no_answer_units_count_against_the_limit(env):
++    d, run, live = env
++    svc, _ = make(d, mode="down", daily_limit=1)
++    a, b = picks(live, 2)
++    svc.request(run, *a)
++    svc.request(run, *b)
++    svc.work_pass()
++    assert [svc.job(run, *p).state for p in (a, b)] == ["no_answer", "limit"]
++
++
++def test_job_and_ahead_with_many_queued(env, monkeypatch):
++    d, run, live = env
++    svc, _ = make(d)
++    keys = [(run, "movie", 5000 + i) for i in range(40)]
++    for i, k in enumerate(keys):
++        svc.request(*k, "batch" if i % 2 == 0 else "on_demand")
++    assert all(svc.job(*k).state == "queued" for k in keys)
++    on_demand = [k for i, k in enumerate(keys) if i % 2]
++    batch = [k for i, k in enumerate(keys) if i % 2 == 0]
++    assert [svc.ahead(*k) for k in on_demand] == list(range(20))            # on demand first, in click order
++    assert [svc.ahead(*k) for k in batch] == [20 + i for i in range(20)]
++    assert svc.ahead(run, "movie", 1) == 0 and svc.job(run, "movie", 1) is None   # unknown key: nothing ahead
++    svc.request(*batch[-1], "on_demand")                                      # the last batch unit is clicked
++    assert svc.ahead(*batch[-1]) == 20                                        # after all 20 earlier clicks (FIFO)
++    assert svc.ahead(*batch[0]) == 21                                         # and it now sits before batch[0]
++    assert svc.job(*batch[-1]).origin == "on_demand"
++
++
++def test_ahead_counts_the_unit_being_written(env, monkeypatch):
++    d, run, live = env
++    svc, _ = make(d)
++    a, b = picks(live, 2)
++    svc.request(run, *a)
++    svc.request(run, *b)
++    real = service_mod.generate.write_about
++    seen = []
++
++    def spy(*x, **k):
++        seen.append((svc.job(run, *a).state, svc.ahead(run, *b), svc.ahead(run, *a)))
++        return real(*x, **k)
++    monkeypatch.setattr(service_mod.generate, "write_about", spy)
++    svc.work_pass()
++    assert seen[0] == ("writing", 1, 0)
++
++
++def test_write_missing_newest_run_first_and_skips_explained(env):
++    d, run1, live = env
++    run2 = d.start_run("run")                                           # a title is recommended once ever, so
++    ps = picks(live)                                                     # move three picks to a second, older run
++    for mt, tid in ps[:3]:
++        d.conn.execute("UPDATE recommendation SET run_id = ? WHERE media_type = ? AND tmdb_id = ?", (run2, mt, tid))
++    d.conn.execute("UPDATE run SET started_at = 5000 WHERE id = ?", (run1,))   # run1 has the lower id but is newer
++    d.conn.execute("UPDATE run SET started_at = 2000 WHERE id = ?", (run2,))
++    d.conn.commit()
++    svc, _ = make(d, daily_limit=100)
++    done = (run1, *ps[3])
++    svc.request(*done)
++    svc.work_pass()                                                     # one pick of the newest run explained
++    r = svc.write_missing()
++    n = len(ps)
++    assert r == {"missing": n - 1, "queued": n - 1, "over_limit": 0}
++    assert svc.job(*done).state == "done"                               # not queued again
++    order = [k[0] for k, j in sorted(svc._jobs.items(), key=lambda kv: kv[1].seq) if j.state == "queued"]
++    assert order == [run1] * (n - 4) + [run2] * 3                       # newest run (by time) first
++    assert all(j.origin == "backfill" for j in svc._jobs.values() if j.state == "queued")
++    svc.work_pass()
++    assert svc.write_missing() == {"missing": 0, "queued": 0, "over_limit": 0}
++
++
++def test_write_missing_counts_units_already_used_today(env):
++    d, run, live = env
++    svc, _ = make(d, daily_limit=3)
++    svc.request(run, *picks(live, 1)[0])
++    svc.work_pass()                                                     # one unit used
++    n = len(picks(live))
++    assert svc.write_missing() == {"missing": n - 1, "queued": 2, "over_limit": n - 3}
++
++
++def test_shown_withheld_batch_row_does_not_fall_back_to_older_ok(env):
++    d, run, live = env
++    svc, _ = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    ok = rows(d)[0]                                            # a later withheld batch row for the same facts
++    store.save_explanation(d.conn, {**{k: ok[k] for k in store.EXPLANATION_COLUMNS}, "origin": "batch",
++                                    "why_status": "withheld", "why_text": None, "why_template": None,
++                                    "why_failures": ["verb"]})
++    d.conn.commit()
++    s = svc.shown(run, mt, tid, fh(d, run, mt, tid))
++    assert [r["why_status"] for r in rows(d)] == ["ok", "withheld"]
++    assert s["row"]["origin"] == "batch" and s["why_row"] is s["row"] and s["why_row"]["why_status"] == "withheld"
++    store.save_explanation(d.conn, {**{k: ok[k] for k in store.EXPLANATION_COLUMNS}, "origin": "on_demand",
++                                    "why_status": "withheld", "why_text": None, "why_template": None})
++    d.conn.commit()                                            # same for a withheld on-demand row
++    s = svc.shown(run, mt, tid, fh(d, run, mt, tid))
++    assert s["why_row"]["why_status"] == "withheld" and s["why_row"]["id"] == s["row"]["id"]
++
++
++def test_rewrite_withheld_does_not_use_ok_row_of_other_facts(env):
++    d, run, live = env
++    svc, _ = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    d.conn.execute("INSERT INTO owner_rule (id, kind, media_type, tmdb_id, title, created_at)"
++                   " VALUES (9, 'block', ?, ?, 'Y', 1796000000)", (mt, tid))
++    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect) VALUES (?, 9, 'applied_no_change')", (run,))
++    d.conn.commit()
++    bad, _ = make(d, mode="bad")
++    bad.request(run, mt, tid, "rewrite")
++    bad.work_pass()
++    s = svc.shown(run, mt, tid, fh(d, run, mt, tid))
++    assert s["why_row"]["why_status"] == "withheld"                    # the older ok text is of other facts
++
++
++def test_shown_stale_with_changed_prompt_version(env, monkeypatch):
++    d, run, live = env
++    svc, model = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    h = fh(d, run, mt, tid)
++    assert not svc.shown(run, mt, tid, h)["stale"]
++    monkeypatch.setattr(service_mod.prompt, "PROMPT_VERSION", service_mod.prompt.PROMPT_VERSION + 1)
++    s = svc.open_pick(run, mt, tid, h)
++    assert s["stale"] and s["row"]["prompt_version"] == 1 and s["job"].state == "queued"
++    svc.work_pass()
++    s = svc.shown(run, mt, tid, h)
++    assert not s["stale"] and s["row"]["prompt_version"] == 2 and len(rows(d)) == 2
++
++
++def test_about_switch_persists_across_a_new_service(env):
++    d, run, live = env
++    svc, _ = make(d)
++    svc.set_about(False)
++    svc2, model2 = make(d)
++    assert not svc2.about_on()
++    mt, tid = picks(live, 1)[0]
++    svc2.request(run, mt, tid)
++    svc2.work_pass()
++    assert rows(d)[0]["about_status"] == "off" and len(model2.requests) == 1
++    svc2.set_about(True)
++    assert make(d)[0].about_on()
++    assert d.conn.execute("SELECT value FROM kv WHERE key = 'explain_about'").fetchone()[0] == "on"
++
++
++def test_about_times_out_but_why_succeeds_is_stored(env):
++    d, run, live = env
++    svc, model = make(d, mode="slow_about")
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    [r] = rows(d)
++    assert r["why_status"] == "ok" and r["why_text"] and r["about_status"] == "no_answer" and r["about_text"] is None
++    assert svc.job(run, mt, tid).state == "done"
++    assert tuple(d.conn.execute("SELECT outcome, calls FROM explanation_attempt").fetchone()) == ("ok", 2)
++
++
++def test_work_pass_writes_only_v6_tables_and_kv_explain_about(env):
++    d, run, live = env
++    before = dump(d)
++    for mode in ("good", "bad", "down", "slow_why", "slow_about"):
++        svc, _ = make(d, mode=mode, daily_limit=100)
++        svc.set_about(mode != "slow_about")
++        svc.write_missing()
++        svc.request(run, *picks(live, 1)[0], "rewrite")
++        svc.work_pass()
++    assert dump(d) == before
++    assert len(rows(d)) > 0 and d.conn.execute("SELECT COUNT(*) FROM explanation_attempt").fetchone()[0] > 0
++
++
++
++# --- T8 review --------------------------------------------------------------------------------------------
++
++def hold_lock(d):
++    """A second connection holding the write lock (as the engine's run does)."""
++    other = sqlite3.connect(d.path, timeout=0.1, isolation_level=None)
++    other.execute("BEGIN IMMEDIATE")
++    return other
++
++
++def test_busy_at_claim_requeues_and_the_next_pass_writes(env, monkeypatch):
++    d, run, live = env
++    monkeypatch.setattr(service_mod, "BUSY_MS", 100)
++    svc, model = make(d)
++    a, b = picks(live, 2)
++    svc.request(run, *a, "batch")
++    svc.request(run, *b, "batch")
++    other = hold_lock(d)
++    assert svc.work_pass() == 0                                # the pass ends; nothing discarded
++    assert [svc.job(run, *k).state for k in (a, b)] == ["queued", "queued"]
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation_attempt").fetchone()[0] == 0 and model.requests == []
++    other.execute("ROLLBACK")
++    other.close()
++    assert svc.work_pass() == 2 and len(rows(d)) == 2
++
++
++def test_real_busy_save_records_not_saved(env, monkeypatch):
++    d, run, live = env
++    monkeypatch.setattr(service_mod, "BUSY_MS", 100)            # the finish meets the same lock: fail fast
++    svc, model = make(d)
++    svc.save_busy_ms = 100
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    held = {}
++    real_about = service_mod.generate.write_about
++
++    def lock_after_about(*a, **k):
++        r = real_about(*a, **k)
++        held["c"] = hold_lock(d)                               # the lock arrives between the calls and the save
++        return r
++    monkeypatch.setattr(service_mod.generate, "write_about", lock_after_about)
++    svc.work_pass()
++    held["c"].execute("ROLLBACK")
++    held["c"].close()
++    assert rows(d) == []                                       # nothing half-written
++    att = d.conn.execute("SELECT outcome, detail FROM explanation_attempt").fetchone()
++    assert tuple(att) == ("started", None)                     # the lock outlasted the finish too: the sweep's
++    # (the not_saved record itself is covered by test_write_busy_not_saved_logged_no_half_row)
++    assert svc.job(run, mt, tid).detail == "not_saved"
++    svc.open_pick(run, mt, tid, fh(d, run, mt, tid))           # our side: reopening retries at once
++    assert svc.job(run, mt, tid).state == "queued"
++
++
++def test_no_answer_hold_ends_after_10_minutes(env):
++    d, run, live = env
++    now = [chicago(2026, 12, 2, 12)]
++    svc, model = make(d, mode="down", clock=lambda: now[0])
++    mt, tid = picks(live, 1)[0]
++    svc.open_pick(run, mt, tid, fh(d, run, mt, tid))
++    svc.work_pass()
++    now[0] += 300
++    svc.open_pick(run, mt, tid, fh(d, run, mt, tid))
++    assert svc.job(run, mt, tid).state == "no_answer"
++    now[0] += 301                                              # past 10 minutes: opening retries (E5.1)
++    svc.open_pick(run, mt, tid, fh(d, run, mt, tid))
++    assert svc.job(run, mt, tid).state == "queued"
++
++
++def test_exception_after_claim_finishes_the_attempt(env, monkeypatch):
++    d, run, live = env
++    svc, _ = make(d)
++    monkeypatch.setattr(service_mod.check, "known_names", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    assert tuple(d.conn.execute("SELECT outcome, detail FROM explanation_attempt").fetchone()) == ("no_answer", "error")
++    assert (svc.job(run, mt, tid).state, svc.job(run, mt, tid).detail) == ("no_answer", "error")
++    svc.open_pick(run, mt, tid, fh(d, run, mt, tid))           # our side: never held
++    assert svc.job(run, mt, tid).state == "queued"
++
++
++def test_three_errors_in_a_row_stall_the_loop(env, monkeypatch):
++    """The pass raises, so the supervisor backs off; repeated passes never empty the queue (T8 re-check)."""
++    import asyncio
++
++    from recommender.console.supervisor import Supervisor
++    d, run, live = env
++    svc, _ = make(d)
++    monkeypatch.setattr(service_mod, "build_facts", lambda *a: (_ for _ in ()).throw(RuntimeError("broken")))
++    keys = picks(live, 5)
++    for k in keys:
++        svc.request(run, *k, "batch")
++    sup = Supervisor()
++    sup.every("explain_work", 2, svc.work_pass)
++    assert asyncio.run(sup.run_pass("explain_work")) is False   # a failed pass: backoff and last_error
++    assert svc.queued() == 2 and sup.states()["explain_work"].last_error
++    with pytest.raises(RuntimeError):
++        svc.work_pass()                                      # the next pass (after the backoff) tries one unit
++    assert svc.queued() == 1
++
++
++def test_rewrite_without_answer_keeps_showing_the_previous_row(env):
++    d, run, live = env
++    svc, _ = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    down, _ = make(d, mode="down")
++    down.request(run, mt, tid, "rewrite")
++    down.work_pass()
++    s = svc.shown(run, mt, tid, fh(d, run, mt, tid))
++    assert len(rows(d)) == 1 and s["why_row"]["why_status"] == "ok" and s["why_row"] is s["row"]
++
++
++def test_ahead_counts_a_writing_unit(env, monkeypatch):
++    d, run, live = env
++    svc, _ = make(d)
++    a, b = picks(live, 2)
++    svc.request(run, *a)
++    svc.request(run, *b)
++    seen = []
++    real = service_mod.generate.write_why
++
++    def peek(*x, **k):
++        if not seen:
++            seen.append(svc.ahead(run, *b))
++        return real(*x, **k)
++    monkeypatch.setattr(service_mod.generate, "write_why", peek)
++    svc.work_pass()
++    assert seen == [1]
++
++
++def test_write_missing_skips_picks_with_any_row(env):
++    """Decision: "missing" = no explanation row at all; an older or withheld one is replaced on opening (E5.5)."""
++    d, run, live = env
++    svc, _ = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    svc.work_pass()
++    d.conn.execute("UPDATE explanation SET facts_hash = 'old', why_status = 'withheld'")
++    d.conn.commit()
++    r = svc.write_missing()
++    assert r["missing"] == len(picks(live)) - 1 and svc.job(run, mt, tid).state == "done"
++
++
++def test_about_withheld_codes_recorded_on_the_attempt(env):
++    d, run, live = env
++    svc, _ = make(d, mode="about_bad")
++    svc.request(run, *picks(live, 1)[0])
++    svc.work_pass()
++    detail = d.conn.execute("SELECT detail FROM explanation_attempt").fetchone()[0]
++    assert detail and detail.startswith("about:") and "about_engine" in detail
++
++
++def test_answer_label_stored(env):
++    d, run, live = env
++    svc, _ = make(d)
++    svc.request(run, *picks(live, 1)[0])
++    svc.work_pass()
++    r = rows(d)[0]
++    assert r["why_label"] == "the desktop model (Qwen 3.6)" and r["about_label"] == "the desktop model (Qwen 3.6)"
++
++
++def test_job_returns_a_copy(env):
++    d, run, live = env
++    svc, _ = make(d)
++    key = (run, *picks(live, 1)[0])
++    svc.request(*key)
++    j = svc.job(*key)
++    j.state = "done"
++    assert svc.job(*key).state == "queued"
++
++
++
++def test_rewrite_on_a_queued_on_demand_job_becomes_a_rewrite(env):
++    d, run, live = env
++    svc, _ = make(d)
++    key = (run, *picks(live, 1)[0])
++    svc.request(*key)
++    svc.work_pass()                                            # a current row now exists
++    svc.request(*key, "on_demand")
++    svc.request(*key, "rewrite")
++    assert svc.job(*key).origin == "rewrite"
++    svc.work_pass()
++    assert [r["origin"] for r in rows(d)] == ["on_demand", "rewrite"]   # not dropped as "exists"
++
++
++def test_about_skipped_when_too_little_time_is_left(env, monkeypatch):
++    d, run, live = env
++    t = [0.0]
++    svc, model = make(d)
++    svc.monotonic = lambda: t[0]
++    real_why = service_mod.generate.write_why
++
++    def slow_why(*a, **k):
++        r = real_why(*a, **k)
++        t[0] += 55                                             # 5 s left of the 60 s budget
++        return r
++    monkeypatch.setattr(service_mod.generate, "write_why", slow_why)
++    svc.request(run, *picks(live, 1)[0])
++    svc.work_pass()
++    r = rows(d)[0]
++    assert r["why_status"] == "ok" and r["about_status"] == "no_answer" and len(model.requests) == 1
++    assert d.conn.execute("SELECT detail, calls FROM explanation_attempt").fetchone()[0] == "about:no_time"
++
++
++
++def test_rewrite_on_a_batch_job_queues_behind_earlier_clicks(env):
++    d, run, live = env
++    svc, _ = make(d)
++    a, b = picks(live, 2)
++    svc.request(run, *a, "batch")
++    svc.request(run, *b, "on_demand")
++    svc.request(run, *a, "rewrite")
++    assert svc.ahead(run, *b) == 0 and svc.ahead(run, *a) == 1 and svc.job(run, *a).origin == "rewrite"

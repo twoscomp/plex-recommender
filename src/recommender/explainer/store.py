@@ -20,8 +20,8 @@ from ..feedback.schedule import TZ
 
 STALE_S = 600
 EXPLANATION_COLUMNS = ("run_id", "media_type", "tmdb_id", "facts_hash", "prompt_version", "origin", "created_at",
-                       "why_status", "why_template", "why_text", "why_failures", "why_model", "about_status",
-                       "about_text", "about_model", "based_on")
+                       "why_status", "why_template", "why_text", "why_failures", "why_model", "why_label",
+                       "about_status", "about_text", "about_model", "about_label", "based_on")
 
 
 def day_start(now: float) -> float:
