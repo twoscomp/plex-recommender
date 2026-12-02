@@ -20,6 +20,7 @@ from fastapi import HTTPException, Path, Query, Request
 
 from ..db import DB
 from ..explain import SOURCE_WORDS, explain
+from ..explainer.facts import what_it_is
 from ..feedback.schedule import TZ
 
 LIBRARIES = {"movie": "Movies", "tv": "TV", "anime_tv": "Anime", "anime_movie": "Anime Movies"}
@@ -86,10 +87,12 @@ def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True
 
 def why_context(db: DB, *, rec_id: int | None = None, run_id: int | None = None, media_type: str | None = None,
                 tmdb_id: int | None = None) -> dict[str, Any]:
-    """`explain`'s dict, untouched (KEYS), plus `not_live` for dry runs and previews."""
+    """`explain`'s dict, untouched (KEYS), plus `not_live` for dry runs and previews, the library's name and
+    `tmdb` ("From TMDB", read from the cache only)."""
     d = explain(db, rec_id=rec_id, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
     return {"x": d, "not_live": d["run_kind"] in NOT_LIVE_KINDS,
-            "library": LIBRARIES.get(d["lane"], d["lane"])}
+            "library": LIBRARIES.get(d["lane"], d["lane"]),
+            "tmdb": what_it_is(db, d["media_type"], d["tmdb_id"])}      # "From TMDB": cache only, never a fetch
 
 
 def run_context(db: DB, run_id: int) -> dict[str, Any] | None:

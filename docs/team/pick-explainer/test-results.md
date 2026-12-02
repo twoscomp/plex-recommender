@@ -1,27 +1,19 @@
-Task: T2    Date: 2026-12-01    Result: PASS
-Suite: 1383/1383  (command: uv run pytest -q)
+Task: T3    Date: 2026-12-02    Result: PASS
+Suite: 1398/1398 passed  (command: uv run pytest -q; 1394 before the 4 added tests). tests/test_replay.py + tests/test_watch.py alone: 71 passed.
 
-New/changed tests (tests/test_explain.py; 8 added to the 4 the builder wrote):
-- test_every_run_rule_effect_is_worded: every EFFECT_WORDS value and every PIN_REFUSALS code becomes words (E2.1); unknown future codes degrade to words, no crash.
-- test_removed_rule_still_listed_for_a_past_run: a rule with removed_at set is still listed for the run (E2.1).
-- test_note_never_in_dict_cli_text_or_page_even_with_html: note containing a script tag absent from explain dict, render(), CLI text, CLI --json and the page (E2.1).
-- test_title_with_html_is_escaped_in_rules_on_the_page: rule title with HTML is escaped on the page.
-- test_db_without_owner_rule_gives_the_default_message: v4-style DB (run_rule and owner_rule dropped) gives "no owner rules yet", KEYS intact, no crash.
-- test_pin_slot_worded_pinned_by_the_owner: slot 'pin' gives slot_words "pinned by the owner" in the dict and the CLI text (E3.2).
-- test_feature_rows_carry_label_and_unchanged_key: each feature row has label and key; KEYS unchanged (no slot_words/label top-level).
-- test_cli_text_renders_rules_readably: the "Rules:" line reads "block Film 1001: changed the picks", no dict/list repr.
-- Builder's existing: test_rules_effects_without_notes, test_rules_none_message_kept_when_no_run_rule, test_feature_words_cover_every_weight_key, test_why_page_shows_plain_labels (label beside key "(quality)" checked).
-- test_cli_json_equals_console_context (tests/test_web_picks.py) and test_explain_cli_json_matches_function still pass.
+New/changed tests (tests/test_web_picks.py; existing T3 tests from the build were kept unchanged):
+- test_t3_engine_row_beats_console_row_and_empty_vs_missing — console-only row used; engine row wins when both exist; {} row (engine or console) gives "doesn't know this title"; no row gives "isn't in the cache yet" (E1.x, E4.1).
+- test_t3_tv_seasons_listed_year_languages — TV with number_of_seasons missing but seasons listed counts 3; specials-only gives none; movie with no release_date gives year None (release_dates list is NOT used; year_of reads release_date/first_air_date only); language known -> name, unknown code -> code, "" / None -> none.
+- test_t3_script_overview_escaped_and_no_network_on_dry_run_and_rec_route — overview with <script>/<b> escaped on the run why page and on /picks/<rec_id>; app.state.tmdb raises on any call, so neither route fetches (G2).
+- test_t3_dry_run_pick_uses_cache_only — a dry-run pick shows "Not live" plus the cached overview with app.state.tmdb = None; the missing-cache message after the cache is emptied.
+Already covered by the build's tests: test_details_key_same_as_tmdb_details (Tmdb.details writes the key details_key gives; reads at any age), replay tests (cache_key unchanged: 71 passed with test_watch), test_watch ConsoleCacheView rules pass.
 
-Mutation check: replaced the "skipped: <reason>" wording in explain._rules with a bare "skipped". 3 tests failed
-(test_rules_effects_without_notes, test_every_run_rule_effect_is_worded, test_cli_text_renders_rules_readably).
-Restored; sha256 of src/recommender/explain.py identical to before (verified), full suite then green.
+Mutation check: removed the console-row fallback in cached_details (clients/tmdb.py). 4 tests failed (test_no_overview_message_page_unaffected, test_runtime_or_seasons_and_language_name, test_t3_engine_row_beats_console_row_and_empty_vs_missing, test_t3_dry_run_pick_uses_cache_only). Restored; sha1sum of the file is identical to before the mutation.
 
 Failures: none.
 
 Untested criteria (and why):
-- Pin effect text with detail (pinned in <lane>, replacing X) is only in the run report (owner_rules_text), not in explain's rules; not part of T2's "effect in words" as built.
-- Page shows effect for 'skipped:' rows only via the dict test; the page template renders r.effect uniformly, so covered by the changed_outcome page test.
-Observations (not failures): the page rule line shows "Block: <target>" via capitalize; a removed rule gives no "(removed)" marker, which the task did not require.
-Re-run after review fixes (main session): PASS, 1386/1386. Rules per pick (rules.touches) with the run report's wording (rules.effect_words, shared); neutral feature labels and short slot words (no banned words, no parentheses); messages for none / not recorded; Chicago dates; narrow no-such-table handling. The T2 tests (mine and the tester's) rewritten for the new behaviour.
-Re-run after re-check 1 (main session): PASS, 1389/1389. 'None in force' only when the inputs show no blocks, pins or seed rules; previews say rule effects aren't recorded; otherwise 'not recorded'. Neutral fallback name (no TMDB ids in effects); unused import removed (ruff F401 clean).
+- A movie's year from the release_dates list: the code doesn't do that (year is None without release_date). Tested as the current behaviour; if the spec wants the list used, that is a source change. Flag for the reviewer.
+- Preview-kind pick separately from dry-run: same code path (NOT_LIVE_KINDS), only dry-run exercised.
+- Genres from GENRE_NAMES for unknown ids falls back to str(id); not asserted.
+Re-run after review fixes (main session): PASS, 1400/1400. The fresher cache row wins (fetched_at); the spec's 'No TMDB description stored for this title.'; xx = No language; a malformed stored body keeps the page; the muted line built without stray separators; the page tests guard every BaseClient request; a TV page shows '1 season'/'3 seasons' and the year.

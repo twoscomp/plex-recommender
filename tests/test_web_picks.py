@@ -388,3 +388,200 @@ def test_paging_order_is_total_even_with_equal_scores(tmp_path):
     d.conn.commit()
     seen = [r["title"] for p in (1, 2) for r in picks_context(d, now=time.time(), page=p)["rows"]]
     assert len(seen) == len(set(seen)) == PAGE + 20
+
+
+# --- pick-explainer T3: "From TMDB" (cache only) --------------------------------------------------------
+_json = json
+
+
+def _why_env(tmp_path, monkeypatch=None):
+    from test_replay import cfg as rcfg, recorded_run
+    from test_web import BASE as B, HOST as H, _secrets as sec
+
+    from recommender.console.main import build as b
+    d, run, live = recorded_run(tmp_path)
+    c = rcfg()
+    c.data_dir = tmp_path
+    c.console.allowed_hosts = [H]
+    app = b(c, sec(), d)[0]
+
+    class NoNetwork:                                              # any TMDB call fails the test
+        def __getattr__(self, name):
+            raise AssertionError(f"TMDB called on a page view: {name}")
+    app.state.tmdb = NoNetwork()
+    if monkeypatch is not None:   # and none of our HTTP clients (TMDB, Plex, Discord...) may send anything;
+        from recommender.clients.base import BaseClient   # (the test client is httpx itself, so not httpx.Client)
+        monkeypatch.setattr(BaseClient, "_request", lambda *a, **k: (_ for _ in ()).throw(AssertionError("HTTP on a page view")))
+    from fastapi.testclient import TestClient as TC
+    return d, run, live, TC(app, base_url=B)
+
+
+def _put_details(d, mt, tid, body, console=False, fetched_at=0):
+    from recommender.clients.tmdb import CONSOLE_PREFIX, Tmdb
+    key = (CONSOLE_PREFIX if console else "") + Tmdb.details_key(mt, tid)
+    d.conn.execute("INSERT OR REPLACE INTO http_cache (key, body, fetched_at) VALUES (?, ?, ?)",
+                   (key, _json.dumps(body), fetched_at))
+    d.conn.commit()
+
+
+def test_what_it_is_from_cache_no_network(tmp_path, monkeypatch):
+    d, run, live, client = _why_env(tmp_path, monkeypatch)
+    p = live[0].picks[0].c
+    _put_details(d, p.media_type, p.tmdb_id, {"overview": "A heist goes wrong.", "release_date": "2019-05-01",
+                                              "genres": [{"id": 80}], "runtime": 118, "original_language": "ko"})
+    page = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
+    assert "From TMDB" in page and "A heist goes wrong." in page and "118 min" in page and "Korean" in page and "Crime" in page
+    assert "2019 · Crime · 118 min · Korean" in page
+
+
+def test_overview_verbatim(tmp_path):
+    d, run, live, client = _why_env(tmp_path)
+    p = live[0].picks[0].c
+    text = 'Two "friends" & a <dog> — 1950s Tokyo.'
+    _put_details(d, p.media_type, p.tmdb_id, {"overview": text})
+    page = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
+    assert "Two &#34;friends&#34; &amp; a &lt;dog&gt; — 1950s Tokyo." in page        # verbatim, escaped
+
+
+def test_no_overview_message_page_unaffected(tmp_path):
+    d, run, live, client = _why_env(tmp_path)
+    p = live[0].picks[0].c
+    d.conn.execute("DELETE FROM http_cache")
+    d.conn.commit()
+    r = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}")
+    assert r.status_code == 200 and "No TMDB description stored for this title." in r.text and "Score" in r.text
+    _put_details(d, p.media_type, p.tmdb_id, {"genres": []})
+    assert "TMDB has no description" in client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
+    _put_details(d, p.media_type, p.tmdb_id, {})
+    assert "doesn&#39;t know this title" in client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
+
+
+def test_details_key_same_as_tmdb_details(tmp_path):
+    from cycle_fixture import fixture_transport
+
+    from recommender.clients.tmdb import CONSOLE_PREFIX, ConsoleCacheView, Tmdb, cached_details
+    from recommender.db import DB
+    d = DB(tmp_path / "e.db")
+    t = Tmdb("k", d, transport=fixture_transport([]), retries=0)
+    t.details("movie", 1001)
+    assert d.conn.execute("SELECT 1 FROM http_cache WHERE key = ?", (Tmdb.details_key("movie", 1001),)).fetchone()
+    d.conn.execute("UPDATE http_cache SET fetched_at = 0")         # any age
+    d.conn.commit()
+    assert cached_details(d, "movie", 1001)["id"] == 1001
+    Tmdb("k", ConsoleCacheView(d), transport=fixture_transport([]), retries=0).details("tv", 2001)
+    assert d.conn.execute("SELECT 1 FROM http_cache WHERE key = ?", (CONSOLE_PREFIX + Tmdb.details_key("tv", 2001),)).fetchone()
+    assert cached_details(d, "tv", 2001)["id"] == 2001              # the console's own row is found too
+    assert cached_details(d, "movie", 999999) is None
+
+
+def test_runtime_or_seasons_and_language_name(tmp_path):
+    from recommender.db import DB
+    from recommender.explainer.facts import what_it_is
+    d = DB(tmp_path / "e.db")
+    _put_details(d, "tv", 7, {"first_air_date": "2020-01-01", "number_of_seasons": 3, "original_language": "xx",
+                              "genres": [{"id": 18}]})
+    w = what_it_is(d, "tv", 7)
+    assert (w["seasons"], w["language"], w["year"], "runtime" in w) == (3, "No language", 2020, False)   # TMDB's "xx"
+    _put_details(d, "tv", 6, {"original_language": "qq"})
+    assert what_it_is(d, "tv", 6)["language"] == "qq"                         # a truly unknown code, shown as is
+    _put_details(d, "tv", 8, {"seasons": [{"season_number": 0}, {"season_number": 1}, {"season_number": 2}]})
+    assert what_it_is(d, "tv", 8)["seasons"] == 2                  # specials don't count
+    _put_details(d, "movie", 9, {"runtime": 0, "original_language": "ja"})
+    w = what_it_is(d, "movie", 9)
+    assert w["runtime"] is None and w["language"] == "Japanese"
+
+
+def test_t3_fresher_row_wins_and_empty_vs_missing(tmp_path):
+    from recommender.db import DB
+    from recommender.explainer.facts import what_it_is
+    d = DB(tmp_path / "e.db")
+    _put_details(d, "movie", 5, {"overview": "console text"}, console=True, fetched_at=10)
+    assert what_it_is(d, "movie", 5)["overview"] == "console text"          # console row alone is used, any age
+    _put_details(d, "movie", 5, {"overview": "old engine text"}, fetched_at=5)
+    assert what_it_is(d, "movie", 5)["overview"] == "console text"          # the fresher row wins
+    _put_details(d, "movie", 5, {"overview": "new engine text"}, fetched_at=20)
+    assert what_it_is(d, "movie", 5)["overview"] == "new engine text"
+    _put_details(d, "movie", 6, {})                                         # TMDB doesn't know the id
+    assert "doesn't know" in what_it_is(d, "movie", 6)["missing"]
+    assert what_it_is(d, "movie", 77)["missing"] == "No TMDB description stored for this title."
+    _put_details(d, "movie", 9, {}, fetched_at=1)                           # a stale "unknown" never hides a later answer
+    _put_details(d, "movie", 9, {"overview": "x"}, console=True, fetched_at=2)
+    assert what_it_is(d, "movie", 9)["overview"] == "x"
+
+
+def test_t3_tv_page_shows_seasons_and_year(tmp_path, monkeypatch):
+    d, run, live, client = _why_env(tmp_path, monkeypatch)
+    tv = next(r for r in live if r.lane == "tv").picks[0].c
+    for n, words in ((1, "1 season"), (3, "3 seasons")):
+        _put_details(d, tv.media_type, tv.tmdb_id, {"first_air_date": "2018-04-01", "number_of_seasons": n,
+                                                    "genres": [{"id": 18}], "original_language": "en"})
+        page = client.get(f"/runs/{run}/why/{tv.media_type}/{tv.tmdb_id}").text
+        assert f"2018 · Drama · {words} · English" in page and "1 seasons" not in page
+
+
+def test_t3_malformed_body_keeps_the_page(tmp_path, monkeypatch):
+    d, run, live, client = _why_env(tmp_path, monkeypatch)
+    p = live[0].picks[0].c
+    _put_details(d, p.media_type, p.tmdb_id, {"genres": [{"name": "no id"}], "overview": "x"})
+    r = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}")
+    assert r.status_code == 200 and "can&#39;t be read" in r.text and "Score" in r.text
+
+
+def test_t3_tv_seasons_listed_year_languages(tmp_path):
+    from recommender.db import DB
+    from recommender.explainer.facts import LANGUAGES, language_name, what_it_is
+    d = DB(tmp_path / "e.db")
+    _put_details(d, "tv", 1, {"seasons": [{"season_number": 1}, {"season_number": 2}, {"season_number": 3}]})
+    w = what_it_is(d, "tv", 1)
+    assert w["seasons"] == 3 and "runtime" not in w and w["year"] is None
+    _put_details(d, "tv", 2, {"seasons": [{"season_number": 0}]})
+    assert what_it_is(d, "tv", 2)["seasons"] is None                        # only specials: no count
+    _put_details(d, "movie", 3, {"release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [
+        {"release_date": "2001-03-04T00:00:00.000Z"}]}]}})
+    assert what_it_is(d, "movie", 3)["year"] is None                        # year_of reads release_date only
+    assert language_name("ja") == LANGUAGES["ja"] == "Japanese"
+    assert language_name("zz") == "zz" and language_name("") is None and language_name(None) is None
+    _put_details(d, "movie", 4, {"original_language": ""})
+    assert what_it_is(d, "movie", 4)["language"] is None
+
+
+def test_t3_script_overview_escaped_and_no_network_on_dry_run_and_rec_route(tmp_path):
+    d, run, live, client = _why_env(tmp_path)
+    p = live[0].picks[0].c
+    _put_details(d, p.media_type, p.tmdb_id, {"overview": "<script>alert(1)</script><b>x</b>"})
+    page = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
+    assert "<script>alert(1)" not in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page and "<b>x</b>" not in page
+    rid = d.conn.execute(
+        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
+        " added_at, status) VALUES (?, 'movie', ?, ?, 'Rec Route', 2020, 0.5, '[]', NULL, '{}', ?, 'added')",
+        (run, p.media_type, p.tmdb_id, time.time())).lastrowid
+    d.conn.commit()
+    r = client.get(f"/picks/{rid}")                                         # rec_id route: cache only (NoNetwork tmdb)
+    assert r.status_code == 200 and "&lt;script&gt;" in r.text and "From TMDB" in r.text
+
+
+def test_t3_dry_run_pick_uses_cache_only(tmp_path):
+    from test_replay import recorded_run
+    from test_web_picks import client_for
+    d, run, live = recorded_run(tmp_path, kind="dry-run")
+    p = live[0].picks[0].c
+    _put_details(d, p.media_type, p.tmdb_id, {"overview": "Dry text."})
+    _, c = client_for(tmp_path, d)
+    c.app.state.tmdb = None
+    page = c.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
+    assert "Not live" in page and "Dry text." in page
+    d.conn.execute("DELETE FROM http_cache")
+    d.conn.commit()
+    assert "No TMDB description stored for this title." in c.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
+
+
+def test_t3_tie_goes_to_the_engine_row_and_bad_bodies_are_logged(tmp_path, caplog):
+    from recommender.db import DB
+    from recommender.explainer.facts import what_it_is
+    d = DB(tmp_path / "e.db")
+    _put_details(d, "movie", 5, {"overview": "console"}, console=True, fetched_at=7)
+    _put_details(d, "movie", 5, {"overview": "engine"}, fetched_at=7)
+    assert what_it_is(d, "movie", 5)["overview"] == "engine"
+    _put_details(d, "movie", 6, {"genres": [{"name": "no id"}]})
+    what_it_is(d, "movie", 6)
+    assert any("movie 6 can't be read" in r.getMessage() for r in caplog.records)

@@ -1,490 +1,369 @@
+diff --git a/src/recommender/clients/tmdb.py b/src/recommender/clients/tmdb.py
+index b394de9..be78559 100644
+--- a/src/recommender/clients/tmdb.py
++++ b/src/recommender/clients/tmdb.py
+@@ -45,16 +45,27 @@ class Tmdb(BaseClient):
+             self.recorder.add(key, body)
+         return body
+ 
++    @staticmethod
++    def details_path(media_type: str, tmdb_id: int) -> tuple[str, dict]:
++        extra = "external_ids,release_dates,keywords" if media_type == "movie" else "external_ids,content_ratings,keywords"
++        return f"/{media_type}/{tmdb_id}", {"append_to_response": extra}
++
++    @classmethod
++    def details_key(cls, media_type: str, tmdb_id: int) -> str:
++        """The cache key `details` reads and writes: the one place it's built for readers of the cache too."""
++        path, params = cls.details_path(media_type, tmdb_id)
++        return cls.cache_key(path, **params)
++
+     def details(self, media_type: str, tmdb_id: int) -> dict:
+         """movie|tv details with external ids and release dates; cached 30 days."""
+         """Returns {} for IDs TMDB no longer knows (merged or deleted entries); that answer is cached too."""
+-        extra = "external_ids,release_dates,keywords" if media_type == "movie" else "external_ids,content_ratings,keywords"
++        path, params = self.details_path(media_type, tmdb_id)
+         try:
+-            return self.cached(f"/{media_type}/{tmdb_id}", 30 * DAY, append_to_response=extra)
++            return self.cached(path, 30 * DAY, **params)
+         except ApiError as e:
+             if "HTTP 404" not in str(e):
+                 raise
+-            self.db.cache_put(self.cache_key(f"/{media_type}/{tmdb_id}", append_to_response=extra), {})
++            self.db.cache_put(self.cache_key(path, **params), {})
+             return {}
+ 
+     def find_by_imdb(self, imdb_id: str) -> dict:
+@@ -147,3 +158,14 @@ class ConsoleCacheView:
+ 
+     def __getattr__(self, name: str) -> Any:
+         return getattr(self._db, name)
++
++
++def cached_details(db: Any, media_type: str, tmdb_id: int) -> dict | None:
++    """A title's TMDB details from the cache only, at any age: the fresher of the engine's row and the
++    console's own (`console:` prefix), since an old pick's engine row can be months older. Never fetches.
++    None when neither has it; {} when TMDB said it doesn't know the id."""
++    key = Tmdb.details_key(media_type, tmdb_id)
++    conn = getattr(db, "_db", db).conn
++    row = conn.execute("SELECT body FROM http_cache WHERE key IN (?, ?) ORDER BY fetched_at DESC, key = ? DESC LIMIT 1",
++                       (key, CONSOLE_PREFIX + key, key)).fetchone()     # a tie goes to the engine's row
++    return json.loads(row[0]) if row else None
 diff --git a/src/recommender/console/templates/picks_why.html b/src/recommender/console/templates/picks_why.html
-index a3a5104..1eaaa8d 100644
+index 1eaaa8d..6d31aab 100644
 --- a/src/recommender/console/templates/picks_why.html
 +++ b/src/recommender/console/templates/picks_why.html
-@@ -11,12 +11,12 @@
+@@ -8,6 +8,12 @@
+ <p class="reason">{{ x.reason }}</p>
+ {% if x.rec_id %}<p><a href="/graph?rec={{ x.rec_id }}">Lineage graph</a></p>{% endif %}
+ 
++<h2>From TMDB</h2>
++{% if tmdb.missing %}<p class="gap">{{ tmdb.missing }}</p>{% else %}
++{% if tmdb.line %}<p class="muted">{{ tmdb.line }}</p>{% endif %}
++<p>{% if tmdb.overview %}{{ tmdb.overview }}{% else %}<span class="gap">TMDB has no description for this title.</span>{% endif %}</p>
++{% endif %}
++
  <h2>Score</h2>
  <p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·
    rank {% if x.rank is mapping %}{{ x.rank.rank }} of {{ x.rank.of }}{% else %}{{ show(x.rank) }}{% endif %}
--  · {% if x.pick is mapping %}pick {{ x.pick.order }} ({{ x.pick.slot }}, diversity penalty {{ "%.4f"|format(x.pick.diversity_penalty) }}){% else %}{{ show(x.pick) }}{% endif %}</p>
-+  · {% if x.pick is mapping %}pick {{ x.pick.order }} ({{ x.pick.slot_words or x.pick.slot }}, diversity penalty {{ "%.4f"|format(x.pick.diversity_penalty) }}){% else %}{{ show(x.pick) }}{% endif %}</p>
- {% if x.features is string %}<p>{{ show(x.features) }}</p>{% else %}
- <div class="scroll"><table>
-   <thead><tr><th>Feature</th><th>Value</th><th>Weight</th><th>Contribution</th></tr></thead>
-   <tbody>{% for f in x.features %}
--    <tr class="{{ 'top' if loop.first }}"><td>{{ f.feature }}</td><td>{{ "%.3f"|format(f.value) }}</td>
-+    <tr class="{{ 'top' if loop.first }}"><td>{{ f.label or f.feature }} <span class="muted">({{ f.feature }})</span></td><td>{{ "%.3f"|format(f.value) }}</td>
-       <td>{{ f.weight if f.weight is not none else "not recorded" }}</td>
-       <td>{{ "%.4f"|format(f.contribution) if f.contribution is not none else "" }}</td></tr>
-   {% endfor %}</tbody>
-@@ -48,7 +48,9 @@
- <ul class="feedback">{% for f in x.feedback %}<li><strong>{{ f.viewer }}</strong>: {{ f.answer.replace("_", " ") }} ({{ f.source }}, {{ f.at }})</li>{% endfor %}</ul>{% endif %}
+diff --git a/src/recommender/console/views_picks.py b/src/recommender/console/views_picks.py
+index 0083176..18f33d9 100644
+--- a/src/recommender/console/views_picks.py
++++ b/src/recommender/console/views_picks.py
+@@ -20,6 +20,7 @@ from fastapi import HTTPException, Path, Query, Request
  
- <h2>Owner rules and feedback multipliers</h2>
--<p>{{ show(x.rules) }} · {{ show(x.multipliers) }}</p>
-+{% if x.rules is string %}<p>{{ show(x.rules) }}</p>{% else %}
-+<ul>{% for r in x.rules %}<li>{{ r.kind|capitalize }}: {{ r.target }} (saved {{ r.created }}): {{ r.effect }}</li>{% endfor %}</ul>{% endif %}
-+<p>{{ show(x.multipliers) }}</p>
+ from ..db import DB
+ from ..explain import SOURCE_WORDS, explain
++from ..explainer.facts import what_it_is
+ from ..feedback.schedule import TZ
  
- {% if x.gaps %}<h2>What isn't recorded</h2>
- <ul class="gaps">{% for g in x.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
-diff --git a/src/recommender/explain.py b/src/recommender/explain.py
-index dc9b4e3..4a6b07f 100644
---- a/src/recommender/explain.py
-+++ b/src/recommender/explain.py
-@@ -26,6 +26,7 @@ from . import archive
- from .archive import ArchiveMiss, ArchiveTmdb
- from .config import Config
- from .db import DB
-+from .feedback.schedule import TZ
- from .lineage import ENGINE_SECTIONS, display_names, recorded_picks, viewer_name
- from .rules import PickRules, SeedExclusions
- from .pipeline import run_cycle
-@@ -37,6 +38,20 @@ NO_LINEAGE_GAPS = ["seed weights not recorded for this run", "runners-up not rec
- SOURCE_WORDS = {"seed_recs": "recommended from a seed title", "discover": "highly rated in a favourite genre",
-                 "new_release": "a new release", "trending": "trending this week", "llm": "suggested by the LLM",
-                 "anticipated": "admitted as an anticipated sequel", "pin": "pinned by the owner"}
-+# The only label maps for features and slots: the why page, the explainer's facts and its checker use these.
-+# Each label names what is measured, true at any value: never a claim ("well reviewed"), never the verbs the
-+# explainer's checks forbid ("similar", "watched", "finished": TMDB links are collaborative, seeds come from
-+# engaged viewers, E2.4/E2.5).
-+FEATURE_WORDS = {
-+    "seed_affinity": "TMDB recommendation links from seed titles",
-+    "taste": "fit with the household's genres and languages",
-+    "quality": "vote-weighted TMDB rating",
-+    "breadth": "how many viewers engaged with its seed titles",
-+    "freshness": "how recent it is",
-+    "discovery": "rating relative to how few votes it has",
-+    "saturation": "how widely known it already is",
-+}
-+SLOT_WORDS = {"new_release": "new-release slot", "mmr": "regular slot", "pin": "pinned by the owner"}
+ LIBRARIES = {"movie": "Movies", "tv": "TV", "anime_tv": "Anime", "anime_movie": "Anime Movies"}
+@@ -86,10 +87,12 @@ def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True
+ 
+ def why_context(db: DB, *, rec_id: int | None = None, run_id: int | None = None, media_type: str | None = None,
+                 tmdb_id: int | None = None) -> dict[str, Any]:
+-    """`explain`'s dict, untouched (KEYS), plus `not_live` for dry runs and previews."""
++    """`explain`'s dict, untouched (KEYS), plus `not_live` for dry runs and previews, the library's name and
++    `tmdb` ("From TMDB", read from the cache only)."""
+     d = explain(db, rec_id=rec_id, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
+     return {"x": d, "not_live": d["run_kind"] in NOT_LIVE_KINDS,
+-            "library": LIBRARIES.get(d["lane"], d["lane"])}
++            "library": LIBRARIES.get(d["lane"], d["lane"]),
++            "tmdb": what_it_is(db, d["media_type"], d["tmdb_id"])}      # "From TMDB": cache only, never a fetch
  
  
- class ReplayUnavailable(Exception):
-@@ -295,6 +310,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
-         out["reason"] = "no reason: ranked but not picked"
-     if outcome in ("picked", "pinned"):
-         out["pick"] = {"order": cand["pick_rank"], "slot": cand["slot"] or "mmr",
-+                       "slot_words": SLOT_WORDS.get(cand["slot"] or "mmr", cand["slot"] or "mmr"),
-                        "diversity_penalty": cand["mmr_penalty"] if cand["mmr_penalty"] is not None else 0.0}
-         if rec is None and run["kind"] not in ("dry-run", "preview"):   # previews are "not live" too
-             out["added"] = "not added (see the run report)"
-@@ -302,6 +318,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
-         out["pick"] = f"not picked: ranked {cand['rank']} of {ranked_total}"
-     else:
-         out["pick"] = f"not picked: {dropped}"
-+    out["rules"] = _rules(db, run_id, (media_type, tmdb_id), lane)
-     if not out["seeds"]:                        # never blank (M1.5): say why there are none
-         src = out["sources"]
-         out["seeds"] = "no seed titles led here: found by " + (
-@@ -334,12 +351,59 @@ def _weights(db: DB, run_id: int) -> dict[str, float] | None:
-         return None
- 
- 
-+def _rules(db: DB, run_id: int, pick_key: tuple, lane: str) -> list[dict] | str:
-+    """The owner rules whose effect in this run concerns this pick (`rules.touches`), worded like the run
-+    report (`rules.effect_words`), never the owner's note; else a message saying why there are none."""
-+    from .rules import KIND_WORDS, effect_words, touches
-+    from .profile import GENRE_NAMES
-+    try:
-+        rows = db.conn.execute(
-+            "SELECT rr.effect, rr.detail, r.kind, r.title, r.genre_id, r.media_type, r.tmdb_id, r.created_at"
-+            " FROM run_rule rr JOIN owner_rule r ON r.id = rr.rule_id WHERE rr.run_id = ? ORDER BY r.id", (run_id,)).fetchall()
-+    except sqlite3.OperationalError as e:
-+        if "no such table" not in str(e):     # only a DB from before v5; anything else is a real error
-+            raise
-+        return "owner rule effects not recorded for this run"
-+    titles = {(c["media_type"], c["tmdb_id"]): c["title"] for c in db.conn.execute(
-+        "SELECT media_type, tmdb_id, title FROM candidate WHERE run_id = ?", (run_id,))}
-+
-+    def name(key):
-+        return titles.get(tuple(key)) or "a title not in this run"      # never a TMDB id in the facts
-+    out = []
-+    for r in rows:
-+        key = (r["media_type"], r["tmdb_id"]) if r["tmdb_id"] is not None else None
-+        if not touches(key, r["effect"], r["detail"], pick_key, lane):
-+            continue
-+        target = (GENRE_NAMES.get(r["genre_id"]) or f"genre {r['genre_id']}") if r["kind"] == "seed_genre" else r["title"]
-+        out.append({"kind": KIND_WORDS.get(r["kind"], r["kind"]), "target": target,
-+                    "created": dt.datetime.fromtimestamp(r["created_at"], TZ).strftime("%Y-%m-%d"),
-+                    "effect": effect_words(r["effect"], r["detail"], name)})
-+    if out:
-+        return out
-+    if rows:
-+        return "no owner rule touched this pick in this run"
-+    # no run_rule rows: say "none in force" only when the run's inputs show none were active (previews and
-+    # runs whose effect recording failed have rules but no rows)
-+    ri = db.conn.execute("SELECT r.kind, ri.inputs FROM run r LEFT JOIN run_input ri ON ri.run_id = r.id"
-+                         " WHERE r.id = ?", (run_id,)).fetchone()
-+    try:
-+        inputs = json.loads(ri["inputs"]) if ri and ri["inputs"] else {}
-+    except ValueError:
-+        inputs = {}
-+    o = inputs.get("owner_rules") if isinstance(inputs, dict) else None
-+    if isinstance(o, dict) and not o.get("blocks") and not o.get("pins") and not inputs.get("rules"):
-+        return "no owner rules in force for this run"
-+    if ri and ri["kind"] == "preview":
-+        return "rule effects aren't recorded for previews"
-+    return "owner rule effects not recorded for this run"
-+
-+
- def _features(feats: dict[str, float], weights: dict[str, float] | None) -> list[dict]:
-     rows = []
-     for name, value in feats.items():
-         # scoring treats a weight missing from the dict as 0 (score.py); None only when nothing was recorded
-         w = weights.get(name, 0.0) if weights is not None else None
--        rows.append({"feature": name, "value": value, "weight": w,
-+        rows.append({"feature": name, "label": FEATURE_WORDS.get(name, name.replace("_", " ")), "value": value, "weight": w,
-                      "contribution": round(w * value, 5) if w is not None else None})
-     if weights is not None:                     # biggest contributor first
-         return sorted(rows, key=lambda r: (-abs(r["contribution"]), r["feature"]))
-@@ -395,7 +459,7 @@ def render(d: dict) -> str:
-     r = d["rank"]
-     lines.append(f"Rank: {r['rank']} of {r['of']}" if isinstance(r, dict) else f"Rank: {r}")
-     p = d["pick"]
--    lines.append(f"Pick: order {p['order']}, slot {p['slot']}" if isinstance(p, dict) else f"Pick: {p}")
-+    lines.append(f"Pick: order {p['order']}, {p.get('slot_words', p['slot'])}" if isinstance(p, dict) else f"Pick: {p}")
-     if isinstance(d["seeds"], str):
-         lines.append(f"Seeds: {d['seeds']}")
-     else:
-@@ -414,7 +478,9 @@ def render(d: dict) -> str:
-     fb = d["feedback"]
-     lines.append(f"Feedback: {fb}" if isinstance(fb, str) else
-                  "Feedback: " + ", ".join(f"{x['viewer']}: {x['answer']} ({x['source']})" for x in fb))
--    lines.append(f"Rules: {d['rules']}; multipliers: {d['multipliers']}")
-+    rules = d["rules"] if isinstance(d["rules"], str) else "; ".join(
-+        f"{r['kind']} {r['target']}: {r['effect']}" for r in d["rules"])
-+    lines.append(f"Rules: {rules}; multipliers: {d['multipliers']}")
-     for g in d["gaps"]:
-         lines.append(f"Gap: {g}")
-     return "\n".join(lines)
-diff --git a/src/recommender/rules.py b/src/recommender/rules.py
-index 0b5dee4..46c3b19 100644
---- a/src/recommender/rules.py
-+++ b/src/recommender/rules.py
-@@ -599,12 +599,54 @@ EFFECT_WORDS = {"changed_outcome": "changed the picks", "applied_no_change": "ap
-                 "not_computed": "effect not computed"}
- 
- 
-+def effect_words(effect: str, detail: str | dict | None, name=None) -> str:
-+    """One rule effect in owner words: the run report and the why page both use this (one wording)."""
-+    import json
-+    d = (json.loads(detail) if isinstance(detail, str) else detail) if detail else {}
-+    name = name or (lambda key: f"{key[0]} {key[1]}")
-+    if effect.startswith("skipped:"):
-+        code = effect.split(":", 1)[1]
-+        reason = PIN_REFUSALS.get(code, code.replace("_", " "))
-+        if code == "kids_unknown":
-+            words = "skipped: the kids labels couldn't be read this run"
-+            return words + (" (it was picked anyway, as an ordinary pick; the pin is kept but will lapse next run)"
-+                            if d.get("still_picked") else ", so it's kept for the next run")
-+        return f"skipped: {reason}" + (" (it was picked anyway, as an ordinary pick)" if d.get("still_picked") else "")
-+    words = EFFECT_WORDS.get(effect, effect.replace("_", " "))
-+    if effect == "changed_outcome" and "pinned" in d:
-+        lane = LANE_WORDS.get(d.get("lane"), d.get("lane"))
-+        return words + f": pinned in {lane}" + (f", replacing {name(d['displaced'])}" if d.get("displaced") else "")
-+    if effect == "changed_outcome" and d:
-+        return words + ": " + "; ".join(
-+            f"{LANE_WORDS.get(lane, lane)} without it: " + ", ".join(
-+                (v.get("titles") or {}).get(f"{k[0]}:{k[1]}") or name(k) for k in v["without"] if k not in v["with"])
-+            for lane, v in d.items())
-+    if effect == "not_computed" and d.get("why"):
-+        return words + f" ({d['why']})"
-+    return words
-+
-+
-+def touches(rule_key: tuple | None, effect: str, detail: str | dict | None, pick_key: tuple, lane: str) -> bool:
-+    """Whether a rule's effect in a run concerns this pick: the rule's own title, the pick a pin displaced,
-+    or a title whose place in this lane's picks the rule changed (from run_rule.detail)."""
-+    import json
-+    d = (json.loads(detail) if isinstance(detail, str) else detail) if detail else {}
-+    pick = list(pick_key)
-+    if rule_key is not None and tuple(rule_key) == tuple(pick_key):
-+        return True
-+    if "pinned" in d:
-+        return d.get("displaced") == pick or d.get("pinned") == pick
-+    if effect == "changed_outcome" and isinstance(d.get(lane), dict):
-+        v = d[lane]
-+        return (pick in v.get("with", [])) != (pick in v.get("without", []))
-+    return False
-+
-+
- def owner_rules_text(exclusions: SeedExclusions | None, pick: PickRules | None, rules_by_id: dict[int, Rule],
-                      effects: dict[int, tuple[str, str | None]], titles: dict[tuple[str, int], str], *,
-                      pins_used_up: int | None = None) -> str:
-     """The run report's "Owner rules" section (M3.2, M2.2): the kids rule, every rule in force with what it
-     did, and anything that wasn't applied."""
--    import json
-     out = ["", "## Owner rules", ""]
-     if exclusions is not None and exclusions.kids is not None:
-         out.append(f"- Standing kids rule: {len(exclusions.kids)} labelled titles left out of seeds.")
-@@ -625,27 +667,7 @@ def owner_rules_text(exclusions: SeedExclusions | None, pick: PickRules | None,
-         what = (f"{KIND_WORDS[rule.kind]} of {rule.genre if rule.kind == 'seed_genre' else rule.title}"
-                 if rule else "a rule")
-         effect, detail = effects.get(rid, ("not_computed", None))
--        d = json.loads(detail) if detail else {}
--        if effect.startswith("skipped:"):
--            code = effect.split(":", 1)[1]
--            words = (f"skipped: {PIN_REFUSALS.get(code, code.replace('_', ' '))}" if code != "kids_unknown" else
--                     "skipped: the kids labels couldn't be read this run, so it's kept for the next run")
--            if d.get("still_picked"):
--                words = (f"skipped: {PIN_REFUSALS.get(code, code.replace('_', ' '))}" if code != "kids_unknown"
--                         else "skipped: the kids labels couldn't be read this run") + \
--                        " (it was picked anyway, as an ordinary pick" + (")" if code != "kids_unknown" else
--                                                                        "; the pin is kept but will lapse next run)")
--        else:
--            words = EFFECT_WORDS.get(effect, effect)
--            if effect == "changed_outcome" and "pinned" in d:
--                words += f": pinned in {d['lane']}" + (f", replacing {name(d['displaced'])}" if d.get("displaced") else "")
--            elif effect == "changed_outcome":
--                words += ": " + "; ".join(
--                    f"{lane} without it: " + ", ".join((v.get("titles") or {}).get(f"{k[0]}:{k[1]}") or name(k)
--                                                        for k in v["without"] if k not in v["with"])
--                    for lane, v in d.items())
--            elif effect == "not_computed" and d.get("why"):
--                words += f" ({d['why']})"
-+        words = effect_words(effect, detail, name)
-         out.append(f"- Rule {rid}, {what}: {words}.")
-     if pins_used_up:
-         out.append(f"- {pins_used_up} pin(s) used up by this run, used or not.")
-diff --git a/tests/test_effects.py b/tests/test_effects.py
-index 71cb73b..fb7d41e 100644
---- a/tests/test_effects.py
-+++ b/tests/test_effects.py
-@@ -175,8 +175,8 @@ def test_report_lists_rule_effects():
-     titles = {("movie", 11): "Blocked Film", ("movie", 21): "Dropped Film", ("movie", 20): "Other"}
-     t = owner_rules_text(SeedExclusions(kids=[("movie", 1)], rules=[3, 4]), PickRules(), rules, eff, titles, pins_used_up=2)
-     assert "## Owner rules" in t and "Standing kids rule: 1 labelled titles" in t
--    assert "Rule 7, block of Blocked Film: changed the picks: movie without it: Blocked Film." in t
--    assert "Rule 5, pin of Pinned Film: changed the picks: pinned in movie, replacing Dropped Film." in t
-+    assert "Rule 7, block of Blocked Film: changed the picks: Movies without it: Blocked Film." in t
-+    assert "Rule 5, pin of Pinned Film: changed the picks: pinned in Movies, replacing Dropped Film." in t
-     assert "Rule 6, pin of Kids Show: skipped: the kids labels couldn't be read this run (it was picked anyway, as an ordinary pick; the pin is kept but will lapse next run)" in t
-     assert "Rule 3, genre exclusion of Horror: applied, no change to the picks." in t
-     assert "Rule 4, seed exclusion of Seed Film: effect not computed (time budget spent)." in t
-@@ -565,7 +565,7 @@ def test_without_picks_named_from_the_counterfactual():
-                          {7: Rule(7, "block", "movie", 11, None, None, "B", None, NOW)},
-                          {7: ("changed_outcome", json.dumps({"movie": {"with": [["movie", 1]], "without": [["movie", 99]],
-                                                                        "titles": {"movie:99": "Never Seen Film"}}}))}, {})
--    assert "movie without it: Never Seen Film" in t
-+    assert "Movies without it: Never Seen Film" in t
- 
- 
- 
-diff --git a/tests/test_explain.py b/tests/test_explain.py
-index ead9e3c..eeb81bb 100644
---- a/tests/test_explain.py
-+++ b/tests/test_explain.py
-@@ -258,3 +258,212 @@ def test_scored_title_with_no_genres_is_none_not_a_bug(tmp_path):
+ def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
+diff --git a/tests/test_web_picks.py b/tests/test_web_picks.py
+index 02fe7f6..287045b 100644
+--- a/tests/test_web_picks.py
++++ b/tests/test_web_picks.py
+@@ -388,3 +388,200 @@ def test_paging_order_is_total_even_with_equal_scores(tmp_path):
      d.conn.commit()
-     out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
-     assert out["genres"] == "none" and not any(g.startswith("explain:") for g in out["gaps"])
+     seen = [r["title"] for p in (1, 2) for r in picks_context(d, now=time.time(), page=p)["rows"]]
+     assert len(seen) == len(set(seen)) == PAGE + 20
 +
 +
-+# --- pick-explainer T2: rules (per pick, one wording), plain feature and slot words ----------------------
-+import json as _json  # noqa: E402
-+
-+BANNED = ("similar", "finished", "watched", "loved", "liked", "enjoyed", "great", "best", "seen")
++# --- pick-explainer T3: "From TMDB" (cache only) --------------------------------------------------------
++_json = json
 +
 +
-+def _rule_run(tmp_path, rules=(), effects=()):
-+    """A recorded run plus owner rules and run_rule effects: rules = (id, kind, key or None, genre or None, title, note);
-+    effects = (rule id, effect, detail dict or None)."""
-+    from test_replay import recorded_run
++def _why_env(tmp_path, monkeypatch=None):
++    from test_replay import cfg as rcfg, recorded_run
++    from test_web import BASE as B, HOST as H, _secrets as sec
++
++    from recommender.console.main import build as b
 +    d, run, live = recorded_run(tmp_path)
-+    for rid, kind, key, genre, title, note in rules:
-+        d.conn.execute("INSERT INTO owner_rule (id, kind, media_type, tmdb_id, genre_id, title, note, created_at)"
-+                       " VALUES (?, ?, ?, ?, ?, ?, ?, 1796000000)",
-+                       (rid, kind, key[0] if key else None, key[1] if key else None, genre, title, note))
-+    for rid, effect, detail in effects:
-+        d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, ?, ?, ?)",
-+                       (run, rid, effect, _json.dumps(detail) if detail is not None else None))
-+    d.conn.commit()
-+    return d, run, live
-+
-+
-+def _movie(live):
-+    return next(r for r in live if r.lane == "movie")
-+
-+
-+def _x(d, run, c):
-+    from recommender.explain import explain
-+    return explain(d, run_id=run, media_type=c.media_type, tmdb_id=c.tmdb_id)
-+
-+
-+def test_rules_effects_without_notes(tmp_path):
-+    """A pin that displaced this pick: listed, worded like the run report, never with the note."""
-+    from recommender.rules import effect_words
-+    tmp = _rule_run(tmp_path)
-+    m = _movie(tmp[2])
-+    pick, other = m.picks[0].c, m.picks[1].c
-+    detail = {"lane": "movie", "pinned": [other.media_type, other.tmdb_id], "displaced": [pick.media_type, pick.tmdb_id]}
-+    d, run, live = tmp[0], tmp[1], tmp[2]
-+    d.conn.execute("INSERT INTO owner_rule (id, kind, media_type, tmdb_id, lane, title, note, created_at)"
-+                   " VALUES (5, 'pin', 'movie', ?, 'movie', 'Pinned One', 'my private note <b>x</b>', 1796000000)", (other.tmdb_id,))
-+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, 5, 'changed_outcome', ?)",
-+                   (run, _json.dumps(detail)))
-+    d.conn.commit()
-+    x = _x(d, run, pick)
-+    (r,) = x["rules"]
-+    assert (r["kind"], r["target"], r["created"]) == ("pin", "Pinned One", "2026-11-29")   # the Chicago date
-+    assert r["effect"] == effect_words("changed_outcome", detail, lambda k: {tuple((pick.media_type, pick.tmdb_id)): pick.title}.get(tuple(k), "?"))
-+    assert r["effect"].startswith("changed the picks: pinned in Movies, replacing")
-+    assert "my private note" not in _json.dumps(x)
-+
-+
-+def test_rule_in_another_lane_or_untouched_is_absent(tmp_path):
-+    d, run, live = _rule_run(tmp_path, rules=[(7, "block", ("tv", 2001), None, "Some Show", None),
-+                                              (8, "seed_genre", None, 27, None, None)],
-+                             effects=[(7, "changed_outcome", {"tv": {"with": [["tv", 9]], "without": [["tv", 2001]]}}),
-+                                      (8, "applied_no_change", None)])
-+    x = _x(d, run, _movie(live).picks[0].c)
-+    assert x["rules"] == "no owner rule touched this pick in this run"
-+
-+
-+def test_changed_outcome_in_this_lane_touches_the_pick(tmp_path):
-+    tmp = _rule_run(tmp_path)
-+    d, run, live = tmp
-+    m = _movie(live)
-+    pick = m.picks[0].c
-+    d.conn.execute("INSERT INTO owner_rule (id, kind, genre_id, created_at) VALUES (8, 'seed_genre', 27, 1796000000)")
-+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, 8, 'changed_outcome', ?)",
-+                   (run, _json.dumps({"movie": {"with": [[pick.media_type, pick.tmdb_id]], "without": [["movie", 99]],
-+                                                "titles": {"movie:99": "Other Film"}}})))
-+    d.conn.commit()
-+    (r,) = _x(d, run, pick)["rules"]
-+    assert r["target"] == "Horror" and r["effect"] == "changed the picks: Movies without it: Other Film"
-+
-+
-+@pytest.mark.parametrize("effect, detail, words", [
-+    ("skipped:kids_unknown", None, "skipped: the kids labels couldn't be read this run, so it's kept for the next run"),
-+    ("skipped:kids_unknown", {"still_picked": True}, "the pin is kept but will lapse next run"),
-+    ("skipped:already_have", {"still_picked": True}, "it was picked anyway, as an ordinary pick"),
-+    ("skipped:lane_full_of_pins", None, "skipped: lane full of pins"),
-+    ("skipped:lane_not_configured", None, "skipped: lane not configured"),
-+    ("not_computed", {"why": "a TMDB answer it needs isn't cached"}, "effect not computed (a TMDB answer it needs isn't cached)"),
-+])
-+def test_pin_effect_words_match_the_run_report(tmp_path, effect, detail, words):
-+    """A pin on this very title: its effect is listed, in the same words as the run report."""
-+    from recommender.rules import effect_words
-+    tmp = _rule_run(tmp_path)
-+    d, run, live = tmp
-+    pick = _movie(live).picks[0].c
-+    d.conn.execute("INSERT INTO owner_rule (id, kind, media_type, tmdb_id, lane, title, created_at)"
-+                   " VALUES (5, 'pin', ?, ?, 'movie', 'Me', 1796000000)", (pick.media_type, pick.tmdb_id))
-+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, 5, ?, ?)",
-+                   (run, effect, _json.dumps(detail) if detail else None))
-+    d.conn.commit()
-+    (r,) = _x(d, run, pick)["rules"]
-+    assert words in r["effect"] and r["effect"] == effect_words(effect, detail)
-+
-+
-+def test_removed_rule_still_listed_for_a_past_run(tmp_path):
-+    d, run, live = _rule_run(tmp_path)
-+    pick = _movie(live).picks[0].c
-+    d.conn.execute("INSERT INTO owner_rule (id, kind, media_type, tmdb_id, title, created_at, removed_at)"
-+                   " VALUES (7, 'seed_title', ?, ?, 'Gone Rule', 1796000000, 1797000000)", (pick.media_type, pick.tmdb_id))
-+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect) VALUES (?, 7, 'applied_no_change')", (run,))
-+    d.conn.commit()
-+    assert _x(d, run, pick)["rules"][0]["target"] == "Gone Rule"
-+
-+
-+def test_rules_messages_when_none(tmp_path):
-+    from test_replay import recorded_run
-+    d, run, live = recorded_run(tmp_path)
-+    pick = _movie(live).picks[0].c
-+    assert _x(d, run, pick)["rules"] == "owner rule effects not recorded for this run"     # a run from before T30
-+    inputs = _json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
-+    inputs["owner_rules"] = {"blocks": [], "pins": []}
-+    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (_json.dumps(inputs), run))
-+    d.conn.commit()
-+    assert _x(d, run, pick)["rules"] == "no owner rules in force for this run"
-+
-+
-+def test_db_without_owner_rule_gives_the_default_message(tmp_path):
-+    d, run, live = _rule_run(tmp_path)
-+    d.conn.execute("DROP TABLE run_rule")
-+    d.conn.commit()
-+    assert _x(d, run, _movie(live).picks[0].c)["rules"] == "owner rule effects not recorded for this run"
-+
-+
-+def test_feature_words_cover_every_weight_key_and_say_no_claims():
-+    from recommender.config import Scoring
-+    from recommender.explain import FEATURE_WORDS, SLOT_WORDS
-+    assert set(Scoring().weights) <= set(FEATURE_WORDS)
-+    assert {"new_release", "mmr", "pin"} <= set(SLOT_WORDS)
-+    for label in list(FEATURE_WORDS.values()) + list(SLOT_WORDS.values()):
-+        assert not any(w in label.lower() for w in BANNED), label
-+        assert "(" not in label                                       # no nested parentheses on the page
-+
-+
-+def test_why_page_shows_plain_labels_and_slot_words(tmp_path):
-+    from fastapi.testclient import TestClient
-+    from test_replay import cfg as rcfg
-+    from test_web import BASE, HOST, _secrets
-+
-+    from recommender.console.main import build
-+    from recommender.explain import SLOT_WORDS
-+    d, run, live = _rule_run(tmp_path)
-+    p = _movie(live).picks[0]
 +    c = rcfg()
 +    c.data_dir = tmp_path
-+    c.console.allowed_hosts = [HOST]
-+    page = TestClient(build(c, _secrets(), d)[0], base_url=BASE).get(f"/runs/{run}/why/{p.c.media_type}/{p.c.tmdb_id}").text
-+    assert "TMDB rating" in page and "(quality)" in page
-+    assert f"({SLOT_WORDS[p.slot]}, diversity penalty" in page and "(mmr," not in page
++    c.console.allowed_hosts = [H]
++    app = b(c, sec(), d)[0]
++
++    class NoNetwork:                                              # any TMDB call fails the test
++        def __getattr__(self, name):
++            raise AssertionError(f"TMDB called on a page view: {name}")
++    app.state.tmdb = NoNetwork()
++    if monkeypatch is not None:   # and none of our HTTP clients (TMDB, Plex, Discord...) may send anything;
++        from recommender.clients.base import BaseClient   # (the test client is httpx itself, so not httpx.Client)
++        monkeypatch.setattr(BaseClient, "_request", lambda *a, **k: (_ for _ in ()).throw(AssertionError("HTTP on a page view")))
++    from fastapi.testclient import TestClient as TC
++    return d, run, live, TC(app, base_url=B)
 +
 +
-+def test_cli_text_renders_rules_readably(tmp_path):
-+    from recommender.explain import render
-+    tmp = _rule_run(tmp_path)
-+    d, run, live = tmp
-+    pick = _movie(live).picks[0].c
-+    d.conn.execute("INSERT INTO owner_rule (id, kind, media_type, tmdb_id, title, created_at)"
-+                   " VALUES (7, 'block', ?, ?, 'Me', 1796000000)", (pick.media_type, pick.tmdb_id))
-+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect) VALUES (?, 7, 'applied_no_change')", (run,))
++def _put_details(d, mt, tid, body, console=False, fetched_at=0):
++    from recommender.clients.tmdb import CONSOLE_PREFIX, Tmdb
++    key = (CONSOLE_PREFIX if console else "") + Tmdb.details_key(mt, tid)
++    d.conn.execute("INSERT OR REPLACE INTO http_cache (key, body, fetched_at) VALUES (?, ?, ?)",
++                   (key, _json.dumps(body), fetched_at))
 +    d.conn.commit()
-+    text = render(_x(d, run, pick))
-+    assert "Rules: block Me: applied, no change to the picks;" in text and "[{" not in text
 +
 +
++def test_what_it_is_from_cache_no_network(tmp_path, monkeypatch):
++    d, run, live, client = _why_env(tmp_path, monkeypatch)
++    p = live[0].picks[0].c
++    _put_details(d, p.media_type, p.tmdb_id, {"overview": "A heist goes wrong.", "release_date": "2019-05-01",
++                                              "genres": [{"id": 80}], "runtime": 118, "original_language": "ko"})
++    page = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
++    assert "From TMDB" in page and "A heist goes wrong." in page and "118 min" in page and "Korean" in page and "Crime" in page
++    assert "2019 · Crime · 118 min · Korean" in page
 +
-+def test_recorded_rules_without_effect_rows_say_not_recorded(tmp_path):
-+    """Rules were active (the inputs say so) but no run_rule rows: never "none in force"."""
++
++def test_overview_verbatim(tmp_path):
++    d, run, live, client = _why_env(tmp_path)
++    p = live[0].picks[0].c
++    text = 'Two "friends" & a <dog> — 1950s Tokyo.'
++    _put_details(d, p.media_type, p.tmdb_id, {"overview": text})
++    page = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
++    assert "Two &#34;friends&#34; &amp; a &lt;dog&gt; — 1950s Tokyo." in page        # verbatim, escaped
++
++
++def test_no_overview_message_page_unaffected(tmp_path):
++    d, run, live, client = _why_env(tmp_path)
++    p = live[0].picks[0].c
++    d.conn.execute("DELETE FROM http_cache")
++    d.conn.commit()
++    r = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}")
++    assert r.status_code == 200 and "No TMDB description stored for this title." in r.text and "Score" in r.text
++    _put_details(d, p.media_type, p.tmdb_id, {"genres": []})
++    assert "TMDB has no description" in client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
++    _put_details(d, p.media_type, p.tmdb_id, {})
++    assert "doesn&#39;t know this title" in client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
++
++
++def test_details_key_same_as_tmdb_details(tmp_path):
++    from cycle_fixture import fixture_transport
++
++    from recommender.clients.tmdb import CONSOLE_PREFIX, ConsoleCacheView, Tmdb, cached_details
++    from recommender.db import DB
++    d = DB(tmp_path / "e.db")
++    t = Tmdb("k", d, transport=fixture_transport([]), retries=0)
++    t.details("movie", 1001)
++    assert d.conn.execute("SELECT 1 FROM http_cache WHERE key = ?", (Tmdb.details_key("movie", 1001),)).fetchone()
++    d.conn.execute("UPDATE http_cache SET fetched_at = 0")         # any age
++    d.conn.commit()
++    assert cached_details(d, "movie", 1001)["id"] == 1001
++    Tmdb("k", ConsoleCacheView(d), transport=fixture_transport([]), retries=0).details("tv", 2001)
++    assert d.conn.execute("SELECT 1 FROM http_cache WHERE key = ?", (CONSOLE_PREFIX + Tmdb.details_key("tv", 2001),)).fetchone()
++    assert cached_details(d, "tv", 2001)["id"] == 2001              # the console's own row is found too
++    assert cached_details(d, "movie", 999999) is None
++
++
++def test_runtime_or_seasons_and_language_name(tmp_path):
++    from recommender.db import DB
++    from recommender.explainer.facts import what_it_is
++    d = DB(tmp_path / "e.db")
++    _put_details(d, "tv", 7, {"first_air_date": "2020-01-01", "number_of_seasons": 3, "original_language": "xx",
++                              "genres": [{"id": 18}]})
++    w = what_it_is(d, "tv", 7)
++    assert (w["seasons"], w["language"], w["year"], "runtime" in w) == (3, "No language", 2020, False)   # TMDB's "xx"
++    _put_details(d, "tv", 6, {"original_language": "qq"})
++    assert what_it_is(d, "tv", 6)["language"] == "qq"                         # a truly unknown code, shown as is
++    _put_details(d, "tv", 8, {"seasons": [{"season_number": 0}, {"season_number": 1}, {"season_number": 2}]})
++    assert what_it_is(d, "tv", 8)["seasons"] == 2                  # specials don't count
++    _put_details(d, "movie", 9, {"runtime": 0, "original_language": "ja"})
++    w = what_it_is(d, "movie", 9)
++    assert w["runtime"] is None and w["language"] == "Japanese"
++
++
++def test_t3_fresher_row_wins_and_empty_vs_missing(tmp_path):
++    from recommender.db import DB
++    from recommender.explainer.facts import what_it_is
++    d = DB(tmp_path / "e.db")
++    _put_details(d, "movie", 5, {"overview": "console text"}, console=True, fetched_at=10)
++    assert what_it_is(d, "movie", 5)["overview"] == "console text"          # console row alone is used, any age
++    _put_details(d, "movie", 5, {"overview": "old engine text"}, fetched_at=5)
++    assert what_it_is(d, "movie", 5)["overview"] == "console text"          # the fresher row wins
++    _put_details(d, "movie", 5, {"overview": "new engine text"}, fetched_at=20)
++    assert what_it_is(d, "movie", 5)["overview"] == "new engine text"
++    _put_details(d, "movie", 6, {})                                         # TMDB doesn't know the id
++    assert "doesn't know" in what_it_is(d, "movie", 6)["missing"]
++    assert what_it_is(d, "movie", 77)["missing"] == "No TMDB description stored for this title."
++    _put_details(d, "movie", 9, {}, fetched_at=1)                           # a stale "unknown" never hides a later answer
++    _put_details(d, "movie", 9, {"overview": "x"}, console=True, fetched_at=2)
++    assert what_it_is(d, "movie", 9)["overview"] == "x"
++
++
++def test_t3_tv_page_shows_seasons_and_year(tmp_path, monkeypatch):
++    d, run, live, client = _why_env(tmp_path, monkeypatch)
++    tv = next(r for r in live if r.lane == "tv").picks[0].c
++    for n, words in ((1, "1 season"), (3, "3 seasons")):
++        _put_details(d, tv.media_type, tv.tmdb_id, {"first_air_date": "2018-04-01", "number_of_seasons": n,
++                                                    "genres": [{"id": 18}], "original_language": "en"})
++        page = client.get(f"/runs/{run}/why/{tv.media_type}/{tv.tmdb_id}").text
++        assert f"2018 · Drama · {words} · English" in page and "1 seasons" not in page
++
++
++def test_t3_malformed_body_keeps_the_page(tmp_path, monkeypatch):
++    d, run, live, client = _why_env(tmp_path, monkeypatch)
++    p = live[0].picks[0].c
++    _put_details(d, p.media_type, p.tmdb_id, {"genres": [{"name": "no id"}], "overview": "x"})
++    r = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}")
++    assert r.status_code == 200 and "can&#39;t be read" in r.text and "Score" in r.text
++
++
++def test_t3_tv_seasons_listed_year_languages(tmp_path):
++    from recommender.db import DB
++    from recommender.explainer.facts import LANGUAGES, language_name, what_it_is
++    d = DB(tmp_path / "e.db")
++    _put_details(d, "tv", 1, {"seasons": [{"season_number": 1}, {"season_number": 2}, {"season_number": 3}]})
++    w = what_it_is(d, "tv", 1)
++    assert w["seasons"] == 3 and "runtime" not in w and w["year"] is None
++    _put_details(d, "tv", 2, {"seasons": [{"season_number": 0}]})
++    assert what_it_is(d, "tv", 2)["seasons"] is None                        # only specials: no count
++    _put_details(d, "movie", 3, {"release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [
++        {"release_date": "2001-03-04T00:00:00.000Z"}]}]}})
++    assert what_it_is(d, "movie", 3)["year"] is None                        # year_of reads release_date only
++    assert language_name("ja") == LANGUAGES["ja"] == "Japanese"
++    assert language_name("zz") == "zz" and language_name("") is None and language_name(None) is None
++    _put_details(d, "movie", 4, {"original_language": ""})
++    assert what_it_is(d, "movie", 4)["language"] is None
++
++
++def test_t3_script_overview_escaped_and_no_network_on_dry_run_and_rec_route(tmp_path):
++    d, run, live, client = _why_env(tmp_path)
++    p = live[0].picks[0].c
++    _put_details(d, p.media_type, p.tmdb_id, {"overview": "<script>alert(1)</script><b>x</b>"})
++    page = client.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
++    assert "<script>alert(1)" not in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page and "<b>x</b>" not in page
++    rid = d.conn.execute(
++        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources, reason, features,"
++        " added_at, status) VALUES (?, 'movie', ?, ?, 'Rec Route', 2020, 0.5, '[]', NULL, '{}', ?, 'added')",
++        (run, p.media_type, p.tmdb_id, time.time())).lastrowid
++    d.conn.commit()
++    r = client.get(f"/picks/{rid}")                                         # rec_id route: cache only (NoNetwork tmdb)
++    assert r.status_code == 200 and "&lt;script&gt;" in r.text and "From TMDB" in r.text
++
++
++def test_t3_dry_run_pick_uses_cache_only(tmp_path):
 +    from test_replay import recorded_run
-+    d, run, live = recorded_run(tmp_path)
-+    pick = _movie(live).picks[0].c
-+    inputs = _json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
-+    inputs["owner_rules"] = {"blocks": [["movie", 1, 7]], "pins": []}
-+    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (_json.dumps(inputs), run))
++    from test_web_picks import client_for
++    d, run, live = recorded_run(tmp_path, kind="dry-run")
++    p = live[0].picks[0].c
++    _put_details(d, p.media_type, p.tmdb_id, {"overview": "Dry text."})
++    _, c = client_for(tmp_path, d)
++    c.app.state.tmdb = None
++    page = c.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
++    assert "Not live" in page and "Dry text." in page
++    d.conn.execute("DELETE FROM http_cache")
 +    d.conn.commit()
-+    assert _x(d, run, pick)["rules"] == "owner rule effects not recorded for this run"
-+    inputs["owner_rules"] = {"blocks": [], "pins": []}
-+    inputs["rules"] = [3]                                         # a seed rule was active
-+    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (_json.dumps(inputs), run))
-+    d.conn.commit()
-+    assert _x(d, run, pick)["rules"] == "owner rule effects not recorded for this run"
++    assert "No TMDB description stored for this title." in c.get(f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}").text
 +
 +
-+def test_preview_with_an_active_rule_says_effects_arent_recorded(tmp_path):
-+    from test_replay import recorded_run
-+    d, run, live = recorded_run(tmp_path)
-+    pick = _movie(live).picks[0].c
-+    inputs = _json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
-+    inputs["owner_rules"] = {"blocks": [], "pins": [[5, "movie", "movie", 9]]}
-+    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (_json.dumps(inputs), run))
-+    d.conn.execute("UPDATE run SET kind = 'preview' WHERE id = ?", (run,))
-+    d.conn.commit()
-+    assert _x(d, run, pick)["rules"] == "rule effects aren't recorded for previews"
++def test_t3_tie_goes_to_the_engine_row_and_bad_bodies_are_logged(tmp_path, caplog):
++    from recommender.db import DB
++    from recommender.explainer.facts import what_it_is
++    d = DB(tmp_path / "e.db")
++    _put_details(d, "movie", 5, {"overview": "console"}, console=True, fetched_at=7)
++    _put_details(d, "movie", 5, {"overview": "engine"}, fetched_at=7)
++    assert what_it_is(d, "movie", 5)["overview"] == "engine"
++    _put_details(d, "movie", 6, {"genres": [{"name": "no id"}]})
++    what_it_is(d, "movie", 6)
++    assert any("movie 6 can't be read" in r.getMessage() for r in caplog.records)
+diff --git a/src/recommender/explainer/facts.py b/src/recommender/explainer/facts.py
+new file mode 100644
+index 0000000..5b3c2bc
+--- /dev/null
++++ b/src/recommender/explainer/facts.py
+@@ -0,0 +1,64 @@
++"""The facts behind a pick, for the why page and (from T5) the explainer's prompt.
++
++`what_it_is`: the "From TMDB" section (E1.1–E1.3): TMDB's overview verbatim, the year, genres, runtime
++(movie) or season count (show) and the original language by name. Read from the cache only
++(`clients.tmdb.cached_details`, any age): a page view never fetches (G2).
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Any
++
++from ..clients.tmdb import cached_details
++from ..profile import GENRE_NAMES, genres_of, year_of
++
++log = logging.getLogger(__name__)
++
++LANGUAGES = {
++    "en": "English", "ja": "Japanese", "ko": "Korean", "zh": "Chinese", "cn": "Cantonese", "fr": "French",
++    "es": "Spanish", "de": "German", "it": "Italian", "pt": "Portuguese", "hi": "Hindi", "ta": "Tamil",
++    "te": "Telugu", "ml": "Malayalam", "th": "Thai", "id": "Indonesian", "tl": "Tagalog", "vi": "Vietnamese",
++    "ru": "Russian", "pl": "Polish", "sv": "Swedish", "da": "Danish", "no": "Norwegian", "nb": "Norwegian",
++    "fi": "Finnish", "nl": "Dutch", "tr": "Turkish", "ar": "Arabic", "he": "Hebrew", "fa": "Persian",
++    "el": "Greek", "cs": "Czech", "hu": "Hungarian", "ro": "Romanian", "uk": "Ukrainian", "is": "Icelandic",
++    "xx": "No language",                                                   # TMDB's code for wordless films
++}
++NO_DETAILS = "No TMDB description stored for this title."                 # spec E1.3, word for word
 +
 +
-+def test_effect_names_never_carry_a_tmdb_id(tmp_path):
-+    d, run, live = _rule_run(tmp_path)
-+    m = _movie(live)
-+    pick = m.picks[0].c
-+    d.conn.execute("INSERT INTO owner_rule (id, kind, genre_id, created_at) VALUES (8, 'seed_genre', 27, 1796000000)")
-+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, 8, 'changed_outcome', ?)",
-+                   (run, _json.dumps({"movie": {"with": [[pick.media_type, pick.tmdb_id]], "without": [["movie", 987654]]}})))
-+    d.conn.commit()
-+    (r,) = _x(d, run, pick)["rules"]
-+    assert "987654" not in r["effect"] and "a title not in this run" in r["effect"]
++def language_name(code: str | None) -> str | None:
++    if not code:
++        return None
++    return LANGUAGES.get(code, code)
++
++
++def what_it_is(db: Any, media_type: str, tmdb_id: int) -> dict[str, Any]:
++    """{"overview", "year", "genres", "runtime" | "seasons", "language"} from the cached details, or
++    {"missing": message} when the cache has nothing (or TMDB doesn't know the title)."""
++    try:
++        return _what_it_is(cached_details(db, media_type, tmdb_id), media_type)
++    except (TypeError, ValueError, KeyError, AttributeError) as e:   # a malformed stored body: the page still renders
++        log.warning("stored TMDB details for %s %s can't be read (%s)", media_type, tmdb_id, type(e).__name__)
++        return {"missing": "TMDB's stored details for this title can't be read."}
++
++
++def _what_it_is(d: Any, media_type: str) -> dict[str, Any]:
++    if not d:
++        return {"missing": NO_DETAILS if d is None else "TMDB doesn't know this title any more."}
++    out: dict[str, Any] = {
++        "overview": (d.get("overview") or "").strip() or None,
++        "year": year_of(d),
++        "genres": [GENRE_NAMES.get(g, str(g)) for g in genres_of(d)],
++        "language": language_name(d.get("original_language")),
++    }
++    if media_type == "movie":
++        out["runtime"] = d.get("runtime") or None
++    else:
++        out["seasons"] = d.get("number_of_seasons") or len([s for s in d.get("seasons") or [] if s.get("season_number")]) or None
++    parts = [str(out["year"]) if out["year"] else None, ", ".join(out["genres"]) or None,
++             f"{out['runtime']} min" if out.get("runtime") else None,
++             (f"{out['seasons']} season" + ("s" if out["seasons"] != 1 else "")) if out.get("seasons") else None,
++             out["language"]]
++    out["line"] = " · ".join(p for p in parts if p)                # the muted line, without stray separators
++    return out

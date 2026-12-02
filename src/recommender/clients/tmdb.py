@@ -45,16 +45,27 @@ class Tmdb(BaseClient):
             self.recorder.add(key, body)
         return body
 
+    @staticmethod
+    def details_path(media_type: str, tmdb_id: int) -> tuple[str, dict]:
+        extra = "external_ids,release_dates,keywords" if media_type == "movie" else "external_ids,content_ratings,keywords"
+        return f"/{media_type}/{tmdb_id}", {"append_to_response": extra}
+
+    @classmethod
+    def details_key(cls, media_type: str, tmdb_id: int) -> str:
+        """The cache key `details` reads and writes: the one place it's built for readers of the cache too."""
+        path, params = cls.details_path(media_type, tmdb_id)
+        return cls.cache_key(path, **params)
+
     def details(self, media_type: str, tmdb_id: int) -> dict:
         """movie|tv details with external ids and release dates; cached 30 days."""
         """Returns {} for IDs TMDB no longer knows (merged or deleted entries); that answer is cached too."""
-        extra = "external_ids,release_dates,keywords" if media_type == "movie" else "external_ids,content_ratings,keywords"
+        path, params = self.details_path(media_type, tmdb_id)
         try:
-            return self.cached(f"/{media_type}/{tmdb_id}", 30 * DAY, append_to_response=extra)
+            return self.cached(path, 30 * DAY, **params)
         except ApiError as e:
             if "HTTP 404" not in str(e):
                 raise
-            self.db.cache_put(self.cache_key(f"/{media_type}/{tmdb_id}", append_to_response=extra), {})
+            self.db.cache_put(self.cache_key(path, **params), {})
             return {}
 
     def find_by_imdb(self, imdb_id: str) -> dict:
@@ -147,3 +158,14 @@ class ConsoleCacheView:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._db, name)
+
+
+def cached_details(db: Any, media_type: str, tmdb_id: int) -> dict | None:
+    """A title's TMDB details from the cache only, at any age: the fresher of the engine's row and the
+    console's own (`console:` prefix), since an old pick's engine row can be months older. Never fetches.
+    None when neither has it; {} when TMDB said it doesn't know the id."""
+    key = Tmdb.details_key(media_type, tmdb_id)
+    conn = getattr(db, "_db", db).conn
+    row = conn.execute("SELECT body FROM http_cache WHERE key IN (?, ?) ORDER BY fetched_at DESC, key = ? DESC LIMIT 1",
+                       (key, CONSOLE_PREFIX + key, key)).fetchone()     # a tie goes to the engine's row
+    return json.loads(row[0]) if row else None

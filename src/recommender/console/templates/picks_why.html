@@ -8,6 +8,12 @@
 <p class="reason">{{ x.reason }}</p>
 {% if x.rec_id %}<p><a href="/graph?rec={{ x.rec_id }}">Lineage graph</a></p>{% endif %}
 
+<h2>From TMDB</h2>
+{% if tmdb.missing %}<p class="gap">{{ tmdb.missing }}</p>{% else %}
+{% if tmdb.line %}<p class="muted">{{ tmdb.line }}</p>{% endif %}
+<p>{% if tmdb.overview %}{{ tmdb.overview }}{% else %}<span class="gap">TMDB has no description for this title.</span>{% endif %}</p>
+{% endif %}
+
 <h2>Score</h2>
 <p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·
   rank {% if x.rank is mapping %}{{ x.rank.rank }} of {{ x.rank.of }}{% else %}{{ show(x.rank) }}{% endif %}
