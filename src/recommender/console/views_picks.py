@@ -156,6 +156,8 @@ def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
                           "score": r["score"], "added": r["status"].replace("_", " "), "href": f"/picks/{r['id']}"})
     digest = db.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'digest'",
                              (run_id,)).fetchone()
+    explained = db.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'explain'",
+                                (run_id,)).fetchone()
     try:
         gaps = json.loads(run["lineage_gaps"] or "[]")
     except ValueError:
@@ -167,7 +169,9 @@ def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
             "not_live": run["kind"] in NOT_LIVE_KINDS, "picks": picks,
             # a posted digest's detail is its Discord message id: not shown on this LAN page
             "digest": ({"status": digest["status"],
-                        "detail": None if digest["status"] == "posted" else digest["detail"]} if digest else None)}
+                        "detail": None if digest["status"] == "posted" else digest["detail"]} if digest else None),
+            # the explainer's follow-up (pick-explainer T9): "5 of 7 written; 2 not: ..."
+            "explained": dict(explained) if explained else None}
 
 
 def register(app, templates, db: DB, clock) -> None:

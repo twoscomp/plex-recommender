@@ -2,7 +2,9 @@
 
 The Discord client runs on this loop too (off without a token). Background loops:
 feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
-dm_expire (T8), digest_post (T19), digest_edit (T20) and digest_status (T21), with a bot token.
+dm_expire (T8), digest_post (T19), digest_edit (T20) and digest_status (T21), with a bot token;
+explain_work, explain_batch and explain_prune (pick-explainer T9), only when `explain.enabled`, `urls.litellm`
+and LITELLM_API_KEY are all set.
 Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
 """
 
@@ -12,6 +14,7 @@ import asyncio
 import contextlib
 import logging
 import signal
+import time
 
 import uvicorn
 
@@ -26,6 +29,9 @@ from ..feedback.store import FeedbackStore
 from ..feedback.digest import DigestService
 from ..feedback.dm import DmService
 from ..feedback.watch import WatchPoller
+from ..explainer import store as explain_store
+from ..explainer.client import LiteLlm, explainer_active
+from ..explainer.service import ExplainService
 from .bot import DiscordRest, BotHolder, BotState, run_bot
 from .health import Health
 from .supervisor import Supervisor
@@ -88,6 +94,19 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
         holder.handlers["dg"] = digests.handle_select
         holder.handlers["dgc"] = digests.handle_change
         app.state.digests = digests
+    app.state.explainer = None
+    if explainer_active(cfg, secrets.litellm_api_key):
+        llm = LiteLlm(cfg.urls.litellm, secrets.litellm_api_key, cfg.explain.model)
+        explainer = ExplainService(db, store, cfg, llm)
+        # the single worker: a pass drains the queue; its RuntimeError (repeated failures) makes the supervisor
+        # back off. Health: explain_batch by age, explain_work by repeated failures (both ours, never the model's).
+        supervisor.every("explain_work", 2, explainer.work_pass, initial_delay=20)
+        supervisor.every("explain_batch", 60, explainer.batch_pass, initial_delay=60)
+        supervisor.every("explain_prune", 86400, lambda: store.write_now(
+            lambda c: explain_store.prune(c, time.time()), busy_ms=5000), initial_delay=4000)
+        app.state.explainer = explainer
+    else:
+        log.info("explainer off (explain.enabled, urls.litellm or LITELLM_API_KEY not set)")
     return app, supervisor, health
 
 
@@ -124,6 +143,11 @@ async def serve(cfg: Config, secrets: ConsoleSecrets) -> int:
             log.error("web server stopped by itself: stopping the console")
             code = 1
     finally:
+        if app.state.explainer is not None:   # the worker finishes its unit and takes no more
+            left, busy = app.state.explainer.stop()
+            if left or busy:
+                log.warning("explainer: %d queued explanation(s)%s dropped at shutdown (re-queued on opening"
+                            " or by the next batch)", left, " plus 1 in progress" if busy else "")
         for t in (loops, web):
             t.cancel()
         await asyncio.gather(loops, web, return_exceptions=True)

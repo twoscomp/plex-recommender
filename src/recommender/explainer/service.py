@@ -16,6 +16,15 @@
 - `write_missing()`: queues every live pick with no explanation row yet, at most today's remaining units (an
   explanation from older facts is replaced when its page is opened, E5.5).
 - `about_on()` / `set_about(on)`: the About switch, `kv.explain_about`, on by default (E1.8).
+- `batch_pass()` (T9, every 60 s, plan §2.5): while a post-run window is open (`batch_window_h` after a live run
+  that finished ok, triggered by the schedule, by hand or a top-off), queue that run's picks without a current
+  ok explanation, then every other live pick without one, newest first, within today's remaining units. Per pick
+  and window at most 2 units: a model failure is retried after 10 minutes, a withheld result not until the next
+  window (or a click). It upserts the run's follow-up line (`run_followup`, kind 'explain').
+- `stop()`: the console is stopping: the worker finishes its current unit and drains no more.
+A withheld pick is re-batched in a later window once; after two withheld results for the same facts it waits
+for a click, so a pick that always withholds can't spend a unit in every window (T9 review). A pick settled in
+a window isn't re-checked in that window (a facts change mid-window is picked up on opening or next window).
 
 Each unit has one deadline: an on-demand unit gets `timeout_s` in all (E4.3, the page polls for 75 s), a batch
 unit three batch timeouts. The required why part runs first (its retry only if 10 s are left), then About with
@@ -54,6 +63,8 @@ ABOUT_STATUS = {"ok": "ok", "unknown": "unknown_film", "withheld": "withheld", "
 NO_ANSWER_HOLD_S = 600                              # a model failure isn't retried on opening for 10 minutes
 OUR_SIDE = ("busy", "error", "not_saved")           # never block a retry
 MAX_ERRORS = 3                                      # unit errors in a row before a pass gives up
+TRIGGERS = ("schedule", "manual", "topoff")         # the live runs that open a post-run window
+MAX_WITHHELD = 2                                    # withheld results for the same facts before the batch stops
 Key = tuple[int, str, int]
 
 
@@ -81,6 +92,8 @@ class ExplainService:
         self._jobs: dict[Key, Job] = {}
         self._errors = 0                              # unit errors in a row, across passes (a success resets it)
         self.save_busy_ms: int | None = None          # None: the connection's 30 s (tests shorten it)
+        self._stopping = False
+        self._window: dict[str, Any] = {"run_id": None, "start": 0.0, "units": {}, "settled": set(), "limited": set()}
         self._seq = 0
 
     # --- the queue --------------------------------------------------------------------------------------
@@ -155,7 +168,7 @@ class ExplainService:
 
     def _drain(self) -> int:
         n = 0
-        while (nxt := self._next()) is not None:
+        while not self._stopping and (nxt := self._next()) is not None:
             key, job = nxt
             try:
                 state, detail = self._unit(key, job.origin)
@@ -174,6 +187,12 @@ class ExplainService:
                 # (the streak carries over: after the backoff each pass tries one unit until one succeeds)
                 raise RuntimeError(f"explainer: {self._errors} units failed in a row; {self.queued()} left queued")
         return n
+
+    def stop(self) -> tuple[int, bool]:
+        """Drain no more units (the current one finishes, if the process lives long enough). Returns how many
+        stay queued (lost with the process) and whether a unit is in progress."""
+        self._stopping = True
+        return self.queued(), self._worker.locked()
 
     def queued(self) -> int:
         with self._lock:
@@ -196,7 +215,7 @@ class ExplainService:
             return "skipped", "not a pick of this run"
         x = explain(self.db, run_id=run_id, media_type=mt, tmdb_id=tid)
         facts = build_facts(self.db, x)
-        if origin != "rewrite" and self._current(key, facts["facts_hash"]):
+        if origin != "rewrite" and self._current(key, facts["facts_hash"], ok_only=origin == "batch"):
             return "done", "exists"                   # written meanwhile (a click raced the batch): no second unit
         now = self.clock()
         try:
@@ -269,9 +288,12 @@ class ExplainService:
             " SELECT 1 FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ? AND outcome IN ('picked', 'pinned')"
             " LIMIT 1", (run_id, media_type, tmdb_id) * 2).fetchone())
 
-    def _current(self, key: Key, facts_hash: str) -> bool:
+    def _current(self, key: Key, facts_hash: str, ok_only: bool = False) -> bool:
+        """A current row for these facts and prompt. The batch counts only an ok one: a withheld pick is retried
+        in the next window (§2.5); a click on a withheld pick changes it only through Try again (a rewrite)."""
         r = store.current_for(self.db.conn, *key)
-        return bool(r and r["facts_hash"] == facts_hash and r["prompt_version"] == prompt.PROMPT_VERSION)
+        return bool(r and r["facts_hash"] == facts_hash and r["prompt_version"] == prompt.PROMPT_VERSION
+                    and (not ok_only or r["why_status"] == "ok"))
 
     def _finish(self, attempt: int, outcome: str, calls: int, detail: str | None) -> None:
         try:
@@ -339,3 +361,174 @@ class ExplainService:
 
     def set_about(self, on: bool) -> None:
         self.store.write_now(lambda c: kv_set(c, ABOUT_KEY, "on" if on else "off"), busy_ms=BUSY_MS)
+
+    # --- the post-run batch (T9) ------------------------------------------------------------------------
+
+    def window_run(self) -> tuple[int, float] | None:
+        """The live run whose post-run window is open now, and when it finished, or None. A live run with no
+        trigger (its lineage write failed) counts too: it's still that week's run (T9 review)."""
+        since = self.clock() - self.cfg.explain.batch_window_h * 3600
+        r = self.db.conn.execute(
+            "SELECT id, finished_at FROM run WHERE kind = 'run' AND status = 'ok'"
+            " AND (run_trigger IN (?, ?, ?) OR run_trigger IS NULL)"
+            " AND finished_at IS NOT NULL AND finished_at >= ? ORDER BY finished_at DESC LIMIT 1",
+            TRIGGERS + (since,)).fetchone()
+        return (r[0], r[1]) if r else None
+
+    def batch_pass(self) -> dict[str, Any]:
+        win = self.window_run()
+        queued, errors = 0, 0
+        if win is not None:
+            queued, errors = self._queue_window(*win)
+        # every follow-up still "writing" is kept up to date after its window closes (T9 review)
+        open_lines = {r[0] for r in self.db.conn.execute(
+            "SELECT run_id FROM run_followup WHERE kind = 'explain' AND status = 'writing'")}
+        for run_id in open_lines | ({win[0]} if win else set()):
+            self._write_followup(run_id)
+        if errors:
+            log.warning("explainer: %d pick(s) couldn't be checked in this batch pass", errors)
+        return {"window": win[0] if win else None, "queued": queued, "errors": errors}
+
+    def _queue_window(self, run_id: int, started: float) -> tuple[int, int]:
+        w = self._window
+        if w["run_id"] != run_id:                       # a new window: fresh per-pick unit counts
+            w.update(run_id=run_id, start=started, units={}, settled=set(), limited=set())
+        left = self.cfg.explain.daily_limit - store.units_today(self.db.conn, self.clock()) - self.queued()
+        queued, errors = 0, 0
+        now = self.clock()
+        own = set(self._run_picks(run_id))
+        for key in self._batch_order(run_id):
+            if key in w["settled"]:
+                continue
+            job = self.job(*key)
+            if job and job.state in ("queued", "writing"):
+                continue
+            # units already spent on this pick in this window, by the batch or by a click (T9 review)
+            in_window = job is not None and job.finished_at is not None and job.finished_at >= w["start"]
+            used = max(w["units"].get(key, 0), 1 if in_window else 0)
+            if in_window and job.state != "no_answer":
+                continue                                # done (ok or withheld), limit, skipped: not again this window
+            if in_window and (used >= 2 or now - job.finished_at < NO_ANSWER_HOLD_S):
+                continue                                # a model failure: once more, after 10 minutes
+            if left <= 0:                               # no units left today: don't rebuild facts that can't be used
+                w["limited"].add(key)                   # (the follow-up counts a written pick by its shown row first)
+                continue
+            try:
+                state = self._batch_state(key, own=key in own)
+            except Exception:                           # one bad pick never stalls the batch: skip and count
+                log.exception("explainer: batch couldn't check run %s %s %s", *key)
+                errors += 1
+                continue
+            if state == "settled":
+                w["settled"].add(key)
+                continue
+            self.request(*key, origin="batch")
+            if key in own and used:                     # the window run's retry goes ahead of older picks
+                self._to_front(key)
+            w["units"][key] = used + 1
+            w["limited"].discard(key)
+            queued += 1
+            left -= 1
+        return queued, errors
+
+    def _to_front(self, key: Key) -> None:
+        with self._lock:
+            batch = [j.seq for j in self._jobs.values() if j.state == "queued" and PRIORITY[j.origin] == 1]
+            job = self._jobs.get(key)
+            if job and batch:
+                job.seq = min(batch) - 1
+
+    def _run_picks(self, run_id: int) -> list[Key]:
+        return [tuple(r) for r in self.db.conn.execute(
+            "SELECT run_id, media_type, tmdb_id FROM recommendation WHERE run_id = ?", (run_id,))]
+
+    def _batch_order(self, run_id: int) -> list[Key]:
+        """That run's added picks first, then every other live pick, newest run first (the picks list's order)."""
+        rows = self.db.conn.execute(
+            "SELECT rec.run_id, rec.media_type, rec.tmdb_id FROM recommendation rec JOIN run r ON r.id = rec.run_id"
+            " WHERE r.kind = 'run' ORDER BY rec.run_id != ?, r.started_at DESC, rec.lane, rec.score DESC, rec.id",
+            (run_id,)).fetchall()
+        return [tuple(r) for r in rows]
+
+    def _batch_state(self, key: Key, own: bool) -> str:
+        """"settled" when the pick has a current ok explanation, or a current withheld one that was already
+        withheld twice for these facts: a withheld pick gets one more try in a later window, then waits for a
+        click, so a pick that always withholds can't spend a unit in every window (T9 review). Else "todo"."""
+        r = store.current_for(self.db.conn, *key)
+        if not r or r["prompt_version"] != prompt.PROMPT_VERSION or r["why_status"] not in ("ok", "withheld"):
+            return "todo"
+        x = explain(self.db, run_id=key[0], media_type=key[1], tmdb_id=key[2])
+        if r["facts_hash"] != build_facts(self.db, x)["facts_hash"]:
+            return "todo"                               # outdated (E5.1 "or with an outdated one")
+        if r["why_status"] == "ok":
+            return "settled"
+        withheld = self.db.conn.execute(
+            "SELECT COUNT(*) FROM explanation WHERE run_id = ? AND media_type = ? AND tmdb_id = ? AND facts_hash = ?"
+            " AND prompt_version = ? AND why_status = 'withheld'", key + (r["facts_hash"], prompt.PROMPT_VERSION)).fetchone()[0]
+        return "settled" if withheld >= MAX_WITHHELD else "todo"
+
+    def _shown_ok(self, key: Key) -> str | None:
+        """What the why page shows for the follow-up count (the same rule as `shown`): "ok", "withheld" or None."""
+        rows = [dict(r) for r in self.db.conn.execute(
+            "SELECT why_status, origin, facts_hash FROM explanation WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
+            " ORDER BY id DESC", key)]
+        if not rows:
+            return None
+        row = rows[0]
+        if row["why_status"] != "ok" and row["origin"] == "rewrite" and any(
+                r["why_status"] == "ok" and r["facts_hash"] == row["facts_hash"] for r in rows[1:]):
+            return "ok"
+        return row["why_status"]
+
+    def followup(self, run_id: int) -> tuple[str, str] | None:
+        """The run's explain follow-up: (status, detail), e.g. ("partial", "5 of 7 written; 2 not: model didn't
+        answer (1), withheld by the checks (1)"). None for a run with no added picks."""
+        picks = self._run_picks(run_id)
+        if not picks:
+            return None
+        limited = self._window["limited"] if self._window["run_id"] == run_id else set()
+        written, why_not = 0, {}
+        for key in picks:
+            shown = self._shown_ok(key)
+            job = self.job(*key)
+            if shown == "ok":
+                written += 1
+                continue
+            if shown == "withheld":
+                reason = "withheld by the checks"
+            elif job and job.state in ("queued", "writing"):
+                reason = "still being written"
+            elif (job and job.state == "limit") or key in limited:
+                reason = "daily limit reached"
+            elif job and job.state == "no_answer" and job.detail in OUR_SIDE:
+                reason = "not saved (database busy or an error)"
+            elif job and job.state == "no_answer":
+                reason = "model didn't answer"
+            else:
+                reason = "not tried yet"
+            why_not[reason] = why_not.get(reason, 0) + 1
+        n = len(picks)
+        detail = f"{written} of {n} written"
+        if why_not:
+            detail += f"; {n - written} not: " + ", ".join(f"{k} ({v})" for k, v in sorted(why_not.items()))
+        status = "complete" if written == n else "writing" if "still being written" in why_not else "partial"
+        return status, detail
+
+    def _write_followup(self, run_id: int) -> None:
+        line = self.followup(run_id)
+        if line is None:
+            return
+        status, detail = line
+        stored = self.db.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'explain'",
+                                      (run_id,)).fetchone()
+        if stored and tuple(stored) == (status, detail):
+            return                                      # unchanged: no write lock taken
+        try:
+            self.store.write_now(lambda c: c.execute(
+                "INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'explain', ?, ?, ?)"
+                " ON CONFLICT (run_id, kind) DO UPDATE SET status = excluded.status, detail = excluded.detail,"
+                " at = excluded.at", (run_id, status, detail, self.clock())), busy_ms=BUSY_MS)
+        except sqlite3.OperationalError as e:
+            if not is_busy(e):
+                raise
+            log.warning("explainer: database busy, follow-up for run %s not updated (next pass)", run_id)

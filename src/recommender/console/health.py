@@ -12,6 +12,8 @@ for the length of an outage and clears by itself when it's over (G3: one alert p
 - the identity sync hasn't succeeded for 3 hours, holds links for users missing from Seerr, or
   can't read some users' Seerr settings;
 - feedback writes are stuck or were lost (`FeedbackStore.problems`).
+- the explainer (only when it's on): its batch pass hasn't completed for 30 minutes, or its worker failed 3
+  passes in a row (both failures on our side; a model being down is never a condition, pick-explainer G2).
 
 Without a bot token Discord is "off", which is healthy. Problem texts carry counts, never IDs.
 """
@@ -36,7 +38,11 @@ LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a p
                 "dm_send": 30 * 60,          # DMs stuck (only when the bot token is set)
                 "digest_post": 30 * 60,      # a digest pass failing every time (only with the bot token)
                 "digest_edit": 30 * 60,      # the edit pass itself failing (DB-level); Discord errors use the sticky
-                "digest_status": 3 * 3600}   # Plex unreachable for hours: statuses and links go stale
+                "digest_status": 3 * 3600,   # Plex unreachable for hours: statuses and links go stale
+                # the explainer's batch never calls the model, so a lasting failure is ours, not a model being down
+                "explain_batch": 30 * 60}
+EXPLAIN_WORK_MAX_FAILURES = 3   # explain_work raises only after units fail on our side; an age can't work (one
+                                # pass may drain for hours), so its repeated failures are the signal
 
 
 def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:
@@ -90,6 +96,9 @@ class Health:
             since = st.last_ok_at or self.started_at
             if self.clock() - since > max_age:
                 out.append(f"{name}: no successful pass for {(self.clock() - since) / 60:.0f} min")
+        st = states.get("explain_work")
+        if st is not None and st.failures >= EXPLAIN_WORK_MAX_FAILURES:
+            out.append(f"explain_work: {st.failures} failed passes in a row ({st.last_error})")
         return out
 
     def check(self) -> tuple[bool, dict[str, Any]]:

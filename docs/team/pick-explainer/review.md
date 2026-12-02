@@ -1,14 +1,11 @@
-# Review: pick-explainer T8 ExplainService (queue, limit, storage)
+# Review: pick-explainer T9 post-run batch and the run follow-up
 
-**Final verdict: PASS** (two re-checks)
+**Final verdict: PASS** (one re-check; suite 1885 passed + 1 xfail)
 
 ## First review: CHANGES REQUESTED (all fixed)
-Majors: a busy database (or any systematic error) emptied the queue; a no_answer job blocked opening until a restart; the on-demand unit had 120 s with About first (the page polls 75 s); a busy save was never recorded as not_saved. **Fixed:** busy at claim requeues and ends the pass; no_answer held 10 minutes (our-side failures never); on demand = `timeout_s` in all with why first and the retry only with 10 s left; a busy save waits 30 s then records not_saved. Minors fixed: errors after the claim finish the attempt; write_missing means "no row yet" with correct counts; fresh seq on promotion; Rewrite mid-write kept as a follow-up; job() copies; About failure codes on the attempt. Notes: label columns (v6 undeployed), why_stale, is_pick (from the tester), a race guard.
+Majors: the follow-up line froze when the window closed (units finishing later never reached it); one pick raising in the batch stalled every pass, with no health signal (the batch never calls the model, so its failures are ours). **Fixed:** follow-ups still "writing" are recomputed every pass; per-pick try/except with an error count; `/healthz` gets `explain_batch` by age (30 min) and `explain_work` by 3 failed passes in a row. Minors fixed: "daily limit reached" for picks the batch kept out; a click in the window counts as the pick's unit (and its hold); NULL-trigger live runs open a window; the window run's retries go ahead of older picks; follow-up counts follow the shown row. Notes applied: a withheld pick is re-batched once in a later window, then waits for a click; no line for a run without picks; unchanged follow-ups take no lock; the shutdown log counts the unit in progress.
 
-## Re-check 1: CHANGES REQUESTED
-Major: stopping after 3 errors ended only the pass, not the loop. **Fixed:** the streak carries across passes and raises, so the supervisor backs off and shows the error. Minors: About skipped with too little time; Rewrite on a queued job becomes rewrite; docstring. Found meanwhile: the retry floor broke fixed per-call timeouts; it now applies to unit deadlines only.
+## Re-check: PASS
+Minor applied: no facts rebuilds once today's units are used up. Notes applied: plan §2.5 and the health docstring describe the two explainer conditions. Left as a note: LIVE_ORDER is repeated in the service (the constant lives in the console layer).
 
-## Re-check 2: PASS
-Minor applied: a Rewrite on a batch job gets a fresh seq (FIFO among clicks). Carried: T9 (build only when active, stop flag, let the error reach the supervisor, no health condition), T10 (open_pick from the POST, is_pick, why_row/why_stale/labels, Try again = rewrite on a withheld row, no 60 s promise), T11 (flags on why_row).
-
-Tester first pass: PASS (1820), mutation check on the shown() fallback; findings: non-picks spent units (fixed), the sweep still counts (intended).
+Tester first pass: PASS (1874), mutation check on the batch's ok-only rule; findings recorded in plan §2.5 or fixed.

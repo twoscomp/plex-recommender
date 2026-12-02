@@ -10,6 +10,7 @@
   <dt>Lineage</dt><dd>{{ run.lineage }}</dd>
   {% if run.config_hash %}<dt>Settings</dt><dd>version {{ run.config_hash }}</dd>{% endif %}
   {% if digest %}<dt>Digest</dt><dd>{{ digest.status }}{% if digest.detail %} · {{ digest.detail }}{% endif %}</dd>{% endif %}
+  {% if explained %}<dt>Explanations</dt><dd>{{ explained.detail }}</dd>{% endif %}
 </dl>
 {% if run.gaps %}<h2>What isn't recorded</h2><ul class="gaps">{% for g in run.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
 <h2>Picks</h2>
