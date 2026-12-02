@@ -1,0 +1,113 @@
+{
+ "good": [
+  {
+   "name": "plain",
+   "year": 2021,
+   "answer": {
+    "known": true,
+    "about": "A coastal mystery about a harbour town and a missing ferry, told over one winter."
+   }
+  },
+  {
+   "name": "general_knowledge_labelled_elsewhere",
+   "year": 2021,
+   "answer": {
+    "known": true,
+    "about": "Directed by Rian Johnson and released in 2021, a slow mystery set in a harbour town."
+   }
+  },
+  {
+   "name": "year_within_one",
+   "year": 2021,
+   "answer": {
+    "known": true,
+    "about": "Shot in 2020 and released the next spring, a quiet drama about two sisters."
+   }
+  },
+  {
+   "name": "unknown",
+   "year": 2021,
+   "answer": {
+    "known": false
+   }
+  }
+ ],
+ "bad": [
+  {
+   "name": "about_viewer",
+   "year": 2021,
+   "answer": {
+    "known": true,
+    "about": "A harbour mystery that Marisol would like."
+   },
+   "expect": [
+    "about_viewer"
+   ]
+  },
+  {
+   "name": "about_engine",
+   "year": 2021,
+   "answer": {
+    "known": true,
+    "about": "A harbour mystery picked for this server."
+   },
+   "expect": [
+    "about_engine"
+   ]
+  },
+  {
+   "name": "about_shape_long",
+   "year": 2021,
+   "answer": {
+    "known": true,
+    "about": "A harbour mystery and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more "
+   },
+   "expect": [
+    "about_shape"
+   ]
+  },
+  {
+   "name": "about_shape_braces",
+   "year": 2021,
+   "answer": {
+    "known": true,
+    "about": "{title} is a harbour mystery."
+   },
+   "expect": [
+    "about_shape"
+   ]
+  },
+  {
+   "name": "about_shape_no_known",
+   "year": 2021,
+   "answer": {
+    "about": "A harbour mystery."
+   },
+   "expect": [
+    "about_shape"
+   ]
+  },
+  {
+   "name": "about_shape_empty",
+   "year": 2021,
+   "answer": {
+    "known": true,
+    "about": ""
+   },
+   "expect": [
+    "about_shape"
+   ]
+  },
+  {
+   "name": "about_year",
+   "year": 2021,
+   "answer": {
+    "known": true,
+    "about": "A 1987 mystery about a harbour town."
+   },
+   "expect": [
+    "about_year"
+   ]
+  }
+ ]
+}

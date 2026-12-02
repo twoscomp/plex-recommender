@@ -133,8 +133,6 @@ The why call returns JSON `{"main": str, "lineage": str|null, "selection": str|n
 |---|---|---|
 | `{pick}` | *Title* | always |
 | `{seedN}` | *Seed title* | seed N exists |
-| `{seedN_finished}` | "Sam, Priya and 4 others finished *Knives Out*" | seed N has finishers |
-| `{seedN_engaged}` | "Alex started or requested *Knives Out*" (never "watched") | seed N has engaged-only viewers |
 | `{seedN_link}` | "recommended from *X* on TMDB" / "*X* is in its TMDB recommendations" | seed N |
 | `{seedN_shared}` | "shares Comedy and Mystery with *X*" | shared genres non-empty |
 | `{rank}`, `{order}` | "ranked 9th of 41 in Movies", "the 2nd Movies pick" | recorded |
@@ -143,9 +141,14 @@ The why call returns JSON `{"main": str, "lineage": str|null, "selection": str|n
 | `{higher_ranked}` | "ahead of 3 higher-ranked titles, such as *A*" | `chosen_over_higher_ranked` non-empty |
 | `{runnerN}` | *Title* | runner N |
 | `{llm_note}` | "the LLM's note said: “…”" (verbatim, quoted) | llm source + note recorded |
+| `{gaps}` | the recorded gaps, in the records' words (T6) | something is missing |
 | `{ruleN}` | "pinned by owner rule, 2 Dec" | rule effect N |
 
 #### 2.3.4 Checks (E2.8; every failure has a code and a fixture test)
+
+**Viewers are code's sentences (T6 re-review, a change to §2.3.3's token table):** `{seedN_finished}` and `{seedN_engaged}` are not model tokens. Free words next to "Marisol finished *X*" can always extend it ("…and *Y* too", across fields, by ellipsis), so code appends one sentence per listed seed and verb ("Marisol, Teodor and 2 others finished *X*." / "Linnea started or requested *X*.") **after** everything the model wrote, where nothing can follow or qualify it. That is E2.2 (b)'s "who finished them", in code's words; the model's lineage field keeps seed titles, links and shared genres. The 130-word limit counts the model's part only. Every field must end a sentence (`.`/`!`/`?`), and the sentence-level checks (similarity, strength, title-only fragments) run on the fields joined in render order. Additive words (too, also, again, both...) and time words (recently, this week...) are claims; months and weekdays are not allowlisted. A one-word outside name opening a sentence is a known gap (the caps rule skips sentence starts). Name parts come from whitespace splits only and never a common or engine word, so usernames like "the.cool.dude" or "drama queen" don't withhold everything; code's own text is checked for whole names only. Render and checks use the same NFKC-normalised text.
+
+**Principle (T6 review):** the model's own words only connect tokens. Every statement about people, titles, numbers, sources, slots, rules and gaps comes from a token. So free text may not contain people words (they, who, group, household, friends, everyone, here, crowd, staple...), viewing or feeling verbs in any tense, capitalised words outside a short allowlist (genres, languages, libraries, TMDB, LLM, TV, Plex; no months or weekdays) except a sentence's first word, outside-knowledge cues (directed, starring, award, classic...), numbers or order words (first, twice, top-ranked...), or gap wording. Names match on NFKC-folded text, accent-insensitive; each part of a multi-word name counts, and parts of 5+ characters match in any case. Added codes: `people`, `source_missing` (E2.3: each recorded source mentioned), `gap` (gap wording in free text, or a gaps field with nothing missing). `{gaps}` renders the recorded gaps; `{slot}` is a noun phrase ("in {slot}"); `{seedN_link}` reads after `{pick}` in every form. A pin claim needs the pin source or slot (a pin rule alone may have been skipped; its effect is said only by `{ruleN}`). Strength words ("mostly", "mainly") may only go with S1. Similarity words need `{seedN_shared}` for every seed in the same sentence. `findings_why` returns the words that caused each failure; `describe_findings` is the corrective retry's text.
 
 Run on the model's fields and again on the rendered text. **Any failure withholds the whole why part.**
 
@@ -156,14 +159,15 @@ Run on the model's fields and again on the rendered text. **Any failure withhold
 | `viewer_free` | Any known viewer name (`display_names(db)` values + the run's `seed_user` names, word-bounded, case-sensitive) in free text. Names appear only inside tokens, with the record's verb | E2.4, E2.8 (worst failure) |
 | `verb` | `finished`, `watched`, `started`, `requested`, `loved`, `liked`, `enjoyed`, `fans?`, `adored`, `hooked`, `favourite` (except the discover phrase) in free text | E2.4 |
 | `title_free` | A title from the facts outside a token; quotes, `*`, `_` or a capitalised multi-word run mid-sentence not in an allowlist (genres, languages, libraries, TMDB, LLM, months, weekdays) | E2.8 titles, E2.1 (no general knowledge: "Rian Johnson" fails) |
-| `claim` | Claim words need their fact: pinned/pin → pin source or rule; "new release" → slot or source; trending; LLM/"suggested"; variety/diverse → `chosen_over_higher_ranked` or penalty > 0; anticipated/sequel; "highly rated in a favourite genre" → discover; "recommended from" → seed link; rule/blocked → rule effect | E2.3, E2.8 sources/slot/pin/rule |
+| `claim` | Claim words need their fact: pinned/pin → pin source or slot (not a rule alone, T6); "new release" → slot or source; trending; LLM/"suggested"; variety/diverse → `chosen_over_higher_ranked` or penalty > 0; anticipated/sequel; "highly rated in a favourite genre" → discover; "recommended from" → seed link; rule/blocked → rule effect | E2.3, E2.8 sources/slot/pin/rule |
 | `similarity` | similar, alike, resembl*, "same tone", "in the vein" without a `{seedN_shared}` in the same field | E2.5 |
 | `raw_key` | snake_case words; raw feature, slot or source keys | E2.6 |
 | `main_factor` | `main` names a feature label other than `{top_factor}` | E2.7 |
 | `shape` | Over 130 rendered words, a newline, a heading or bullet marker, or an empty `main` | E2.9 |
 | `no_seed` | Facts have no seeds and the text mentions seeds or people here | E2.2 b, E2.8 last clause |
+| `gap` | A `gaps` field when the facts record no gaps (no `gaps`, seeds recorded, no sources or features note) (added in T6) | E2.10 |
 
-About checks: `about_viewer` (any known viewer name), `about_engine` (seed, pick(ed), server, recommend*, score, rank, slot, rule, pin, trending, LLM, engine, viewers, "people here", finished), `about_shape` (over 70 words, braces/tokens), `about_year` (a 4-digit year more than 1 from the release year: a cheap wrong-film guard for E1.6). `{"known": false}` renders "The model has no description of this title." The About prompt gets title, original title, year and kind only.
+About checks: `about_viewer` (any known viewer name), `about_engine` (seed, pick(ed), server, recommend*, score, rank, slot, rule, pin, trending, LLM, engine, viewers, "people here", finished), `about_shape` (over 70 words, braces/tokens), `about_year` (a 4-digit year more than 1 from the release year: a cheap wrong-film guard for E1.6). The About call returns `{"known": bool, "about": str|null}` (T6). `{"known": false}` renders "The model has no description of this title." `{llm_note}` (T6 decision): the engine's recorded LLM note, shown verbatim in quotes as the LLM's claim; code text, so only the viewer-name check applies to it (on the rendered pass). The About prompt gets title, original title, year and kind only.
 
 **Corrective retry:** when the why part fails, one more call to `home-ai` (the same model name; never another model) with the failure codes in plain words. It's still one unit. If it fails again, the why part is withheld with both sets of codes. The page shows E2.8's message plus the facts. The withheld count is X2's automatic part.
 
@@ -359,3 +363,4 @@ The decisions above change these lines. The main session (or the product agent) 
 - **E7.2:** "One LiteLLM virtual key (`plex-recommender`) for the engine and the console, widened to `home-ai` with a larger monthly budget. The engine's nominations also move to `home-ai`, so they may fall back to the cloud (owner decision 2026-12-01)."
 - **§5 Privacy:** the engine's nomination prompt (no usernames) may now reach a cloud model; the design's "local model only" for nominations is superseded.
 - **§6:** Q3's answer replaced as above; the Q6 reading confirmed (About on at launch).
+- **Open for the owner (T6 review, 2026-12-02): E2.2 order and E2.9 length.** Viewers are code's sentences, appended after the model's text (§2.3.4), which makes naming a friend against the wrong title impossible by construction. So "who finished them" (E2.2 b) now comes after (c) selection and (d) gaps, and the ~120-word limit (E2.9) covers the model's paragraph, with up to ~6 short viewer sentences (~50 words) on top. Options: **(A, recommended)** T10 shows the viewer sentences as a separate "Who finished the seeds" line under the paragraph, and E2.2/E2.9 are reworded to match at T14; (B) count the viewer sentences in the limit (shorter model text); (C) go back to model-written viewer clauses (reopens the E2.4 risk). Default if the owner doesn't care: A.

@@ -1,0 +1,797 @@
+{
+ "good": [
+  {
+   "name": "lineage",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} came mostly from {top_factor}.",
+    "lineage": "{pick} {seed1_link}, and it {seed1_shared}.",
+    "selection": "It was {rank} and became {order}, in {slot}.",
+    "gaps": null
+   }
+  },
+  {
+   "name": "new_release",
+   "facts": "new_release",
+   "fields": {
+    "main": "{pick} filled {slot}.",
+    "lineage": null,
+    "selection": "It was {rank} and became {order}.",
+    "gaps": null
+   }
+  },
+  {
+   "name": "diversity",
+   "facts": "diversity",
+   "fields": {
+    "main": "{pick} was chosen for variety, {higher_ranked}.",
+    "lineage": "{pick} {seed1_link}.",
+    "selection": "It was {rank}, and its diversity penalty kept the list from repeating itself.",
+    "gaps": null
+   }
+  },
+  {
+   "name": "llm",
+   "facts": "llm",
+   "fields": {
+    "main": "{pick} was suggested by the LLM: {llm_note}.",
+    "lineage": null,
+    "selection": "It was {rank}, {order}.",
+    "gaps": null
+   }
+  },
+  {
+   "name": "discover",
+   "facts": "discover",
+   "fields": {
+    "main": "{pick} came in as highly rated in a favourite genre.",
+    "lineage": null,
+    "selection": "It was {rank}.",
+    "gaps": null
+   }
+  },
+  {
+   "name": "trending",
+   "facts": "trending",
+   "fields": {
+    "main": "{pick} was trending this week on TMDB.",
+    "lineage": null,
+    "selection": "It was {rank} and became {order}.",
+    "gaps": null
+   }
+  },
+  {
+   "name": "anticipated",
+   "facts": "anticipated",
+   "fields": {
+    "main": "{pick} was admitted as an anticipated sequel.",
+    "lineage": null,
+    "selection": "It became {order}.",
+    "gaps": null
+   }
+  },
+  {
+   "name": "pin",
+   "facts": "pin",
+   "fields": {
+    "main": "{pick} was pinned: {rule1}.",
+    "lineage": null,
+    "selection": "It sits in {slot}.",
+    "gaps": null
+   }
+  },
+  {
+   "name": "multi_source",
+   "facts": "multi_source",
+   "fields": {
+    "main": "{pick} came from several places: it was trending, the LLM's pick note reads {llm_note}, and it {seed1_link}.",
+    "lineage": "It {seed1_shared}.",
+    "selection": "It was {rank}.",
+    "gaps": null
+   }
+  },
+  {
+   "name": "partial_lineage",
+   "facts": "partial_lineage",
+   "fields": {
+    "main": "{pick} was {rank} in its library.",
+    "lineage": null,
+    "selection": null,
+    "gaps": "Not everything was kept for this run: {gaps}."
+   }
+  },
+  {
+   "name": "similar_with_shared",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} is similar to {seed1}: it {seed1_shared}.",
+    "lineage": null,
+    "selection": null,
+    "gaps": null
+   }
+  },
+  {
+   "name": "one_word_title_it",
+   "facts": "title_it",
+   "fields": {
+    "main": "It was {rank}, and {pick} {seed1_link}.",
+    "lineage": null,
+    "selection": null,
+    "gaps": null
+   }
+  }
+ ],
+ "bad": [
+  {
+   "name": "token_unknown",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} came from {director}.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "token_unknown"
+   ]
+  },
+  {
+   "name": "token_absent_shared",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed2_shared}.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "token_absent"
+   ]
+  },
+  {
+   "name": "token_absent_seed3",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} came from {seed3}.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "token_absent"
+   ]
+  },
+  {
+   "name": "viewer_token",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link}.",
+    "lineage": "{seed1_finished}."
+   },
+   "expect": [
+    "token_unknown"
+   ]
+  },
+  {
+   "name": "digit",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} came from 5 seed titles.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "digit"
+   ]
+  },
+  {
+   "name": "number_word",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} came from three seed titles.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "number_word"
+   ]
+  },
+  {
+   "name": "ordinal_word",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} was the second pick.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "number_word"
+   ]
+  },
+  {
+   "name": "viewer_free",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} is one for Rosalind.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "title_free",
+    "viewer_free"
+   ]
+  },
+  {
+   "name": "viewer_free_with_verb",
+   "facts": "lineage",
+   "fields": {
+    "main": "Marisol finished {seed1}, so {pick} followed."
+   },
+   "expect": [
+    "verb",
+    "viewer_free"
+   ]
+  },
+  {
+   "name": "verb_loved",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} follows titles that were loved.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "verb"
+   ]
+  },
+  {
+   "name": "engaged_watched",
+   "facts": "lineage",
+   "fields": {
+    "main": "{seed2} was watched, and {pick} followed."
+   },
+   "expect": [
+    "verb"
+   ]
+  },
+  {
+   "name": "sentiment_enjoyed",
+   "facts": "lineage",
+   "fields": {
+    "main": "{seed1} was enjoyed."
+   },
+   "expect": [
+    "verb"
+   ]
+  },
+  {
+   "name": "title_typed",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} follows Paper Lanterns.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "title_free"
+   ]
+  },
+  {
+   "name": "director_name",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} is directed by Rian Johnson.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "title_free"
+   ]
+  },
+  {
+   "name": "quoted",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} is a \"slow burn\" mystery.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "title_free"
+   ]
+  },
+  {
+   "name": "claim_pin",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} was pinned this week.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "claim_new_release",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} is a new release.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "claim_trending",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} was trending.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "claim_llm",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} was suggested by the LLM.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "claim_variety",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} was chosen for variety.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "claim_variety_slot",
+   "facts": "new_release_ahead",
+   "fields": {
+    "main": "{pick} filled {slot} and was chosen for variety, {higher_ranked}."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "claim_anticipated",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} is an anticipated sequel.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "claim_discover",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} is highly rated in a favourite genre.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "claim_seed_link",
+   "facts": "trending",
+   "fields": {
+    "main": "{pick} was trending and recommended from a title on TMDB."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "claim_rule",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} got past a rule.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "similarity",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} is similar to {seed1}."
+   },
+   "expect": [
+    "similarity"
+   ]
+  },
+  {
+   "name": "raw_key_snake",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} scored high on seed_affinity.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "raw_key"
+   ]
+  },
+  {
+   "name": "raw_key_mmr",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} won the mmr pass.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "raw_key"
+   ]
+  },
+  {
+   "name": "main_factor",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} won on how recent it is.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "main_factor"
+   ]
+  },
+  {
+   "name": "shape_newline",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} came from {seed1}.\n{pick} fits."
+   },
+   "expect": [
+    "shape"
+   ]
+  },
+  {
+   "name": "shape_bullet",
+   "facts": "lineage",
+   "fields": {
+    "main": "- {pick} came from {seed1}."
+   },
+   "expect": [
+    "shape"
+   ]
+  },
+  {
+   "name": "shape_empty_main",
+   "facts": "lineage",
+   "fields": {
+    "main": "  ",
+    "selection": "It was {rank}.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "shape"
+   ]
+  },
+  {
+   "name": "shape_long",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} is quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite good.",
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "shape"
+   ]
+  },
+  {
+   "name": "shape_not_text",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick}.",
+    "selection": [
+     "a",
+     "list"
+    ],
+    "lineage": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "shape"
+   ]
+  },
+  {
+   "name": "no_seed_seeds",
+   "facts": "new_release",
+   "fields": {
+    "main": "{pick} filled the {slot}.",
+    "selection": "Its seeds put it at {rank}."
+   },
+   "expect": [
+    "no_seed"
+   ]
+  },
+  {
+   "name": "gap_without_gaps",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} came from {seed1}.",
+    "gaps": "Some records weren't kept."
+   },
+   "expect": [
+    "gap"
+   ]
+  },
+  {
+   "name": "no_seed_seed_word",
+   "facts": "trending",
+   "fields": {
+    "main": "{pick} was trending and came from its seeds."
+   },
+   "expect": [
+    "no_seed"
+   ]
+  },
+  {
+   "name": "people_group",
+   "facts": "trending",
+   "fields": {
+    "main": "{pick} was trending, and the group tends to go for that."
+   },
+   "expect": [
+    "people"
+   ]
+  },
+  {
+   "name": "people_they_saw",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link}. They saw {seed2}."
+   },
+   "expect": [
+    "people",
+    "verb"
+   ]
+  },
+  {
+   "name": "source_missing",
+   "facts": "multi_source",
+   "fields": {
+    "main": "{pick} {seed1_link}."
+   },
+   "expect": [
+    "source_missing"
+   ]
+  },
+  {
+   "name": "similarity_echoes",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} echoes {seed1}."
+   },
+   "expect": [
+    "similarity"
+   ]
+  },
+  {
+   "name": "similarity_wrong_seed",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} is similar to {seed2}, and it {seed1_shared}."
+   },
+   "expect": [
+    "similarity"
+   ]
+  },
+  {
+   "name": "claim_pin_rule_only",
+   "facts": "lineage_skipped_pin",
+   "fields": {
+    "main": "{pick} {seed1_link}, and it was pinned."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "claim_popular",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link} and is popular right now."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "claim_ahead_none",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link} and was chosen ahead of higher-ranked titles."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "claim_strength_other_seed",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} came mostly from {seed2}."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "number_first",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link} and was the first Movies pick."
+   },
+   "expect": [
+    "number_word"
+   ]
+  },
+  {
+   "name": "number_top_ranked",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link} and was top-ranked."
+   },
+   "expect": [
+    "number_word"
+   ]
+  },
+  {
+   "name": "outside_title_single_word",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link} and follows the Godfather."
+   },
+   "expect": [
+    "title_free"
+   ]
+  },
+  {
+   "name": "outside_knowledge",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link} and is an award-winning drama."
+   },
+   "expect": [
+    "title_free"
+   ]
+  },
+  {
+   "name": "gap_guess",
+   "facts": "partial_lineage",
+   "fields": {
+    "main": "{pick} was {rank}.",
+    "gaps": "Seed weights weren't recorded, so nothing more."
+   },
+   "expect": [
+    "gap"
+   ]
+  },
+  {
+   "name": "stray_braces",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link}, see {{pick}}."
+   },
+   "expect": [
+    "token_unknown"
+   ]
+  },
+  {
+   "name": "fragment_too",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link}; {seed2} too."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "fragment_and_title",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link}. And {seed2}."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "fragment_titles_only",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link}; {seed2}."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "cross_field_continuation",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link}",
+    "selection": "and {seed2} too."
+   },
+   "expect": [
+    "claim",
+    "shape"
+   ]
+  },
+  {
+   "name": "strength_across_fields",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} came mostly from",
+    "lineage": "{seed2}."
+   },
+   "expect": [
+    "claim",
+    "shape"
+   ]
+  },
+  {
+   "name": "time_word",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link} recently."
+   },
+   "expect": [
+    "claim"
+   ]
+  },
+  {
+   "name": "month_name",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link} in December."
+   },
+   "expect": [
+    "title_free"
+   ]
+  },
+  {
+   "name": "name_after_semicolon",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link}; Spielberg's touch shows."
+   },
+   "expect": [
+    "title_free"
+   ]
+  },
+  {
+   "name": "accented_outside_name",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link} and has an Édith Piaf song."
+   },
+   "expect": [
+    "title_free"
+   ]
+  },
+  {
+   "name": "similarity_runner",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} is like {runner1}, as it {seed1_shared}."
+   },
+   "expect": [
+    "similarity"
+   ]
+  },
+  {
+   "name": "verb_streamed",
+   "facts": "lineage",
+   "fields": {
+    "main": "{pick} {seed1_link}. {seed2} was streamed a lot."
+   },
+   "expect": [
+    "verb"
+   ]
+  }
+ ]
+}

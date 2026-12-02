@@ -1,35 +1,46 @@
-Task: T5    Date: 2026-12-02    Result: PASS
-Suite: 1451/1451 passed  (command: uv run pytest -q)   [was 1430; 21 new tests in tests/test_explain_facts.py: 31 there]
+Task: T6    Date: 2026-12-02    Result: PASS (with under-withhold findings for the reviewer; see "Findings")
+Suite: 1616 passed, 22 xfailed (strict), 0 failed  (command: uv run pytest -q)   [was 1550 passed; +66 passed and +22 strict xfails, all in tests/test_explain_check.py]
 
-New/changed tests (all in tests/test_explain_facts.py; existing T5 tests untouched):
-- test_no_seeds_message_and_no_runners_up — seeds/runners-up as strings: empty lists, 0 others, no S1 or "more seeds" line (E2.10, E3.2)
-- test_based_on_no_seeds_real_candidate — real DB with candidate_seed rows deleted: no seed lines, Slot line present (E3.2)
-- test_pinned_pick_not_ranked — rank is a string: "not ranked: pinned", no chosen-over refs, slot words kept
-- test_unpicked_pick_message_does_not_crash — pick is a string: pick_order None, "pick order not picked"
-- test_dry_run_and_preview_words[dry-run, preview] — run kind words (assertion on trigger is loose, see notes)
-- test_run_date_is_day_only — YYYY-MM-DD only, None when missing (§5)
-- test_backfill_partial_lineage_no_candidate — backfill run, no candidate row: seeds [], gaps carried, "Not recorded:" line, hash present (E2.10)
-- test_tv_pick_facts, test_tv_kind_and_anime_library_words — series / TV / Anime, language by name
-- test_seeds_engaged_only_and_finishers — engaged-only seed, finishers, forward/reverse/both link words, "finished by nobody"
-- test_renamed_viewer_changes_hash — display_names change (seed_user.display_name) changes facts_hash (E5.4)
-- test_tmdb_overview_change_does_not_change_hash_rule_effect_does — payload overview moves, hash does not; a rule effect changes it (E5.4, E5.5)
-- test_hash_changes_with_reason_and_seed_weight — hash sensitive to engine facts
-- test_payload_excludes_ids_when_present_in_explain_and_db — feedback row with Discord and Plex ids in the DB: ids and answer absent from payload and based_on; no tmdb_id/rec_id/run_id/feedback/config/note/score/added keys at any depth (§5)
-- test_llm_note_matched_by_id_not_title — same title with another id is ignored; the entry matched by result.id wins
-- test_llm_note_malformed_run_input_not_recorded[5 cases] — bad JSON, missing llm, non-list suggestions, non-dict entries: "not recorded", no exception
+New/changed tests (all appended to tests/test_explain_check.py under "adversarial probes"; existing T6 tests untouched):
+- test_viewer_names_possessive_and_punctuated_withheld[6] — "Marisol's", "Marisol’s", "Marisol-Ann", "Okonkwo's", lists of names (E2.4, E2.8)
+- test_viewer_name_inside_a_longer_word_is_not_a_name — "Marisolia" not withheld (no false withhold)
+- test_titles_and_names_in_free_text_withheld[6] — "Rian Johnson directed…" at sentence start, mid-sentence, "Knives Out", upper-case and sentence-start seed title, "the Quiet Harbour" (E2.8 titles)
+- test_number_words_hyphens_and_unicode_digits_withheld[6] — twenty-one, "twenty one", "TWO", "third-best", mathematical and Arabic-Indic digits (E2.6)
+- test_one_and_first_are_not_number_claims — no false withhold
+- test_quote_marks_withheld[5] — „“, “”, ‘’, ", ` (E2.8)
+- test_token_forms[9] — {Pick}, {PICK}, {seed0}, {seed10}, {runner0} unknown; {runner9}, {seed3}, {rule1} absent
+- test_valid_runner_token_passes_and_renders_a_title; test_field_that_is_only_a_token (incl. only-token main, token_absent in lineage, blank main = shape)
+- test_title_that_is_a_common_word_over_withholds_in_free_text — records current behaviour (see Over-withholds)
+- test_seed_title_containing_a_viewer_name — title in its token is fine; name or title typed freely still withheld, incl. a seed titled "Bea"
+- test_no_seed_sentence_is_never_checked_as_model_text — the fixed sentence would itself trip no_seed and verb; a bad model lineage field is dropped, never checked or shown; model's no-seed talk in a used field still withheld
+- test_partial_lineage_never_gets_the_fixed_sentence_and_lineage_text_is_checked
+- test_multi_source_good_output_names_each_and_passes
+- test_reasonable_text_is_not_withheld[19] — "this week", "the household's genres", "a Japanese drama", "Korean Drama", "TMDB rating", weekdays, months, "(a drama)", etc.
+- test_withheld_for_the_right_reason[3]; test_new_release_capitalised_is_also_title_free_on_a_new_release_pick (records an over-withhold)
+- test_llm_note_with_a_viewer_name_withheld_but_otherwise_not_text_checked — llm_note is code text: digits and titles pass, a viewer name is withheld, "not recorded" is token_absent
+- test_about_probes — no 4-digit year, braces, 71 words, non-bool known, blank, viewer possessive
+- Strict xfails (22 cases, each documents an under-withhold; they fail the suite if the source is fixed, so the xfail gets removed then): test_viewer_name_disguised_should_be_withheld[6], test_lowercase_title_or_single_name_should_be_withheld[5], test_other_number_forms_should_be_withheld[6], test_other_quote_marks_should_be_withheld[2], test_spaced_token_should_not_reach_the_page, test_each_source_named_when_several[2]
 
-Mutation check: changed `_llm_note` to match on the entry's title instead of `res.get("id") == tmdb_id`; test_llm_note_matched_by_id_not_title failed (1 failed, 30 passed). Restored; sha256 of src/recommender/explainer/facts.py identical before and after (b235bd30...6881), cmp identical.
+Mutation check: removed "twenty" from check._NUMBER_WORDS; test_number_words_hyphens_and_unicode_digits_withheld[It has twenty-one reasons.] and [{pick} is twenty one.] failed (2 failed, 157 passed). Restored; sha256 of src/recommender/explainer/check.py identical before and after, cmp identical.
 
-Failures: none.
+Failures: none. (First run of my own new test_about_probes failed because "{pick}" in an About text also trips about_engine; my test was wrong, fixed in the test.)
 
-Notes for the reviewer (not failures):
-- facts.py passes `x["multipliers"]` through verbatim. Today it is the fixed message "feedback multipliers not active yet". When the feedback multipliers (T35) become real data in explain(), this field will carry feedback-derived content into the payload and the hash; it needs an allowlist then. My payload test deliberately does not ban the word "feedback" in values for this reason; it bans it as a key.
-- test_dry_run_and_preview_words asserts the run kind word strictly but the trigger loosely: with run_trigger NULL, explain() gives "none (dry run)" and facts.py's TRIGGER_WORDS falls through to str(...). So the payload says "none (dry run)", fine, but the loose assertion would not catch a regression there.
-- `run.trigger` for an unknown trigger string is passed through raw (str(x["run_trigger"])), harmless today.
+Findings: UNDER-withholds (text that should be withheld and is shown). Source files unchanged; each has a strict xfail above.
+1. Viewer names are matched case-sensitively and as literal ASCII (plan §2.3.4 says case-sensitive, so by design). Passes: "marisol", "MARISOL", "Marísol", "Mari<zero-width space>sol", fullwidth "Ｍarisol", "Mari sol". Since a model that wants to name a friend must type a name, and this is "the worst failure", the reviewer should decide whether to casefold + NFKC-normalise + strip zero-width characters before matching (check.py `_has_name`). The same applies to titles (`title_free` is case-sensitive: "like paper lanterns" passes) and to the About `about_viewer` check.
+2. A single capitalised word is never a name: "directed by Villeneuve", "Villeneuve directed {pick}", "Rian directed this" pass. `_caps_ok` only checks runs of 2+ capitalised words (check.py:106-113). Only multi-word names ("Rian Johnson") are caught, so the E2.1 "no general knowledge" guard is partial.
+3. Number words stop at "twenty": "thirty-one", "hundred", "a couple", "twice", "triple" pass; so do circled digits and vulgar fractions ("②", "½"). (Spec E2.6 and plan say "two to twenty", so thirty+ is within the plan; "a couple" and "twice" are count claims the plan doesn't list.)
+4. Guillemets «…» and fullwidth quotes ＂…＂ aren't in `_MARKUP`, so they pass (the „ “ ” ‘ " ` set is caught).
+5. `{ pick }` (spaces) isn't a token (TOKEN is `\{[A-Za-z0-9_]*\}`), so it is free text: no check flags it and the owner sees literal "{ pick }". Not a grounding hole (no fact is stated) but a visible defect. Other cases ({Pick}, {PICK}, {seed0}, {seed10}) are caught as token_unknown, {runner9}/{seed3} as token_absent.
+6. E2.3 "a pick with several sources mentions each" has no check and no code: a multi_source pick whose text names only "trending", or no source at all, passes. (plan §2.3.4 has no such row, so this is a spec/plan gap rather than a coding slip; the good fixture does name all three.)
+
+Over-withholds (cost: a retry, recorded not fixed):
+- A pick titled "Up" (or "It") withholds free text with a capital "Up" ("Up next is {pick}.", "{pick} moved Up in rank.", "It fits {seed1}." for title "It") as title_free; lowercase "up" is fine. Expected from the case-sensitive whole-word title match.
+- "New Release" capitalised (two words) is title_free even on a real new-release pick; "new release" passes. A model told to say "new-release slot" via {slot} is unaffected.
+- Not over-withheld, checked: "this week", "the household's genres", "a Japanese drama", "Korean Drama", genres, TMDB, weekdays, months, "Marisolia" (word-bounded), "first", "once more", "{pick}'s a good one".
 
 Untested criteria (and why):
-- E2.3 facts side beyond the existing tests: grounding of tokens is T6.
-- "Rule effect worded with the run-aware name" (T2 carried note): facts.py does not word effects itself, it uses explain()['rules'][i]['effect']; covered by the allowlist test (effect "applied, no change to the picks"). No test for a rule that names another title, since that wording belongs to explain/rules (T2 tests).
-
-Heads-up: during my run, src/recommender/explain.py (5 lines) and facts.py (hash now 6c117ab4...) changed on disk that I did not touch (my mutation was restored byte-identical at the time). Likely the main session editing in parallel; the 1451-pass run may predate those edits, so the main session's re-run is the authority.
-Re-run after review fixes (main session): PASS, 1457/1457. seeds_recorded + seeds/sources/runners_up/features notes; top factor = first positive contribution (None without weights); links from the edge rows (0.0/NULL weights); untitled seeds/runners never show ids; run day in Chicago from started_at; gaps prefix; LANE_WORDS shared; compact names; llm_note capped. Tests: the allowlist test is now non-vacuous (a real recommendation row with feedback, present in explain()'s dict, absent from the payload; a config marker absent); three tester tests updated to the new behaviour; the owner's real Plex id replaced by a synthetic one in test data.
+- X2 counting and E2.8's page message: T8 and T10.
+- Checker behaviour on a name that is also a common word (a viewer called "Will", "Mark"): not probed; the match is case-sensitive so only the capitalised form is withheld.
+Re-run after review fixes (main session): PASS, 1665 passed + 1 strict xfail (a name split by a space, recorded). The model's words only connect tokens: viewers tokens stand alone, people words and all verb tenses withheld, any capitalised word mid-sentence outside the allowlist, outside-knowledge cues, order words, gap wording (the {gaps} token instead); names folded (NFKC, accents, any case for 5+ chars, each part of a multi-word name); similarity per sentence and per seed; pin claims need the source/slot; claim paraphrases; strength words only with S1; source_missing (E2.3); stray braces; {slot} and {seedN_link} read in every form; findings with the offending words for the retry. The tester's strict xfails are now plain passing tests.
+Re-run after the re-check (main session): PASS, 1681 passed + 1 strict xfail. Viewers are code's closing sentences (no model tokens); fields end sentences; similarity/strength/fragments on the joined text; additive and time words; no months/weekdays; name parts from whitespace only, never common/engine words; code text checked for whole names; caps on folded text, any script; ; and : aren't sentence starts; runner tokens fail similarity; render uses the normalised text; sources only from the model's words and code fact text; more passive verbs.
+Final (main session, after PASS minors): 1685 passed + 1 strict xfail (a name split by a space).
