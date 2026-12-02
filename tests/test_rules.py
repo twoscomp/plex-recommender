@@ -75,7 +75,7 @@ def test_v5_applies_on_a_v4_db_with_data(tmp_path):
     p = tmp_path / "e.db"
     _v4_db(p)
     d = DB(p)
-    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 5 == len(SCHEMA)
+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) >= 5
     tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert {"owner_rule", "run_rule"} <= tables
     cols = {r[1] for r in d.conn.execute("PRAGMA table_info(owner_rule)")}
@@ -394,7 +394,7 @@ def test_v5_is_purely_additive_existing_table_definitions_unchanged(tmp_path):
     q = "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'"
     v4 = dict(ca.execute(q).fetchall())
     v5 = dict(cb.execute(q).fetchall())
-    assert set(v5) - set(v4) == {"owner_rule", "owner_rule_active", "run_rule"}
+    assert {"owner_rule", "owner_rule_active", "run_rule"} <= set(v5) - set(v4)
     assert all(v5[k] == v4[k] for k in v4)
 
 
@@ -402,7 +402,7 @@ def test_v4_era_queries_still_work_on_a_v5_db(tmp_path):
     p = tmp_path / "e.db"
     _v4_db(p)
     d = DB(p)
-    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
     # old-engine style statements, naming only v4 columns
     rid = d.start_run("run")
     d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
@@ -425,11 +425,11 @@ def test_code_with_four_schemas_leaves_a_v5_db_alone(tmp_path, monkeypatch):
     before = {f.name for f in tmp_path.iterdir()}
     monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:4])
     old = DB(p)
-    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
     assert old.conn.execute("SELECT id FROM owner_rule").fetchall()[0][0] == rid
     assert old.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0] == 1
     assert {f.name for f in tmp_path.iterdir()} - before <= {"e.db-wal", "e.db-shm"}
-    assert not (tmp_path / "e.db.pre-v6").exists()
+    assert not (tmp_path / f"e.db.pre-v{len(SCHEMA) + 1}").exists()
 
 
 def test_pre_v5_copy_is_a_v4_snapshot_with_the_data_and_is_not_overwritten(tmp_path):

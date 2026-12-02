@@ -87,7 +87,8 @@ CREATE TABLE explanation (              -- append-only; the current one = latest
     about_text    TEXT,
     about_model   TEXT,
     based_on      TEXT NOT NULL,         -- JSON: the facts payload sent (E3.2, audit, flags)
-    first_shown_at REAL                  -- set once when a part is first rendered (X2/X2b denominators)
+    first_shown_at REAL,                 -- set once when the why part is first rendered (X2 denominator)
+    about_shown_at REAL                  -- set once when the About part is first rendered (X2b; About can be off)
 );
 CREATE INDEX explanation_pick ON explanation (run_id, media_type, tmdb_id, id);
 CREATE TABLE explanation_flag (

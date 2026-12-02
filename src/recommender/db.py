@@ -317,6 +317,51 @@ SCHEMA = [
         PRIMARY KEY (run_id, rule_id)
     );
     """,
+    # v6: the pick explainer (console; additive). v5 is frozen from the T34 deploy (796daa1).
+    """
+    CREATE TABLE explanation (                  -- append-only: the current one is the latest row for the pick
+        id              INTEGER PRIMARY KEY,
+        run_id          INT  NOT NULL,          -- the pick: live, dry-run and preview picks alike
+        media_type      TEXT NOT NULL,
+        tmdb_id         INT  NOT NULL,
+        facts_hash      TEXT NOT NULL,
+        prompt_version  INT  NOT NULL,
+        origin          TEXT NOT NULL,          -- batch | backfill | on_demand | rewrite
+        created_at      REAL NOT NULL,
+        why_status      TEXT NOT NULL,          -- ok | withheld | no_answer
+        why_template    TEXT,                   -- the model's fields with tokens (JSON), for audit
+        why_text        TEXT,                   -- rendered; NULL unless ok
+        why_failures    TEXT,                   -- JSON list of check codes (withheld)
+        why_model       TEXT,                   -- LiteLLM's reported model, or NULL
+        about_status    TEXT NOT NULL,          -- ok | unknown_film | withheld | no_answer | off
+        about_text      TEXT,
+        about_model     TEXT,
+        based_on        TEXT NOT NULL,          -- JSON: the facts payload sent (audit, flags)
+        first_shown_at  REAL,                   -- set once when the why part is first rendered
+        about_shown_at  REAL                    -- set once when the About part is first rendered (it can be off)
+    );
+    CREATE INDEX explanation_pick ON explanation (run_id, media_type, tmdb_id, id);
+    CREATE TABLE explanation_flag (
+        id              INTEGER PRIMARY KEY,
+        explanation_id  INT  NOT NULL,
+        part            TEXT NOT NULL,          -- about | why
+        note            TEXT,
+        created_at      REAL NOT NULL
+    );
+    CREATE INDEX explanation_flag_expl ON explanation_flag (explanation_id);
+    CREATE TABLE explanation_attempt (          -- one row per generation unit: the daily limit and the rates
+        id              INTEGER PRIMARY KEY,
+        at              REAL NOT NULL,
+        run_id          INT  NOT NULL,
+        media_type      TEXT NOT NULL,
+        tmdb_id         INT  NOT NULL,
+        origin          TEXT NOT NULL,
+        outcome         TEXT NOT NULL,          -- started | ok | withheld | no_answer | not_saved
+        calls           INT  NOT NULL DEFAULT 0,
+        detail          TEXT                    -- short codes only, never response bodies
+    );
+    CREATE INDEX explanation_attempt_at ON explanation_attempt (at);
+    """,
 ]
 
 
