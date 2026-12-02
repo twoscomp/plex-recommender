@@ -1,6 +1,6 @@
 ---
 feature: pick-explainer (plain-language "what is it and why was it picked" on the console)
-status: ready for the technical plan (2026-12-01). The owner answered all 6 questions; one reading to confirm (section 6), which doesn't block the plan
+status: plan approved (2026-12-01); spec updated to the owner's plan decisions. No open questions
 owner of this file: product agent
 inputs: owner request and answers 2026-12-01 (below); docs/team/console-feedback/spec.md (M1.3-M1.6, G1, G2, section 5) and plan.md (section 2.3, ConsoleSecrets); src/recommender/explain.py (the facts); src/recommender/llm.py and config.py (how the engine calls LiteLLM today); smarthomeserver docs/recommendation-engine-design.md (O11, section 4, risks)
 ---
@@ -40,7 +40,7 @@ The engine's north star (watch rate within 60 days) and the feedback response ra
 
 | User | Where they are | What they need | What they never want |
 |---|---|---|---|
-| **Owner** (the only user) | Console in a desktop browser on the LAN; phone over Tailscale (small screen, maybe away from home while the desktop sleeps) | Click through a week's picks and, for each, understand in 20 seconds what it is and why it's there, with the numbers still beside it to check | Confident "why" text that's wrong; a page that hangs waiting for a sleeping desktop; his desktop woken or his gaming session interrupted by a console click; a friend named against a title they never watched |
+| **Owner** (the only user) | Console in a desktop browser on the LAN; phone over Tailscale (small screen, maybe away from home while the desktop sleeps) | Click through a week's picks and, for each, understand in 20 seconds what it is and why it's there, with the numbers still beside it to check | Confident "why" text that's wrong; a page that hangs waiting for a sleeping desktop; a friend named against a title they never watched |
 | **Viewers** (~57 accounts) | Plex on a TV; some on Discord | Nothing in this feature. They see the template reasons in the digest and Plex summaries as today | n/a |
 
 ## 3. Scope
@@ -55,7 +55,7 @@ The engine's north star (watch rate within 60 days) and the feedback response ra
 | P4 | **The facts beside the text**: what the why part was written from, visible next to it, plus a label saying which model wrote it and when |
 | P5 | **Grounding checks** on the why part before it's shown; failing text is withheld, never shown with a warning |
 | P6 | **One model, then the facts**: the explainer calls LiteLLM's `home-ai` model. LiteLLM's own routing decides the provider (the desktop, or a cloud model when needed). If `home-ai` gives no answer, the page shows the facts alone. The page never waits for it |
-| P7 | **Pre-generation** for each live run's picks right after the run, plus on-demand generation (on opening) for any other pick, within the no-wake rule (E4.5) |
+| P7 | **Pre-generation** for each live run's picks right after the run, plus on-demand generation (on opening) for any other pick |
 | P8 | **Owner controls**: "Flag as wrong" (with optional note) and "Rewrite" |
 | P9 | **Previous / next pick** on the why page, within the same run and library order, so the owner can "click through" a week without going back to the list |
 
@@ -120,23 +120,23 @@ General, carried over from console-feedback:
 - **E3.2** Beside or directly under the why part, a compact "Based on" list shows the facts it was written from (the seeds with weights and who finished them, the sources, the slot, rank and pick order, rule effects, gaps). The full score table and seed list stay below, as today.
 - **E3.3** The template reason (the one in the digest and Plex summaries) is still shown, so the owner sees what viewers see.
 
-### E4 Never waiting, never waking
+### E4 Never waiting
 
-*As the owner, the why page is instant, whether the desktop is awake or not, and a click never wakes my desktop.*
+*As the owner, the why page is instant, whether the desktop is awake or not.*
 
 - **E4.1** The why page (facts, scores, TMDB "what it is") loads within console-feedback M1.3's 2 seconds regardless of model availability. The generated parts fill in when ready.
-- **E4.2** If no stored explanation exists and an on-demand call is allowed (E4.5), the page shows "Writing an explanation..." and asks `home-ai`. A complete answer whose why part passes E2.8 is shown and stored.
+- **E4.2** If no stored explanation exists, the page shows "Writing an explanation..." and asks `home-ai`. A complete answer whose why part passes E2.8 is shown and stored.
 - **E4.3** The on-demand time limit is about 60 seconds. Past it, or if `home-ai` gives no answer, the area says so in plain words ("Explanation unavailable: the model didn't answer. The facts below are the full record.") and offers **Try again**.
 - **E4.4** Closing or leaving the page never leaves the owner with a half-written explanation shown later; only complete, checked text is ever stored or shown.
-- **E4.5 A click never wakes the desktop** (owner decision Q3). Opening a pick, Rewrite and Try again must never wake the gaming desktop, or make it load a model while it's in use. **The technical plan must check whether a `home-ai` call can itself wake the desktop**, through wake-on-LAN or LiteLLM's routing. If it can, on-demand calls must avoid that (for example by not calling when the desktop is asleep, if that can be known without waking it). If that isn't possible, the trade-off goes to the owner in the plan's "Decisions for the owner" before build, with the options. The obvious fallback is no on-demand generation: stored text from E5, else the facts.
+- **E4.5** A click may wake the desktop (owner decision 2026-12-01: "It's fine for the system to wake my computer. That's my current setup."). Opening a pick, Rewrite and Try again always write on demand. Our code calls only `home-ai`; a failed call shows the facts with **Try again** (E4.3).
 
 ### E5 When explanations are written
 
 *As the owner, this week's picks are already explained when I open the console on Monday afternoon.*
 
-- **E5.1 After each live run.** Within 2 hours of a live run (scheduled, manual `run`, or `topoff`), every pick it added has a stored explanation (about the film and why it was picked) from `home-ai`. The weekly run has just used the desktop for LLM nominations, so a wake here is expected and acceptable; E4.5 is about clicks. Picks that couldn't be explained are counted in the run report and retried on opening (within E4.5) or at the next run.
-- **E5.2 Launch backfill.** At launch, every live pick already made (runs from 29/30 Nov and 7 Dec onward) gets an explanation once, as for E5.1. The plan decides when it runs, within the same no-wake rule unless the owner OKs a wake.
-- **E5.3 On demand.** Picks from dry runs and previews, and any live pick without a stored explanation, are explained when first opened, if E4.5 allows. Otherwise the page shows the facts and says the explanation isn't available for this pick right now.
+- **E5.1 After each live run.** Within 2 hours of a live run (scheduled, manual `run`, or `topoff`), every pick it added has a stored explanation (about the film and why it was picked) from `home-ai`. Picks that couldn't be explained are counted in the run report and retried on opening or at the next run.
+- **E5.2 Launch backfill.** Every live pick already made at launch (39 today) gets an explanation once, as for E5.1, written right after the deploy (owner decision 2026-12-01: "Once ready go ahead and run the 39 explanations for existing picks.").
+- **E5.3 On demand.** Picks from dry runs and previews, and any live pick without a stored explanation, are explained when first opened (E4).
 - **E5.4 Written once, kept.** A stored explanation is reused on every later view and survives console and engine restarts. It's tied to the version of the facts it was written from.
 - **E5.5 Facts changed.** If a pick's facts change after the text was written (for example rule effects computed later, or a corrected backfill), the old why part is marked "written from an older version of the facts" and replaced on the next allowed opening or pre-generation. It's never shown as current.
 
@@ -145,7 +145,7 @@ General, carried over from console-feedback:
 *As the owner, I can push back on a bad explanation.*
 
 - **E6.1 Flag as wrong**, separately for the About part and the why part, with an optional note. The flag is stored with the text, the model label and the facts version. A flagged part stays visible but marked "flagged by you", until rewritten. The console shows the flag rates (X2, X2b) somewhere the owner can find them.
-- **E6.2 Rewrite** asks `home-ai` for a fresh explanation with the same checks, within E4.5 and E7.
+- **E6.2 Rewrite** asks `home-ai` for a fresh explanation with the same checks, within E7.
 - **E6.3** Neither control changes picks, scores, rules or anything a viewer sees.
 
 ### E7 Load limits and model access
@@ -153,7 +153,7 @@ General, carried over from console-feedback:
 *As the owner, this can't run away or hammer the desktop.*
 
 - **E7.1** At most 100 generated explanations per day in total, including rewrites and the backfill, so a loop or a stuck retry can't run away. Past the limit, pages show facts and say so.
-- **E7.2** The explainer reaches LiteLLM's `home-ai` model only, with model access that has no other powers. LiteLLM's routing decides the provider behind `home-ai`; any spend on a cloud provider is governed by LiteLLM's own settings for the key used, not by this feature. Today the console has deliberately no LiteLLM key (ConsoleSecrets). Which process holds the key, and whether that's the console, is a decision recorded in the plan, not a side effect.
+- **E7.2** One LiteLLM virtual key (`plex-recommender`) for the engine and the console, widened to `home-ai` with a larger monthly budget. The engine's nominations also move to `home-ai`, so they may fall back to the cloud (owner decision 2026-12-01: "both the engine and the explainer use the same home-ai group with a larger monthly budget"). The key reaches `home-ai` only and has no other powers. The cost cap is that shared monthly budget plus E7.1's 100 a day. LiteLLM's routing decides the provider behind `home-ai`; our code has no fallback of its own.
 - **E7.3** Expected volume, for sizing: about 7 live picks a week (plus top-offs), a one-off backfill of about 40, and a handful of on-demand opens.
 
 ### E8 Clicking through
@@ -167,7 +167,8 @@ General, carried over from console-feedback:
 
 **What changes from console-feedback.** That spec's non-goals said "no LLM in the console" and "nothing about viewers goes to the LLM". The owner's request reverses the first for the console why page only. The owner's decision of 2026-12-01 (Q2) reverses the second for this feature: viewer names aren't sensitive data to him.
 
-- **Viewer names may go to the model.** They go to `home-ai` through LiteLLM, whose routing may send them to a cloud provider (owner decisions Q1, Q2). These are the friendly names the console already shows the owner, for the viewers who finished or engaged with a pick's seeds. The why part may name them directly ("Sam, Priya and 4 others finished *Knives Out*"). There's no counts-only rule and no minimum count. This departs from the engine's nomination prompt, which still sends no usernames (design risk table). That prompt is unchanged by this feature.
+- **Viewer names may go to the model.** They go to `home-ai` through LiteLLM, whose routing may send them to a cloud provider (owner decisions Q1, Q2). These are the friendly names the console already shows the owner, for the viewers who finished or engaged with a pick's seeds. The why part may name them directly ("Sam, Priya and 4 others finished *Knives Out*"). There's no counts-only rule and no minimum count.
+- **Nominations may reach the cloud too.** The engine's nomination prompt (titles and aggregates, still no usernames) moves to `home-ai` (E7.2), so it may now reach a cloud model. The design's "local model only" for nominations is superseded (owner decision 2026-12-01).
 - **Never sent to any model**, because these aren't part of why a pick was made, not for privacy: feedback answers and who gave them, Plex or Discord IDs, the identity map, owner rule notes, lifecycle and outcome data.
 - **Owner-only, unchanged** (owner decision Q5). The text naming viewers is shown only to the owner in the console (LAN and Tailscale). No viewer ever sees it, so no viewer learns another viewer's activity from this feature. Not Discord, not Plex.
 - **Where text is stored:** with the engine's data on the homelab, next to the facts that already hold the same names.
@@ -179,14 +180,14 @@ General, carried over from console-feedback:
 
 None open. The owner answered all six on 2026-12-01 ("Yes to all but default to the home-ai model for #1. It will fallback to a cloud model as necessary."):
 
-1. **Model:** LiteLLM's `home-ai`, whose routing falls back to a cloud model as needed. No console-side fallback chain, no dedicated Haiku key, no feature-level spend cap (P6, E3.1, E7.2).
+1. **Model:** LiteLLM's `home-ai`, whose routing falls back to a cloud model as needed. No console-side fallback chain. At plan approval: one shared `plex-recommender` key for the engine and the console, with a larger monthly budget (P6, E3.1, E7.2).
 2. **Viewer names:** may go to the model, and the why part may name viewers (section 5, E2).
-3. **Waking the desktop:** a click never wakes it; the weekly batch is written right after Monday's run. The plan checks whether a `home-ai` call can wake the desktop (E4.5).
+3. **Waking the desktop:** superseded at plan approval. A click may wake the desktop and on-demand writing is always allowed (E4.5). The weekly batch is still written right after each live run (E5.1).
 4. **Where it appears:** the why page with Previous/Next; list gist and graph text deferred (P9, D1).
 5. **Viewers:** not viewer-facing in this feature (non-goals, section 5).
 6. **About the film:** the model may describe the film from its general knowledge in a labelled About part; the why part stays strictly grounded (E1.4-E1.8, E2.1).
 
-**One reading to confirm (doesn't block the plan).** For Q6, "yes to all" read literally accepts the spec's earlier default, which was "TMDB only, no model knowledge". The coordinator's reading, applied here, is the opposite: model knowledge is allowed in a labelled part. The About part is self-contained and can be switched off (E1.8), so either answer costs little. If the owner meant TMDB only, it ships off or is dropped from the plan.
+**Q6 reading confirmed** at plan approval: the About part is on at launch, and can still be switched off (E1.8).
 
 ## 7. Change log
 
@@ -199,3 +200,9 @@ None open. The owner answered all six on 2026-12-01 ("Yes to all but default to 
   - **Q5:** not viewer-facing.
   - **Q6:** new labelled About part from the model's general knowledge, with its own flag rate and an off switch (P2, E1.4-E1.8, X2b). The why part's grounding is unchanged. The Q6 reading is flagged to confirm (section 6).
   - Status: ready for the technical plan.
+- 2026-12-01: Plan approved, with owner decisions (plan.md section 8):
+  - **Desktop:** "It's fine for the system to wake my computer. That's my current setup." A click may wake it; on-demand writing is always allowed. E4.5 replaced, E4 retitled, the no-wake conditions removed from P7, E4.2, E5.1, E5.3 and E6.2, and the users' "never want" line updated. Supersedes Q3's earlier answer.
+  - **Key and model:** "both the engine and the explainer use the same home-ai group with a larger monthly budget." One shared key; nominations move to `home-ai`. The cost cap is the shared budget plus 100 a day (E7.2). Section 5 notes that nominations may now reach the cloud.
+  - **No fallback of our own:** "The home-ai group already falls back onto a cloud model. So no need to fall back on your own." Only `home-ai` is called; a failed call shows the facts with Try again (E4.5).
+  - **Launch:** "Once ready go ahead and run the 39 explanations for existing picks." The backfill runs right after the deploy (E5.2).
+  - Q6 reading confirmed: About on at launch (section 6).
