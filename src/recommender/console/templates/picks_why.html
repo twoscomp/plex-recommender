@@ -11,12 +11,12 @@
 <h2>Score</h2>
 <p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·
   rank {% if x.rank is mapping %}{{ x.rank.rank }} of {{ x.rank.of }}{% else %}{{ show(x.rank) }}{% endif %}
-  · {% if x.pick is mapping %}pick {{ x.pick.order }} ({{ x.pick.slot }}, diversity penalty {{ "%.4f"|format(x.pick.diversity_penalty) }}){% else %}{{ show(x.pick) }}{% endif %}</p>
+  · {% if x.pick is mapping %}pick {{ x.pick.order }} ({{ x.pick.slot_words or x.pick.slot }}, diversity penalty {{ "%.4f"|format(x.pick.diversity_penalty) }}){% else %}{{ show(x.pick) }}{% endif %}</p>
 {% if x.features is string %}<p>{{ show(x.features) }}</p>{% else %}
 <div class="scroll"><table>
   <thead><tr><th>Feature</th><th>Value</th><th>Weight</th><th>Contribution</th></tr></thead>
   <tbody>{% for f in x.features %}
-    <tr class="{{ 'top' if loop.first }}"><td>{{ f.feature }}</td><td>{{ "%.3f"|format(f.value) }}</td>
+    <tr class="{{ 'top' if loop.first }}"><td>{{ f.label or f.feature }} <span class="muted">({{ f.feature }})</span></td><td>{{ "%.3f"|format(f.value) }}</td>
       <td>{{ f.weight if f.weight is not none else "not recorded" }}</td>
       <td>{{ "%.4f"|format(f.contribution) if f.contribution is not none else "" }}</td></tr>
   {% endfor %}</tbody>
@@ -48,7 +48,9 @@
 <ul class="feedback">{% for f in x.feedback %}<li><strong>{{ f.viewer }}</strong>: {{ f.answer.replace("_", " ") }} ({{ f.source }}, {{ f.at }})</li>{% endfor %}</ul>{% endif %}
 
 <h2>Owner rules and feedback multipliers</h2>
-<p>{{ show(x.rules) }} · {{ show(x.multipliers) }}</p>
+{% if x.rules is string %}<p>{{ show(x.rules) }}</p>{% else %}
+<ul>{% for r in x.rules %}<li>{{ r.kind|capitalize }}: {{ r.target }} (saved {{ r.created }}): {{ r.effect }}</li>{% endfor %}</ul>{% endif %}
+<p>{{ show(x.multipliers) }}</p>
 
 {% if x.gaps %}<h2>What isn't recorded</h2>
 <ul class="gaps">{% for g in x.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}

@@ -1,7 +1,17 @@
-# Review: pick-explainer T1 migration v6 and the store helpers
+# Review: pick-explainer T2 explain.rules filled, plain feature and slot words
 
-**Final verdict: PASS** (first review PASS with minors; all confirmed fixed; suite 1371/1371)
+**Final verdict: PASS** (two re-checks; suite 1389/1389)
 
-Fixed before the v6 freeze (the T13 deploy): per-part shown times (`about_shown_at`, so X2b counts About parts actually rendered while it can be switched off); `add_flag` marks its part shown (a missed best-effort mark never loses a flag); `prune` drops explanations of previews older than 30 days with their flags; `save_explanation` refuses unknown keys and invalid JSON strings; `why_flagged` uses the same population as `why_shown`. Tests added: absolute Chicago day starts incl. both DST days, a deterministic lock test for the claim, v6 purely additive, the 796daa1 console (v5 code) on a v6 DB, the prune boundaries (29 vs 31 days, 400 days). Notes carried into tasks.md: T7 (a unit's total deadline vs STALE_S), T8 (a withheld Rewrite's display), T10 (no generation for pruned previews).
+## First review: CHANGES REQUESTED (all fixed)
+1. [major] Feature labels made claims or used the verbs the explainer must never use ("similar to titles your viewers finished", "well reviewed"): the shared map would have fed them into the facts and the checker. **Fixed:** labels name measures, true at any value; a test bans the words.
+2. [major] `rules` listed every rule of the run on every pick (a pin in Movies on a TV pick's page and facts). **Fixed:** `rules.touches` keeps only rules that concerned this pick, from `run_rule.detail`.
+3. [major] The effect wording was a second, drifting copy of the run report's. **Fixed:** one `rules.effect_words`, used by both.
+Minors fixed: narrow no-such-table handling, Chicago dates, "genre N", short slot words.
 
-Tester first pass: PASS (1371), mutation checks on the sweep boundary and the limit.
+## Re-check 1: CHANGES REQUESTED (fixed)
+"No owner rules in force" was decided from the presence of `owner_rules` in the inputs, false for previews and for runs whose effect recording failed. **Fixed:** "none in force" only when the inputs show no blocks, pins or seed rules; previews say so; otherwise "not recorded". A neutral fallback name keeps TMDB ids out of effects.
+
+## Re-check 2: PASS
+Note for T5 carried into tasks.md (use the run-aware name with `effect_words`). The db.py v4 comment stays as deployed.
+
+Tester first pass: PASS (1383), mutation check on the skipped wording; its tests were rewritten for the corrected behaviour.

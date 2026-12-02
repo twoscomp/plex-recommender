@@ -175,8 +175,8 @@ def test_report_lists_rule_effects():
     titles = {("movie", 11): "Blocked Film", ("movie", 21): "Dropped Film", ("movie", 20): "Other"}
     t = owner_rules_text(SeedExclusions(kids=[("movie", 1)], rules=[3, 4]), PickRules(), rules, eff, titles, pins_used_up=2)
     assert "## Owner rules" in t and "Standing kids rule: 1 labelled titles" in t
-    assert "Rule 7, block of Blocked Film: changed the picks: movie without it: Blocked Film." in t
-    assert "Rule 5, pin of Pinned Film: changed the picks: pinned in movie, replacing Dropped Film." in t
+    assert "Rule 7, block of Blocked Film: changed the picks: Movies without it: Blocked Film." in t
+    assert "Rule 5, pin of Pinned Film: changed the picks: pinned in Movies, replacing Dropped Film." in t
     assert "Rule 6, pin of Kids Show: skipped: the kids labels couldn't be read this run (it was picked anyway, as an ordinary pick; the pin is kept but will lapse next run)" in t
     assert "Rule 3, genre exclusion of Horror: applied, no change to the picks." in t
     assert "Rule 4, seed exclusion of Seed Film: effect not computed (time budget spent)." in t
@@ -565,7 +565,7 @@ def test_without_picks_named_from_the_counterfactual():
                          {7: Rule(7, "block", "movie", 11, None, None, "B", None, NOW)},
                          {7: ("changed_outcome", json.dumps({"movie": {"with": [["movie", 1]], "without": [["movie", 99]],
                                                                        "titles": {"movie:99": "Never Seen Film"}}}))}, {})
-    assert "movie without it: Never Seen Film" in t
+    assert "Movies without it: Never Seen Film" in t
 
 
 

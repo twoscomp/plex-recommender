@@ -258,3 +258,212 @@ def test_scored_title_with_no_genres_is_none_not_a_bug(tmp_path):
     d.conn.commit()
     out = explain(d, run_id=run, media_type=p["media_type"], tmdb_id=p["tmdb_id"])
     assert out["genres"] == "none" and not any(g.startswith("explain:") for g in out["gaps"])
+
+
+# --- pick-explainer T2: rules (per pick, one wording), plain feature and slot words ----------------------
+import json as _json  # noqa: E402
+
+BANNED = ("similar", "finished", "watched", "loved", "liked", "enjoyed", "great", "best", "seen")
+
+
+def _rule_run(tmp_path, rules=(), effects=()):
+    """A recorded run plus owner rules and run_rule effects: rules = (id, kind, key or None, genre or None, title, note);
+    effects = (rule id, effect, detail dict or None)."""
+    from test_replay import recorded_run
+    d, run, live = recorded_run(tmp_path)
+    for rid, kind, key, genre, title, note in rules:
+        d.conn.execute("INSERT INTO owner_rule (id, kind, media_type, tmdb_id, genre_id, title, note, created_at)"
+                       " VALUES (?, ?, ?, ?, ?, ?, ?, 1796000000)",
+                       (rid, kind, key[0] if key else None, key[1] if key else None, genre, title, note))
+    for rid, effect, detail in effects:
+        d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, ?, ?, ?)",
+                       (run, rid, effect, _json.dumps(detail) if detail is not None else None))
+    d.conn.commit()
+    return d, run, live
+
+
+def _movie(live):
+    return next(r for r in live if r.lane == "movie")
+
+
+def _x(d, run, c):
+    from recommender.explain import explain
+    return explain(d, run_id=run, media_type=c.media_type, tmdb_id=c.tmdb_id)
+
+
+def test_rules_effects_without_notes(tmp_path):
+    """A pin that displaced this pick: listed, worded like the run report, never with the note."""
+    from recommender.rules import effect_words
+    tmp = _rule_run(tmp_path)
+    m = _movie(tmp[2])
+    pick, other = m.picks[0].c, m.picks[1].c
+    detail = {"lane": "movie", "pinned": [other.media_type, other.tmdb_id], "displaced": [pick.media_type, pick.tmdb_id]}
+    d, run, live = tmp[0], tmp[1], tmp[2]
+    d.conn.execute("INSERT INTO owner_rule (id, kind, media_type, tmdb_id, lane, title, note, created_at)"
+                   " VALUES (5, 'pin', 'movie', ?, 'movie', 'Pinned One', 'my private note <b>x</b>', 1796000000)", (other.tmdb_id,))
+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, 5, 'changed_outcome', ?)",
+                   (run, _json.dumps(detail)))
+    d.conn.commit()
+    x = _x(d, run, pick)
+    (r,) = x["rules"]
+    assert (r["kind"], r["target"], r["created"]) == ("pin", "Pinned One", "2026-11-29")   # the Chicago date
+    assert r["effect"] == effect_words("changed_outcome", detail, lambda k: {tuple((pick.media_type, pick.tmdb_id)): pick.title}.get(tuple(k), "?"))
+    assert r["effect"].startswith("changed the picks: pinned in Movies, replacing")
+    assert "my private note" not in _json.dumps(x)
+
+
+def test_rule_in_another_lane_or_untouched_is_absent(tmp_path):
+    d, run, live = _rule_run(tmp_path, rules=[(7, "block", ("tv", 2001), None, "Some Show", None),
+                                              (8, "seed_genre", None, 27, None, None)],
+                             effects=[(7, "changed_outcome", {"tv": {"with": [["tv", 9]], "without": [["tv", 2001]]}}),
+                                      (8, "applied_no_change", None)])
+    x = _x(d, run, _movie(live).picks[0].c)
+    assert x["rules"] == "no owner rule touched this pick in this run"
+
+
+def test_changed_outcome_in_this_lane_touches_the_pick(tmp_path):
+    tmp = _rule_run(tmp_path)
+    d, run, live = tmp
+    m = _movie(live)
+    pick = m.picks[0].c
+    d.conn.execute("INSERT INTO owner_rule (id, kind, genre_id, created_at) VALUES (8, 'seed_genre', 27, 1796000000)")
+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, 8, 'changed_outcome', ?)",
+                   (run, _json.dumps({"movie": {"with": [[pick.media_type, pick.tmdb_id]], "without": [["movie", 99]],
+                                                "titles": {"movie:99": "Other Film"}}})))
+    d.conn.commit()
+    (r,) = _x(d, run, pick)["rules"]
+    assert r["target"] == "Horror" and r["effect"] == "changed the picks: Movies without it: Other Film"
+
+
+@pytest.mark.parametrize("effect, detail, words", [
+    ("skipped:kids_unknown", None, "skipped: the kids labels couldn't be read this run, so it's kept for the next run"),
+    ("skipped:kids_unknown", {"still_picked": True}, "the pin is kept but will lapse next run"),
+    ("skipped:already_have", {"still_picked": True}, "it was picked anyway, as an ordinary pick"),
+    ("skipped:lane_full_of_pins", None, "skipped: lane full of pins"),
+    ("skipped:lane_not_configured", None, "skipped: lane not configured"),
+    ("not_computed", {"why": "a TMDB answer it needs isn't cached"}, "effect not computed (a TMDB answer it needs isn't cached)"),
+])
+def test_pin_effect_words_match_the_run_report(tmp_path, effect, detail, words):
+    """A pin on this very title: its effect is listed, in the same words as the run report."""
+    from recommender.rules import effect_words
+    tmp = _rule_run(tmp_path)
+    d, run, live = tmp
+    pick = _movie(live).picks[0].c
+    d.conn.execute("INSERT INTO owner_rule (id, kind, media_type, tmdb_id, lane, title, created_at)"
+                   " VALUES (5, 'pin', ?, ?, 'movie', 'Me', 1796000000)", (pick.media_type, pick.tmdb_id))
+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, 5, ?, ?)",
+                   (run, effect, _json.dumps(detail) if detail else None))
+    d.conn.commit()
+    (r,) = _x(d, run, pick)["rules"]
+    assert words in r["effect"] and r["effect"] == effect_words(effect, detail)
+
+
+def test_removed_rule_still_listed_for_a_past_run(tmp_path):
+    d, run, live = _rule_run(tmp_path)
+    pick = _movie(live).picks[0].c
+    d.conn.execute("INSERT INTO owner_rule (id, kind, media_type, tmdb_id, title, created_at, removed_at)"
+                   " VALUES (7, 'seed_title', ?, ?, 'Gone Rule', 1796000000, 1797000000)", (pick.media_type, pick.tmdb_id))
+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect) VALUES (?, 7, 'applied_no_change')", (run,))
+    d.conn.commit()
+    assert _x(d, run, pick)["rules"][0]["target"] == "Gone Rule"
+
+
+def test_rules_messages_when_none(tmp_path):
+    from test_replay import recorded_run
+    d, run, live = recorded_run(tmp_path)
+    pick = _movie(live).picks[0].c
+    assert _x(d, run, pick)["rules"] == "owner rule effects not recorded for this run"     # a run from before T30
+    inputs = _json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
+    inputs["owner_rules"] = {"blocks": [], "pins": []}
+    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (_json.dumps(inputs), run))
+    d.conn.commit()
+    assert _x(d, run, pick)["rules"] == "no owner rules in force for this run"
+
+
+def test_db_without_owner_rule_gives_the_default_message(tmp_path):
+    d, run, live = _rule_run(tmp_path)
+    d.conn.execute("DROP TABLE run_rule")
+    d.conn.commit()
+    assert _x(d, run, _movie(live).picks[0].c)["rules"] == "owner rule effects not recorded for this run"
+
+
+def test_feature_words_cover_every_weight_key_and_say_no_claims():
+    from recommender.config import Scoring
+    from recommender.explain import FEATURE_WORDS, SLOT_WORDS
+    assert set(Scoring().weights) <= set(FEATURE_WORDS)
+    assert {"new_release", "mmr", "pin"} <= set(SLOT_WORDS)
+    for label in list(FEATURE_WORDS.values()) + list(SLOT_WORDS.values()):
+        assert not any(w in label.lower() for w in BANNED), label
+        assert "(" not in label                                       # no nested parentheses on the page
+
+
+def test_why_page_shows_plain_labels_and_slot_words(tmp_path):
+    from fastapi.testclient import TestClient
+    from test_replay import cfg as rcfg
+    from test_web import BASE, HOST, _secrets
+
+    from recommender.console.main import build
+    from recommender.explain import SLOT_WORDS
+    d, run, live = _rule_run(tmp_path)
+    p = _movie(live).picks[0]
+    c = rcfg()
+    c.data_dir = tmp_path
+    c.console.allowed_hosts = [HOST]
+    page = TestClient(build(c, _secrets(), d)[0], base_url=BASE).get(f"/runs/{run}/why/{p.c.media_type}/{p.c.tmdb_id}").text
+    assert "TMDB rating" in page and "(quality)" in page
+    assert f"({SLOT_WORDS[p.slot]}, diversity penalty" in page and "(mmr," not in page
+
+
+def test_cli_text_renders_rules_readably(tmp_path):
+    from recommender.explain import render
+    tmp = _rule_run(tmp_path)
+    d, run, live = tmp
+    pick = _movie(live).picks[0].c
+    d.conn.execute("INSERT INTO owner_rule (id, kind, media_type, tmdb_id, title, created_at)"
+                   " VALUES (7, 'block', ?, ?, 'Me', 1796000000)", (pick.media_type, pick.tmdb_id))
+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect) VALUES (?, 7, 'applied_no_change')", (run,))
+    d.conn.commit()
+    text = render(_x(d, run, pick))
+    assert "Rules: block Me: applied, no change to the picks;" in text and "[{" not in text
+
+
+
+def test_recorded_rules_without_effect_rows_say_not_recorded(tmp_path):
+    """Rules were active (the inputs say so) but no run_rule rows: never "none in force"."""
+    from test_replay import recorded_run
+    d, run, live = recorded_run(tmp_path)
+    pick = _movie(live).picks[0].c
+    inputs = _json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
+    inputs["owner_rules"] = {"blocks": [["movie", 1, 7]], "pins": []}
+    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (_json.dumps(inputs), run))
+    d.conn.commit()
+    assert _x(d, run, pick)["rules"] == "owner rule effects not recorded for this run"
+    inputs["owner_rules"] = {"blocks": [], "pins": []}
+    inputs["rules"] = [3]                                         # a seed rule was active
+    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (_json.dumps(inputs), run))
+    d.conn.commit()
+    assert _x(d, run, pick)["rules"] == "owner rule effects not recorded for this run"
+
+
+def test_preview_with_an_active_rule_says_effects_arent_recorded(tmp_path):
+    from test_replay import recorded_run
+    d, run, live = recorded_run(tmp_path)
+    pick = _movie(live).picks[0].c
+    inputs = _json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
+    inputs["owner_rules"] = {"blocks": [], "pins": [[5, "movie", "movie", 9]]}
+    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (_json.dumps(inputs), run))
+    d.conn.execute("UPDATE run SET kind = 'preview' WHERE id = ?", (run,))
+    d.conn.commit()
+    assert _x(d, run, pick)["rules"] == "rule effects aren't recorded for previews"
+
+
+def test_effect_names_never_carry_a_tmdb_id(tmp_path):
+    d, run, live = _rule_run(tmp_path)
+    m = _movie(live)
+    pick = m.picks[0].c
+    d.conn.execute("INSERT INTO owner_rule (id, kind, genre_id, created_at) VALUES (8, 'seed_genre', 27, 1796000000)")
+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, 8, 'changed_outcome', ?)",
+                   (run, _json.dumps({"movie": {"with": [[pick.media_type, pick.tmdb_id]], "without": [["movie", 987654]]}})))
+    d.conn.commit()
+    (r,) = _x(d, run, pick)["rules"]
+    assert "987654" not in r["effect"] and "a title not in this run" in r["effect"]

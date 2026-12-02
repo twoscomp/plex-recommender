@@ -599,12 +599,54 @@ EFFECT_WORDS = {"changed_outcome": "changed the picks", "applied_no_change": "ap
                 "not_computed": "effect not computed"}
 
 
+def effect_words(effect: str, detail: str | dict | None, name=None) -> str:
+    """One rule effect in owner words: the run report and the why page both use this (one wording)."""
+    import json
+    d = (json.loads(detail) if isinstance(detail, str) else detail) if detail else {}
+    name = name or (lambda key: f"{key[0]} {key[1]}")
+    if effect.startswith("skipped:"):
+        code = effect.split(":", 1)[1]
+        reason = PIN_REFUSALS.get(code, code.replace("_", " "))
+        if code == "kids_unknown":
+            words = "skipped: the kids labels couldn't be read this run"
+            return words + (" (it was picked anyway, as an ordinary pick; the pin is kept but will lapse next run)"
+                            if d.get("still_picked") else ", so it's kept for the next run")
+        return f"skipped: {reason}" + (" (it was picked anyway, as an ordinary pick)" if d.get("still_picked") else "")
+    words = EFFECT_WORDS.get(effect, effect.replace("_", " "))
+    if effect == "changed_outcome" and "pinned" in d:
+        lane = LANE_WORDS.get(d.get("lane"), d.get("lane"))
+        return words + f": pinned in {lane}" + (f", replacing {name(d['displaced'])}" if d.get("displaced") else "")
+    if effect == "changed_outcome" and d:
+        return words + ": " + "; ".join(
+            f"{LANE_WORDS.get(lane, lane)} without it: " + ", ".join(
+                (v.get("titles") or {}).get(f"{k[0]}:{k[1]}") or name(k) for k in v["without"] if k not in v["with"])
+            for lane, v in d.items())
+    if effect == "not_computed" and d.get("why"):
+        return words + f" ({d['why']})"
+    return words
+
+
+def touches(rule_key: tuple | None, effect: str, detail: str | dict | None, pick_key: tuple, lane: str) -> bool:
+    """Whether a rule's effect in a run concerns this pick: the rule's own title, the pick a pin displaced,
+    or a title whose place in this lane's picks the rule changed (from run_rule.detail)."""
+    import json
+    d = (json.loads(detail) if isinstance(detail, str) else detail) if detail else {}
+    pick = list(pick_key)
+    if rule_key is not None and tuple(rule_key) == tuple(pick_key):
+        return True
+    if "pinned" in d:
+        return d.get("displaced") == pick or d.get("pinned") == pick
+    if effect == "changed_outcome" and isinstance(d.get(lane), dict):
+        v = d[lane]
+        return (pick in v.get("with", [])) != (pick in v.get("without", []))
+    return False
+
+
 def owner_rules_text(exclusions: SeedExclusions | None, pick: PickRules | None, rules_by_id: dict[int, Rule],
                      effects: dict[int, tuple[str, str | None]], titles: dict[tuple[str, int], str], *,
                      pins_used_up: int | None = None) -> str:
     """The run report's "Owner rules" section (M3.2, M2.2): the kids rule, every rule in force with what it
     did, and anything that wasn't applied."""
-    import json
     out = ["", "## Owner rules", ""]
     if exclusions is not None and exclusions.kids is not None:
         out.append(f"- Standing kids rule: {len(exclusions.kids)} labelled titles left out of seeds.")
@@ -625,27 +667,7 @@ def owner_rules_text(exclusions: SeedExclusions | None, pick: PickRules | None, 
         what = (f"{KIND_WORDS[rule.kind]} of {rule.genre if rule.kind == 'seed_genre' else rule.title}"
                 if rule else "a rule")
         effect, detail = effects.get(rid, ("not_computed", None))
-        d = json.loads(detail) if detail else {}
-        if effect.startswith("skipped:"):
-            code = effect.split(":", 1)[1]
-            words = (f"skipped: {PIN_REFUSALS.get(code, code.replace('_', ' '))}" if code != "kids_unknown" else
-                     "skipped: the kids labels couldn't be read this run, so it's kept for the next run")
-            if d.get("still_picked"):
-                words = (f"skipped: {PIN_REFUSALS.get(code, code.replace('_', ' '))}" if code != "kids_unknown"
-                         else "skipped: the kids labels couldn't be read this run") + \
-                        " (it was picked anyway, as an ordinary pick" + (")" if code != "kids_unknown" else
-                                                                        "; the pin is kept but will lapse next run)")
-        else:
-            words = EFFECT_WORDS.get(effect, effect)
-            if effect == "changed_outcome" and "pinned" in d:
-                words += f": pinned in {d['lane']}" + (f", replacing {name(d['displaced'])}" if d.get("displaced") else "")
-            elif effect == "changed_outcome":
-                words += ": " + "; ".join(
-                    f"{lane} without it: " + ", ".join((v.get("titles") or {}).get(f"{k[0]}:{k[1]}") or name(k)
-                                                        for k in v["without"] if k not in v["with"])
-                    for lane, v in d.items())
-            elif effect == "not_computed" and d.get("why"):
-                words += f" ({d['why']})"
+        words = effect_words(effect, detail, name)
         out.append(f"- Rule {rid}, {what}: {words}.")
     if pins_used_up:
         out.append(f"- {pins_used_up} pin(s) used up by this run, used or not.")

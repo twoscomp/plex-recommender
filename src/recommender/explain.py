@@ -26,6 +26,7 @@ from . import archive
 from .archive import ArchiveMiss, ArchiveTmdb
 from .config import Config
 from .db import DB
+from .feedback.schedule import TZ
 from .lineage import ENGINE_SECTIONS, display_names, recorded_picks, viewer_name
 from .rules import PickRules, SeedExclusions
 from .pipeline import run_cycle
@@ -37,6 +38,20 @@ NO_LINEAGE_GAPS = ["seed weights not recorded for this run", "runners-up not rec
 SOURCE_WORDS = {"seed_recs": "recommended from a seed title", "discover": "highly rated in a favourite genre",
                 "new_release": "a new release", "trending": "trending this week", "llm": "suggested by the LLM",
                 "anticipated": "admitted as an anticipated sequel", "pin": "pinned by the owner"}
+# The only label maps for features and slots: the why page, the explainer's facts and its checker use these.
+# Each label names what is measured, true at any value: never a claim ("well reviewed"), never the verbs the
+# explainer's checks forbid ("similar", "watched", "finished": TMDB links are collaborative, seeds come from
+# engaged viewers, E2.4/E2.5).
+FEATURE_WORDS = {
+    "seed_affinity": "TMDB recommendation links from seed titles",
+    "taste": "fit with the household's genres and languages",
+    "quality": "vote-weighted TMDB rating",
+    "breadth": "how many viewers engaged with its seed titles",
+    "freshness": "how recent it is",
+    "discovery": "rating relative to how few votes it has",
+    "saturation": "how widely known it already is",
+}
+SLOT_WORDS = {"new_release": "new-release slot", "mmr": "regular slot", "pin": "pinned by the owner"}
 
 
 class ReplayUnavailable(Exception):
@@ -295,6 +310,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
         out["reason"] = "no reason: ranked but not picked"
     if outcome in ("picked", "pinned"):
         out["pick"] = {"order": cand["pick_rank"], "slot": cand["slot"] or "mmr",
+                       "slot_words": SLOT_WORDS.get(cand["slot"] or "mmr", cand["slot"] or "mmr"),
                        "diversity_penalty": cand["mmr_penalty"] if cand["mmr_penalty"] is not None else 0.0}
         if rec is None and run["kind"] not in ("dry-run", "preview"):   # previews are "not live" too
             out["added"] = "not added (see the run report)"
@@ -302,6 +318,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
         out["pick"] = f"not picked: ranked {cand['rank']} of {ranked_total}"
     else:
         out["pick"] = f"not picked: {dropped}"
+    out["rules"] = _rules(db, run_id, (media_type, tmdb_id), lane)
     if not out["seeds"]:                        # never blank (M1.5): say why there are none
         src = out["sources"]
         out["seeds"] = "no seed titles led here: found by " + (
@@ -334,12 +351,59 @@ def _weights(db: DB, run_id: int) -> dict[str, float] | None:
         return None
 
 
+def _rules(db: DB, run_id: int, pick_key: tuple, lane: str) -> list[dict] | str:
+    """The owner rules whose effect in this run concerns this pick (`rules.touches`), worded like the run
+    report (`rules.effect_words`), never the owner's note; else a message saying why there are none."""
+    from .rules import KIND_WORDS, effect_words, touches
+    from .profile import GENRE_NAMES
+    try:
+        rows = db.conn.execute(
+            "SELECT rr.effect, rr.detail, r.kind, r.title, r.genre_id, r.media_type, r.tmdb_id, r.created_at"
+            " FROM run_rule rr JOIN owner_rule r ON r.id = rr.rule_id WHERE rr.run_id = ? ORDER BY r.id", (run_id,)).fetchall()
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):     # only a DB from before v5; anything else is a real error
+            raise
+        return "owner rule effects not recorded for this run"
+    titles = {(c["media_type"], c["tmdb_id"]): c["title"] for c in db.conn.execute(
+        "SELECT media_type, tmdb_id, title FROM candidate WHERE run_id = ?", (run_id,))}
+
+    def name(key):
+        return titles.get(tuple(key)) or "a title not in this run"      # never a TMDB id in the facts
+    out = []
+    for r in rows:
+        key = (r["media_type"], r["tmdb_id"]) if r["tmdb_id"] is not None else None
+        if not touches(key, r["effect"], r["detail"], pick_key, lane):
+            continue
+        target = (GENRE_NAMES.get(r["genre_id"]) or f"genre {r['genre_id']}") if r["kind"] == "seed_genre" else r["title"]
+        out.append({"kind": KIND_WORDS.get(r["kind"], r["kind"]), "target": target,
+                    "created": dt.datetime.fromtimestamp(r["created_at"], TZ).strftime("%Y-%m-%d"),
+                    "effect": effect_words(r["effect"], r["detail"], name)})
+    if out:
+        return out
+    if rows:
+        return "no owner rule touched this pick in this run"
+    # no run_rule rows: say "none in force" only when the run's inputs show none were active (previews and
+    # runs whose effect recording failed have rules but no rows)
+    ri = db.conn.execute("SELECT r.kind, ri.inputs FROM run r LEFT JOIN run_input ri ON ri.run_id = r.id"
+                         " WHERE r.id = ?", (run_id,)).fetchone()
+    try:
+        inputs = json.loads(ri["inputs"]) if ri and ri["inputs"] else {}
+    except ValueError:
+        inputs = {}
+    o = inputs.get("owner_rules") if isinstance(inputs, dict) else None
+    if isinstance(o, dict) and not o.get("blocks") and not o.get("pins") and not inputs.get("rules"):
+        return "no owner rules in force for this run"
+    if ri and ri["kind"] == "preview":
+        return "rule effects aren't recorded for previews"
+    return "owner rule effects not recorded for this run"
+
+
 def _features(feats: dict[str, float], weights: dict[str, float] | None) -> list[dict]:
     rows = []
     for name, value in feats.items():
         # scoring treats a weight missing from the dict as 0 (score.py); None only when nothing was recorded
         w = weights.get(name, 0.0) if weights is not None else None
-        rows.append({"feature": name, "value": value, "weight": w,
+        rows.append({"feature": name, "label": FEATURE_WORDS.get(name, name.replace("_", " ")), "value": value, "weight": w,
                      "contribution": round(w * value, 5) if w is not None else None})
     if weights is not None:                     # biggest contributor first
         return sorted(rows, key=lambda r: (-abs(r["contribution"]), r["feature"]))
@@ -395,7 +459,7 @@ def render(d: dict) -> str:
     r = d["rank"]
     lines.append(f"Rank: {r['rank']} of {r['of']}" if isinstance(r, dict) else f"Rank: {r}")
     p = d["pick"]
-    lines.append(f"Pick: order {p['order']}, slot {p['slot']}" if isinstance(p, dict) else f"Pick: {p}")
+    lines.append(f"Pick: order {p['order']}, {p.get('slot_words', p['slot'])}" if isinstance(p, dict) else f"Pick: {p}")
     if isinstance(d["seeds"], str):
         lines.append(f"Seeds: {d['seeds']}")
     else:
@@ -414,7 +478,9 @@ def render(d: dict) -> str:
     fb = d["feedback"]
     lines.append(f"Feedback: {fb}" if isinstance(fb, str) else
                  "Feedback: " + ", ".join(f"{x['viewer']}: {x['answer']} ({x['source']})" for x in fb))
-    lines.append(f"Rules: {d['rules']}; multipliers: {d['multipliers']}")
+    rules = d["rules"] if isinstance(d["rules"], str) else "; ".join(
+        f"{r['kind']} {r['target']}: {r['effect']}" for r in d["rules"])
+    lines.append(f"Rules: {rules}; multipliers: {d['multipliers']}")
     for g in d["gaps"]:
         lines.append(f"Gap: {g}")
     return "\n".join(lines)

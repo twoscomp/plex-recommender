@@ -72,6 +72,8 @@ when a new class of bug gets past the first review.
 
 - [ ] An interactive route (someone waiting on the page) uses a client with no retries and a short timeout, never a background loop's retrying client; form input is shape-checked before any outbound request is made from it. Lesson (T33).
 
+- [ ] A label shown beside a number names the measure and is true at any value (never a claim); per-item pages show only what concerns that item; a "none" message is derived from data recorded for every run kind (previews write no run_rule). Lesson (pick-explainer T2).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.
