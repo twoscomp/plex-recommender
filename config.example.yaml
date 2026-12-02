@@ -41,3 +41,10 @@ feedback:                   # how viewer answers move scores (used from T35)
   min_responses: 8
   clamp: [0.7, 1.3]
   answer_weight: 0.5
+explain:                    # console only: written explanations on the why page (pick-explainer)
+  enabled: false            # the master switch; also needs LITELLM_API_KEY (the shared home-ai key) and urls.litellm
+  model: home-ai            # the only model name ever sent; LiteLLM routes and falls back to the cloud itself
+  timeout_s: 60             # one call, when a pick is opened (at most 190)
+  batch_timeout_s: 180      # one call, after the Monday run and for the backfill (at most 190)
+  batch_window_h: 2         # how long after a run its picks are written
+  daily_limit: 100          # explanations (units) per Chicago day, 1 to 100

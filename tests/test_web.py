@@ -162,8 +162,10 @@ def test_console_secrets_need_no_arr_keys(monkeypatch):
     for name in ("TMDB_API_KEY", "TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
         monkeypatch.setenv(name, "x")
     s = ConsoleSecrets.from_env()
-    assert s.discord_bot_token == ""
-    assert not {"radarr_api_key", "sonarr_api_key", "litellm_api_key", "kuma_push_url"} & set(ConsoleSecrets.model_fields)
+    assert s.discord_bot_token == "" and s.litellm_api_key == ""   # both optional: bot and explainer stay off
+    assert not {"radarr_api_key", "sonarr_api_key", "kuma_push_url"} & set(ConsoleSecrets.model_fields)
+    # the LiteLLM key is the shared home-ai key (owner decision 2026-12-01): optional, never required
+    assert not ConsoleSecrets.model_fields["litellm_api_key"].is_required()
     with pytest.raises(SystemExit):   # the engine's Secrets still needs them
         Secrets.from_env()
 

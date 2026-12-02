@@ -1,2248 +1,1099 @@
+diff --git a/config.example.yaml b/config.example.yaml
+index bb09dd3..9357bbe 100644
+--- a/config.example.yaml
++++ b/config.example.yaml
+@@ -41,3 +41,10 @@ feedback:                   # how viewer answers move scores (used from T35)
+   min_responses: 8
+   clamp: [0.7, 1.3]
+   answer_weight: 0.5
++explain:                    # console only: written explanations on the why page (pick-explainer)
++  enabled: false            # the master switch; also needs LITELLM_API_KEY (the shared home-ai key) and urls.litellm
++  model: home-ai            # the only model name ever sent; LiteLLM routes and falls back to the cloud itself
++  timeout_s: 60             # one call, when a pick is opened (at most 190)
++  batch_timeout_s: 180      # one call, after the Monday run and for the backfill (at most 190)
++  batch_window_h: 2         # how long after a run its picks are written
++  daily_limit: 100          # explanations (units) per Chicago day, 1 to 100
+diff --git a/src/recommender/config.py b/src/recommender/config.py
+index 90d5633..348c50f 100644
+--- a/src/recommender/config.py
++++ b/src/recommender/config.py
+@@ -121,12 +121,14 @@ class Secrets(BaseModel):
+ 
+ 
+ class ConsoleSecrets(BaseModel):
+-    """The console's secrets. No Radarr, Sonarr or LiteLLM keys, so the console can't add titles."""
+-    tmdb_api_key: str
+-    tautulli_api_key: str
+-    plex_token: str
+-    seerr_api_key: str
+-    discord_bot_token: str = ""   # absent: the bot stays off, the console still runs
++    """The console's secrets. No Radarr or Sonarr keys, so the console can't add titles. The LiteLLM key is the
++    engine's shared `home-ai` key (owner decision 2026-12-01), optional: absent, the explainer stays off."""
++    tmdb_api_key: str = Field(repr=False)          # repr=False: a logged or printed object never shows a key
++    tautulli_api_key: str = Field(repr=False)
++    plex_token: str = Field(repr=False)
++    seerr_api_key: str = Field(repr=False)
++    discord_bot_token: str = Field("", repr=False)   # absent: the bot stays off, the console still runs
++    litellm_api_key: str = Field("", repr=False)     # absent: the explainer stays off, the console still runs
+ 
+     @classmethod
+     def from_env(cls) -> "ConsoleSecrets":
+@@ -194,6 +196,22 @@ class Summaries(BaseModel):
+     enabled: bool = False
+ 
+ 
++class Explain(BaseModel):
++    """The console's pick explainer (pick-explainer). Console only: the engine ignores this section.
++    Every request names `model` (`home-ai`): LiteLLM's routing picks the provider and falls back to the cloud
++    itself, so there's no fallback model here. Off when `enabled` is false, `urls.litellm` is empty or the console
++    has no LiteLLM key."""
++    enabled: bool = False                               # the master switch (plan §2.8); prod turns it on at deploy
++    model: str = "home-ai"
++    timeout_s: float = Field(60, gt=0, le=190)          # one call, on demand (E4.3)
++    batch_timeout_s: float = Field(180, gt=0, le=190)   # one call, post-run batch and backfill
++    batch_window_h: float = Field(2, gt=0, le=24)       # the post-run batch window (plan §2.5)
++    daily_limit: int = Field(100, ge=1, le=100)         # units (one pick's generation) per Chicago day (E7.1)
++    # A unit is at most 3 calls; 3 x 190 s stays under the attempt sweep (explainer.store.STALE_S, 600 s). The
++    # sweep also runs only when the single worker claims its next unit, so a running unit is never swept (T1).
++    # Note: once an engine image with this class ships (T12), a bad value here stops the engine loading too.
++
++
+ class Feedback(BaseModel):
+     min_responses: int = 8
+     clamp: list[float] = Field(default_factory=lambda: [0.7, 1.3])
+@@ -219,6 +237,7 @@ class Config(BaseModel):
+     discord: Discord = Discord()
+     summaries: Summaries = Summaries()
+     feedback: Feedback = Feedback()
++    explain: Explain = Explain()
+ 
+     @property
+     def db_path(self) -> Path:
 diff --git a/src/recommender/explainer/check.py b/src/recommender/explainer/check.py
-new file mode 100644
-index 0000000..3e62013
---- /dev/null
+index 3e62013..7f35b04 100644
+--- a/src/recommender/explainer/check.py
 +++ b/src/recommender/explainer/check.py
-@@ -0,0 +1,404 @@
-+"""Grounding checks for the model's answer (plan §2.3.4, spec E2.8). Any failure withholds the whole why part.
+@@ -35,8 +35,8 @@ CODE_WORDS = {
+     "token_absent": "it used a placeholder for a fact these records don't have",
+     "digit": "it typed a number instead of using a placeholder",
+     "number_word": "it wrote a number, an order or a rank as a word instead of using a placeholder",
+-    "viewer_free": "it named a viewer outside the placeholders that give their recorded verb",
+-    "people": "it talked about people in its own words (only the viewer placeholders may)",
++    "viewer_free": "it named a viewer (the page adds who finished the seed titles; never name anyone)",
++    "people": "it talked about people (the page adds who finished the seed titles; don't mention people at all)",
+     "verb": "it used a viewing or feeling verb (finish, watch, love, enjoy...) in its own words",
+     "title_free": "it wrote a title, a name or outside knowledge itself (titles come only from placeholders)",
+     "claim": "it claimed a source, slot, pin, rule, variety, strength, time or 'too/also' these records don't have",
+diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
+index 53db892..96c49fa 100644
+--- a/src/recommender/lineage.py
++++ b/src/recommender/lineage.py
+@@ -39,10 +39,11 @@ def config_json(cfg: Config) -> str:
+ 
+ 
+ # The config sections that decide picks. The hash covers only these, so console-only or deployment
+-# settings (discord, console, summaries, feedback, data_dir, dry_run, urls) don't look like a change.
++# settings (discord, console, summaries, feedback, explain, data_dir, dry_run, urls) don't look like a change.
+ ENGINE_SECTIONS = ("plex_sections", "history", "llm", "discover", "filters", "scoring", "output", "lifecycle")
+ # Everything else in Config, deliberately left out of the hash (a new top-level field must be put in one list).
+-NON_ENGINE_SECTIONS = ("dry_run", "data_dir", "urls", "schedule", "console", "discord", "summaries", "feedback")
++NON_ENGINE_SECTIONS = ("dry_run", "data_dir", "urls", "schedule", "console", "discord", "summaries", "feedback",
++                       "explain")
+ 
+ 
+ def config_hash(cfg: Config) -> str:
+diff --git a/tests/test_web.py b/tests/test_web.py
+index 39f1568..fcd9920 100644
+--- a/tests/test_web.py
++++ b/tests/test_web.py
+@@ -162,8 +162,10 @@ def test_console_secrets_need_no_arr_keys(monkeypatch):
+     for name in ("TMDB_API_KEY", "TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
+         monkeypatch.setenv(name, "x")
+     s = ConsoleSecrets.from_env()
+-    assert s.discord_bot_token == ""
+-    assert not {"radarr_api_key", "sonarr_api_key", "litellm_api_key", "kuma_push_url"} & set(ConsoleSecrets.model_fields)
++    assert s.discord_bot_token == "" and s.litellm_api_key == ""   # both optional: bot and explainer stay off
++    assert not {"radarr_api_key", "sonarr_api_key", "kuma_push_url"} & set(ConsoleSecrets.model_fields)
++    # the LiteLLM key is the shared home-ai key (owner decision 2026-12-01): optional, never required
++    assert not ConsoleSecrets.model_fields["litellm_api_key"].is_required()
+     with pytest.raises(SystemExit):   # the engine's Secrets still needs them
+         Secrets.from_env()
+ 
+diff --git a/src/recommender/explainer/client.py b/src/recommender/explainer/client.py
+new file mode 100644
+index 0000000..d3da2c6
+--- /dev/null
++++ b/src/recommender/explainer/client.py
+@@ -0,0 +1,149 @@
++"""The explainer's LiteLLM client (plan §2.4). One model name, `explain.model` (`home-ai`), on every request:
++no model list, no fallback chain, no retry against another model. LiteLLM's routing picks the provider and
++falls back to the cloud itself.
 +
-+The principle (T6 review): the model's own words only connect tokens. Every statement about people, titles,
-+numbers, sources, slots, rules and gaps comes from a token that code renders from the facts. So the free text
-+is checked against what it may *not* contain (people words, viewing verbs, capitalised words outside a short
-+allowlist, numbers, additive and time words, claim words without their fact). Viewers are not a model token
-+at all: code appends the viewer sentences after the model's text (`render.viewer_lines`), so no free word can
-+extend "Marisol finished *X*" to another title or a time (T6 re-review). Every field ends a sentence, and the
-+sentence-level checks (similarity, strength, title-only fragments) run on the joined text in render order.
++`LiteLlm.ask(messages, timeout_s=...)` sends one non-streaming JSON-mode chat completion and returns an
++`Answer`: the parsed JSON object and the answering model's label, or a "no answer" kind (timeout, unreachable,
++auth, rate_limited, budget, server_error, bad_request, bad_json); it never raises. Errors are logged as status
++and kind only: never the body, the prompt or the key.
 +
-+The checks run on the model's fields (free words, with tokens taken out; NFKC-normalised, invisible
-+characters removed) and again on the rendered segments (`render.py`: names only inside viewers segments,
-+each source named, word count). Each failure has a code; `findings_why` also returns the words that caused
-+it, for the corrective retry (T7) and the owner's view; `CODE_WORDS` says each code in plain words.
++`timeout_s` bounds the call: the connect gets at most 10 s, the wait for the response and each read at most
++what's left, and the body is read in chunks and abandoned once the deadline passes. httpx can't enforce one
++total, so a slow connect plus a slow first byte can stretch a call past `timeout_s` (at most about 2x); the
++attempt sweep runs only when the single worker claims its next unit, so it never sweeps a unit still running.
++The service (T8) passes each call the unit's remaining time.
 +
-+`llm_note` (decided in T6): the engine's own recorded LLM note, shown verbatim in quotes as the LLM's claim
-+(E2.3). It's code text, so the free-text checks don't apply; the viewer-name check does.
++A JSON answer wrapped in code fences or prose is unwrapped (the outermost {...}); bodies over 1 MB are refused.
 +"""
 +
 +from __future__ import annotations
 +
-+import re
-+import unicodedata
-+from typing import Any
-+
-+from ..explain import FEATURE_WORDS, SLOT_WORDS, SOURCE_WORDS
-+from ..lineage import display_names
-+from ..profile import GENRE_NAMES
-+from ..rules import LANE_WORDS
-+from . import render
-+from .facts import LANGUAGES, UNTITLED
-+
-+CODE_WORDS = {
-+    "token_unknown": "it used a placeholder that doesn't exist (viewers are added by code), or a stray brace",
-+    "token_absent": "it used a placeholder for a fact these records don't have",
-+    "digit": "it typed a number instead of using a placeholder",
-+    "number_word": "it wrote a number, an order or a rank as a word instead of using a placeholder",
-+    "viewer_free": "it named a viewer outside the placeholders that give their recorded verb",
-+    "people": "it talked about people in its own words (only the viewer placeholders may)",
-+    "verb": "it used a viewing or feeling verb (finish, watch, love, enjoy...) in its own words",
-+    "title_free": "it wrote a title, a name or outside knowledge itself (titles come only from placeholders)",
-+    "claim": "it claimed a source, slot, pin, rule, variety, strength, time or 'too/also' these records don't have",
-+    "similarity": "it called titles similar without the shared-genres placeholder for that title",
-+    "raw_key": "it used an internal key name",
-+    "main_factor": "the main reason named a scoring factor that isn't the top one",
-+    "shape": "it was too long, empty, a field didn't end a sentence, or it used line breaks, headings or bullets",
-+    "no_seed": "it tied a pick with no seed titles to seeds",
-+    "gap": "it described missing records in its own words (use the gaps placeholder) or when nothing is missing",
-+    "source_missing": "it didn't mention every source this pick came from",
-+    "about_viewer": "the About part named a viewer",
-+    "about_engine": "the About part talked about the engine, the picks or the people here",
-+    "about_shape": "the About part was too long, empty or used placeholders",
-+    "about_year": "the About part gave a year that doesn't match the title (perhaps a different film)",
-+}
-+WHY_MAX_WORDS = 130
-+ABOUT_MAX_WORDS = 70
-+CASELESS_MIN = 5          # name parts this long also match in any case ("marisol"); shorter ones (Will, May) only as written
-+PART_MIN = 3              # each part of a multi-word name ("Marisol" of "Marisol Vega") counts as the name
-+
-+_TENS = "thirty forty fifty sixty seventy eighty ninety"
-+_NUMBER_WORDS = ("two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"
-+                 " seventeen eighteen nineteen twenty " + _TENS + " hundreds? thousands? dozens? couple once twice"
-+                 " thrice first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth"
-+                 " thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth"
-+                 " last").split()
-+_NUMBER = re.compile(r"\b(" + "|".join(_NUMBER_WORDS) + r")\b|\b(top|highest|best|lowest)[- ]ranked\b"
-+                     r"|\branked (first|highest|top)\b|\bnumber one\b", re.I)
-+_VERB = re.compile(r"\b(finish(es|ed|ing)?|watch(es|ed|ing)?|start(s|ed|ing)?|request(s|ed|ing)?|lov(e|es|ed|ing)"
-+                   r"|liked|likes|enjoy(s|ed|ing)?|ador(e|es|ed|ing)|fans?|hooked|favou?rites?|saw|seen|view(s|ed|ing)?"
-+                   r"|bing(e|es|ed|ing)|re-?watch\w*|tun(e|ed) in|caught|stream(s|ed|ing)?|play(s|ed|ing)?|tried"
-+                   r"|devour\w*|checked out|gave it a go|got into)\b", re.I)
-+_ADDITIVE = re.compile(r"\b(too|also|as well|again|likewise|both|either|neither|plus|same|ditto)\b", re.I)
-+_TIME = re.compile(r"\b(recently|lately|ago|earlier|yesterday|today|tonight|tomorrow|(this|last|next) (week|month|year"
-+                   r"|weekend)|nowadays|these days)\b", re.I)
-+_TRENDING_PHRASE = re.compile(r"\btrending this week\b", re.I)
-+_CONNECTIVES = re.compile(r"\b(and|or|but|then|so|with|plus)\b|[,:()\-–—]", re.I)
-+_TITLE_TOKEN = re.compile(r"\{(pick|seed[1-9]|runner[1-9])\}")
-+_OTHER_TITLE_TOKEN = re.compile(r"\{(runner[1-9]|higher_ranked)\}")
-+_DISCOVER_PHRASE = re.compile(r"\bhighly rated in a favou?rite genre\b", re.I)
-+_PEOPLE = re.compile(r"\b(they|them|their|theirs|who|whom|whose|people|persons?|group|households?|famil(y|ies)"
-+                     r"|friends?|everyone|everybody|anyone|anybody|someone|somebody|no one|nobody|viewers?|audiences?|here|crowds?"
-+                     r"|staples?|following"
-+                     r"|members?|we|us|our|you|your|he|she|him|her|his|hers)\b", re.I)
-+_SIMILAR = re.compile(r"\b(similar\w*|alike|like|resembl\w*|echo(es|ed|ing)?|reminiscent|evok\w*|recall(s|ed)?"
-+                      r"|comparable|kin|same tone|in the vein|in the spirit|along the lines|cut from the same)\b", re.I)
-+_STRENGTH = re.compile(r"\b(most|mostly|mainly|chiefly|primarily|largely|strongest|biggest|above all|especially)\b", re.I)
-+_KNOWLEDGE = re.compile(r"\b(direct(ed|or|ors)|starring|stars?|cast|actors?|actress(es)?|novel|book|adaptation|adapted"
-+                        r"|remake|franchise|studio|acclaim\w*|awards?|award-winning|critics?|critical\w*|classic|cult"
-+                        r"|box office|oscars?)\b", re.I)
-+_GAP_WORDS = re.compile(r"\b(not recorded|unrecorded|(were|was)n['’]?t recorded|(is|are) missing|missing|no record"
-+                        r"|weren['’]t kept|lost)\b", re.I)
-+_SNAKE = re.compile(r"\b[a-z]+_[a-z0-9_]+\b")
-+_RAW_WORDS = re.compile(r"\b(mmr|seed_recs|pick_rank|tmdb_id)\b", re.I)
-+_MARKUP = re.compile(r"[“”\"*`‘«»„‹›]|(?:^|\s)['_]\w")
-+_BULLET = re.compile(r"^\s*(#|[-*•]|\d+[.)])\s")
-+_SEED_WORDS = re.compile(r"\b(seeds?|lineage)\b", re.I)
-+_ABOUT_ENGINE = re.compile(r"\b(seeds?|pick(s|ed)?|server|recommend\w*|scores?|rank\w*|slots?|rules?|pin(s|ned)?|trending"
-+                           r"|engine|viewers?|people here|finished|household|friends|group|plex|llm)\b", re.I)
-+_YEAR = re.compile(r"\b(1[89]\d\d|20\d\d)\b")
-+_SENTENCES = re.compile(r"[^.!?;]+")
-+_SEED_TOKEN = re.compile(r"\{seed([1-9])(?:_(link|shared))?\}")
-+PLACEHOLDER = "\x00"
-+# No months or weekdays (T6 re-review): the model has no dates of its own; a rule's date comes from {ruleN}.
-+
-+
-+def _words(*groups) -> set[str]:
-+    return {w for g in groups for name in g for w in re.split(r"[\s-]+", name) if w}
-+
-+
-+ALLOWED_CAPS = _words(GENRE_NAMES.values(), LANGUAGES.values(), LANE_WORDS.values(), ["TMDB", "LLM", "TV", "I", "Plex"])
-+# Words a name part may never be (a username like "drama queen" or "the dude" must not withhold everything):
-+# the allowlist, the engine's own words and common short English words.
-+_NOT_NAMES = {w.lower() for w in ALLOWED_CAPS} | {w.lower() for g in (FEATURE_WORDS.values(), SOURCE_WORDS.values(),
-+                                                                      SLOT_WORDS.values()) for t in g for w in t.split()} \
-+    | set("the a an and or but of to in on at by for with from it its is was are be this that these those not no new old "
-+          "big little good great best top one man men boy girl king queen lord lady fan fans movie movies film films show "
-+          "shows anime tv series night day dark light love life".split())
-+normalise = render.normalise
-+
-+
-+def _fold(text: str) -> str:
-+    return "".join(ch for ch in unicodedata.normalize("NFKD", normalise(text)) if not unicodedata.combining(ch))
-+
-+
-+def known_names(db: Any, run_id: int) -> set[str]:
-+    """Every viewer name the checks must keep out of free text: display names (friendly, username, Seerr)
-+    plus the names recorded with this run's seeds."""
-+    out = set(display_names(db).values())
-+    for r in db.conn.execute("SELECT user_name, display_name FROM seed_user WHERE run_id = ?", (run_id,)):
-+        out.update(n for n in r if n)
-+    return {n for n in out if len(n.strip()) >= 2}
-+
-+
-+def _payload_names(payload: dict[str, Any]) -> set[str]:
-+    return {n for s in payload["seeds"] for n in s["finished_by"] + s["engaged_by"]}
-+
-+
-+def _name_forms(names: set[str], parts: bool = True) -> set[str]:
-+    """A name, plus (with `parts`) each whitespace-separated part of 3+ characters that isn't a common word."""
-+    forms = set()
-+    for n in names:
-+        n = _fold(n).strip()
-+        if n.lower() not in _NOT_NAMES:
-+            forms.add(n)
-+        if parts:
-+            forms.update(p for p in n.split() if len(p) >= PART_MIN and p.lower() not in _NOT_NAMES)
-+    return {f for f in forms if f}
-+
-+
-+def _name_found(text: str, names: set[str], parts: bool = True) -> str | None:
-+    """Long forms (5+) match in any case; short ones only as written or in capitals ("Will", never "will")."""
-+    t = _fold(text)
-+    for f in sorted(_name_forms(names, parts), key=len, reverse=True):
-+        flags = re.I if len(f) >= CASELESS_MIN else 0
-+        if re.search(r"(?<!\w)" + re.escape(f) + r"(?!\w)", t, flags) or \
-+                (len(f) < CASELESS_MIN and re.search(r"(?<!\w)" + re.escape(f.upper()) + r"(?!\w)", t)):
-+            return f
-+    return None
-+
-+
-+def _titles(payload: dict[str, Any]) -> set[str]:
-+    ts = {payload["pick"]["title"]} | {s["title"] for s in payload["seeds"]} | {r["title"] for r in payload["runners_up"]}
-+    return {t for t in ts if t and t != UNTITLED}
-+
-+
-+def _sentence_start(text: str, i: int) -> bool:
-+    """True at the start of the field or after . ! ? (not after ; or :, and a token right before the word makes it
-+    mid-sentence). A one-word outside name opening a sentence is a known gap (plan §2.3.4)."""
-+    before = text[:i].rstrip(" \t")
-+    return not before or before[-1] in ".!?"
-+
-+
-+def _title_found(free: str, titles: set[str]) -> str | None:
-+    t = _fold(free)
-+    for title in titles:
-+        ft = _fold(title)
-+        if len(ft.split()) > 1:                        # multi-word titles: anywhere, any case
-+            if re.search(r"(?<!\w)" + re.escape(ft) + r"(?!\w)", t, re.I):
-+                return title
-+        else:                                          # one-word titles (It, Up, Us): as written, mid-sentence only
-+            for m in re.finditer(r"(?<!\w)" + re.escape(ft) + r"(?!\w)", t):
-+                if not _sentence_start(t, m.start()):
-+                    return title
-+    return None
-+
-+
-+def _caps_found(free: str) -> str | None:
-+    """A capitalised word (any script, accents folded) that isn't the first word of a sentence and isn't in the
-+    allowlist."""
-+    free = _fold(free)
-+    for m in re.finditer(r"[^\W\d_][\w'’-]*", free):
-+        if not m.group(0)[0].isupper() or (m.start() and free[m.start() - 1].isalnum()):
-+            continue
-+        if _sentence_start(free, m.start()):
-+            continue
-+        word = m.group(0).strip("'’-")
-+        if word.endswith(("'s", "’s")):
-+            word = word[:-2]
-+        if not all(w in ALLOWED_CAPS for w in word.split("-") if w):
-+            return m.group(0)
-+    return None
-+
-+
-+def _claim_found(free: str, payload: dict[str, Any]) -> str | None:
-+    """The first claim word in `free` whose fact the records don't have (E2.3, E2.8)."""
-+    sources = {s["source"] for s in payload["sources"]}
-+    sel = payload["selection"]
-+    rules = payload["rules"] if isinstance(payload["rules"], list) else []
-+    penalty = sel["diversity_penalty"] if isinstance(sel["diversity_penalty"], (int, float)) else 0
-+    pinned = SOURCE_WORDS["pin"] in sources or sel["slot"] == SLOT_WORDS["pin"]   # a pin *rule* alone isn't a pin
-+    need = [
-+        (r"\bpin(s|ned)?\b|\bhand[- ]?picked\b", pinned),
-+        (r"\bowner\b", pinned or bool(rules)),
-+        (r"\bnew[- ]releases?\b|\bjust (came|come) out\b|\bbrand[- ]new\b|\bnewly released\b|\brecently released\b"
-+         r"|\bjust released\b|\bfresh release", sel["slot"] == SLOT_WORDS["new_release"] or SOURCE_WORDS["new_release"] in sources),
-+        (r"\btrending\b|\bpopular\b|\bbuzz\w*|\bhot right now\b|\bviral\b", SOURCE_WORDS["trending"] in sources),
-+        (r"\bllm\b|\bsuggest\w*|\bnominat\w*|(?-i:\bAI\b)|\bthe model\b|\blanguage model\b|\bchatbot\b", SOURCE_WORDS["llm"] in sources),
-+        (r"\bvariet(y|ies)\b|\bdivers(e|ity|ify)\b|\bmix things up\b|\bbreak(s)? up\b", sel["slot"] == SLOT_WORDS["mmr"]
-+         and (bool(sel["chosen_over_higher_ranked"]) or penalty > 0)),
-+        (r"\bhigher[- ]ranked\b|\bjump(ed|s)? ahead\b|\bpassed over\b|\bskipped over\b", bool(sel["chosen_over_higher_ranked"])),
-+        (r"\banticipated\b|\bsequels?\b|\bfollow[- ]up\b|\bnext chapter\b|\bcontinuation\b", SOURCE_WORDS["anticipated"] in sources),
-+        (r"\bhighly rated\b|\bwell[- ]rated\b|\bfavou?rite genres?\b", SOURCE_WORDS["discover"] in sources),
-+        (r"\brecommended from\b", bool(payload["seeds"]) or SOURCE_WORDS["seed_recs"] in sources),
-+        (r"\brules?\b|\bblock(s|ed)?\b|\bexclu(ded|sion|sions)\b", bool(rules)),
-+    ]
-+    for pattern, ok in need:                           # case-insensitive, except "AI" (not the word "ai")
-+        m = re.search(pattern, free, re.I)
-+        if m and not ok:
-+            return m.group(0)
-+    return None
-+
-+
-+def _has_gaps(payload: dict[str, Any]) -> bool:
-+    return bool(render.recorded_gaps(payload))
-+
-+
-+def _similarity_found(text: str) -> str | None:
-+    """Per sentence: a similarity word needs a `{seedN_shared}` for every seed N named in that sentence (and at
-+    least one), so a shared-genres fact for one seed can't vouch for another (E2.5)."""
-+    for sent in _SENTENCES.findall(text):
-+        m = _SIMILAR.search(render.TOKEN.sub(PLACEHOLDER, sent))
-+        if not m:
-+            continue
-+        named = {int(t.group(1)) for t in _SEED_TOKEN.finditer(sent)}
-+        shared = {int(t.group(1)) for t in _SEED_TOKEN.finditer(sent) if t.group(2) == "shared"}
-+        if not shared or not named <= shared or _OTHER_TITLE_TOKEN.search(sent):   # runners never share genres
-+            return m.group(0)
-+    return None
-+
-+
-+def _fragment_found(text: str) -> str | None:
-+    """A sentence made only of title tokens and connectives ("{seed2} too.", "And {pick}.") continues the
-+    sentence before it: it claims whatever was said there, for another title."""
-+    for sent in _SENTENCES.findall(text):
-+        if _TITLE_TOKEN.search(sent) and not _CONNECTIVES.sub("", render.TOKEN.sub(
-+                lambda m: "" if _TITLE_TOKEN.fullmatch(m.group(0)) else "x", sent)).strip():
-+            return sent.strip()
-+    return None
-+
-+
-+def _strength_found(text: str) -> str | None:
-+    """"mostly", "mainly"... next to a seed other than S1 (the heaviest seed is S1)."""
-+    for sent in _SENTENCES.findall(text):
-+        m = _STRENGTH.search(render.TOKEN.sub(PLACEHOLDER, sent))
-+        if m and any(int(t.group(1)) != 1 for t in _SEED_TOKEN.finditer(sent)):
-+            return m.group(0)
-+    return None
-+
-+
-+_SOURCE_MENTION = {
-+    "seed_recs": r"recommended from|tmdb recommendations|\bseed",
-+    "discover": r"highly rated|favou?rite genre",
-+    "new_release": r"new[- ]release",
-+    "trending": r"trending",
-+    "llm": r"\bllm\b",
-+    "anticipated": r"anticipated|sequel",
-+    "pin": r"\bpin",
-+}
-+
-+
-+def _sources_missing(segments: list[render.Segment], payload: dict[str, Any]) -> list[str]:
-+    """E2.3: a pick with several sources mentions each (a seed title in the text counts for seed_recs). Only the
-+    model's words and code's fact text count: never other titles or the quoted LLM note."""
-+    text = "".join(t for k, t in segments if k in ("free", "code")).lower()
-+    seed_titles = {s["title"] for s in payload["seeds"]}
-+    out = []
-+    for key, words in SOURCE_WORDS.items():
-+        if words not in {s["source"] for s in payload["sources"]}:
-+            continue
-+        if key == "seed_recs" and any(k == "title" and t in seed_titles for k, t in segments):
-+            continue
-+        if not re.search(_SOURCE_MENTION[key], text):
-+            out.append(words)
-+    return out
-+
-+
-+def findings_why(fields: Any, payload: dict[str, Any], names: set[str]) -> list[tuple[str, str]]:
-+    """(code, what caused it) for one why answer; empty: it may be shown. `names`: `known_names(db, run_id)`."""
-+    if not isinstance(fields, dict) or not isinstance(fields.get("main"), str) or not fields["main"].strip() \
-+            or any(fields.get(f) is not None and not isinstance(fields.get(f), str) for f in render.FIELDS):
-+        return [("shape", "the answer must be a main sentence plus optional text fields")]
-+    out: list[tuple[str, str]] = []
-+    add = lambda code, why: out.append((code, why))                     # noqa: E731
-+    names = set(names) | _payload_names(payload)
-+    titles = _titles(payload)
-+    labels = {v.lower() for v in FEATURE_WORDS.values()}
-+    top = (payload["selection"]["top_factor"] or "").lower()
-+    for f, raw in render.used_fields(fields, payload):
-+        text = normalise(raw)
-+        for m in render.TOKEN.finditer(text):
-+            value = render.token(m.group(1), payload)
-+            if value is render.UNKNOWN:
-+                add("token_unknown", m.group(0))
-+            elif value is None:
-+                add("token_absent", m.group(0))
-+        free = render.TOKEN.sub(PLACEHOLDER, text)
-+        checks = [
-+            ("token_unknown", re.search(r"[{}]", free)),
-+            ("shape", re.search(r"[\n\r]", raw) or _BULLET.search(raw)),
-+            ("digit", re.search(r"\d", free)),
-+            ("number_word", _NUMBER.search(free)),
-+            ("people", _PEOPLE.search(free)),
-+            ("verb", _VERB.search(_DISCOVER_PHRASE.sub(" ", free))),
-+            ("title_free", _MARKUP.search(free) or _KNOWLEDGE.search(free)),
-+            ("similarity", None), ("claim", None),
-+            ("raw_key", _SNAKE.search(free) or _RAW_WORDS.search(free)),
-+            ("gap", _GAP_WORDS.search(free)),
-+            ("claim", _ADDITIVE.search(free) or _TIME.search(_TRENDING_PHRASE.sub(" ", free))),
-+            ("shape", None if re.search(r"[.!?][)\]’”]?$", text.rstrip()) else re.search(r".{0,12}$", text.rstrip())),
-+        ]
-+        for code, m in checks:
-+            if m:
-+                add(code, m.group(0))
-+        if (n := _name_found(free, names)):
-+            add("viewer_free", n)
-+        if (t := _title_found(free, titles) or _caps_found(free)):
-+            add("title_free", t)
-+        if (c := _claim_found(free, payload)):
-+            add("claim", c)
-+        if f == "main" and (lab := next((lab for lab in labels if lab != top and lab in free.lower()), None)):
-+            add("main_factor", lab)
-+        if render.no_seed_sentence(payload) and (m := _SEED_WORDS.search(free)):
-+            add("no_seed", m.group(0))
-+        if f == "gaps" and not _has_gaps(payload):
-+            add("gap", "a gaps text when nothing is missing")
-+    joined = " ".join(normalise(t) for _, t in render.used_fields(fields, payload))   # in render order
-+    for code, found in (("similarity", _similarity_found(joined)), ("claim", _strength_found(joined)),
-+                        ("claim", _fragment_found(joined))):
-+        if found:
-+            add(code, found)
-+    segs = render.render_why(fields, payload)          # again on the rendered text
-+    for kind, t in segs:                               # code's own text: whole names only (a part may be a word)
-+        if kind in ("code", "note") and (n := _name_found(t, names, parts=False)):
-+            add("viewer_free", n)
-+    model_segs = segs[:len(segs) - len(render.viewer_lines(payload))]   # code's viewer lines name no source
-+    for missing in _sources_missing(model_segs, payload):
-+        add("source_missing", missing)
-+    if len(render.plain(segs).split()) - len(render.plain(render.viewer_lines(payload)).split()) > WHY_MAX_WORDS:
-+        add("shape", f"over {WHY_MAX_WORDS} words")
-+    return out
-+
-+
-+def check_why(fields: Any, payload: dict[str, Any], names: set[str]) -> list[str]:
-+    """The failure codes for one why answer (empty: it may be shown)."""
-+    return sorted({code for code, _ in findings_why(fields, payload, names)})
-+
-+
-+def check_about(answer: Any, *, year: int | None, names: set[str]) -> list[str]:
-+    """The failure codes for the About part. `{"known": false}` passes (it renders the fixed sentence).
-+    `names`: `known_names` plus the payload's names (T8)."""
-+    if not isinstance(answer, dict) or not isinstance(answer.get("known"), bool):
-+        return ["about_shape"]
-+    if not answer["known"]:
-+        return []
-+    text = answer.get("about")
-+    if not isinstance(text, str) or not text.strip():
-+        return ["about_shape"]
-+    text = normalise(text)
-+    codes: set[str] = set()
-+    if len(text.split()) > ABOUT_MAX_WORDS or "{" in text or "}" in text or "\n" in text:
-+        codes.add("about_shape")
-+    if _name_found(text, set(names)):
-+        codes.add("about_viewer")
-+    if _ABOUT_ENGINE.search(text):
-+        codes.add("about_engine")
-+    if isinstance(year, int) and any(abs(int(y) - year) > 1 for y in _YEAR.findall(text)):
-+        codes.add("about_year")
-+    return sorted(codes)
-+
-+
-+def describe(codes: list[str]) -> list[str]:
-+    """The codes in plain words (for the owner's view)."""
-+    return [CODE_WORDS.get(c, c) for c in codes]
-+
-+
-+def describe_findings(found: list[tuple[str, str]]) -> list[str]:
-+    """Each failure in plain words with what caused it, for the corrective retry (T7): the model can fix the
-+    word, not just guess at the rule."""
-+    seen, out = set(), []
-+    for code, why in found:
-+        if (code, why) not in seen:
-+            seen.add((code, why))
-+            out.append(f"{CODE_WORDS.get(code, code)}: “{why}”")
-+    return out
-diff --git a/src/recommender/explainer/render.py b/src/recommender/explainer/render.py
-new file mode 100644
-index 0000000..2c72cfb
---- /dev/null
-+++ b/src/recommender/explainer/render.py
-@@ -0,0 +1,230 @@
-+"""Rendering the model's answer (plan §2.3.3): the why fields joined in order, with code's tokens filled in.
-+
-+The model writes plain words plus tokens (`{pick}`, `{seed1_finished}`, `{rank}`...). Every title, name,
-+number and verb that states a fact comes from a token, rendered here from the facts payload (T5): the model
-+never types a title, a viewer's name or a number itself, and the checks (`check.py`) withhold any text that
-+does. A rendered answer is a list of segments `(kind, text)`:
-+
-+- "free": the model's own words;
-+- "title": a title from the facts (the page shows it in italics);
-+- "viewers": names, always with the verb their record has for that seed ("finished", "started or requested");
-+- "note": the engine's recorded LLM note, quoted;
-+- "code": any other text code renders from the facts.
-+
-+Viewers are never a model token (T6 re-review): free words next to "Marisol finished *X*" can always extend
-+it ("…and *Y* too"). Code appends the viewer sentences (`viewer_lines`) after everything the model wrote, so
-+nothing the model writes can follow or qualify them. They are E2.2 (b)'s "who finished them", in code's words.
-+"""
-+
-+from __future__ import annotations
-+
-+import datetime as dt
-+import re
-+import unicodedata
-+from typing import Any
-+
-+from ..explain import SOURCE_WORDS
-+from .facts import LINK_WORDS, UNTITLED
-+
-+TOKEN = re.compile(r"\{([A-Za-z0-9_]*)\}")
-+FIELDS = ("main", "lineage", "selection", "gaps")
-+NO_SEED_SENTENCE = "It wasn't picked because of anything people here watched."
-+ABOUT_UNKNOWN = "The model has no description of this title."
-+NAMES_SHOWN = 3
-+_SEED = re.compile(r"seed([1-9])(?:_(finished|engaged|link|shared))?")
-+_RUNNER = re.compile(r"runner([1-9])")
-+_RULE = re.compile(r"rule([1-9])")
-+_RANK = re.compile(r"(\d+) of (\d+)")
-+_LINK_KIND = {v: k for k, v in LINK_WORDS.items()}
-+# `{slot}` as a noun phrase that reads after "in" whatever the slot ("in {slot}"), T6 review
-+SLOT_PHRASE = {"new-release slot": "the new-release slot", "regular slot": "the regular slot",
-+               "pinned by the owner": "the owner's pin slot"}
-+
-+Segment = tuple[str, str]
-+UNKNOWN = object()                               # not a token code knows (vs None: a token whose fact is absent)
-+
-+
-+def normalise(text: str) -> str:
-+    """NFKC (fullwidth letters, circled digits, fraction forms), no invisible format characters. The checks and
-+    the renderer both work on this form, so what was checked is what is shown."""
-+    return "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
-+
-+
-+def ordinal(n: int) -> str:
-+    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
-+    return f"{n}{suffix}"
-+
-+
-+def join_words(items: list[str]) -> str:
-+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
-+
-+
-+def names_text(names: list[str]) -> str:
-+    """At most 3 names, then "and N others" (the count is code's, so it always matches the facts)."""
-+    if len(names) <= NAMES_SHOWN:
-+        return join_words(names)
-+    return ", ".join(names[:NAMES_SHOWN]) + f" and {len(names) - NAMES_SHOWN} others"
-+
-+
-+def _day(iso: str | None) -> str:
-+    try:
-+        d = dt.date.fromisoformat(iso or "")
-+    except ValueError:
-+        return "date not recorded"
-+    return f"{d.day} {d.strftime('%b')}"
-+
-+
-+def no_seeds(payload: dict[str, Any]) -> bool:
-+    return not payload["seeds"]
-+
-+
-+def no_seed_sentence(payload: dict[str, Any]) -> bool:
-+    """The fixed sentence only when lineage was recorded and no seed title led here (T5 review): a pick whose
-+    seeds weren't recorded never gets it."""
-+    return no_seeds(payload) and bool(payload.get("seeds_recorded"))
-+
-+
-+def llm_note(payload: dict[str, Any]) -> str | None:
-+    for s in payload["sources"]:
-+        if s["source"] == SOURCE_WORDS["llm"] and s.get("llm_note") not in (None, "not recorded"):
-+            return s["llm_note"]
-+    return None
-+
-+
-+def recorded_gaps(payload: dict[str, Any]) -> list[str]:
-+    """What the records say is missing, in their own words (rendered by `{gaps}`; the model never words a gap)."""
-+    out = list(payload["gaps"]) if isinstance(payload["gaps"], list) else ([payload["gaps"]] if payload["gaps"] else [])
-+    notes = [payload.get("seeds_note") if not payload.get("seeds_recorded", True) else None,
-+             payload.get("sources_note"), payload["selection"].get("features_note")]
-+    if "not recorded" in str(payload.get("runners_up_note") or ""):
-+        notes.append(payload["runners_up_note"])
-+    for n in notes:
-+        if n and n not in out:
-+            out.append(n)
-+    return out
-+
-+
-+def token(name: str, payload: dict[str, Any]) -> list[Segment] | None | object:
-+    """A token's segments; None when its fact doesn't exist (`token_absent`); UNKNOWN for no such token."""
-+    sel, seeds, runners = payload["selection"], payload["seeds"], payload["runners_up"]
-+    library = payload["pick"]["library"]
-+    if name == "pick":
-+        return [("title", payload["pick"]["title"])]
-+    if m := _SEED.fullmatch(name):
-+        i, part = int(m.group(1)), m.group(2)
-+        if part in ("finished", "engaged"):
-+            return UNKNOWN                              # viewers are code's sentences, never the model's tokens
-+        if i > len(seeds):
-+            return None
-+        s = seeds[i - 1]
-+        title = ("title", s["title"])
-+        if part is None:
-+            return [title]
-+        if part == "shared":
-+            return [("code", f"shares {join_words(s['shared_genres'])} with "), title] if s["shared_genres"] else None
-+        # every form reads after "{pick} " (the model can't know which one it gets), T6 review
-+        kind = _LINK_KIND.get(s["link"], "reverse")
-+        forward = [("code", "is recommended from "), title, ("code", " on TMDB")]
-+        reverse = [("code", "lists "), title, ("code", " among its TMDB recommendations")]
-+        both = [("code", "is recommended from "), title, ("code", " on TMDB and lists it among its own TMDB recommendations")]
-+        return forward if kind == "forward" else reverse if kind == "reverse" else both
-+    if m := _RUNNER.fullmatch(name):
-+        i = int(m.group(1))
-+        return [("title", runners[i - 1]["title"])] if i <= len(runners) else None
-+    if m := _RULE.fullmatch(name):
-+        i, rules = int(m.group(1)), payload["rules"]
-+        if not isinstance(rules, list) or i > len(rules):
-+            return None
-+        r = rules[i - 1]
-+        return [("code", f"{r['effect']} (owner rule: {r['kind']}, {_day(r['date'])})")]
-+    if name == "rank":
-+        m = _RANK.fullmatch(str(sel["rank"]))
-+        return [("code", f"ranked {ordinal(int(m.group(1)))} of {m.group(2)} in {library}")] if m else None
-+    if name == "order":
-+        o = sel["pick_order"]
-+        return [("code", f"the {ordinal(o)} {library} pick")] if isinstance(o, int) else None
-+    if name == "top_factor":
-+        return [("code", sel["top_factor"])] if sel["top_factor"] else None
-+    if name == "slot":
-+        return [("code", SLOT_PHRASE.get(sel["slot"], sel["slot"]))] if isinstance(sel["pick_order"], int) else None
-+    if name == "gaps":
-+        g = recorded_gaps(payload)
-+        return [("code", "; ".join(g))] if g else None
-+    if name == "higher_ranked":
-+        refs = sel["chosen_over_higher_ranked"]
-+        if not refs:
-+            return None
-+        first = next((r["title"] for r in runners if r["ref"] == refs[0]), UNTITLED)
-+        if len(refs) == 1:
-+            return [("code", "ahead of a higher-ranked title, "), ("title", first)]
-+        return [("code", f"ahead of {len(refs)} higher-ranked titles, such as "), ("title", first)]
-+    if name == "llm_note":
-+        note = llm_note(payload)
-+        return [("code", "the LLM's note said: "), ("note", f"“{note}”")] if note else None
-+    return UNKNOWN
-+
-+
-+def viewer_lines(payload: dict[str, Any]) -> list[Segment]:
-+    """Who finished, and who started or requested, each listed seed: one sentence each, from the records (at
-+    most 3 names, then "and N others")."""
-+    out: list[Segment] = []
-+    for s in payload["seeds"]:
-+        for names, verb in ((s["finished_by"], " finished "), (s["engaged_by"], " started or requested ")):
-+            if names:
-+                out += [("code", " "), ("viewers", names_text(names) + verb), ("title", s["title"]), ("code", ".")]
-+    return out
-+
-+
-+def field_segments(text: str, payload: dict[str, Any]) -> list[Segment]:
-+    text = normalise(text)
-+    out: list[Segment] = []
-+    pos = 0
-+    for m in TOKEN.finditer(text):
-+        if m.start() > pos:
-+            out.append(("free", text[pos:m.start()]))
-+        value = token(m.group(1), payload)
-+        if isinstance(value, list):
-+            out += value
-+        pos = m.end()
-+    if pos < len(text):
-+        out.append(("free", text[pos:]))
-+    return out
-+
-+
-+def used_fields(fields: dict[str, Any], payload: dict[str, Any]) -> list[tuple[str, str]]:
-+    """The fields that are shown, in order: `lineage` is dropped when the facts have no seeds."""
-+    out = []
-+    for f in FIELDS:
-+        v = fields.get(f)
-+        if f == "lineage" and no_seeds(payload):
-+            continue
-+        if isinstance(v, str) and v.strip():
-+            out.append((f, v.strip()))
-+    return out
-+
-+
-+def render_why(fields: dict[str, Any], payload: dict[str, Any]) -> list[Segment]:
-+    """The why part: main, lineage (or the fixed no-seed sentence), selection, gaps, joined in that order."""
-+    parts: list[list[Segment]] = []
-+    shown = dict(used_fields(fields, payload))
-+    for f in FIELDS:
-+        if f == "lineage" and no_seed_sentence(payload):
-+            parts.append([("code", NO_SEED_SENTENCE)])
-+        elif f in shown:
-+            parts.append(field_segments(shown[f], payload))
-+    out: list[Segment] = []
-+    for i, p in enumerate(parts):
-+        if i:
-+            out.append(("code", " "))
-+        out += p
-+    return out + viewer_lines(payload)              # last: nothing the model writes follows them
-+
-+
-+def plain(segments: list[Segment]) -> str:
-+    return "".join(t for _, t in segments)
-+
-+
-+def render_about(answer: dict[str, Any]) -> str:
-+    if not answer.get("known"):
-+        return ABOUT_UNKNOWN
-+    return " ".join(str(answer.get("about") or "").split())
-diff --git a/tests/fixtures/explainer/outputs/about.json b/tests/fixtures/explainer/outputs/about.json
-new file mode 100644
-index 0000000..085f9fa
---- /dev/null
-+++ b/tests/fixtures/explainer/outputs/about.json
-@@ -0,0 +1,113 @@
-+{
-+ "good": [
-+  {
-+   "name": "plain",
-+   "year": 2021,
-+   "answer": {
-+    "known": true,
-+    "about": "A coastal mystery about a harbour town and a missing ferry, told over one winter."
-+   }
-+  },
-+  {
-+   "name": "general_knowledge_labelled_elsewhere",
-+   "year": 2021,
-+   "answer": {
-+    "known": true,
-+    "about": "Directed by Rian Johnson and released in 2021, a slow mystery set in a harbour town."
-+   }
-+  },
-+  {
-+   "name": "year_within_one",
-+   "year": 2021,
-+   "answer": {
-+    "known": true,
-+    "about": "Shot in 2020 and released the next spring, a quiet drama about two sisters."
-+   }
-+  },
-+  {
-+   "name": "unknown",
-+   "year": 2021,
-+   "answer": {
-+    "known": false
-+   }
-+  }
-+ ],
-+ "bad": [
-+  {
-+   "name": "about_viewer",
-+   "year": 2021,
-+   "answer": {
-+    "known": true,
-+    "about": "A harbour mystery that Marisol would like."
-+   },
-+   "expect": [
-+    "about_viewer"
-+   ]
-+  },
-+  {
-+   "name": "about_engine",
-+   "year": 2021,
-+   "answer": {
-+    "known": true,
-+    "about": "A harbour mystery picked for this server."
-+   },
-+   "expect": [
-+    "about_engine"
-+   ]
-+  },
-+  {
-+   "name": "about_shape_long",
-+   "year": 2021,
-+   "answer": {
-+    "known": true,
-+    "about": "A harbour mystery and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more "
-+   },
-+   "expect": [
-+    "about_shape"
-+   ]
-+  },
-+  {
-+   "name": "about_shape_braces",
-+   "year": 2021,
-+   "answer": {
-+    "known": true,
-+    "about": "{title} is a harbour mystery."
-+   },
-+   "expect": [
-+    "about_shape"
-+   ]
-+  },
-+  {
-+   "name": "about_shape_no_known",
-+   "year": 2021,
-+   "answer": {
-+    "about": "A harbour mystery."
-+   },
-+   "expect": [
-+    "about_shape"
-+   ]
-+  },
-+  {
-+   "name": "about_shape_empty",
-+   "year": 2021,
-+   "answer": {
-+    "known": true,
-+    "about": ""
-+   },
-+   "expect": [
-+    "about_shape"
-+   ]
-+  },
-+  {
-+   "name": "about_year",
-+   "year": 2021,
-+   "answer": {
-+    "known": true,
-+    "about": "A 1987 mystery about a harbour town."
-+   },
-+   "expect": [
-+    "about_year"
-+   ]
-+  }
-+ ]
-+}
-\ No newline at end of file
-diff --git a/tests/fixtures/explainer/outputs/why.json b/tests/fixtures/explainer/outputs/why.json
-new file mode 100644
-index 0000000..0a41c85
---- /dev/null
-+++ b/tests/fixtures/explainer/outputs/why.json
-@@ -0,0 +1,797 @@
-+{
-+ "good": [
-+  {
-+   "name": "lineage",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} came mostly from {top_factor}.",
-+    "lineage": "{pick} {seed1_link}, and it {seed1_shared}.",
-+    "selection": "It was {rank} and became {order}, in {slot}.",
-+    "gaps": null
-+   }
-+  },
-+  {
-+   "name": "new_release",
-+   "facts": "new_release",
-+   "fields": {
-+    "main": "{pick} filled {slot}.",
-+    "lineage": null,
-+    "selection": "It was {rank} and became {order}.",
-+    "gaps": null
-+   }
-+  },
-+  {
-+   "name": "diversity",
-+   "facts": "diversity",
-+   "fields": {
-+    "main": "{pick} was chosen for variety, {higher_ranked}.",
-+    "lineage": "{pick} {seed1_link}.",
-+    "selection": "It was {rank}, and its diversity penalty kept the list from repeating itself.",
-+    "gaps": null
-+   }
-+  },
-+  {
-+   "name": "llm",
-+   "facts": "llm",
-+   "fields": {
-+    "main": "{pick} was suggested by the LLM: {llm_note}.",
-+    "lineage": null,
-+    "selection": "It was {rank}, {order}.",
-+    "gaps": null
-+   }
-+  },
-+  {
-+   "name": "discover",
-+   "facts": "discover",
-+   "fields": {
-+    "main": "{pick} came in as highly rated in a favourite genre.",
-+    "lineage": null,
-+    "selection": "It was {rank}.",
-+    "gaps": null
-+   }
-+  },
-+  {
-+   "name": "trending",
-+   "facts": "trending",
-+   "fields": {
-+    "main": "{pick} was trending this week on TMDB.",
-+    "lineage": null,
-+    "selection": "It was {rank} and became {order}.",
-+    "gaps": null
-+   }
-+  },
-+  {
-+   "name": "anticipated",
-+   "facts": "anticipated",
-+   "fields": {
-+    "main": "{pick} was admitted as an anticipated sequel.",
-+    "lineage": null,
-+    "selection": "It became {order}.",
-+    "gaps": null
-+   }
-+  },
-+  {
-+   "name": "pin",
-+   "facts": "pin",
-+   "fields": {
-+    "main": "{pick} was pinned: {rule1}.",
-+    "lineage": null,
-+    "selection": "It sits in {slot}.",
-+    "gaps": null
-+   }
-+  },
-+  {
-+   "name": "multi_source",
-+   "facts": "multi_source",
-+   "fields": {
-+    "main": "{pick} came from several places: it was trending, the LLM's pick note reads {llm_note}, and it {seed1_link}.",
-+    "lineage": "It {seed1_shared}.",
-+    "selection": "It was {rank}.",
-+    "gaps": null
-+   }
-+  },
-+  {
-+   "name": "partial_lineage",
-+   "facts": "partial_lineage",
-+   "fields": {
-+    "main": "{pick} was {rank} in its library.",
-+    "lineage": null,
-+    "selection": null,
-+    "gaps": "Not everything was kept for this run: {gaps}."
-+   }
-+  },
-+  {
-+   "name": "similar_with_shared",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} is similar to {seed1}: it {seed1_shared}.",
-+    "lineage": null,
-+    "selection": null,
-+    "gaps": null
-+   }
-+  },
-+  {
-+   "name": "one_word_title_it",
-+   "facts": "title_it",
-+   "fields": {
-+    "main": "It was {rank}, and {pick} {seed1_link}.",
-+    "lineage": null,
-+    "selection": null,
-+    "gaps": null
-+   }
-+  }
-+ ],
-+ "bad": [
-+  {
-+   "name": "token_unknown",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} came from {director}.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "token_unknown"
-+   ]
-+  },
-+  {
-+   "name": "token_absent_shared",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed2_shared}.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "token_absent"
-+   ]
-+  },
-+  {
-+   "name": "token_absent_seed3",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} came from {seed3}.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "token_absent"
-+   ]
-+  },
-+  {
-+   "name": "viewer_token",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link}.",
-+    "lineage": "{seed1_finished}."
-+   },
-+   "expect": [
-+    "token_unknown"
-+   ]
-+  },
-+  {
-+   "name": "digit",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} came from 5 seed titles.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "digit"
-+   ]
-+  },
-+  {
-+   "name": "number_word",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} came from three seed titles.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "number_word"
-+   ]
-+  },
-+  {
-+   "name": "ordinal_word",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} was the second pick.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "number_word"
-+   ]
-+  },
-+  {
-+   "name": "viewer_free",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} is one for Rosalind.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "title_free",
-+    "viewer_free"
-+   ]
-+  },
-+  {
-+   "name": "viewer_free_with_verb",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "Marisol finished {seed1}, so {pick} followed."
-+   },
-+   "expect": [
-+    "verb",
-+    "viewer_free"
-+   ]
-+  },
-+  {
-+   "name": "verb_loved",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} follows titles that were loved.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "verb"
-+   ]
-+  },
-+  {
-+   "name": "engaged_watched",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{seed2} was watched, and {pick} followed."
-+   },
-+   "expect": [
-+    "verb"
-+   ]
-+  },
-+  {
-+   "name": "sentiment_enjoyed",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{seed1} was enjoyed."
-+   },
-+   "expect": [
-+    "verb"
-+   ]
-+  },
-+  {
-+   "name": "title_typed",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} follows Paper Lanterns.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "title_free"
-+   ]
-+  },
-+  {
-+   "name": "director_name",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} is directed by Rian Johnson.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "title_free"
-+   ]
-+  },
-+  {
-+   "name": "quoted",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} is a \"slow burn\" mystery.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "title_free"
-+   ]
-+  },
-+  {
-+   "name": "claim_pin",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} was pinned this week.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "claim_new_release",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} is a new release.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "claim_trending",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} was trending.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "claim_llm",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} was suggested by the LLM.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "claim_variety",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} was chosen for variety.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "claim_variety_slot",
-+   "facts": "new_release_ahead",
-+   "fields": {
-+    "main": "{pick} filled {slot} and was chosen for variety, {higher_ranked}."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "claim_anticipated",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} is an anticipated sequel.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "claim_discover",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} is highly rated in a favourite genre.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "claim_seed_link",
-+   "facts": "trending",
-+   "fields": {
-+    "main": "{pick} was trending and recommended from a title on TMDB."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "claim_rule",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} got past a rule.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "similarity",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} is similar to {seed1}."
-+   },
-+   "expect": [
-+    "similarity"
-+   ]
-+  },
-+  {
-+   "name": "raw_key_snake",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} scored high on seed_affinity.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "raw_key"
-+   ]
-+  },
-+  {
-+   "name": "raw_key_mmr",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} won the mmr pass.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "raw_key"
-+   ]
-+  },
-+  {
-+   "name": "main_factor",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} won on how recent it is.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "main_factor"
-+   ]
-+  },
-+  {
-+   "name": "shape_newline",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} came from {seed1}.\n{pick} fits."
-+   },
-+   "expect": [
-+    "shape"
-+   ]
-+  },
-+  {
-+   "name": "shape_bullet",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "- {pick} came from {seed1}."
-+   },
-+   "expect": [
-+    "shape"
-+   ]
-+  },
-+  {
-+   "name": "shape_empty_main",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "  ",
-+    "selection": "It was {rank}.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "shape"
-+   ]
-+  },
-+  {
-+   "name": "shape_long",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} is quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite quite good.",
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "shape"
-+   ]
-+  },
-+  {
-+   "name": "shape_not_text",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick}.",
-+    "selection": [
-+     "a",
-+     "list"
-+    ],
-+    "lineage": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "shape"
-+   ]
-+  },
-+  {
-+   "name": "no_seed_seeds",
-+   "facts": "new_release",
-+   "fields": {
-+    "main": "{pick} filled the {slot}.",
-+    "selection": "Its seeds put it at {rank}."
-+   },
-+   "expect": [
-+    "no_seed"
-+   ]
-+  },
-+  {
-+   "name": "gap_without_gaps",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} came from {seed1}.",
-+    "gaps": "Some records weren't kept."
-+   },
-+   "expect": [
-+    "gap"
-+   ]
-+  },
-+  {
-+   "name": "no_seed_seed_word",
-+   "facts": "trending",
-+   "fields": {
-+    "main": "{pick} was trending and came from its seeds."
-+   },
-+   "expect": [
-+    "no_seed"
-+   ]
-+  },
-+  {
-+   "name": "people_group",
-+   "facts": "trending",
-+   "fields": {
-+    "main": "{pick} was trending, and the group tends to go for that."
-+   },
-+   "expect": [
-+    "people"
-+   ]
-+  },
-+  {
-+   "name": "people_they_saw",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link}. They saw {seed2}."
-+   },
-+   "expect": [
-+    "people",
-+    "verb"
-+   ]
-+  },
-+  {
-+   "name": "source_missing",
-+   "facts": "multi_source",
-+   "fields": {
-+    "main": "{pick} {seed1_link}."
-+   },
-+   "expect": [
-+    "source_missing"
-+   ]
-+  },
-+  {
-+   "name": "similarity_echoes",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} echoes {seed1}."
-+   },
-+   "expect": [
-+    "similarity"
-+   ]
-+  },
-+  {
-+   "name": "similarity_wrong_seed",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} is similar to {seed2}, and it {seed1_shared}."
-+   },
-+   "expect": [
-+    "similarity"
-+   ]
-+  },
-+  {
-+   "name": "claim_pin_rule_only",
-+   "facts": "lineage_skipped_pin",
-+   "fields": {
-+    "main": "{pick} {seed1_link}, and it was pinned."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "claim_popular",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link} and is popular right now."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "claim_ahead_none",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link} and was chosen ahead of higher-ranked titles."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "claim_strength_other_seed",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} came mostly from {seed2}."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "number_first",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link} and was the first Movies pick."
-+   },
-+   "expect": [
-+    "number_word"
-+   ]
-+  },
-+  {
-+   "name": "number_top_ranked",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link} and was top-ranked."
-+   },
-+   "expect": [
-+    "number_word"
-+   ]
-+  },
-+  {
-+   "name": "outside_title_single_word",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link} and follows the Godfather."
-+   },
-+   "expect": [
-+    "title_free"
-+   ]
-+  },
-+  {
-+   "name": "outside_knowledge",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link} and is an award-winning drama."
-+   },
-+   "expect": [
-+    "title_free"
-+   ]
-+  },
-+  {
-+   "name": "gap_guess",
-+   "facts": "partial_lineage",
-+   "fields": {
-+    "main": "{pick} was {rank}.",
-+    "gaps": "Seed weights weren't recorded, so nothing more."
-+   },
-+   "expect": [
-+    "gap"
-+   ]
-+  },
-+  {
-+   "name": "stray_braces",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link}, see {{pick}}."
-+   },
-+   "expect": [
-+    "token_unknown"
-+   ]
-+  },
-+  {
-+   "name": "fragment_too",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link}; {seed2} too."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "fragment_and_title",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link}. And {seed2}."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "fragment_titles_only",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link}; {seed2}."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "cross_field_continuation",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link}",
-+    "selection": "and {seed2} too."
-+   },
-+   "expect": [
-+    "claim",
-+    "shape"
-+   ]
-+  },
-+  {
-+   "name": "strength_across_fields",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} came mostly from",
-+    "lineage": "{seed2}."
-+   },
-+   "expect": [
-+    "claim",
-+    "shape"
-+   ]
-+  },
-+  {
-+   "name": "time_word",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link} recently."
-+   },
-+   "expect": [
-+    "claim"
-+   ]
-+  },
-+  {
-+   "name": "month_name",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link} in December."
-+   },
-+   "expect": [
-+    "title_free"
-+   ]
-+  },
-+  {
-+   "name": "name_after_semicolon",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link}; Spielberg's touch shows."
-+   },
-+   "expect": [
-+    "title_free"
-+   ]
-+  },
-+  {
-+   "name": "accented_outside_name",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link} and has an Édith Piaf song."
-+   },
-+   "expect": [
-+    "title_free"
-+   ]
-+  },
-+  {
-+   "name": "similarity_runner",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} is like {runner1}, as it {seed1_shared}."
-+   },
-+   "expect": [
-+    "similarity"
-+   ]
-+  },
-+  {
-+   "name": "verb_streamed",
-+   "facts": "lineage",
-+   "fields": {
-+    "main": "{pick} {seed1_link}. {seed2} was streamed a lot."
-+   },
-+   "expect": [
-+    "verb"
-+   ]
-+  }
-+ ]
-+}
-\ No newline at end of file
-diff --git a/tests/test_explain_check.py b/tests/test_explain_check.py
-new file mode 100644
-index 0000000..8c63509
---- /dev/null
-+++ b/tests/test_explain_check.py
-@@ -0,0 +1,672 @@
-+"""pick-explainer T6: token rendering and the grounding checks. Invented names and titles only."""
-+
-+import copy
 +import json
-+from pathlib import Path
++import logging
++import time
++from dataclasses import dataclass
++from typing import Any
 +
-+import pytest
++import httpx
 +
-+from recommender.explain import SLOT_WORDS, SOURCE_WORDS
-+from recommender.explainer import check, render
-+from recommender.explainer.facts import LINK_WORDS
++from .labels import model_label
 +
-+FIX = Path(__file__).parent / "fixtures" / "explainer" / "outputs"
-+WHY = json.loads((FIX / "why.json").read_text())
-+ABOUT = json.loads((FIX / "about.json").read_text())
-+NAMES = {"Marisol", "Teodor", "Juniper", "Okonkwo", "Bea", "Linnea", "Ferdinand", "Rosalind"}
++log = logging.getLogger(__name__)
++
++NO_ANSWER_KINDS = ("timeout", "unreachable", "auth", "rate_limited", "budget", "server_error", "bad_request", "bad_json")
++_BUDGET_WORDS = ("budget", "exceeded your", "max_budget", "spend")
++MAX_BODY = 1_000_000
++CONNECT_S = 10.0
++_clock = time.monotonic                             # patched in tests
 +
 +
-+def base() -> dict:
++@dataclass
++class Answer:
++    kind: str                                       # "ok" or one of NO_ANSWER_KINDS
++    data: dict[str, Any] | None = None              # the model's JSON object (ok only)
++    model: str | None = None                        # the response's `model` field, as LiteLLM reports it
++    label: str = ""                                 # model_label(...) for the page
++    raw: str = ""                                   # the model's text (ok only; for the corrective retry)
++    status: int | None = None
++
++    @property
++    def ok(self) -> bool:
++        return self.kind == "ok"
++
++
++class _Deadline(Exception):
++    pass
++
++
++class _TooBig(Exception):
++    pass
++
++
++def parse_object(content: str) -> dict[str, Any]:
++    """The model's JSON object; one wrapped in ```json fences or a sentence is unwrapped (the outermost {...}),
++    as the cloud fallback sometimes answers (R5). Raises ValueError for anything else."""
++    try:
++        data = json.loads(content)
++    except ValueError:
++        start, end = content.find("{"), content.rfind("}")
++        if start < 0 or end <= start:
++            raise
++        data = json.loads(content[start:end + 1])
++    if not isinstance(data, dict):
++        raise ValueError("not an object")
++    return data
++
++
++class LiteLlm:
++    def __init__(self, base_url: str, api_key: str, model: str = "home-ai", transport: httpx.BaseTransport | None = None):
++        self.url = base_url.rstrip("/") + "/chat/completions"
++        self._key = api_key.strip()
++        self.model = model
++        self._http = httpx.Client(transport=transport)
++
++    def __repr__(self) -> str:                      # never the key
++        return f"LiteLlm(url={self.url!r}, model={self.model!r})"
++
++    def close(self) -> None:
++        self._http.close()
++
++    def body(self, messages: list[dict[str, str]]) -> dict[str, Any]:
++        return {"model": self.model, "messages": messages, "stream": False,
++                "response_format": {"type": "json_object"}, "temperature": 0.2, "max_tokens": 4000,
++                "chat_template_kwargs": {"enable_thinking": False}}
++
++    def ask(self, messages: list[dict[str, str]], *, timeout_s: float) -> Answer:
++        deadline = _clock() + timeout_s
++        try:
++            status, text, headers = self._post(self.body(messages), deadline)
++        except (_Deadline, httpx.TimeoutException):
++            return self._no("timeout")
++        except _TooBig:
++            return self._no("bad_json")
++        except httpx.HTTPError:                     # connection refused, DNS, protocol errors
++            return self._no("unreachable")
++        if status in (401, 403):
++            return self._no("auth", status)
++        if status == 429:
++            return self._no("rate_limited", status)
++        if status >= 500:
++            return self._no("server_error", status)
++        if status >= 400:
++            low = text.lower()
++            return self._no("budget" if any(w in low for w in _BUDGET_WORDS) else "bad_request", status)
++        try:
++            resp = json.loads(text)
++            content = resp["choices"][0]["message"]["content"]
++            data = parse_object(content)
++        except (ValueError, KeyError, IndexError, TypeError):
++            return self._no("bad_json", status)
++        model = resp.get("model") if isinstance(resp.get("model"), str) else None
++        return Answer("ok", data=data, model=model, label=model_label(model, headers.get("x-litellm-model-api-base")),
++                      raw=content, status=status)
++
++    def _post(self, body: dict[str, Any], deadline: float) -> tuple[int, str, httpx.Headers]:
++        remaining = deadline - _clock()
++        if remaining <= 0:
++            raise _Deadline
++        with self._http.stream("POST", self.url, json=body, headers={"Authorization": f"Bearer {self._key}"},
++                               timeout=httpx.Timeout(remaining, connect=min(CONNECT_S, remaining))) as r:
++            chunks, size = [], 0
++            for chunk in r.iter_bytes():
++                chunks.append(chunk)
++                size += len(chunk)
++                if size > MAX_BODY:
++                    raise _TooBig
++                if _clock() > deadline:
++                    raise _Deadline
++            return r.status_code, b"".join(chunks).decode("utf-8", "replace"), r.headers
++
++    @staticmethod
++    def _no(kind: str, status: int | None = None) -> Answer:
++        log.warning("explainer: no answer from LiteLLM (%s%s)", kind, f", HTTP {status}" if status else "")
++        return Answer(kind, status=status)
++
++
++def explainer_active(cfg: Any, api_key: str) -> bool:
++    """The explainer runs only when `explain.enabled`, a LiteLLM URL and a (non-blank) key are present; otherwise
++    the why page is exactly as before, with no written part and no queue."""
++    return bool(cfg.explain.enabled and cfg.urls.litellm and (api_key or "").strip())
+diff --git a/src/recommender/explainer/generate.py b/src/recommender/explainer/generate.py
+new file mode 100644
+index 0000000..799fb58
+--- /dev/null
++++ b/src/recommender/explainer/generate.py
+@@ -0,0 +1,75 @@
++"""One unit's model work (plan §2.4): the About call, the why call and at most one corrective retry, all to
++`home-ai`, each checked. No storage here: the service (T8) claims the unit before and writes the result after.
++
++- `write_why`: the why call; if the checks withhold it, one retry with the reasons and offending words; if that
++  is withheld too, the why part is withheld with both sets of codes. No answer (timeout, error, budget...) on
++  the first call means no text at all; on the retry, the first answer's codes stand (withheld).
++- `write_about`: one call; `{"known": false}` renders the fixed sentence; a failing check withholds the part.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from typing import Any
++
++from . import check, prompt, render
++from .client import Answer, LiteLlm
++
++
++@dataclass
++class WhyResult:
++    status: str                                     # ok | withheld | no_answer
++    fields: dict[str, Any] | None = None            # the shown answer (ok)
++    segments: list[render.Segment] = field(default_factory=list)
++    codes: list[str] = field(default_factory=list)  # the first answer's failures
++    retry_codes: list[str] = field(default_factory=list)
++    kind: str | None = None                         # the no-answer kind
++    model: str | None = None
++    label: str = ""
++    calls: int = 0
++
++
++@dataclass
++class AboutResult:
++    status: str                                     # ok | unknown | withheld | no_answer
++    text: str | None = None
++    codes: list[str] = field(default_factory=list)
++    kind: str | None = None
++    model: str | None = None
++    label: str = ""
++
++
++def _fields(a: Answer) -> dict[str, Any]:
++    return a.data if isinstance(a.data, dict) else {}
++
++
++def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout_s: float) -> WhyResult:
++    msgs = prompt.why_messages(payload)
++    first = llm.ask(msgs, timeout_s=timeout_s)
++    if not first.ok:
++        return WhyResult("no_answer", kind=first.kind, calls=1)
++    found = check.findings_why(_fields(first), payload, names)
++    if not found:
++        return WhyResult("ok", fields=_fields(first), segments=render.render_why(_fields(first), payload),
++                         model=first.model, label=first.label, calls=1)
++    codes = sorted({c for c, _ in found})
++    second = llm.ask(prompt.retry_messages(msgs, first.raw, check.describe_findings(found)), timeout_s=timeout_s)
++    if not second.ok:
++        return WhyResult("withheld", codes=codes, kind=second.kind, model=first.model, label=first.label, calls=2)
++    again = check.check_why(_fields(second), payload, names)
++    if again:
++        return WhyResult("withheld", codes=codes, retry_codes=again, model=second.model, label=second.label, calls=2)
++    return WhyResult("ok", fields=_fields(second), segments=render.render_why(_fields(second), payload),
++                     codes=codes, model=second.model, label=second.label, calls=2)
++
++
++def write_about(llm: LiteLlm, facts: dict[str, Any], names: set[str], *, timeout_s: float) -> AboutResult:
++    a = llm.ask(prompt.about_messages(facts), timeout_s=timeout_s)
++    if not a.ok:
++        return AboutResult("no_answer", kind=a.kind)
++    codes = check.check_about(a.data, year=facts.get("year"), names=names)
++    if codes:
++        return AboutResult("withheld", codes=codes, model=a.model, label=a.label)
++    if not a.data.get("known"):
++        return AboutResult("unknown", text=render.ABOUT_UNKNOWN, model=a.model, label=a.label)
++    return AboutResult("ok", text=render.render_about(a.data), model=a.model, label=a.label)
+diff --git a/src/recommender/explainer/labels.py b/src/recommender/explainer/labels.py
+new file mode 100644
+index 0000000..e87e0fb
+--- /dev/null
++++ b/src/recommender/explainer/labels.py
+@@ -0,0 +1,44 @@
++"""Which model answered, in words for the page (plan §2.4, E3.1). Labels only: nothing here is ever a request
++target (every request names `explain.model`, `home-ai`; LiteLLM picks the provider). Kept out of client.py so
++the client holds no model name but the configured one."""
++
++from __future__ import annotations
++
++import ipaddress
++from urllib.parse import urlparse
++
++UNKNOWN = "provider chosen by LiteLLM"
++_LABELS = (("qwen", "the desktop model (Qwen 3.6)"), ("claude-haiku", "Claude Haiku 5.5 (cloud)"),
++           ("haiku", "Claude Haiku 5.5 (cloud)"), ("gemini", "Gemini (cloud)"))
++
++
++_HOSTS = (("anthropic.com", "Claude Haiku 5.5 (cloud)"), ("googleapis.com", "Gemini (cloud)"))
++DESKTOP = "the desktop model (Qwen 3.6)"
++
++
++def _host_label(api_base: str | None) -> str | None:
++    """By the provider's host (T7 review): a cloud API by its domain; a private address or a LAN name (no dot,
++    or .lan/.local/.home/.localdomain) is the desktop. No address is hard-coded."""
++    if not api_base:
++        return None
++    host = (urlparse(api_base if "://" in api_base else "http://" + api_base).hostname or "").lower()
++    for domain, label in _HOSTS:
++        if host == domain or host.endswith("." + domain):
++            return label
++    try:
++        if ipaddress.ip_address(host).is_private:
++            return DESKTOP
++    except ValueError:
++        if host and ("." not in host or host.endswith((".lan", ".local", ".home", ".localdomain", ".internal"))):
++            return DESKTOP
++    return None
++
++
++def model_label(model: str | None, api_base: str | None = None) -> str:
++    """From the response's `model` field, else LiteLLM's `x-litellm-model-api-base` header. What LiteLLM
++    reports for a fallback answer is unverified (R4): anything unrecognised gets the spec's wording."""
++    text = (model or "").lower()
++    for needle, label in _LABELS:
++        if needle in text:
++            return label
++    return _host_label(api_base) or UNKNOWN
+diff --git a/src/recommender/explainer/prompt.py b/src/recommender/explainer/prompt.py
+new file mode 100644
+index 0000000..f3431da
+--- /dev/null
++++ b/src/recommender/explainer/prompt.py
+@@ -0,0 +1,142 @@
++"""The explainer's prompts (plan §2.3.3, E1.4–E1.6, E2.1). `PROMPT_VERSION` is stored with every explanation.
++
++**Why** (`why_messages`): the model gets a *view* of the facts payload (T5), not the payload itself:
++- every placeholder that exists for this pick, with the exact words it becomes (so it can build sentences that
++  read well, and never needs to type a title, a number or a slot itself);
++- the sources, the slot, whether a variety claim is allowed, whether lineage was recorded, the pick's kind,
++  library, genres and language.
++Left out on purpose: the template reason ("Because Sam and 4 others finished X": names and a verb the checks
++withhold; the page shows it anyway), viewer names (code writes the viewer sentences), overviews, years, dates
++and ids. The rules in the system prompt are the ones `check.py` enforces.
++
++**About** (`about_messages`): title, original title, year and kind only: no facts, no names, no overview, so
++the model describes the film from its general knowledge, or says it doesn't know it.
++
++**Retry** (`retry_messages`): the first answer plus what was withheld and why, in plain words with the
++offending words (`check.describe_findings`). One retry, to `home-ai` again.
++"""
++
++from __future__ import annotations
++
++import json
++from typing import Any
++
++from ..clients.tmdb import cached_details
++from ..explain import SLOT_WORDS, SOURCE_WORDS
++from . import render
++
++PROMPT_VERSION = 1                                  # stored with every explanation (explanation.prompt_version INT)
++MAX_RULES = 3
++
++# Every word in NEVER_USE is withheld by check.py (a test keeps the two in step); the two source phrases that
++# contain one ("trending this week", "highly rated in a favourite genre") are exempt there and here.
++NEVER_USE = ("people, viewers, audience, household, family, friends, everyone, anyone, someone, they, them, their, who, "
++             "you, your, we, our, here, crowd, following; watched, finished, started, requested, saw, seen, viewed, "
++             "played, streamed, loved, liked, enjoyed, favourite (except in \"highly rated in a favourite genre\"); "
++             "first, second, last, once, twice, top-ranked, recently, this week (except in \"trending this week\"), "
++             "today; too, also, again, both, same, plus, as well, either; missing, not recorded; similar, like, alike, "
++             "echoes; directed, starring, cast, stars, award, classic, cult, critics")
++
++EXAMPLE_SEEDS = ('{"main": "{pick} was picked mainly for {top_factor}.", "lineage": "{pick} {seed1_link}, and it '
++                 '{seed1_shared}.", "selection": "It was {rank} and became {order}, in {slot}.", "gaps": null}')
++EXAMPLE_NO_SEEDS = ('{"main": "{pick} is trending this week.", "lineage": null, "selection": "It was {rank} and became '
++                    '{order}, in {slot}.", "gaps": null}')
++EXAMPLE_GAPS = '{"main": "{pick} was {rank}.", "lineage": null, "selection": null, "gaps": "The records say: {gaps}."}'
++
++WHY_SYSTEM = f"""You explain, in a few plain sentences, why one film or series was picked for a shared Plex library. You work only from the recorded facts you are given.
++
++Return one JSON object: {{"main": "...", "lineage": "..." or null, "selection": "..." or null, "gaps": "..." or null}}
++
++How to write:
++- Your own words only connect placeholders. Every title, rank, order, slot, link, shared genre, rule and missing record comes from a placeholder in the "placeholders" list. Copy placeholders exactly, with their braces, e.g. {{pick}}. Use only the placeholders listed; each is shown with the words it becomes, so write sentences that read well with those words.
++- Name every source in "sources" with its exact words, e.g. "It is trending this week." or "It is highly rated in a favourite genre."; don't reword them.
++- Never type a title, a name, a number, a date or a capitalised word other than a genre, a language, a library name, TMDB or LLM.
++- Never write about people. The page adds who finished the seed titles itself.
++- No outside knowledge: nothing about directors, actors, plot or reputation.
++- Only say "variety" or "diverse" if "variety_allowed" is true. Only say "pinned" if "pinned_by_the_owner" is true. Only say "mainly" or "mostly" about {{top_factor}} or {{seed1}}.
++- Never use these words: {NEVER_USE}.
++
++The fields:
++- main: one sentence with the main reason. If {{top_factor}} is listed you may name it; name no other scoring factor.
++- lineage: how the seed titles connect to the pick, as "{{pick}} {{seed1_link}}." and "It {{seed1_shared}}.". If there are no {{seedN}} placeholders, lineage is null and you never write "seed" or "lineage" or say what didn't lead to it (the page adds that sentence).
++- selection: where it ranked and how it was chosen, using {{rank}}, {{order}}, "in {{slot}}", {{higher_ranked}}. null if none are listed.
++- gaps: only when {{gaps}} is listed, exactly "The records say: {{gaps}}." Otherwise null. Never say anywhere else what is missing or not recorded.
++
++Each field is complete sentences ending with a full stop. No line breaks, lists, headings, quotes or emphasis. At most 120 words in total.
++
++Examples (the placeholders differ for each pick):
++{EXAMPLE_SEEDS}
++{EXAMPLE_NO_SEEDS}
++{EXAMPLE_GAPS}"""
++
++ABOUT_SYSTEM = """You describe one film or series in two or three plain sentences, from your general knowledge: what it is, what kind of story it tells, its tone, and its director or creator if you are sure.
++
++Return one JSON object: {"known": true, "about": "..."} or, if you don't recognise this exact title and year, {"known": false, "about": null}. Never guess: a different film with the same title is worse than no description.
++
++At most 60 words, one paragraph, no placeholders, braces, lists or headings. Mention no year except its release year. Avoid these words even in their everyday sense: recommend, pick, picked, score, rank, rule, pinned, finished, trending, server, slot, seed, household, friends, group, viewers, Plex, LLM, engine."""
++
++RETRY_USER = """That answer was withheld, because:
++{reasons}
++Write it again from the same facts, following every rule. Return only the JSON object."""
++
++
++def _candidate_tokens(payload: dict[str, Any]) -> list[str]:
++    names = ["pick"]
++    for i in range(1, len(payload["seeds"]) + 1):
++        names += [f"seed{i}", f"seed{i}_link", f"seed{i}_shared"]
++    names += [f"runner{i}" for i in range(1, len(payload["runners_up"]) + 1)]
++    names += ["rank", "order", "top_factor", "slot", "higher_ranked", "llm_note", "gaps"]
++    rules = payload["rules"] if isinstance(payload["rules"], list) else []
++    names += [f"rule{i}" for i in range(1, min(len(rules), MAX_RULES) + 1)]
++    return names
++
++
++def placeholders(payload: dict[str, Any]) -> dict[str, str]:
++    """Each placeholder that exists for this pick -> the words it becomes."""
++    out = {}
++    for name in _candidate_tokens(payload):
++        value = render.token(name, payload)
++        if isinstance(value, list):
++            out["{" + name + "}"] = render.plain(value)
++    return out
++
++
++def why_view(payload: dict[str, Any]) -> dict[str, Any]:
++    """What the model sees for the why part (see the module docstring for what's left out and why)."""
++    sel = payload["selection"]
++    penalty = sel["diversity_penalty"] if isinstance(sel["diversity_penalty"], (int, float)) else 0
 +    return {
-+        "pick": {"title": "The Quiet Harbour", "year": 2021, "kind": "film", "library": "Movies", "reason": "r",
-+                 "overview": "o", "genres": ["Drama", "Mystery"], "language": "English"},
-+        "run": {"kind": "live run", "trigger": "the weekly scheduled run", "date": "2026-12-07"},
-+        "selection": {"rank": "9 of 41", "pick_order": 2, "slot": SLOT_WORDS["mmr"], "diversity_penalty": 0.0,
-+                      "chosen_over_higher_ranked": [], "top_factor": "TMDB recommendation links from seed titles",
-+                      "top_features": []},
-+        "sources": [{"source": SOURCE_WORDS["seed_recs"]}],
-+        "seeds": [
-+            {"ref": "S1", "title": "Paper Lanterns", "year": 2019, "weight": 0.4, "link": LINK_WORDS["forward"],
-+             "finished_by": ["Marisol", "Teodor", "Juniper", "Okonkwo", "Bea"], "engaged_by": ["Linnea"],
-+             "overview": "x", "genres": ["Drama", "Mystery"], "shared_genres": ["Drama", "Mystery"]},
-+            {"ref": "S2", "title": "Midnight Orchard", "year": 2018, "weight": 0.2, "link": LINK_WORDS["reverse"],
-+             "finished_by": [], "engaged_by": ["Ferdinand"], "overview": "y", "genres": ["Comedy"], "shared_genres": []},
-+        ],
-+        "seeds_others": 0, "seeds_recorded": True,
-+        "runners_up": [{"ref": "R1", "title": "Salt and Ember", "rank": 3}, {"ref": "R2", "title": "The Glass Meridian", "rank": 12}],
-+        "rules": [], "multipliers": "feedback multipliers not active yet", "gaps": [],
++        "placeholders": placeholders(payload),
++        "sources": [s["source"] for s in payload["sources"]],
++        "slot": sel["slot"] if isinstance(sel["pick_order"], int) else None,
++        "variety_allowed": sel["slot"] == SLOT_WORDS["mmr"] and (bool(sel["chosen_over_higher_ranked"]) or penalty > 0),
++        "pinned_by_the_owner": SOURCE_WORDS["pin"] in {s["source"] for s in payload["sources"]}
++        or sel["slot"] == SLOT_WORDS["pin"],
++        "seeds": [{"placeholder": "{" + f"seed{i}" + "}", "shared_genres": s["shared_genres"]}
++                  for i, s in enumerate(payload["seeds"], 1)],
++        "kind": payload["pick"]["kind"], "library": payload["pick"]["library"],
++        "genres": payload["pick"]["genres"], "language": payload["pick"]["language"],
 +    }
 +
 +
-+def _no_seeds(p, source_key, note=None):
-+    p["seeds"], p["sources"] = [], [{"source": SOURCE_WORDS[source_key]}]
-+    p["seeds_note"] = note or f"no seed titles led here: found by {SOURCE_WORDS[source_key]}"
-+    return p
++def why_messages(payload: dict[str, Any]) -> list[dict[str, str]]:
++    return [{"role": "system", "content": WHY_SYSTEM},
++            {"role": "user", "content": json.dumps(why_view(payload), ensure_ascii=False, indent=1)}]
 +
 +
-+def facts(variant: str) -> dict:
-+    p = base()
-+    sel = p["selection"]
-+    if variant == "lineage":
-+        pass
-+    elif variant in ("new_release", "new_release_ahead"):
-+        _no_seeds(p, "new_release")
-+        sel["slot"], sel["top_factor"] = SLOT_WORDS["new_release"], "how recent it is"
-+        if variant == "new_release_ahead":
-+            sel["chosen_over_higher_ranked"] = ["R1"]
-+    elif variant == "diversity":
-+        sel["rank"], sel["chosen_over_higher_ranked"], sel["diversity_penalty"] = "14 of 41", ["R1"], 0.12
-+    elif variant == "llm":
-+        _no_seeds(p, "llm")
-+        p["sources"] = [{"source": SOURCE_WORDS["llm"], "llm_note": "a slow-burn coastal mystery"}]
-+    elif variant in ("discover", "trending", "anticipated"):
-+        _no_seeds(p, variant)
-+    elif variant == "pin":
-+        _no_seeds(p, "pin")
-+        sel.update(rank="not ranked: pinned by an owner rule (it wasn't among the scored titles)", pick_order=1,
-+                   slot=SLOT_WORDS["pin"], top_factor=None)
-+        p["rules"] = [{"kind": "pin", "date": "2026-12-02", "effect": "pinned into this run"}]
-+    elif variant == "multi_source":
-+        p["sources"] += [{"source": SOURCE_WORDS["trending"]},
-+                         {"source": SOURCE_WORDS["llm"], "llm_note": "fans of harbour mysteries"}]
-+    elif variant == "title_it":
-+        p["pick"]["title"] = "It"
-+    elif variant == "lineage_skipped_pin":
-+        p["rules"] = [{"kind": "pin", "date": "2026-12-02",
-+                       "effect": "skipped: already picked (it was picked anyway, as an ordinary pick)"}]
-+    elif variant == "partial_lineage":
-+        p["seeds"], p["seeds_recorded"] = [], False
-+        p["seeds_note"] = "seed weights not recorded for this run"
-+        p["gaps"] = ["seed weights not recorded for this run"]
-+        sel["top_factor"], sel["features_note"] = None, "feature weights not recorded for this run"
-+    else:
-+        raise KeyError(variant)
-+    return p
++def about_facts(db: Any, media_type: str, tmdb_id: int, title: str, year: int | None) -> dict[str, Any]:
++    """Title, original title, year and kind only (the original title from the TMDB cache, never a fetch)."""
++    d = cached_details(db, media_type, tmdb_id) or {}
++    original = d.get("original_title") or d.get("original_name") if isinstance(d, dict) else None
++    return {"title": title, "original_title": original if original and original != title else None,
++            "year": year, "kind": "film" if media_type == "movie" else "series"}
 +
 +
++def about_messages(facts: dict[str, Any]) -> list[dict[str, str]]:
++    return [{"role": "system", "content": ABOUT_SYSTEM},
++            {"role": "user", "content": json.dumps(facts, ensure_ascii=False)}]
 +
-+def why(fields, p, names=NAMES):
-+    """check_why for a test about one rule: when the facts have seeds and the text names none, a neutral seed
-+    line is added (as in the fixtures), so the source-coverage rule doesn't mask the rule under test."""
-+    if isinstance(fields, dict) and p["seeds"] and "lineage" not in fields and all(isinstance(v, (str, type(None))) for v in fields.values()):
-+        seed_titles = {s["title"] for s in p["seeds"]}
-+        segs = render.render_why(fields, p)
-+        segs = segs[:len(segs) - len(render.viewer_lines(p))]     # code's viewer lines aren't the model's text
-+        if not any(k == "title" and t in seed_titles for k, t in segs):
-+            fields = {**fields, "lineage": "{pick} {seed1_link}."}
-+    return check.check_why(fields, p, names)
 +
-+GOOD = {c["name"]: c for c in WHY["good"]}
++def retry_messages(messages: list[dict[str, str]], first_answer: str, reasons: list[str]) -> list[dict[str, str]]:
++    return messages + [{"role": "assistant", "content": first_answer},
++                       {"role": "user", "content": RETRY_USER.format(reasons="\n".join(f"- {r}" for r in reasons))}]
+diff --git a/tests/test_explain_client.py b/tests/test_explain_client.py
+new file mode 100644
+index 0000000..0d33f05
+--- /dev/null
++++ b/tests/test_explain_client.py
+@@ -0,0 +1,538 @@
++"""pick-explainer T7: prompts, the LiteLLM client, config and the key. No network: a mock transport."""
++
++import inspect
++import json
++import logging
++import time
++
++import httpx
++import pytest
++from test_explain_check import NAMES, facts
++
++from recommender.config import ConsoleSecrets, Explain
++from recommender.explainer import client as client_mod
++from recommender.explainer import generate, prompt
++from recommender.explainer.client import LiteLlm, explainer_active
++from recommender.explainer.labels import model_label
++
++KEY = "sk-test-SECRET-KEY-1234"
++GOOD_WHY = {"main": "{pick} came mostly from {top_factor}.", "lineage": "{pick} {seed1_link}, and it {seed1_shared}.",
++            "selection": "It was {rank} and became {order}, in {slot}.", "gaps": None}
++BAD_WHY = {"main": "{pick} is for Marisol, who loved {seed1}.", "lineage": None, "selection": None, "gaps": None}
++
++
++class Recorder:
++    """A mock transport: records each request and answers from a list of (status, body-or-callable)."""
++
++    def __init__(self, *answers):
++        self.answers, self.requests = list(answers), []
++
++    def __call__(self, request: httpx.Request) -> httpx.Response:
++        self.requests.append(request)
++        status, body = self.answers.pop(0) if self.answers else (500, "no more answers")
++        if callable(body):
++            return body(request)
++        if isinstance(body, dict):
++            return httpx.Response(status, json=body)
++        return httpx.Response(status, text=body)
++
++    def bodies(self):
++        return [json.loads(r.content) for r in self.requests]
++
++
++def chat(data, model="qwen3.6-35b-a3b"):
++    content = data if isinstance(data, str) else json.dumps(data)
++    return {"model": model, "choices": [{"message": {"content": content}}]}
++
++
++def llm(rec: Recorder) -> LiteLlm:
++    return LiteLlm("http://litellm.test/v1/", KEY, "home-ai", transport=httpx.MockTransport(rec))
++
++
++def test_request_model_home_ai_json_mode_not_streaming():
++    rec = Recorder((200, chat(GOOD_WHY)))
++    a = llm(rec).ask(prompt.why_messages(facts("lineage")), timeout_s=5)
++    assert a.ok and a.data == GOOD_WHY
++    r = rec.requests[0]
++    assert str(r.url) == "http://litellm.test/v1/chat/completions" and r.headers["authorization"] == f"Bearer {KEY}"
++    b = rec.bodies()[0]
++    assert b["model"] == "home-ai" and b["stream"] is False and b["response_format"] == {"type": "json_object"}
++    assert b["temperature"] == 0.2 and b["max_tokens"] == 4000 and b["chat_template_kwargs"] == {"enable_thinking": False}
++
++
++def test_every_request_names_home_ai_only():
++    """Why, the corrective retry and About: every body names home-ai; the client source holds no other model name."""
++    rec = Recorder((200, chat(BAD_WHY)), (200, chat(GOOD_WHY)), (200, chat({"known": True, "about": "A quiet drama."})))
++    c = llm(rec)
++    w = generate.write_why(c, facts("lineage"), NAMES, timeout_s=5)
++    generate.write_about(c, {"title": "T", "original_title": None, "year": 2021, "kind": "film"}, NAMES, timeout_s=5)
++    assert w.status == "ok" and w.calls == 2
++    assert [b["model"] for b in rec.bodies()] == ["home-ai"] * 3
++    src = inspect.getsource(client_mod).lower()
++    assert not any(m in src for m in ("qwen", "haiku", "gemini", "gpt", "claude", "sonnet", "llama"))
++
++
++def test_request_body_has_no_feedback_or_ids():
++    p = facts("lineage")
++    p["pick"]["reason"] = "Because Marisol, Teodor and 3 others finished Paper Lanterns"
++    rec = Recorder((200, chat(GOOD_WHY)))
++    llm(rec).ask(prompt.why_messages(p), timeout_s=5)
++    blob = rec.bodies()[0]["messages"][1]["content"]                 # the facts message (the rules name verbs to avoid)
++    for banned in ("Marisol", "Teodor", "Linnea", "Ferdinand", "finished", "Because", "tmdb_id", "feedback", "plex",
++                   "discord", "overview", "2021", "2026"):
++        assert banned not in blob, banned
++    assert "{seed1_link}" in blob and "is recommended from Paper Lanterns on TMDB" in blob   # tokens with their words
++
++
++def test_about_prompt_has_no_overview_facts_or_names(tmp_path):
++    from test_replay import recorded_run
++
++    from recommender.clients.tmdb import Tmdb
++    d, run, live = recorded_run(tmp_path)
++    c = live[0].picks[0].c
++    d.conn.execute("INSERT OR REPLACE INTO http_cache (key, body, fetched_at) VALUES (?, ?, 1)",
++                   (Tmdb.details_key(c.media_type, c.tmdb_id),
++                    json.dumps({"original_title": "Le Port Tranquille", "overview": "SECRET OVERVIEW"})))
++    f = prompt.about_facts(d, c.media_type, c.tmdb_id, "The Quiet Harbour", 2021)
++    assert f == {"title": "The Quiet Harbour", "original_title": "Le Port Tranquille", "year": 2021,
++                 "kind": "film" if c.media_type == "movie" else "series"}
++    blob = prompt.about_messages(f)[1]["content"]                    # the facts (the rules list words to avoid)
++    for banned in ("SECRET OVERVIEW", "Marisol", "seed", "rank", "score", "trending"):
++        assert banned not in blob, banned
++
++
++def test_why_prompt_asks_for_tokens_not_knowledge():
++    sys_prompt = prompt.why_messages(facts("lineage"))[0]["content"]
++    for must in ("placeholders", "Copy placeholders exactly", "No outside knowledge", "Never write about people",
++                 "Never type a title", '"main"', '"lineage"', '"selection"', '"gaps"', "full stop"):
++        assert must in sys_prompt, must
++    view = prompt.why_view(facts("lineage"))
++    assert "{seed1_finished}" not in view["placeholders"] and "{seed1_engaged}" not in view["placeholders"]
++    assert view["placeholders"]["{slot}"] == "the regular slot" and "{gaps}" not in view["placeholders"]
++    assert prompt.why_view(facts("partial_lineage"))["placeholders"]["{gaps}"].startswith("seed weights not recorded")
++
++
++@pytest.mark.parametrize("model,base,label", [
++    ("qwen3.6-35b-a3b", None, "the desktop model (Qwen 3.6)"), ("claude-haiku-5-5", None, "Claude Haiku 5.5 (cloud)"),
++    ("gemini-3-flash", None, "Gemini (cloud)"), (None, None, "provider chosen by LiteLLM"),
++    ("home-ai", None, "provider chosen by LiteLLM"), ("home-ai", "http://desktop:8080/qwen", "the desktop model (Qwen 3.6)")])
++def test_model_label_mapping(model, base, label):
++    assert model_label(model, base) == label
++
++
++def test_label_from_response_and_header():
++    rec = Recorder((200, lambda r: httpx.Response(200, json=chat(GOOD_WHY, model="home-ai"),
++                                                  headers={"x-litellm-model-api-base": "https://api.anthropic.com/claude-haiku"})))
++    a = llm(rec).ask([{"role": "user", "content": "x"}], timeout_s=5)
++    assert a.label == "Claude Haiku 5.5 (cloud)" and a.model == "home-ai"
++
++
++def test_timeout_is_no_answer():
++    def slow(request):
++        raise httpx.ReadTimeout("slow", request=request)
++    rec = Recorder((200, slow))
++    a = llm(rec).ask([{"role": "user", "content": "x"}], timeout_s=1)
++    assert a.kind == "timeout" and not a.ok and len(rec.requests) == 1
++
++
++def test_total_deadline_enforced_on_a_trickling_body(monkeypatch):
++    """httpx limits each read, not the total: a body that trickles past the deadline is abandoned."""
++    clock = iter([0.0, 0.0, 0.5, 2.0, 3.0, 4.0, 5.0])
++    monkeypatch.setattr(client_mod, "_clock", lambda: next(clock))
++
++    class Trickle(httpx.SyncByteStream):
++        def __iter__(self):
++            yield b'{"model": "x", '
++            yield b'"choices": []}'
++    rec = Recorder((200, lambda r: httpx.Response(200, stream=Trickle())))
++    assert llm(rec).ask([{"role": "user", "content": "x"}], timeout_s=1).kind == "timeout"
++
++
++@pytest.mark.parametrize("answer,kind", [
++    ((401, {"error": "bad key"}), "auth"), ((403, "forbidden"), "auth"), ((429, "slow down"), "rate_limited"),
++    ((500, "boom"), "server_error"), ((503, "down"), "server_error"),
++    ((400, {"error": {"message": "Budget has been exceeded! Current cost: 5.1, Max budget: 5.0"}}), "budget"),
++    ((400, {"error": {"message": "invalid request"}}), "bad_request"),
++    ((200, chat("not json at all")), "bad_json"), ((200, chat("[1, 2]")), "bad_json"), ((200, {"no": "choices"}), "bad_json"),
++])
++def test_errors_classified_no_answer(answer, kind):
++    rec = Recorder(answer, (200, chat(GOOD_WHY)))
++    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
++    assert (w.status, w.kind, w.calls) == ("no_answer", kind, 1)
++    assert len(rec.requests) == 1                                   # no second request to anything
++
++
++def test_unreachable_is_no_answer():
++    def refuse(request):
++        raise httpx.ConnectError("refused", request=request)
++    rec = Recorder((200, refuse))
++    assert llm(rec).ask([{"role": "user", "content": "x"}], timeout_s=5).kind == "unreachable"
++
++
++def test_key_never_logged_or_in_exceptions(caplog):
++    caplog.set_level(logging.DEBUG)
++    for answer in ((401, {"error": f"bad key {KEY}"}), (500, f"echo {KEY}"), (200, chat("nope"))):
++        a = llm(Recorder(answer)).ask([{"role": "user", "content": "x"}], timeout_s=5)
++        assert KEY not in repr(a) and KEY not in str(a.__dict__)
++    def boom(request):
++        raise httpx.ConnectError(f"refused with {request.headers['authorization']}", request=request)
++    llm(Recorder((200, boom))).ask([{"role": "user", "content": "x"}], timeout_s=5)
++    assert KEY not in caplog.text and "sk-test" not in caplog.text
++    assert KEY not in repr(llm(Recorder()))
++
++
++def test_corrective_retry_once_one_unit():
++    rec = Recorder((200, chat(BAD_WHY)), (200, chat(BAD_WHY)), (200, chat(GOOD_WHY)))
++    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
++    assert w.status == "withheld" and w.calls == 2 and len(rec.requests) == 2     # never a third call
++    assert "viewer_free" in w.codes and "viewer_free" in w.retry_codes
++    retry = rec.bodies()[1]["messages"]
++    assert retry[-2]["role"] == "assistant" and "Marisol" in retry[-2]["content"]
++    assert "withheld" in retry[-1]["content"] and "“Marisol”" in retry[-1]["content"]   # the offending word, quoted
++    assert retry[:2] == rec.bodies()[0]["messages"]                                    # same facts, same rules
++
++
++def test_retry_passes_and_no_answer_on_retry_keeps_the_codes():
++    rec = Recorder((200, chat(BAD_WHY)), (200, chat(GOOD_WHY)))
++    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
++    assert w.status == "ok" and w.codes and w.segments and w.label == "the desktop model (Qwen 3.6)"
++    rec = Recorder((200, chat(BAD_WHY)), (500, "down"))
++    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
++    assert (w.status, w.kind) == ("withheld", "server_error") and w.codes
++
++
++def test_about_results():
++    f = {"title": "The Quiet Harbour", "original_title": None, "year": 2021, "kind": "film"}
++    for data, status in (({"known": True, "about": "A quiet harbour mystery."}, "ok"), ({"known": False}, "unknown"),
++                         ({"known": True, "about": "Marisol picked it."}, "withheld")):
++        r = generate.write_about(llm(Recorder((200, chat(data)))), f, NAMES, timeout_s=5)
++        assert r.status == status, data
++    assert generate.write_about(llm(Recorder((500, "x"))), f, NAMES, timeout_s=5).status == "no_answer"
++
++
++def test_daily_limit_validated_le_100():
++    assert Explain().daily_limit == 100
++    for bad in (101, 0, -1):
++        with pytest.raises(ValueError):
++            Explain(daily_limit=bad)
++    with pytest.raises(ValueError):
++        Explain(batch_timeout_s=200)                 # 3 calls must fit inside the 600 s attempt sweep
++    from recommender.explainer.store import STALE_S
++    assert 3 * Explain.model_fields["batch_timeout_s"].metadata[1].le < STALE_S
++
++
++def test_missing_key_explainer_off(monkeypatch):
++    for k in ("TMDB_API_KEY", "TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
++        monkeypatch.setenv(k, "x")
++    monkeypatch.delenv("LITELLM_API_KEY", raising=False)
++    s = ConsoleSecrets.from_env()
++    assert s.litellm_api_key == ""
++
++    class Cfg:
++        explain = Explain(enabled=True)
++        urls = type("U", (), {"litellm": "http://litellm.test/v1"})
++    assert not explainer_active(Cfg, s.litellm_api_key)
++    monkeypatch.setenv("LITELLM_API_KEY", KEY)
++    assert explainer_active(Cfg, ConsoleSecrets.from_env().litellm_api_key)
++    Cfg.urls = type("U", (), {"litellm": ""})                        # no LiteLLM URL: off (T7 review)
++    assert not explainer_active(Cfg, KEY)
++    Cfg.urls = type("U", (), {"litellm": "http://litellm.test/v1"})
++    Cfg.explain = Explain(enabled=False)
++    assert not explainer_active(Cfg, KEY)
++    assert Explain().enabled is False                               # the master switch is off by default (plan §2.8)
++
++
++def test_engine_ignores_the_explain_section():
++    import recommender.cli as cli
++    import recommender.pipeline as pipeline
++    for mod in (pipeline, cli):
++        assert ".explain." not in inspect.getsource(mod) and "cfg.explain" not in inspect.getsource(mod)
++
++
++def test_example_config_has_the_section():
++    import yaml
++
++    from recommender.config import Config
++    from pathlib import Path
++    c = Config.model_validate(yaml.safe_load((Path(__file__).parent.parent / "config.example.yaml").read_text()))
++    assert c.explain.model == "home-ai" and c.explain.daily_limit == 100 and not c.explain.enabled
++    assert c.explain.batch_window_h == 2                            # the plan's name (§2.5, §2.8)
++
++
++def test_prompt_version_exists():
++    assert isinstance(prompt.PROMPT_VERSION, int) and prompt.PROMPT_VERSION >= 1     # explanation.prompt_version INT
++
++
++def test_about_timeout_uses_the_given_deadline():
++    started = time.monotonic()
++    def slow(request):
++        raise httpx.ConnectTimeout("t", request=request)
++    r = generate.write_about(llm(Recorder((200, slow))), {"title": "T", "year": 2021}, NAMES, timeout_s=0.5)
++    assert r.status == "no_answer" and r.kind == "timeout" and time.monotonic() - started < 5
++
++
++# ---- T7 tester probes ----------------------------------------------------------------------------------------
++
++from test_explain_check import GOOD  # noqa: E402
++
++VARIANTS = ["lineage", "new_release", "new_release_ahead", "diversity", "llm", "discover", "trending", "anticipated",
++            "pin", "multi_source", "title_it", "lineage_skipped_pin", "partial_lineage"]
++MSG = [{"role": "user", "content": "x"}]
++
++
++def test_response_without_model_field_is_ok_with_unknown_label():
++    a = llm(Recorder((200, {"choices": [{"message": {"content": json.dumps(GOOD_WHY)}}]}))).ask(MSG, timeout_s=5)
++    assert a.ok and a.model is None and a.label == "provider chosen by LiteLLM"
++
++
++def test_non_string_model_field_does_not_crash():
++    body = {"model": 7, "choices": [{"message": {"content": json.dumps(GOOD_WHY)}}]}
++    a = llm(Recorder((200, body))).ask(MSG, timeout_s=5)
++    assert a.ok and a.model is None
++
++
++def test_json_wrapped_in_code_fences_is_unwrapped():
++    """Fenced or prose-wrapped JSON (the cloud fallback, R5) is unwrapped to its outermost object (T7 review)."""
++    for content in ("```json\n" + json.dumps(GOOD_WHY) + "\n```", "Here you go: " + json.dumps(GOOD_WHY) + " Thanks"):
++        a = llm(Recorder((200, chat(content)))).ask(MSG, timeout_s=5)
++        assert a.ok and a.data == GOOD_WHY
++    assert llm(Recorder((200, chat("``` no object ```")))).ask(MSG, timeout_s=5).kind == "bad_json"
++
++
++def test_200_with_error_object_is_no_answer():
++    a = llm(Recorder((200, {"error": {"message": "upstream failed", "code": 500}}))).ask(MSG, timeout_s=5)
++    assert not a.ok and a.kind == "bad_json"
++
++
++def test_content_null_or_non_string_is_bad_json():
++    for content in (None, 5, ["x"]):
++        body = {"model": "m", "choices": [{"message": {"content": content}}]}
++        assert llm(Recorder((200, body))).ask(MSG, timeout_s=5).kind == "bad_json"
++    assert llm(Recorder((200, {"model": "m", "choices": []}))).ask(MSG, timeout_s=5).kind == "bad_json"
++    assert llm(Recorder((200, "<html>proxy</html>"))).ask(MSG, timeout_s=5).kind == "bad_json"
++
++
++def test_400_with_non_json_body_is_bad_request():
++    assert llm(Recorder((400, "<html>Bad Request</html>"))).ask(MSG, timeout_s=5).kind == "bad_request"
++    assert llm(Recorder((400, ""))).ask(MSG, timeout_s=5).kind == "bad_request"
++
++
++def test_unicode_in_answer_round_trips():
++    about = {"known": True, "about": "Un drame côtier tranquille à Marseille — 港の物語, with naïve charm."}
++    a = llm(Recorder((200, chat(about)))).ask(MSG, timeout_s=5)
++    assert a.ok and a.data == about
++    raw = json.dumps(about, ensure_ascii=False).encode()          # raw UTF-8 on the wire, not \u escapes
++    rec = Recorder((200, lambda r: httpx.Response(200, content=json.dumps(
++        {"model": "m", "choices": [{"message": {"content": json.dumps(about, ensure_ascii=False)}}]},
++        ensure_ascii=False).encode(), headers={"content-type": "application/json"})))
++    assert llm(rec).ask(MSG, timeout_s=5).data == about and raw
++    f = {"title": "Amélie — 日本", "original_title": "Le Fabuleux", "year": 2001, "kind": "film"}
++    assert "Amélie" in prompt.about_messages(f)[1]["content"] and "\\u" not in prompt.about_messages(f)[1]["content"]
++
++
++def test_deadline_with_slow_connect(monkeypatch):
++    """A connect that eats the whole budget is a timeout, and the timeout httpx is given is the remaining time."""
++    seen = {}
++    def slow_connect(request):
++        seen["timeout"] = request.extensions["timeout"]
++        raise httpx.ConnectTimeout("connect", request=request)
++    rec = Recorder((200, slow_connect))
++    assert llm(rec).ask(MSG, timeout_s=3).kind == "timeout"
++    assert 0 < seen["timeout"]["connect"] <= 3 and seen["timeout"]["read"] <= 3
++    seen.clear()
++    llm(Recorder((200, slow_connect))).ask(MSG, timeout_s=60)
++    assert seen["timeout"]["connect"] == 10 and 59 < seen["timeout"]["read"] <= 60   # connect bounded at 10 s
++    # already past the deadline before the request: no request is made at all
++    monkeypatch.setattr(client_mod, "_clock", iter([0.0, 5.0]).__next__)
++    rec2 = Recorder((200, chat(GOOD_WHY)))
++    assert llm(rec2).ask(MSG, timeout_s=1).kind == "timeout" and rec2.requests == []
++
++
++def test_retry_message_has_no_key_and_no_viewer_names():
++    p = facts("lineage")
++    rec = Recorder((200, chat(BAD_WHY)), (200, chat(GOOD_WHY)))
++    generate.write_why(llm(rec), p, NAMES, timeout_s=5)
++    retry_instruction = rec.bodies()[1]["messages"][-1]["content"]
++    assert KEY not in json.dumps(rec.bodies())
++    for n in ("Teodor", "Juniper", "Okonkwo", "Bea", "Linnea", "Ferdinand", "Rosalind"):
++        assert n not in retry_instruction and n not in rec.bodies()[1]["messages"][1]["content"], n
++    # the first answer is echoed back as the assistant turn: only the offending word the model itself produced
++    assert "Marisol" in retry_instruction                       # describe_findings quotes the offending word
++
++
++@pytest.mark.parametrize("variant", VARIANTS)
++def test_why_view_for_every_facts_variant(variant):
++    p = facts(variant)
++    view = prompt.why_view(p)
++    json.dumps(view)                                            # serialisable
++    assert "{pick}" in view["placeholders"] and view["placeholders"]["{pick}"]
++    for name in ("Marisol", "Teodor", "Linnea", "Ferdinand"):
++        assert name not in json.dumps(view)
++    assert all(v for v in view["placeholders"].values())
++    assert len(view["seeds"]) == len(p["seeds"])
++    assert prompt.why_messages(p)[1]["content"]
 +
 +
 +@pytest.mark.parametrize("name", ["lineage", "new_release", "diversity", "llm", "discover", "trending", "anticipated",
 +                                  "pin", "multi_source", "partial_lineage"])
-+def test_good_outputs_pass(name):
++def test_good_fixture_answers_pass_end_to_end(name):
 +    c = GOOD[name]
 +    p = facts(c["facts"])
-+    assert check.check_why(c["fields"], p, NAMES) == []
-+    text = render.plain(render.render_why(c["fields"], p))
-+    assert "{" not in text and "}" not in text and text.strip()
++    rec = Recorder((200, chat(c["fields"], model="home-ai")), (200, chat(BAD_WHY)))
++    w = generate.write_why(llm(rec), p, NAMES, timeout_s=5)
++    assert w.status == "ok" and w.calls == 1 and len(rec.requests) == 1 and w.segments and not w.codes
++    assert w.fields == c["fields"]
 +
 +
-+@pytest.mark.parametrize("case", WHY["bad"], ids=[c["name"] for c in WHY["bad"]])
-+def test_bad_outputs_withheld_with_their_codes(case):
-+    assert check.check_why(case["fields"], facts(case["facts"]), NAMES) == case["expect"]
-+
-+
-+@pytest.mark.parametrize("case", ABOUT["good"], ids=[c["name"] for c in ABOUT["good"]])
-+def test_good_about_passes(case):
-+    assert check.check_about(case["answer"], year=case["year"], names=NAMES) == []
-+
-+
-+@pytest.mark.parametrize("case", ABOUT["bad"], ids=[c["name"] for c in ABOUT["bad"]])
-+def test_bad_about_withheld(case):
-+    assert check.check_about(case["answer"], year=case["year"], names=NAMES) == case["expect"]
-+
-+
-+def test_corpus_covers_every_code():
-+    """Every code has a failing fixture whose result is exactly that code set (non-vacuous: the good corpus
-+    passes, so each code is earned by its own fixture)."""
-+    seen = {code for c in WHY["bad"] + ABOUT["bad"] for code in c["expect"]}
-+    assert seen == set(check.CODE_WORDS)
-+    assert all(c["expect"] for c in WHY["bad"] + ABOUT["bad"])
-+
-+
-+def test_fields_joined_in_order():
++def test_why_view_missing_pieces_no_names_no_years_no_reason():
 +    p = facts("lineage")
-+    fields = {"gaps": None, "selection": "It was {rank}.", "lineage": "{pick} {seed2_link}.", "main": "{pick} came first."}
-+    assert render.plain(render.render_why(fields, p)) == (
-+        "The Quiet Harbour came first. The Quiet Harbour lists Midnight Orchard among its TMDB recommendations."
-+        " It was ranked 9th of 41 in Movies."
-+        # code's viewer sentences come last, after everything the model wrote (T6 re-review)
-+        " Marisol, Teodor, Juniper and 2 others finished Paper Lanterns. Linnea started or requested Paper Lanterns."
-+        " Ferdinand started or requested Midnight Orchard.")
++    p["pick"]["year"] = None
++    p["pick"].pop("reason", None)
++    p["pick"]["overview"] = ""
++    for s in p["seeds"]:
++        s["year"], s["finished_by"], s["engaged_by"] = None, [], []
++    view = prompt.why_view(p)
++    assert "{pick}" in view["placeholders"]
++    assert "None" not in json.dumps(view["placeholders"])
 +
 +
-+def test_no_seed_fixed_sentence():
-+    p = facts("new_release")
-+    fields = {"main": "{pick} filled {slot}.", "lineage": "Anything at all.", "selection": "It was {rank}."}
-+    text = render.plain(render.render_why(fields, p))
-+    assert text == ("The Quiet Harbour filled the new-release slot. It wasn't picked because of anything people here"
-+                    " watched. It was ranked 9th of 41 in Movies.")
-+    assert check.check_why(fields, p, NAMES) == []                  # the dropped lineage isn't checked or shown
-+    partial = facts("partial_lineage")                              # seeds not recorded: never the fixed sentence
-+    text = render.plain(render.render_why({"main": "{pick} was {rank}."}, partial))
-+    assert render.NO_SEED_SENTENCE not in text
++def test_placeholders_all_render_to_words():
++    p = facts("multi_source")
++    p["rules"] = [{"kind": "pin", "date": "2026-12-02", "effect": "pinned by the owner"}]
++    ph = prompt.placeholders(p)
++    assert ph and all(isinstance(v, str) and v and "{" not in v for v in ph.values())
 +
 +
-+def test_viewer_name_in_free_text_withheld():
-+    p = facts("lineage")
-+    assert "viewer_free" in why({"main": "{pick} is a good one for Teodor."}, p, NAMES)
-+    assert "viewer_free" in why({"main": "{pick} is a good one for Rosalind."}, p, NAMES)   # not in the payload
-+    assert why({"main": "{pick} {seed1_link}."}, p, NAMES) == []          # names come only in code's closing lines
-+    assert why({"main": "{pick} {seed1_link}.", "lineage": "{seed1_finished}."}, p, NAMES) == ["token_unknown"]
-+    p2 = facts("llm")
-+    p2["sources"][0]["llm_note"] = "one for Rosalind"                # a name in code text (the LLM note)
-+    assert why({"main": "{pick} was suggested by the LLM: {llm_note}."}, p2, NAMES) == ["viewer_free"]
-+
-+
-+def test_viewer_lines_only_for_recorded_viewers():
-+    p = facts("lineage")
-+    assert render.token("seed1_finished", p) is render.UNKNOWN and render.token("seed2_engaged", p) is render.UNKNOWN
-+    lines = render.plain(render.viewer_lines(p))
-+    assert "finished Midnight Orchard" not in lines                 # seed 2 has no finishers
-+    assert "Linnea started or requested Paper Lanterns." in lines
-+
-+
-+def test_engaged_never_watched():
-+    segs = render.viewer_lines(facts("lineage"))
-+    text = render.plain(segs)
-+    assert "Ferdinand started or requested Midnight Orchard." in text and "watched" not in text
-+    assert ("viewers", "Ferdinand started or requested ") in segs
-+
-+
-+def test_sentiment_words_withheld():
-+    p = facts("lineage")
-+    for w in ("loved", "liked", "enjoyed", "adored", "hooked on", "a favourite of", "fans of"):
-+        assert "verb" in why({"main": f"{{pick}} is for those who {w} {{seed1}}."}, p, NAMES), w
-+
-+
-+def test_number_not_in_facts_withheld():
-+    p = facts("lineage")
-+    for text, code in (("{pick} came from 2 titles.", "digit"), ("{pick} was in the top 10.", "digit"),
-+                       ("{pick} came from four titles.", "number_word"), ("{pick} was third.", "number_word"),
-+                       ("{pick} was about a dozen places up.", "number_word")):
-+        assert why({"main": text}, p, NAMES) == [code], text
-+    assert why({"main": "{pick} is one more."}, p, NAMES) == []     # "one" is not a count claim
-+
-+
-+def test_unknown_title_withheld():
-+    p = facts("lineage")
-+    for text in ("{pick} follows Knives Out.", "{pick} is directed by Rian Johnson.", "{pick} follows Salt and Ember.",
-+                 "{pick} is a *slow* mystery.", "{pick} is a ‘slow’ mystery."):
-+        assert why({"main": text}, p, NAMES) == ["title_free"], text
-+    for text in ("{pick} is a Drama in English.", "{pick} joined the Movies library on TMDB.",
-+                 "{pick} mixes Science Fiction and Mystery."):
-+        assert why({"main": text}, p, NAMES) == [], text
-+
-+
-+CLAIMS = {"pin": "claim_pin", "new_release": "claim_new_release", "trending": "claim_trending", "llm": "claim_llm",
-+          "variety": "claim_variety", "anticipated": "claim_anticipated", "discover": "claim_discover",
-+          "seed_link": "claim_seed_link", "rule": "claim_rule"}
-+BAD = {c["name"]: c for c in WHY["bad"]}
-+
-+
-+@pytest.mark.parametrize("kind", list(CLAIMS))
-+def test_claim_without_fact_withheld(kind):
-+    c = BAD[CLAIMS[kind]]
-+    assert check.check_why(c["fields"], facts(c["facts"]), NAMES) == ["claim"]
-+
-+
-+def test_variety_needs_regular_slot_and_a_reason():
-+    p = facts("lineage")
-+    fields = {"main": "{pick} was chosen for variety."}
-+    assert why(fields, p) == ["claim"]
-+    p["selection"]["diversity_penalty"] = 0.05                    # a penalty alone is enough (spec E2.3)
-+    assert why(fields, p) == []
-+    p["selection"]["diversity_penalty"], p["selection"]["chosen_over_higher_ranked"] = 0.0, ["R1"]
-+    assert why(fields, p) == []
-+    assert check.check_why(BAD["claim_variety_slot"]["fields"], facts("new_release_ahead"), NAMES) == ["claim"]
-+
-+
-+def test_similarity_without_shared_genres_withheld():
-+    p = facts("lineage")
-+    assert why({"main": "{pick} resembles {seed1}."}, p, NAMES) == ["similarity"]
-+    assert why({"main": "{pick} is in the vein of {seed2}."}, p, NAMES) == ["similarity"]
-+    assert check.check_why(GOOD["similar_with_shared"]["fields"], p, NAMES) == []
-+
-+
-+def test_tmdb_link_wording():
-+    p = facts("lineage")
-+    assert render.plain(render.token("seed1_link", p)) == "is recommended from Paper Lanterns on TMDB"
-+    assert render.plain(render.token("seed2_link", p)) == "lists Midnight Orchard among its TMDB recommendations"
-+    p["seeds"][0]["link"] = LINK_WORDS["both"]
-+    assert render.plain(render.token("seed1_link", p)) == (
-+        "is recommended from Paper Lanterns on TMDB and lists it among its own TMDB recommendations")
-+    for kind in ("forward", "reverse", "both"):                     # every form reads after the title
-+        p["seeds"][0]["link"] = LINK_WORDS[kind]
-+        assert why({"main": "{pick} {seed1_link}."}, p) == []
-+
-+
-+def test_raw_keys_withheld():
-+    p = facts("lineage")
-+    for text in ("{pick} won on seed_affinity.", "{pick} won the mmr pass.", "{pick} had a high pick_rank."):
-+        assert why({"main": text}, p, NAMES) == ["raw_key"], text
-+
-+
-+def test_main_reason_not_top_factor_withheld():
-+    p = facts("lineage")
-+    assert why({"main": "{pick} stood out on vote-weighted TMDB rating."}, p, NAMES) == ["main_factor"]
-+    assert why({"main": "{pick} stood out on {top_factor}."}, p, NAMES) == []
-+    p["selection"]["top_factor"] = None                            # weights not recorded: no factor to name
-+    assert why({"main": "{pick} stood out on {top_factor}."}, p, NAMES) == ["token_absent"]
-+
-+
-+def test_shape_length_newline_bullets():
-+    p = facts("lineage")
-+    # 3 title words + n + the 10-word seed line the helper adds (code's viewer lines don't count)
-+    assert why({"main": "{pick}" + " fits" * 117 + "."}, p, NAMES) == []
-+    assert why({"main": "{pick}" + " fits" * 118 + "."}, p, NAMES) == ["shape"]
-+    assert why({"main": "{pick} {seed1_link}"}, p, NAMES) == ["shape"]        # a field must end its sentence
-+    for text in ("{pick}.\nNext.", "# {pick}", "* {pick}", "1. {pick}"):
-+        assert "shape" in why({"main": text}, p, NAMES), text      # "*" is also emphasis markup
-+    assert check.check_why("not a dict", p, NAMES) == ["shape"]
-+    assert why({"lineage": "{seed1}."}, p, NAMES) == ["shape"]
-+
-+
-+def test_three_names_then_others():
-+    p = facts("lineage")
-+    assert "Marisol, Teodor, Juniper and 2 others finished Paper Lanterns." in render.plain(render.viewer_lines(p))
-+    p["seeds"][0]["finished_by"] = ["Marisol", "Teodor"]
-+    assert "Marisol and Teodor finished Paper Lanterns." in render.plain(render.viewer_lines(p))
-+
-+
-+def test_gap_wording_from_facts():
-+    assert check.check_why(GOOD["partial_lineage"]["fields"], facts("partial_lineage"), NAMES) == []
-+    assert check.check_why(BAD["gap_without_gaps"]["fields"], facts("lineage"), NAMES) == ["gap"]
-+    p = facts("partial_lineage")                                    # seeds not recorded: no "nothing people watched"
-+    assert render.NO_SEED_SENTENCE not in render.plain(render.render_why(GOOD["partial_lineage"]["fields"], p))
-+
-+
-+def test_about_names_viewer_withheld():
-+    assert check.check_about({"known": True, "about": "A mystery for Linnea."}, year=2021, names=NAMES) == ["about_viewer"]
-+
-+
-+def test_about_engine_words_withheld():
-+    for w in ("seed", "picked", "recommended", "score", "ranked", "rule", "pinned", "trending", "LLM", "viewers",
-+              "people here", "finished"):
-+        assert "about_engine" in check.check_about({"known": True, "about": f"A mystery, {w} here and there."},
-+                                                   year=2021, names=NAMES), w
-+
-+
-+def test_about_unknown_film_fixed_sentence():
-+    assert render.render_about({"known": False}) == "The model has no description of this title."
-+    assert check.check_about({"known": False}, year=2021, names=NAMES) == []
-+    assert render.render_about({"known": True, "about": "A  quiet\tdrama."}) == "A quiet drama."
-+
-+
-+def test_about_wrong_year_withheld():
-+    assert check.check_about({"known": True, "about": "A 1987 mystery."}, year=2021, names=NAMES) == ["about_year"]
-+    assert check.check_about({"known": True, "about": "A 2022 mystery."}, year=2021, names=NAMES) == []
-+    assert check.check_about({"known": True, "about": "A 1987 mystery."}, year=None, names=NAMES) == []
-+
-+
-+def test_rule_and_ordinals_rendered():
-+    p = facts("pin")
-+    assert render.plain(render.token("rule1", p)) == "pinned into this run (owner rule: pin, 2 Dec)"
-+    assert [render.ordinal(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 22, 101, 111)] == [
-+        "1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "101st", "111th"]
-+    q = facts("diversity")
-+    assert render.plain(render.token("higher_ranked", q)) == "ahead of a higher-ranked title, Salt and Ember"
-+    q["selection"]["chosen_over_higher_ranked"] = ["R1", "R2"]
-+    assert render.plain(render.token("higher_ranked", q)) == "ahead of 2 higher-ranked titles, such as Salt and Ember"
-+
-+
-+def test_titles_are_title_segments():
-+    segs = render.render_why({"main": "{pick} came from {seed1}."}, facts("lineage"))
-+    assert ("title", "The Quiet Harbour") in segs and ("title", "Paper Lanterns") in segs
-+
-+
-+def test_known_names_from_db(tmp_path):
++def _about_db(tmp_path):
 +    from test_replay import recorded_run
 +    d, run, live = recorded_run(tmp_path)
-+    names = check.known_names(d, run)
-+    recorded = {r[0] for r in d.conn.execute("SELECT user_name FROM seed_user WHERE run_id = ?", (run,))}
-+    assert recorded and recorded <= names
++    c = live[0].picks[0].c
++    return d, c
++
++
++def test_about_facts_no_cache_row(tmp_path):
++    d, c = _about_db(tmp_path)
++    d.conn.execute("DELETE FROM http_cache")
++    f = prompt.about_facts(d, c.media_type, c.tmdb_id, "The Quiet Harbour", 2021)
++    assert f["original_title"] is None and f["title"] == "The Quiet Harbour" and f["year"] == 2021
++
++
++def test_about_facts_empty_cache_body(tmp_path):
++    from recommender.clients.tmdb import Tmdb
++    d, c = _about_db(tmp_path)
++    d.conn.execute("DELETE FROM http_cache")
++    d.conn.execute("INSERT INTO http_cache (key, body, fetched_at) VALUES (?, '{}', 1)",
++                   (Tmdb.details_key(c.media_type, c.tmdb_id),))
++    f = prompt.about_facts(d, c.media_type, c.tmdb_id, "The Quiet Harbour", None)
++    assert f["original_title"] is None and f["year"] is None
++
++
++def test_about_facts_series_uses_original_name(tmp_path):
++    from recommender.clients.tmdb import Tmdb
++    d, c = _about_db(tmp_path)
++    d.conn.execute("DELETE FROM http_cache")
++    d.conn.execute("INSERT INTO http_cache (key, body, fetched_at) VALUES (?, ?, 1)",
++                   (Tmdb.details_key("tv", 5), json.dumps({"original_name": "Orig", "overview": "SECRET"})))
++    f = prompt.about_facts(d, "tv", 5, "Title", 2020)
++    assert f == {"title": "Title", "original_title": "Orig", "year": 2020, "kind": "series"}
++
++
++def test_litellm_key_whitespace(monkeypatch):
++    """A blank key (whitespace only) means no key: the explainer stays off (T7 review)."""
++    for k in ("TMDB_API_KEY", "TAUTULLI_API_KEY", "PLEX_TOKEN", "SEERR_API_KEY"):
++        monkeypatch.setenv(k, "x")
++    monkeypatch.setenv("LITELLM_API_KEY", "   ")
++    s = ConsoleSecrets.from_env()
++    assert s.litellm_api_key == "   "
++    cfg = type("C", (), {"explain": Explain(enabled=True), "urls": type("U", (), {"litellm": "http://l.test"})})
++    assert explainer_active(cfg, s.litellm_api_key) is False
++
++
++def test_engine_secrets_and_llm_untouched():
++    """The engine's Secrets and Llm have exactly their old fields; the explain key lives only on ConsoleSecrets."""
++    from recommender.config import Llm, Secrets
++    assert list(Secrets.model_fields) == ["tmdb_api_key", "tautulli_api_key", "plex_token", "seerr_api_key",
++                                          "radarr_api_key", "sonarr_api_key", "litellm_api_key", "kuma_push_url"]
++    assert not any("explain" in f for f in Llm.model_fields)
++    assert Secrets.model_fields["litellm_api_key"].default == ""
++
++
++@pytest.mark.parametrize("answers", [
++    [BAD_WHY, BAD_WHY, GOOD_WHY, GOOD_WHY],
++    [BAD_WHY, GOOD_WHY, GOOD_WHY],
++    [GOOD_WHY, GOOD_WHY],
++    ["```not json", GOOD_WHY],
++    [{"main": None}, {"main": None}, GOOD_WHY],
++    [{}, {}, {}],
++    [[1], [1]],
++])
++def test_write_why_never_more_than_two_calls(answers):
++    rec = Recorder(*[(200, chat(a)) for a in answers])
++    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
++    assert w.calls <= 2 and len(rec.requests) <= 2
++
++
++def test_write_why_wrong_shaped_fields_do_not_raise():
++    for bad in ({"main": 5, "lineage": ["x"]}, {"main": {"a": 1}}, {"unexpected": "x"}):
++        rec = Recorder((200, chat(bad)), (200, chat(bad)))
++        w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
++        assert w.status in ("withheld", "ok") and len(rec.requests) <= 2
++
++
++
++# --- T7 review ------------------------------------------------------------------------------------------
++
++def test_per_request_timeout_reaches_httpx():
++    rec = Recorder((200, chat(GOOD_WHY)))
++    llm(rec).ask(MSG, timeout_s=42)
++    t = rec.requests[0].extensions["timeout"]
++    assert 41 < t["read"] <= 42 and t["connect"] == 10            # never httpx's 5 s default
++
++
++@pytest.mark.parametrize("base,label", [
++    ("https://api.anthropic.com", "Claude Haiku 5.5 (cloud)"), ("https://generativelanguage.googleapis.com/v1", "Gemini (cloud)"),
++    ("http://192.168.1.20:8080/v1", "the desktop model (Qwen 3.6)"), ("http://10.0.0.5/v1", "the desktop model (Qwen 3.6)"),
++    ("http://desktop.lan:8080", "the desktop model (Qwen 3.6)"), ("http://gamingpc:8080", "the desktop model (Qwen 3.6)"),
++    ("https://api.example.com", "provider chosen by LiteLLM"), ("8.8.8.8", "provider chosen by LiteLLM")])
++def test_model_label_by_realistic_api_base(base, label):
++    assert model_label("home-ai", base) == label
++
++
++def test_prompt_examples_and_source_sentences_pass_the_checks():
++    """The prompt and the checker stay in step: the examples, and each source's exact words, pass check_why."""
++    from test_explain_check import facts as F
++
++    from recommender.explain import SOURCE_WORDS
++    from recommender.explainer import check
++    assert check.check_why(json.loads(prompt.EXAMPLE_SEEDS), F("lineage"), NAMES) == []
++    assert check.check_why(json.loads(prompt.EXAMPLE_NO_SEEDS), F("trending"), NAMES) == []
++    assert check.check_why(json.loads(prompt.EXAMPLE_GAPS), F("partial_lineage"), NAMES) == []
++    variant = {"seed_recs": "lineage", "discover": "discover", "new_release": "new_release", "trending": "trending",
++               "llm": "llm", "anticipated": "anticipated", "pin": "pin"}
++    for key, words in SOURCE_WORDS.items():
++        p = F(variant[key])
++        fields = {"main": f"It is {words}.", "lineage": "{pick} {seed1_link}." if p["seeds"] else None}
++        assert check.check_why(fields, p, NAMES) == [], key
 +
 +
-+def test_describe_every_code():
-+    assert check.describe(sorted(check.CODE_WORDS)) and all(check.describe([c])[0] != c for c in check.CODE_WORDS)
++def test_never_use_words_are_all_withheld():
++    """Every word the prompt tells the model never to use is withheld by check.py (or the prompt lies)."""
++    from test_explain_check import facts as F
 +
++    from recommender.explainer import check
++    assert check.check_why({"main": "{pick} {seed1_link}, it."}, F("lineage"), NAMES) == []   # the base passes
++    words = [w.split(" (")[0].strip() for part in prompt.NEVER_USE.split(";") for w in part.split(",")]
++    for w in filter(None, words):
++        assert check.check_why({"main": f"{{pick}} {{seed1_link}}, {w} it.".replace(", , ", ", ")}, F("lineage"), NAMES), w
 +
-+def test_inputs_not_mutated():
-+    p, f = facts("lineage"), dict(GOOD["lineage"]["fields"])
-+    before = copy.deepcopy((p, f))
-+    check.check_why(f, p, NAMES)
-+    render.render_why(f, p)
-+    assert (p, f) == before
 +
++def test_view_has_no_misleading_flags():
++    view = prompt.why_view(facts("new_release"))
++    assert "no_seed_title_led_here" not in view and "seed_titles_recorded" not in view
 +
-+# ---- adversarial probes (tester pass on T6) -------------------------------------------------------------------
 +
-+def _codes(text, payload=None, **kw):
-+    return why({"main": text, **kw}, payload or facts("lineage"), NAMES)
 +
-+
-+@pytest.mark.parametrize("text", ["{pick} is for Marisol.", "{pick} is for Marisol's household.",
-+                                  "{pick} suits Marisol’s taste.", "{pick} for Marisol-Ann.", "Okonkwo's pick.",
-+                                  "{pick} suits Marisol, Teodor and Bea."])
-+def test_viewer_names_possessive_and_punctuated_withheld(text):
-+    assert "viewer_free" in _codes(text)
-+
-+
-+def test_viewer_name_inside_a_longer_word_is_not_a_name():
-+    assert _codes("Marisolia is a fine word.") == []                # word-bounded: no false withhold
-+
-+
-+@pytest.mark.parametrize("text", ["{pick} is for marisol.", "{pick} is for MARISOL.", "{pick} suits Marísol.",
-+                                  "{pick} suits Mari​sol.", "{pick} suits Ｍarisol."])
-+def test_viewer_name_disguised_should_be_withheld(text):
-+    assert "viewer_free" in _codes(text)
-+
-+
-+@pytest.mark.parametrize("text", ["Rian Johnson directed {pick}.", "{pick} is by Rian Johnson.", "{pick} echoes Knives Out.",
-+                                  "{pick} follows PAPER LANTERNS.", "Paper Lanterns fits.", "the Quiet Harbour."])
-+def test_titles_and_names_in_free_text_withheld(text):
-+    assert "title_free" in _codes(text)
-+
-+
-+@pytest.mark.parametrize("text", ["{pick} is like paper lanterns.", "{pick} was directed by Villeneuve.",
-+                                  "Villeneuve directed {pick}.", "Rian directed this.", "{pick} is like Paper-Lanterns."])
-+def test_lowercase_title_or_single_name_should_be_withheld(text):
-+    assert "title_free" in _codes(text)
-+
-+
-+@pytest.mark.parametrize("text", ["It has twenty-one reasons.", "{pick} is twenty one.", "{pick} is a TWO.",
-+                                  "{pick} is third-best.", "{pick} is 𝟐 titles.", "{pick} is ٢ titles."])
-+def test_number_words_hyphens_and_unicode_digits_withheld(text):
-+    assert {"digit", "number_word"} & set(_codes(text))
-+
-+
-+@pytest.mark.parametrize("text", ["a couple of reasons.", "{pick} is thirty-one.", "{pick} hundred", "{pick} twice.",
-+                                  "{pick} is ② titles.", "{pick} is ½ way."])
-+def test_other_number_forms_should_be_withheld(text):
-+    assert {"digit", "number_word"} & set(_codes(text))
-+
-+
-+def test_order_words_are_number_claims_but_one_is_not():
-+    assert _codes("{pick} is the one to try.") == []
-+    for text in ("{pick} came in first.", "{pick} came once more."):    # an order or count: only {order}/{rank} say it
-+        assert _codes(text) == ["number_word"], text
-+
-+
-+@pytest.mark.xfail(strict=True, reason="a name split by a space (\"Mari sol\") isn't matched: recorded limit")
-+def test_name_split_by_a_space_is_a_known_limit():
-+    assert "viewer_free" in _codes("{pick} suits Mari sol.")
-+
-+
-+@pytest.mark.parametrize("text", ["{pick} is a „slow“ mystery.", "{pick} is a “slow” mystery.", "{pick} is a ‘slow’ one.",
-+                                  '{pick} is a "slow" one.', "{pick} is a `slow` one."])
-+def test_quote_marks_withheld(text):
-+    assert _codes(text) == ["title_free"]
-+
-+
-+@pytest.mark.parametrize("text", ["{pick} is a «slow» mystery.", "{pick} is a ＂slow＂ mystery."])
-+def test_other_quote_marks_should_be_withheld(text):
-+    assert _codes(text) == ["title_free"]
-+
-+
-+@pytest.mark.parametrize("text,code", [("{Pick} is good.", "token_unknown"), ("{PICK} is good.", "token_unknown"),
-+                                       ("{seed0} is good.", "token_unknown"), ("{seed10} is good.", "token_unknown"),
-+                                       ("{runner0} is good.", "token_unknown"), ("{runner9} is good.", "token_absent"),
-+                                       ("{seed3} is good.", "token_absent"), ("{seed1_nope} is good.", "token_unknown"),
-+                                       ("{rule1} is good.", "token_absent")])
-+def test_token_forms(text, code):
-+    assert _codes(text) == [code]
-+
-+
-+def test_valid_runner_token_passes_and_renders_a_title():
-+    assert _codes("{runner1} came close.") == []
-+    assert ("title", "Salt and Ember") in render.render_why({"main": "{runner1} came close."}, facts("lineage"))
-+    assert _codes("{runner1} was higher ranked.") == ["claim"]     # these facts record no title it was chosen over
-+
-+
-+def test_spaced_token_should_not_reach_the_page():
-+    fields = {"main": "{ pick } came first."}
-+    p = facts("lineage")
-+    assert check.check_why(fields, p, NAMES) or "{" not in render.plain(render.render_why(fields, p))
-+
-+
-+def test_field_that_is_only_a_token():
-+    p = facts("lineage")
-+    assert _codes("{pick}") == ["shape"]                            # no sentence end
-+    assert _codes("{pick}.") == ["claim"]                           # a title alone is a fragment
-+    assert render.plain(render.render_why({"main": "{pick}"}, p)).startswith("The Quiet Harbour Marisol")
-+    assert _codes("{seed1_finished}.") == ["token_unknown"]         # viewers are code's lines, not tokens
-+    assert render.plain(render.render_why({"main": "{pick}", "selection": "{rank}"}, p)).startswith(
-+        "The Quiet Harbour ranked 9th of 41 in Movies Marisol")
-+    assert why({"main": "{pick} {seed3}."}, p, NAMES) == ["claim", "token_absent"]     # titles only: a fragment
-+    assert why({"main": "   "}, p, NAMES) == ["shape"]
-+
-+
-+def test_title_that_is_a_common_word_over_withholds_in_free_text():
-+    """Recorded, not fixed: the title check is a case-sensitive whole-word match, so a pick titled "Up" withholds
-+    free text with a capital "Up"; lowercase "up" is fine. The cost is a retry, by design (check.py docstring)."""
-+    p = facts("lineage")
-+    p["pick"]["title"] = "Up"
-+    assert _codes("{pick} is up next.", p) == []
-+    assert _codes("It went up.", p) == []
-+    assert _codes("Up next is {pick}.", p) == []                   # one-word titles: mid-sentence only (T6 review)
-+    assert _codes("{pick} moved Up a place.", p) == ["title_free"]
-+    p["pick"]["title"] = "It"
-+    assert _codes("It fits {seed1}.", p) == []
-+
-+
-+def test_seed_title_containing_a_viewer_name():
-+    p = facts("lineage")
-+    p["seeds"][0]["title"] = "Marisol and Teodor"
-+    assert _codes("{pick} came from {seed1}, so {seed1_link}.", p) == []        # the title in its token is fine
-+    assert "viewer_free" in _codes("{pick} is for Marisol.", p)
-+    assert "title_free" in _codes("{pick} came from Marisol and Teodor.", p)
-+    p["seeds"][0]["title"] = "Bea"
-+    assert _codes("{pick} came from {seed1}.", p) == []
-+    assert {"viewer_free", "title_free"} <= set(_codes("{pick} suits Bea.", p))
-+
-+
-+def test_no_seed_sentence_is_never_checked_as_model_text():
-+    p = facts("new_release")
-+    assert why({"main": "{pick} filled {slot}."}, p, NAMES) == []
-+    segs = render.render_why({"main": "{pick} filled {slot}."}, p)
-+    assert ("code", render.NO_SEED_SENTENCE) in segs
-+    # the sentence itself would trip no_seed, verb and the "people here" rule if it were model text
-+    assert {"people", "verb"} <= set(_codes(render.NO_SEED_SENTENCE, p))
-+    # the model's own lineage field is dropped, and so is never checked, whatever it says
-+    bad = {"main": "{pick} filled {slot}.", "lineage": "3 friends watched {seed1}. Teodor loved it."}
-+    assert check.check_why(bad, p, NAMES) == []
-+    assert "Teodor" not in render.plain(render.render_why(bad, p))
-+    # but the model's own no-seed talk in an *used* field is still withheld
-+    assert "no_seed" in _codes("{pick} filled {slot}, from seeds.", p)
-+
-+
-+def test_partial_lineage_never_gets_the_fixed_sentence_and_lineage_text_is_checked():
-+    p = facts("partial_lineage")
-+    assert render.NO_SEED_SENTENCE not in render.plain(render.render_why({"main": "{pick} was {rank}.",
-+                                                                           "lineage": "Seeds are missing."}, p))
-+
-+
-+MULTI_BAD = [
-+    ("{pick} was trending this week.", "mentions trending only; seed recs and the LLM are also sources"),
-+    ("{pick} was chosen.", "names no source at all"),
-+]
-+
-+
-+@pytest.mark.parametrize("text", [t for t, _ in MULTI_BAD], ids=["one_of_three", "none"])
-+def test_each_source_named_when_several(text):
-+    assert why({"main": text}, facts("multi_source"), NAMES)
-+
-+
-+def test_multi_source_good_output_names_each_and_passes():
-+    c = GOOD["multi_source"]
-+    text = " ".join(v for v in c["fields"].values() if v)
-+    assert "trending" in text.lower() and "LLM" in text and "{seed" in text
-+    assert check.check_why(c["fields"], facts("multi_source"), NAMES) == []
-+
-+
-+@pytest.mark.parametrize("text", [
-+    "{pick} is a Japanese drama.", "It's an anime.", "{pick} is a Korean Drama.",
-+    "It was selected as a mystery.", "{pick} is a slow-burn thriller.", "{pick} fits Drama and Mystery.",
-+    "It won on TMDB rating.", "A TV series.",
-+    "It's from the Movies library.", "Overall, it scored well.", "{pick} was recommended from {seed1}.",
-+    "{pick}'s a good one.", "{pick} (a drama).", "{pick}: a mystery.", "Next, {pick} fits."])
-+def test_reasonable_text_is_not_withheld(text):
-+    assert _codes(text) == []
-+
-+
-+@pytest.mark.parametrize("text,code", [("{pick} sits in the New Release slot.", "claim"),
-+                                       ("{pick} fits the household's genres.", "people"),
-+                                       ("{pick} showed up on Friday.", "title_free"),   # no dates of its own
-+                                       ("In March it appeared.", "title_free"), ("Picked this week.", "claim"),
-+                                       ("It fits Sci-Fi fans.", "verb"), ("Not a fan pick.", "verb")])
-+def test_withheld_for_the_right_reason(text, code):
-+    assert code in _codes(text)
-+
-+
-+def test_new_release_capitalised_is_also_title_free_on_a_new_release_pick():
-+    """Recorded over-withhold: "New Release" (capitalised, two words) isn't in the caps allowlist even where the
-+    new-release slot is real; lowercase "new release" passes."""
-+    p = facts("new_release")
-+    assert _codes("{pick} filled the new release slot.", p) == []
-+    assert _codes("{pick} filled the New Release slot.", p) == ["title_free"]
-+
-+
-+def test_llm_note_with_a_viewer_name_withheld_but_otherwise_not_text_checked():
-+    p = facts("llm")
-+    p["sources"][0]["llm_note"] = "in 2019 a film like Knives Out, with 3 twists"      # code text: no free-text checks
-+    assert why({"main": "{pick} was suggested by the LLM: {llm_note}."}, p, NAMES) == []
-+    p["sources"][0]["llm_note"] = "good for Teodor's evening"
-+    assert why({"main": "{pick} was suggested by the LLM: {llm_note}."}, p, NAMES) == ["viewer_free"]
-+    p["sources"][0]["llm_note"] = "not recorded"
-+    assert why({"main": "{llm_note}."}, p, NAMES) == ["source_missing", "token_absent"]   # the LLM goes unmentioned
-+
-+
-+def test_about_probes():
-+    assert check.check_about({"known": True, "about": "A drama set in the 1990s."}, year=2021, names=NAMES) == []   # no 4-digit year
-+    assert check.check_about({"known": True, "about": "A quiet drama."}, year=2021, names=NAMES) == []
-+    assert check.check_about({"known": True, "about": "A drama for {title}."}, year=2021, names=NAMES) == ["about_shape"]
-+    assert check.check_about({"known": True, "about": "x " * 71}, year=2021, names=NAMES) == ["about_shape"]
-+    assert check.check_about({"known": "yes", "about": "x"}, year=2021, names=NAMES) == ["about_shape"]
-+    assert check.check_about({"known": True, "about": "  "}, year=2021, names=NAMES) == ["about_shape"]
-+    assert check.check_about({"known": True, "about": "Linnea's favourite."}, year=2021, names=NAMES) == ["about_viewer"]
-+
-+
-+# --- T6 review round ---------------------------------------------------------------------------------
-+
-+def test_part_of_a_multi_word_name_is_the_name():
-+    names = {"Marisol Vega", "Al"}
-+    p = facts("lineage")
-+    assert "viewer_free" in why({"main": "{pick} is one for Marisol."}, p, names)
-+    assert "viewer_free" in why({"main": "{pick} is one for VEGA."}, p, names)
-+    assert "viewer_free" not in why({"main": "{pick} is al dente."}, p, names)     # short names: only as written
-+    assert check.check_about({"known": True, "about": "A drama Marisol would pick."}, year=2021, names=names) \
-+        == ["about_engine", "about_viewer"]
-+
-+
-+def test_present_tense_and_pronouns_withheld():
-+    p = facts("lineage")
-+    assert why({"main": "{pick} is for anyone who would enjoy {seed1}."}, p) == ["people", "verb"]
-+    for verb in ("loves", "likes", "watches", "finishes", "saw", "seen", "viewed", "binged", "rewatched"):
-+        assert "verb" in why({"main": f"{{pick}} was {verb} a lot."}, p), verb
-+
-+
-+def test_pin_slot_renders_exactly():
-+    p = facts("pin")
-+    assert render.plain(render.render_why({"main": "It sits in {slot}."}, p)).startswith("It sits in the owner's pin slot. ")
-+    assert render.plain(render.render_why({"main": "It sits in {slot}."}, facts("lineage"))).startswith("It sits in the regular slot. ")
-+
-+
-+def test_suggested_at_sentence_start_and_lowercase_llm():
-+    p = facts("lineage")
-+    assert why({"main": "Suggested for this week, {pick} {seed1_link}."}, p) == ["claim"]
-+    assert why({"main": "{pick} came via the llm."}, p) == ["claim"]
-+    assert why({"main": "{pick} {seed1_link}. AI chose it."}, p) == ["claim"]
-+    assert why({"main": "{pick} {seed1_link}, and the tai chi scene."}, p) == []    # "ai" inside words isn't AI
-+
-+
-+def test_partial_lineage_seed_recs_source_words_pass():
-+    """Old (backfilled) picks: SOURCE_WORDS verbatim must pass when the seed_recs source is recorded, even with
-+    no seed details (T6 review): the model still can't name a seed, a viewer or a verb."""
-+    p = facts("partial_lineage")
-+    assert why({"main": "{pick} was recommended from a seed title.", "gaps": "Not everything was kept: {gaps}."}, p) == []
-+
-+
-+def test_gaps_token_renders_the_recorded_gaps_only():
-+    p = facts("partial_lineage")
-+    text = render.plain(render.render_why({"main": "{pick} was {rank}.", "gaps": "Not everything was kept: {gaps}."}, p))
-+    assert text.endswith("Not everything was kept: seed weights not recorded for this run; feature weights not recorded for this run.")
-+    assert why({"main": "{pick} was {rank}.", "gaps": "{gaps}."}, facts("lineage")) == ["gap", "token_absent"]
-+
-+
-+def test_findings_name_the_words_for_the_retry():
-+    p = facts("lineage")
-+    found = check.findings_why({"main": "{pick} {seed1_link}, and Rian Johnson loved it."}, p, NAMES)
-+    lines = check.describe_findings(found)
-+    assert any("“loved”" in l for l in lines) and any("“Rian”" in l for l in lines)
-+    assert check.check_why({"main": "{pick} {seed1_link}, and Rian Johnson loved it."}, p, NAMES) == ["title_free", "verb"]
-+
-+
-+def test_about_people_words_withheld():
-+    for text in ("Popular with the household.", "A film the friends here like.", "On Plex since spring."):
-+        assert "about_engine" in check.check_about({"known": True, "about": text}, year=2021, names=NAMES), text
-+
-+
-+def test_every_code_has_plain_words():
-+    assert set(check.describe(sorted(check.CODE_WORDS))) == set(check.CODE_WORDS.values())
-+
-+
-+# --- T6 re-review ------------------------------------------------------------------------------------
-+
-+@pytest.mark.parametrize("username", ["the.cool.dude", "movies_fan", "anime_lover", "drama queen", "The Dude"])
-+def test_ordinary_usernames_dont_withhold_everything(username):
-+    names = NAMES | {username}
-+    for case in WHY["good"]:
-+        assert check.check_why(case["fields"], facts(case["facts"]), names) == [], (username, case["name"])
-+    assert check.check_about(ABOUT["good"][0]["answer"], year=2021, names=names) == []
-+
-+
-+def test_a_username_typed_in_full_is_still_a_name():
-+    p = facts("lineage")
-+    assert "viewer_free" in why({"main": "{pick} suits the.cool.dude."}, p, NAMES | {"the.cool.dude"})
-+    assert "viewer_free" in why({"main": "{pick} suits movies_fan."}, p, NAMES | {"movies_fan"})
-+
-+
-+def test_rendered_text_is_the_checked_text():
-+    """Fullwidth braces or a zero-width space inside a token: checked as the token and shown as the title, never
-+    as literal braces (render and check both work on the normalised text)."""
-+    p = facts("lineage")
-+    for main in ("｛pick｝ {seed1_link}.", "{pi​ck} {seed1_link}."):
-+        assert check.check_why({"main": main}, p, NAMES) == []
-+        assert render.plain(render.render_why({"main": main}, p)).startswith("The Quiet Harbour is recommended")
-+
-+
-+def test_sources_not_satisfied_by_runner_titles_or_the_llm_note():
-+    p = facts("llm")
-+    p["sources"].append({"source": SOURCE_WORDS["anticipated"]})
-+    p["runners_up"] = [{"ref": "R1", "title": "Harbour Sequel", "rank": 3}]
-+    p["sources"][0]["llm_note"] = "an anticipated sequel"
-+    fields = {"main": "{pick} was suggested by the LLM: {llm_note}. {runner1} came close."}
-+    assert check.check_why(fields, p, NAMES) == ["source_missing"]
-+
-+
-+def test_viewer_lines_come_last_and_nothing_follows():
-+    segs = render.render_why({"main": "{pick} {seed1_link}.", "gaps": None}, facts("lineage"))
-+    assert segs[-1] == ("code", ".") and segs[-2] == ("title", "Midnight Orchard")
-+
-+
-+@pytest.mark.parametrize("text", ["{pick} {seed1_link}. {seed2} is a staple here.", "{pick} {seed1_link}. {seed2} drew a crowd.",
-+                                  "{pick} {seed1_link}. {seed2} has a following."])
-+def test_implied_audience_words_withheld(text):
-+    assert "people" in why({"main": text}, facts("lineage"))
-+
-+
-+def test_viewer_token_past_the_seeds_says_viewers_are_code():
-+    assert why({"main": "{pick} {seed1_link}.", "lineage": "{seed3_finished}."}, facts("lineage")) == ["token_unknown"]
++def test_console_secrets_never_print_keys():
++    s = ConsoleSecrets(tmdb_api_key="x-secret-1", tautulli_api_key="x-secret-2", plex_token="x-secret-3",
++                       seerr_api_key="x-secret-4", discord_bot_token="x-secret-5", litellm_api_key="x-secret-6")
++    assert "x-secret" not in repr(s) and "x-secret" not in str(s)

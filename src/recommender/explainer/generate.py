@@ -1,0 +1,75 @@
+"""One unit's model work (plan §2.4): the About call, the why call and at most one corrective retry, all to
+`home-ai`, each checked. No storage here: the service (T8) claims the unit before and writes the result after.
+
+- `write_why`: the why call; if the checks withhold it, one retry with the reasons and offending words; if that
+  is withheld too, the why part is withheld with both sets of codes. No answer (timeout, error, budget...) on
+  the first call means no text at all; on the retry, the first answer's codes stand (withheld).
+- `write_about`: one call; `{"known": false}` renders the fixed sentence; a failing check withholds the part.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import check, prompt, render
+from .client import Answer, LiteLlm
+
+
+@dataclass
+class WhyResult:
+    status: str                                     # ok | withheld | no_answer
+    fields: dict[str, Any] | None = None            # the shown answer (ok)
+    segments: list[render.Segment] = field(default_factory=list)
+    codes: list[str] = field(default_factory=list)  # the first answer's failures
+    retry_codes: list[str] = field(default_factory=list)
+    kind: str | None = None                         # the no-answer kind
+    model: str | None = None
+    label: str = ""
+    calls: int = 0
+
+
+@dataclass
+class AboutResult:
+    status: str                                     # ok | unknown | withheld | no_answer
+    text: str | None = None
+    codes: list[str] = field(default_factory=list)
+    kind: str | None = None
+    model: str | None = None
+    label: str = ""
+
+
+def _fields(a: Answer) -> dict[str, Any]:
+    return a.data if isinstance(a.data, dict) else {}
+
+
+def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout_s: float) -> WhyResult:
+    msgs = prompt.why_messages(payload)
+    first = llm.ask(msgs, timeout_s=timeout_s)
+    if not first.ok:
+        return WhyResult("no_answer", kind=first.kind, calls=1)
+    found = check.findings_why(_fields(first), payload, names)
+    if not found:
+        return WhyResult("ok", fields=_fields(first), segments=render.render_why(_fields(first), payload),
+                         model=first.model, label=first.label, calls=1)
+    codes = sorted({c for c, _ in found})
+    second = llm.ask(prompt.retry_messages(msgs, first.raw, check.describe_findings(found)), timeout_s=timeout_s)
+    if not second.ok:
+        return WhyResult("withheld", codes=codes, kind=second.kind, model=first.model, label=first.label, calls=2)
+    again = check.check_why(_fields(second), payload, names)
+    if again:
+        return WhyResult("withheld", codes=codes, retry_codes=again, model=second.model, label=second.label, calls=2)
+    return WhyResult("ok", fields=_fields(second), segments=render.render_why(_fields(second), payload),
+                     codes=codes, model=second.model, label=second.label, calls=2)
+
+
+def write_about(llm: LiteLlm, facts: dict[str, Any], names: set[str], *, timeout_s: float) -> AboutResult:
+    a = llm.ask(prompt.about_messages(facts), timeout_s=timeout_s)
+    if not a.ok:
+        return AboutResult("no_answer", kind=a.kind)
+    codes = check.check_about(a.data, year=facts.get("year"), names=names)
+    if codes:
+        return AboutResult("withheld", codes=codes, model=a.model, label=a.label)
+    if not a.data.get("known"):
+        return AboutResult("unknown", text=render.ABOUT_UNKNOWN, model=a.model, label=a.label)
+    return AboutResult("ok", text=render.render_about(a.data), model=a.model, label=a.label)

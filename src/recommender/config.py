@@ -121,12 +121,14 @@ class Secrets(BaseModel):
 
 
 class ConsoleSecrets(BaseModel):
-    """The console's secrets. No Radarr, Sonarr or LiteLLM keys, so the console can't add titles."""
-    tmdb_api_key: str
-    tautulli_api_key: str
-    plex_token: str
-    seerr_api_key: str
-    discord_bot_token: str = ""   # absent: the bot stays off, the console still runs
+    """The console's secrets. No Radarr or Sonarr keys, so the console can't add titles. The LiteLLM key is the
+    engine's shared `home-ai` key (owner decision 2026-12-01), optional: absent, the explainer stays off."""
+    tmdb_api_key: str = Field(repr=False)          # repr=False: a logged or printed object never shows a key
+    tautulli_api_key: str = Field(repr=False)
+    plex_token: str = Field(repr=False)
+    seerr_api_key: str = Field(repr=False)
+    discord_bot_token: str = Field("", repr=False)   # absent: the bot stays off, the console still runs
+    litellm_api_key: str = Field("", repr=False)     # absent: the explainer stays off, the console still runs
 
     @classmethod
     def from_env(cls) -> "ConsoleSecrets":
@@ -194,6 +196,22 @@ class Summaries(BaseModel):
     enabled: bool = False
 
 
+class Explain(BaseModel):
+    """The console's pick explainer (pick-explainer). Console only: the engine ignores this section.
+    Every request names `model` (`home-ai`): LiteLLM's routing picks the provider and falls back to the cloud
+    itself, so there's no fallback model here. Off when `enabled` is false, `urls.litellm` is empty or the console
+    has no LiteLLM key."""
+    enabled: bool = False                               # the master switch (plan §2.8); prod turns it on at deploy
+    model: str = "home-ai"
+    timeout_s: float = Field(60, gt=0, le=190)          # one call, on demand (E4.3)
+    batch_timeout_s: float = Field(180, gt=0, le=190)   # one call, post-run batch and backfill
+    batch_window_h: float = Field(2, gt=0, le=24)       # the post-run batch window (plan §2.5)
+    daily_limit: int = Field(100, ge=1, le=100)         # units (one pick's generation) per Chicago day (E7.1)
+    # A unit is at most 3 calls; 3 x 190 s stays under the attempt sweep (explainer.store.STALE_S, 600 s). The
+    # sweep also runs only when the single worker claims its next unit, so a running unit is never swept (T1).
+    # Note: once an engine image with this class ships (T12), a bad value here stops the engine loading too.
+
+
 class Feedback(BaseModel):
     min_responses: int = 8
     clamp: list[float] = Field(default_factory=lambda: [0.7, 1.3])
@@ -219,6 +237,7 @@ class Config(BaseModel):
     discord: Discord = Discord()
     summaries: Summaries = Summaries()
     feedback: Feedback = Feedback()
+    explain: Explain = Explain()
 
     @property
     def db_path(self) -> Path:
