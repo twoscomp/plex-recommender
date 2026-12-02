@@ -129,13 +129,21 @@ def test_run_page_never_shows_the_raw_config_and_joins_what_was_added(tmp_path):
 
 
 def test_only_allowed_post_routes(tmp_path):
-    """M1.10: the console changes only owner rules, the identity map and the feedback switch."""
+    """M1.10: the console changes only owner rules, the identity map, the feedback switch and (pick-explainer)
+    explanations: write / try again / rewrite, exactly these paths (plan §2.6)."""
+    import re
     allowed = ("/rules", "/identity", "/feedback-switch")
+    explainer = re.compile(r"^(/picks/\{rec_id\}|/runs/\{run_id\}/why/\{media_type\}/\{tmdb_id\})"
+                           r"/explanation/(write|again|rewrite)$")
     app, _ = client_for(tmp_path, DB(tmp_path / "engine.db"))
+    seen = set()
     for route in app.routes:
         methods = getattr(route, "methods", set()) or set()
         if methods - {"GET", "HEAD"}:
-            assert route.path.startswith(allowed), (route.path, methods)
+            assert route.path.startswith(allowed) or explainer.match(route.path), (route.path, methods)
+            if explainer.match(route.path):
+                seen.add(route.path)
+    assert len(seen) == 6
 
 
 def test_pages_are_usable_at_phone_width(tmp_path):

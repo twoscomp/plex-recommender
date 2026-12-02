@@ -129,3 +129,52 @@ def test_pages_under_2s_synthetic_year(tmp_path):
         took = time.perf_counter() - t
         assert r.status_code == 200, path
         assert took < 2.0, (path, took)
+
+
+def test_why_pages_under_2s_synthetic_year_with_explainer(tmp_path):
+    """pick-explainer T10 / plan §4: a year of data, the explainer on, and a worker stuck in a hung model: why
+    pages, fragments and the write POST stay under 2 s (E4.1, X3). Stored explanations are on some picks."""
+    import threading
+
+    import httpx
+
+    from recommender.explainer.client import LiteLlm
+    d = DB(tmp_path / "engine.db")
+    rec_id, run = synthetic_year(d)
+    cfg = _cfg(tmp_path)
+    cfg.explain.enabled = True
+    cfg.urls.litellm = "http://litellm.test/v1"
+    app, _, _ = build(cfg, _secrets().model_copy(update={"litellm_api_key": "k"}), d)
+    release = threading.Event()
+
+    def hang(request):
+        release.wait(30)
+        return httpx.Response(500, text="down")
+    svc = app.state.explainer
+    svc.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(hang))
+    other = d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation WHERE id != ? LIMIT 1",
+                           (rec_id,)).fetchone()
+    svc.request(*other)
+    worker = threading.Thread(target=svc.work_pass, daemon=True)
+    worker.start()                                                    # stuck in the hung call for the whole test
+    try:
+        client = TestClient(app, base_url=BASE)
+        tok = app.state.csrf.issue()
+        tid = d.conn.execute("SELECT tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1",
+                             (run,)).fetchone()[0]
+        for method, path in (("GET", f"/picks/{rec_id}"), ("GET", f"/picks/{rec_id}/explanation"),
+                             ("POST", f"/picks/{rec_id}/explanation/write"), ("GET", f"/picks/{rec_id}/explanation"),
+                             ("GET", f"/runs/{run}/why/movie/{tid}"), ("GET", f"/runs/{run}/why/movie/{tid}/explanation")):
+            t = time.perf_counter()
+            r = (client.post(path, headers={"Origin": BASE, "X-CSRF-Token": tok}) if method == "POST"
+                 else client.get(path))
+            took = time.perf_counter() - t
+            assert r.status_code == 200, (path, r.status_code)
+            assert took < 2.0, (path, took)
+            if "/why/" in path or path == f"/picks/{rec_id}" or path.endswith("/explanation"):
+                assert '<section id="explanation"' in r.text, path       # the area was really built at this scale
+                assert "can&#39;t be" not in r.text and "can't be" not in r.text, path
+        assert worker.is_alive()                                      # the model really was hanging meanwhile
+    finally:
+        release.set()
+        worker.join(10)

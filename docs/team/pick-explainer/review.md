@@ -1,11 +1,14 @@
-# Review: pick-explainer T9 post-run batch and the run follow-up
+# Review: pick-explainer T10 the why page with htmx
 
-**Final verdict: PASS** (one re-check; suite 1885 passed + 1 xfail)
+**Final verdict: PASS** (two re-checks; suite 1939 passed + 1 xfail)
 
 ## First review: CHANGES REQUESTED (all fixed)
-Majors: the follow-up line froze when the window closed (units finishing later never reached it); one pick raising in the batch stalled every pass, with no health signal (the batch never calls the model, so its failures are ours). **Fixed:** follow-ups still "writing" are recomputed every pass; per-pick try/except with an error count; `/healthz` gets `explain_batch` by age (30 min) and `explain_work` by 3 failed passes in a row. Minors fixed: "daily limit reached" for picks the batch kept out; a click in the window counts as the pick's unit (and its hold); NULL-trigger live runs open a window; the window run's retries go ahead of older picks; follow-up counts follow the shown row. Notes applied: a withheld pick is re-batched once in a later window, then waits for a click; no line for a run without picks; unchanged follow-ups take no lock; the shutdown log counts the unit in progress.
+Majors: the page and open_pick used different rules for queueing on opening (the page held every failure until a restart and called a busy database the model's fault); nothing guarded the explanation area, so a failure in it could 500 a why page that loaded before (G2); the planned year-of-data performance test with a hung model was missing; "Who finished the seed titles" also headed "started or requested" sentences (E2.4). **Fixed:** one rule (`ExplainService.opening`) for both; the area and fragments guarded (the page renders without the area; fragments are error fragments, swapped by htmx's responseHandling); `test_why_pages_under_2s_synthetic_year_with_explainer`; a neutral "From the viewing records" heading. Minors fixed: sentence spacing, marks only when needed, error swaps, a drift check on re-rendered text, the `?t` clamp, test fixes (viewer line, tracemalloc, Chicago date). From the tester: empty templates fall back to the facts; a withheld rewrite says so and offers Try again.
 
-## Re-check: PASS
-Minor applied: no facts rebuilds once today's units are used up. Notes applied: plan §2.5 and the health docstring describe the two explainer conditions. Left as a note: LIVE_ORDER is repeated in the service (the constant lives in the console layer).
+## Re-check 1: CHANGES REQUESTED
+Major: the drift check lived only in the view, so the service, the batch and the queue still saw drifted rows as current and nothing replaced them. **Fixed:** `_drifted` in the service, used by shown, _current and _batch_state. Minors: a strict performance test, our-side wording, act() guarded.
 
-Tester first pass: PASS (1874), mutation check on the batch's ok-only rule; findings recorded in plan §2.5 or fixed.
+## Re-check 2: PASS
+Notes: an unrenderable row counts as drifted (generation would be broken then anyway); a drifted earlier text behind a withheld rewrite is replaced via Try again.
+
+Tester first pass: PASS (1924), mutation check on mark_shown's busy handling. Memory: +2.6 MB traced over 20 generations (target 15 MB).

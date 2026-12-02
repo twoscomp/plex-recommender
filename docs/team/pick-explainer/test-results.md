@@ -1,33 +1,33 @@
-Task: T9    Date: 2026-12-02    Result: PASS
-Suite: 1874/1875 passed + 1 xfail  (command: uv run pytest -q; the xfail is the existing one)
+Task: T10    Date: 2026-12-02    Result: PASS
+Suite: 1924/1925 passed + 1 xfail  (command: uv run pytest -q; the xfail is the existing one). Before my additions: 1908 + 1 xfail; 16 new cases (13 tests, one parametrized x4).
 
-New tests (tests/test_explain_batch.py, added to the 22 already there; the file now has 40 cases):
-- test_two_runs_in_one_window_newer_wins_and_unit_counts_reset: the newer run's window wins; a pick capped at 2 units gets one more (counts reset).
-- test_click_during_window_is_one_unit_not_two, test_click_while_batch_queued_then_written_is_one_unit: a click and the batch on one pick make one attempt row.
-- test_followup_without_recommendation_rows: no rows (failed add) gives ("complete", "0 of 0 written"), no crash.
-- test_followup_daily_limit_reached: "daily limit reached (1)" when a click-queued job hits the limit.
-- test_followup_limit_hit_by_batch_alone: the batch stops queuing at the limit; the rest read "not tried yet".
-- test_followup_upsert_does_not_rewrite_unchanged_row: unchanged status/detail leaves `at` and total_changes alone; a changed count rewrites.
-- test_settled_batch_pass_costs_no_facts_builds_after_first_settle: settled pass = 0 explain() and 0 build_facts calls.
-- test_unsettled_pass_cost_is_bounded_by_picks: with all picks withheld, at most 1 build_facts per pick per pass.
-- test_changed_facts_mid_window: a candidate-rank change moves the facts hash; same window does not re-check (see Findings), a new window rewrites it.
-- test_run_page_with_and_without_followup: no "Explanations" line without a row; with one it shows, HTML-escaped.
-- test_console_registers_exactly_three_loops_and_no_health_condition: explainer on vs off differ by exactly explain_work/explain_batch/explain_prune; /healthz ok and problems identical.
-- test_shutdown_stop_with_queued_units: stop() returns the queued count, the worker then drains nothing and makes no model call.
-- test_serve_finally_logs_dropped_units: drives serve()'s finally; the warning names the count (3).
+Peak RSS growth over 20 mocked generations (test_peak_rss_over_20_generations): 3.4 MB in the full-suite run (as given by the main session); 7.2 MB when the test runs alone in a fresh process (`-k rss -s`). Both are under the +15 MB target.
 
-Mutation check: replaced `and (not ok_only or r["why_status"] == "ok")` in `_current` with nothing. test_withheld_retried_in_the_next_window failed. Restored; sha256 of service.py matches the pre-mutation hash.
+New/changed tests (all in tests/test_web_explain.py):
+- test_fragment_writing_with_n_ahead: the second queued pick shows "(1 ahead)" and keeps polling (E3.x, "N ahead").
+- test_fragment_slow_after_75s_keeps_no_poll: at 70 s still polling; at 76 s "Still writing", no hx-get or hx-post.
+- test_fragment_limit_state: daily_limit=1; the second pick shows the limit text, no hx attributes, and a POST write makes no model call.
+- test_fragment_skipped_preview: pruned preview pick: "can't be explained", no hx attributes, no model request.
+- test_stale_row_with_job_running_shows_label_and_writing: stale label, "Written by home-ai" label, "Writing an explanation" and the old text together; no Rewrite button while a unit runs.
+- test_try_again_on_no_answer_bypasses_the_hold: after a held model failure, POST write makes no new job or model call; POST again queues and writes (E5.x hold).
+- test_withheld_rewrite_still_shows_previous_ok_text_and_label: a rewrite that came back withheld; page and fragment still show the earlier ok paragraph and label, with a button.
+- test_mark_shown_busy_database_page_still_200: store.write_now raising "database is locked"; page and fragment 200 with the text, no first_shown_at written.
+- test_htmx_attributes_are_valid_in_every_state: write-on-load, polling, no_answer and filled states: one id="explanation", every hx-get/hx-post tag has hx-swap="outerHTML", buttons target "#explanation", URLs under the pick's base, no script/style/onclick.
+- test_page_with_about_off_is_complete: About off: why part, facts and Rewrite present, no About text.
+- test_unrenderable_stored_row_shows_facts_not_500 (4 params: not JSON, {"x": 1}, list, null; then corrupt based_on): 200 on page and fragment, facts present, no why paragraph (except the finding below).
+- test_runs_path_and_picks_path_agree: GET /explanation through /picks/{id} and /runs/... give the same HTML after normalising the base; the /runs POST write queues the unit.
+- test_model_html_in_free_text_never_reaches_the_page_raw: a model that injects "<script>" into free text is withheld (nothing raw on the page); and a stored free segment / About text with tags is escaped by the template.
+
+Mutation check: in views_explain.py mark_shown, replaced `if not is_busy(err):` with `if True:` (busy would now raise). test_mark_shown_busy_database_page_still_200 failed. Restored; sha256 f4dfbca1ed55...86495bc before and after, cmp identical.
 
 Failures: none.
 
-Findings (no failing test; for the reviewer/owner):
-- A pick "settled" in a window is never re-checked in that window. If its facts change mid-window (rule effect, candidate change), the batch does not rewrite it until the next window; opening the page does (E5.5). Probably acceptable (it is what makes a settled pass cost 0), but plan §2.5 doesn't say it. Pinned by test_changed_facts_mid_window.
-- A run with no recommendation rows reports "complete" / "0 of 0 written" in its follow-up. Misleading for a failed add; consider skipping the line when there are no picks. Pinned as today's behaviour.
-- "daily limit reached" only appears when a click-queued job hit the limit. When the batch alone runs out of units, the rest read "not tried yet" (no job exists). Pinned.
-- A failed window: the follow-up for a run with units still queued reads "still being written" only while the in-memory job exists; after a restart it reads "not tried yet" until the next batch pass.
+Findings (no failing test; for the reviewer):
+- views_explain.py `_why_part`: a stored why_template that is a valid JSON object with none of the four fields (e.g. {"x": 1}) renders an empty `<p class="why"></p>`, plus the viewers line and a "Written by home-ai" label with no text, instead of falling back to facts only. No 500. Likely fix: return None when `render.render_why` yields no model segments. Pinned by the {"x": 1} case in test_unrenderable_stored_row_shows_facts_not_500 (update that assertion when fixed).
+- When a rewrite comes back withheld, `why_row` is the earlier ok row, so e.state is not "withheld": the page shows the previous text with a Rewrite button but not the "withheld" message (the Try again button appears only for withheld/no_answer states). The rewrite result is silently invisible to the viewer. Check against E4.x/E5.3 whether a message is wanted; the test asserts only text, label and a button.
 
 Untested criteria (and why):
-- Real uvicorn/SIGTERM shutdown: serve()'s finally is driven with asyncio.wait patched to raise; the signal path itself is not exercised.
-- Real supervisor timing (initial_delay, 2 s / 60 s cadence): only registration is checked.
-Re-run after review fixes (main session): PASS, 1884 + 1 xfail. Follow-ups kept after the window; per-pick try/except with an error count; explain_batch age + explain_work failures in /healthz; daily-limit reason; click-aware units and hold; NULL-trigger runs; window-run retries first; follow-up counts by the shown row; withheld re-batched once per later window then waits; no line for a run without picks; unchanged follow-ups take no lock; shutdown log counts the unit in progress.
-Final (main session, after the PASS minor): 1885 passed + 1 xfail; no facts rebuilds once today's units are used up.
+- Real htmx behaviour in a browser (the swap, delay and polling run client-side); only the attributes in the HTML are checked.
+- Non-busy sqlite errors in mark_shown propagate as 500 by design; not tested.
+Re-run after review fixes (main session): PASS. One opening rule (service.opening) for the page and open_pick; our-side failures worded and never held; the area and fragments guarded (never a 500; error fragments swapped by htmx's responseHandling); 'From the viewing records' heading with spaced sentences; marks only when needed; drifted renders shown as older and replaced; ?t clamped; rewrite-withheld message + Try again; empty templates fall back to facts. Tests: year-of-data with the explainer and a hung worker (test_web_perf), limit state, hold expiry, G2 failure, rewrite flow, /runs again/rewrite, Chicago date, a two-sentence viewer line, tracemalloc memory: +2.6 MB traced over 20 generations (target 15 MB; first pass 3.4 MB RSS in-suite, 7.2 MB alone).
+Re-run after the re-check (main session): PASS, 1939 passed + 1 xfail. Drift is the service's rule (_drifted in shown, _current, _batch_state); the view override removed; the year-of-data test requires 200 and the built area on every path; our-side wording; act() guarded.

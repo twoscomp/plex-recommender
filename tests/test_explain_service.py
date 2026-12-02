@@ -912,3 +912,20 @@ def test_rewrite_on_a_batch_job_queues_behind_earlier_clicks(env):
     svc.request(run, *b, "on_demand")
     svc.request(run, *a, "rewrite")
     assert svc.ahead(run, *b) == 0 and svc.ahead(run, *a) == 1 and svc.job(run, *a).origin == "rewrite"
+
+
+def test_drifted_row_is_not_current_for_the_service(env):
+    """A stored ok text that today's render.py no longer reproduces is replaced: shown, _current and the batch
+    agree (T10 re-check)."""
+    d, run, live = env
+    svc, _ = make(d)
+    key = (run, *picks(live, 1)[0])
+    svc.request(*key)
+    svc.work_pass()
+    d.conn.execute("UPDATE explanation SET why_text = 'what the checks saw then'")
+    d.conn.commit()
+    h = fh(d, *key)
+    assert svc.shown(*key, h)["stale"] and not svc._current(key, h)
+    assert svc._batch_state(key, own=True) == "todo"
+    svc.open_pick(*key, h)
+    assert svc.job(*key).state == "queued"

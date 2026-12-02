@@ -1,6 +1,13 @@
 {% extends "base.html" %}
 {% block title %}Why {{ x.title }} · Recommender console{% endblock %}
 {% macro show(v) %}{% if v is string %}<span class="gap">{{ v }}</span>{% else %}{{ v }}{% endif %}{% endmacro %}
+{% block head %}{% if exp %}
+  {# htmx (vendored, from self): its indicator CSS is an inline style the CSP blocks, so it's off; no eval #}
+  {# responseHandling: error fragments (4xx/5xx) are swapped in too, so a failed request never leaves
+     "Writing an explanation…" on screen #}
+  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"responseHandling":[{"code":"204","swap":false},{"code":"[2345]..","swap":true}]}'>
+  <script src="/static/vendor/htmx.min.js" defer></script>
+{% endif %}{% endblock %}
 {% block content %}
 {% if nav %}<nav class="pager"><span class="muted">{{ nav.label }}</span>
   {% if nav.prev %}<a href="{{ nav.prev.href }}" rel="prev">← Previous: {{ nav.prev.title }}</a>{% endif %}
@@ -9,7 +16,6 @@
 <h1>{{ x.title }} ({% if x.year is number %}{{ x.year }}{% else %}{{ show(x.year) }}{% endif %})</h1>
 {% if not_live %}<p class="notlive">Not live: this is from a {{ x.run_kind }}. Nothing was added.</p>{% endif %}
 <p class="muted">{{ library }} · <a href="/runs/{{ x.run_id }}">run {{ x.run_id }}</a> ({{ x.run_kind }}, {{ x.run_trigger }}, {{ x.run_started }}) · lineage {{ x.lineage }} · {{ x.outcome }}{% if x.drop_reason != "not dropped" %}: {{ x.drop_reason }}{% endif %}</p>
-<p class="reason">{{ x.reason }}</p>
 {% if x.rec_id %}<p><a href="/graph?rec={{ x.rec_id }}">Lineage graph</a></p>{% endif %}
 
 <h2>From TMDB</h2>
@@ -17,6 +23,11 @@
 {% if tmdb.line %}<p class="muted">{{ tmdb.line }}</p>{% endif %}
 <p>{% if tmdb.overview %}{{ tmdb.overview }}{% else %}<span class="gap">TMDB has no description for this title.</span>{% endif %}</p>
 {% endif %}
+
+{% if exp %}{% with e = exp %}{% include "_explanation.html" %}{% endwith %}{% endif %}
+
+<h2>What viewers see</h2>
+<p class="reason">{{ x.reason }}</p>
 
 <h2>Score</h2>
 <p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·

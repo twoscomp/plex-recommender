@@ -1,0 +1,45 @@
+{# The why page's written explanation (pick-explainer T10). Rendered in the page and as an htmx fragment.
+   Every segment is autoescaped text; titles in <em>. No inline script or style (CSP). #}
+{% macro segs(items) %}{% for kind, t in items %}{% if kind == "title" %}<em>{{ t }}</em>{% else %}{{ t }}{% endif %}{% endfor %}{% endmacro %}
+{% if e.state == "error" %}
+<section id="explanation" class="explanation"><h2>Why it was picked</h2><p class="gap">{{ e.message }}</p></section>
+{% else %}
+<section id="explanation" class="explanation"
+  {%- if e.poll %} hx-get="{{ e.base }}/explanation?t={{ e.t0 }}" hx-trigger="load delay:3s" hx-swap="outerHTML"
+  {%- elif e.write %} hx-post="{{ e.base }}/explanation/write" hx-trigger="load" hx-swap="outerHTML"{% endif %}>
+  {% if e.about %}
+  <h2>About the film</h2>
+  <p class="muted small">About the film: the model's own description, not checked against the records · {{ e.about.label }}</p>
+  <p class="about">{{ e.about.text }}</p>
+  {% endif %}
+  <h2>Why it was picked</h2>
+  {% if e.why %}
+  <p class="why">{{ segs(e.why.segments) }}</p>
+  {% if e.why.viewers %}<p class="viewers"><span class="muted">From the viewing records:</span> {{ segs(e.why.viewers) }}</p>{% endif %}
+  <p class="muted small">{{ e.why.label }}{% if e.why.stale %} · <span class="gap">Written from an older version of the facts</span>{% endif %}</p>
+  <details class="basis"><summary>Based on</summary><ul>{% for line in e.why.based_on %}<li>{{ line }}</li>{% endfor %}</ul></details>
+  {% endif %}
+  {% if e.state == "withheld" %}
+  <p class="gap">An explanation was written but withheld: it mentioned something not in the records.</p>
+  {% elif e.state == "rewrite_withheld" %}
+  <p class="gap">A rewrite was written but withheld: it mentioned something not in the records. The earlier explanation is shown.</p>
+  {% elif e.state == "not_saved" %}
+  <p class="muted">The last explanation wasn't saved (a problem on the console's side). Writing it again…</p>
+  {% elif e.state == "writing" %}
+  <p class="muted" role="status">Writing an explanation…{% if e.ahead %} ({{ e.ahead }} ahead){% endif %}</p>
+  {% elif e.state == "slow" %}
+  <p class="muted" role="status">Still writing: the model can take a few minutes, or other explanations are ahead of it. Reload the page later.</p>
+  {% elif e.state == "no_answer" %}
+  <p class="gap">Explanation unavailable: the model didn't answer. The facts below are the full record.</p>
+  {% elif e.state == "limit" %}
+  <p class="gap">Today's limit of {{ e.limit }} explanations is used up; the facts below are the full record.</p>
+  {% elif e.state == "skipped" %}
+  <p class="gap">This pick's details are no longer stored, so it can't be explained.</p>
+  {% endif %}
+  {% if e.state in ("withheld", "rewrite_withheld", "no_answer") and not e.write %}
+  <p><button type="button" hx-post="{{ e.base }}/explanation/again" hx-target="#explanation" hx-swap="outerHTML">Try again</button></p>
+  {% elif e.why and e.can_rewrite and not e.poll %}
+  <p><button type="button" class="secondary" hx-post="{{ e.base }}/explanation/rewrite" hx-target="#explanation" hx-swap="outerHTML">Rewrite</button></p>
+  {% endif %}
+</section>
+{% endif %}

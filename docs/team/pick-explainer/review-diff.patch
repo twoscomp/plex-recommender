@@ -1,1077 +1,1344 @@
-diff --git a/src/recommender/console/health.py b/src/recommender/console/health.py
-index b87ea72..3a9a363 100644
---- a/src/recommender/console/health.py
-+++ b/src/recommender/console/health.py
-@@ -12,6 +12,8 @@ for the length of an outage and clears by itself when it's over (G3: one alert p
- - the identity sync hasn't succeeded for 3 hours, holds links for users missing from Seerr, or
-   can't read some users' Seerr settings;
- - feedback writes are stuck or were lost (`FeedbackStore.problems`).
-+- the explainer (only when it's on): its batch pass hasn't completed for 30 minutes, or its worker failed 3
-+  passes in a row (both failures on our side; a model being down is never a condition, pick-explainer G2).
+diff --git a/src/recommender/console/static/console.css b/src/recommender/console/static/console.css
+index 53dcb55..349f8cd 100644
+--- a/src/recommender/console/static/console.css
++++ b/src/recommender/console/static/console.css
+@@ -35,3 +35,6 @@ form.result { display: block; margin: .4rem 0; }
+ .cols.two { grid-template-columns: 1fr 1fr; }
+ @media (max-width: 600px) { .cols.two { grid-template-columns: 1fr; } }
+ nav.pager { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; margin-bottom: .5rem; }
++.explanation .small { font-size: .85em; }
++.explanation .why, .explanation .about { max-width: 70ch; }
++.explanation button.secondary { opacity: .85; }
+diff --git a/src/recommender/console/templates/base.html b/src/recommender/console/templates/base.html
+index 06e5cab..6d0fa6a 100644
+--- a/src/recommender/console/templates/base.html
++++ b/src/recommender/console/templates/base.html
+@@ -6,6 +6,7 @@
+   <meta name="csrf-token" content="{{ csrf_token() }}">
+   <title>{% block title %}Recommender console{% endblock %}</title>
+   <link rel="stylesheet" href="{{ url_for('static', path='console.css') }}">
++  {% block head %}{% endblock %}
+ </head>
+ {# htmx sends this header on every request it makes; plain forms use {% from "_forms.html" import csrf_field %}{{ csrf_field() }}. #}
+ <body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>
+diff --git a/src/recommender/console/templates/picks_why.html b/src/recommender/console/templates/picks_why.html
+index 3b7ddef..c47b950 100644
+--- a/src/recommender/console/templates/picks_why.html
++++ b/src/recommender/console/templates/picks_why.html
+@@ -1,6 +1,13 @@
+ {% extends "base.html" %}
+ {% block title %}Why {{ x.title }} · Recommender console{% endblock %}
+ {% macro show(v) %}{% if v is string %}<span class="gap">{{ v }}</span>{% else %}{{ v }}{% endif %}{% endmacro %}
++{% block head %}{% if exp %}
++  {# htmx (vendored, from self): its indicator CSS is an inline style the CSP blocks, so it's off; no eval #}
++  {# responseHandling: error fragments (4xx/5xx) are swapped in too, so a failed request never leaves
++     "Writing an explanation…" on screen #}
++  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"responseHandling":[{"code":"204","swap":false},{"code":"[2345]..","swap":true}]}'>
++  <script src="/static/vendor/htmx.min.js" defer></script>
++{% endif %}{% endblock %}
+ {% block content %}
+ {% if nav %}<nav class="pager"><span class="muted">{{ nav.label }}</span>
+   {% if nav.prev %}<a href="{{ nav.prev.href }}" rel="prev">← Previous: {{ nav.prev.title }}</a>{% endif %}
+@@ -9,7 +16,6 @@
+ <h1>{{ x.title }} ({% if x.year is number %}{{ x.year }}{% else %}{{ show(x.year) }}{% endif %})</h1>
+ {% if not_live %}<p class="notlive">Not live: this is from a {{ x.run_kind }}. Nothing was added.</p>{% endif %}
+ <p class="muted">{{ library }} · <a href="/runs/{{ x.run_id }}">run {{ x.run_id }}</a> ({{ x.run_kind }}, {{ x.run_trigger }}, {{ x.run_started }}) · lineage {{ x.lineage }} · {{ x.outcome }}{% if x.drop_reason != "not dropped" %}: {{ x.drop_reason }}{% endif %}</p>
+-<p class="reason">{{ x.reason }}</p>
+ {% if x.rec_id %}<p><a href="/graph?rec={{ x.rec_id }}">Lineage graph</a></p>{% endif %}
  
- Without a bot token Discord is "off", which is healthy. Problem texts carry counts, never IDs.
- """
-@@ -36,7 +38,11 @@ LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a p
-                 "dm_send": 30 * 60,          # DMs stuck (only when the bot token is set)
-                 "digest_post": 30 * 60,      # a digest pass failing every time (only with the bot token)
-                 "digest_edit": 30 * 60,      # the edit pass itself failing (DB-level); Discord errors use the sticky
--                "digest_status": 3 * 3600}   # Plex unreachable for hours: statuses and links go stale
-+                "digest_status": 3 * 3600,   # Plex unreachable for hours: statuses and links go stale
-+                # the explainer's batch never calls the model, so a lasting failure is ours, not a model being down
-+                "explain_batch": 30 * 60}
-+EXPLAIN_WORK_MAX_FAILURES = 3   # explain_work raises only after units fail on our side; an age can't work (one
-+                                # pass may drain for hours), so its repeated failures are the signal
+ <h2>From TMDB</h2>
+@@ -18,6 +24,11 @@
+ <p>{% if tmdb.overview %}{{ tmdb.overview }}{% else %}<span class="gap">TMDB has no description for this title.</span>{% endif %}</p>
+ {% endif %}
  
- 
- def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:
-@@ -90,6 +96,9 @@ class Health:
-             since = st.last_ok_at or self.started_at
-             if self.clock() - since > max_age:
-                 out.append(f"{name}: no successful pass for {(self.clock() - since) / 60:.0f} min")
-+        st = states.get("explain_work")
-+        if st is not None and st.failures >= EXPLAIN_WORK_MAX_FAILURES:
-+            out.append(f"explain_work: {st.failures} failed passes in a row ({st.last_error})")
-         return out
- 
-     def check(self) -> tuple[bool, dict[str, Any]]:
-diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
-index a18953c..d77d596 100644
---- a/src/recommender/console/main.py
-+++ b/src/recommender/console/main.py
-@@ -2,7 +2,9 @@
- 
- The Discord client runs on this loop too (off without a token). Background loops:
- feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
--dm_expire (T8), digest_post (T19), digest_edit (T20) and digest_status (T21), with a bot token.
-+dm_expire (T8), digest_post (T19), digest_edit (T20) and digest_status (T21), with a bot token;
-+explain_work, explain_batch and explain_prune (pick-explainer T9), only when `explain.enabled`, `urls.litellm`
-+and LITELLM_API_KEY are all set.
- Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
- """
- 
-@@ -12,6 +14,7 @@ import asyncio
- import contextlib
- import logging
- import signal
-+import time
- 
- import uvicorn
- 
-@@ -26,6 +29,9 @@ from ..feedback.store import FeedbackStore
- from ..feedback.digest import DigestService
- from ..feedback.dm import DmService
- from ..feedback.watch import WatchPoller
-+from ..explainer import store as explain_store
-+from ..explainer.client import LiteLlm, explainer_active
-+from ..explainer.service import ExplainService
- from .bot import DiscordRest, BotHolder, BotState, run_bot
- from .health import Health
- from .supervisor import Supervisor
-@@ -88,6 +94,19 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
-         holder.handlers["dg"] = digests.handle_select
-         holder.handlers["dgc"] = digests.handle_change
-         app.state.digests = digests
-+    app.state.explainer = None
-+    if explainer_active(cfg, secrets.litellm_api_key):
-+        llm = LiteLlm(cfg.urls.litellm, secrets.litellm_api_key, cfg.explain.model)
-+        explainer = ExplainService(db, store, cfg, llm)
-+        # the single worker: a pass drains the queue; its RuntimeError (repeated failures) makes the supervisor
-+        # back off. Health: explain_batch by age, explain_work by repeated failures (both ours, never the model's).
-+        supervisor.every("explain_work", 2, explainer.work_pass, initial_delay=20)
-+        supervisor.every("explain_batch", 60, explainer.batch_pass, initial_delay=60)
-+        supervisor.every("explain_prune", 86400, lambda: store.write_now(
-+            lambda c: explain_store.prune(c, time.time()), busy_ms=5000), initial_delay=4000)
-+        app.state.explainer = explainer
-+    else:
-+        log.info("explainer off (explain.enabled, urls.litellm or LITELLM_API_KEY not set)")
-     return app, supervisor, health
- 
- 
-@@ -124,6 +143,11 @@ async def serve(cfg: Config, secrets: ConsoleSecrets) -> int:
-             log.error("web server stopped by itself: stopping the console")
-             code = 1
-     finally:
-+        if app.state.explainer is not None:   # the worker finishes its unit and takes no more
-+            left, busy = app.state.explainer.stop()
-+            if left or busy:
-+                log.warning("explainer: %d queued explanation(s)%s dropped at shutdown (re-queued on opening"
-+                            " or by the next batch)", left, " plus 1 in progress" if busy else "")
-         for t in (loops, web):
-             t.cancel()
-         await asyncio.gather(loops, web, return_exceptions=True)
-diff --git a/src/recommender/console/templates/run.html b/src/recommender/console/templates/run.html
-index b49f59c..f6ac396 100644
---- a/src/recommender/console/templates/run.html
-+++ b/src/recommender/console/templates/run.html
-@@ -10,6 +10,7 @@
-   <dt>Lineage</dt><dd>{{ run.lineage }}</dd>
-   {% if run.config_hash %}<dt>Settings</dt><dd>version {{ run.config_hash }}</dd>{% endif %}
-   {% if digest %}<dt>Digest</dt><dd>{{ digest.status }}{% if digest.detail %} · {{ digest.detail }}{% endif %}</dd>{% endif %}
-+  {% if explained %}<dt>Explanations</dt><dd>{{ explained.detail }}</dd>{% endif %}
- </dl>
- {% if run.gaps %}<h2>What isn't recorded</h2><ul class="gaps">{% for g in run.gaps %}<li>{{ g }}</li>{% endfor %}</ul>{% endif %}
- <h2>Picks</h2>
++{% if exp %}{% with e = exp %}{% include "_explanation.html" %}{% endwith %}{% endif %}
++
++<h2>What viewers see</h2>
++<p class="reason">{{ x.reason }}</p>
++
+ <h2>Score</h2>
+ <p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·
+   rank {% if x.rank is mapping %}{{ x.rank.rank }} of {{ x.rank.of }}{% else %}{{ show(x.rank) }}{% endif %}
 diff --git a/src/recommender/console/views_picks.py b/src/recommender/console/views_picks.py
-index 1723f30..6281938 100644
+index 6281938..05486cf 100644
 --- a/src/recommender/console/views_picks.py
 +++ b/src/recommender/console/views_picks.py
-@@ -156,6 +156,8 @@ def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
-                           "score": r["score"], "added": r["status"].replace("_", " "), "href": f"/picks/{r['id']}"})
-     digest = db.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'digest'",
-                              (run_id,)).fetchone()
-+    explained = db.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'explain'",
-+                                (run_id,)).fetchone()
-     try:
-         gaps = json.loads(run["lineage_gaps"] or "[]")
-     except ValueError:
-@@ -167,7 +169,9 @@ def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
-             "not_live": run["kind"] in NOT_LIVE_KINDS, "picks": picks,
-             # a posted digest's detail is its Discord message id: not shown on this LAN page
-             "digest": ({"status": digest["status"],
--                        "detail": None if digest["status"] == "posted" else digest["detail"]} if digest else None)}
-+                        "detail": None if digest["status"] == "posted" else digest["detail"]} if digest else None),
-+            # the explainer's follow-up (pick-explainer T9): "5 of 7 written; 2 not: ..."
-+            "explained": dict(explained) if explained else None}
+@@ -14,6 +14,7 @@ from __future__ import annotations
+ 
+ import datetime as dt
+ import json
++import logging
+ from typing import Any
+ 
+ from fastapi import HTTPException, Path, Query, Request
+@@ -26,6 +27,8 @@ from ..feedback.schedule import TZ
+ LIBRARIES = {"movie": "Movies", "tv": "TV", "anime_tv": "Anime", "anime_movie": "Anime Movies"}
+ STATUSES = ("added", "imported", "converted", "not_converted", "failed_download")
+ NOT_LIVE_KINDS = ("dry-run", "preview")
++log = logging.getLogger(__name__)
++
+ # The picks list's order, also used by the why page's Previous / Next (E8.1): one constant each, so they agree.
+ # Callers must use the aliases r (run), rec (recommendation) and c (candidate).
+ LIVE_ORDER = "r.started_at DESC, rec.lane, rec.score DESC, rec.id"
+@@ -175,7 +178,19 @@ def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
  
  
  def register(app, templates, db: DB, clock) -> None:
+-    """GET routes only: these pages change nothing (M1.10)."""
++    """GET routes only: these pages change nothing (M1.10), apart from an explanation's first-shown time."""
++
++    def _with_explanation(request: Request, ctx: dict[str, Any], base: str) -> None:
++        """The written explanation (pick-explainer T10): stored text rendered now; nothing waits on the model."""
++        from .views_explain import explanation_context, mark_shown
++        svc = getattr(request.app.state, "explainer", None)
++        now = clock()
++        try:                                    # never a broken why page (G2): without the area, it's as before
++            ctx["exp"] = explanation_context(db, svc, ctx["x"], base=base, now=now)
++            mark_shown(svc, ctx["exp"], now)
++        except Exception:
++            log.exception("explainer: the explanation area failed; the why page renders without it")
++            ctx["exp"] = None
+ 
+     @app.get("/picks")
+     def picks(request: Request, lane: str = "", status: str = "", live: int = 1,
+@@ -189,6 +204,7 @@ def register(app, templates, db: DB, clock) -> None:
+             ctx = why_context(db, rec_id=rec_id)
+         except LookupError:
+             raise HTTPException(404, "no such pick") from None
++        _with_explanation(request, ctx, f"/picks/{rec_id}")
+         return templates.TemplateResponse(request, "picks_why.html", ctx)
+ 
+     @app.get("/runs/{run_id}/why/{media_type}/{tmdb_id}")
+@@ -202,6 +218,7 @@ def register(app, templates, db: DB, clock) -> None:
+             raise HTTPException(404, "no such run") from None
+         if ctx["x"]["outcome"] == "unknown" and ctx["x"]["rec_id"] is None:
+             raise HTTPException(404, "that title isn't in this run")
++        _with_explanation(request, ctx, f"/runs/{run_id}/why/{media_type}/{tmdb_id}")
+         return templates.TemplateResponse(request, "picks_why.html", ctx)
+ 
+     @app.get("/runs/{run_id}")
+diff --git a/src/recommender/console/web.py b/src/recommender/console/web.py
+index 4bf7885..6e0589f 100644
+--- a/src/recommender/console/web.py
++++ b/src/recommender/console/web.py
+@@ -218,6 +218,8 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None =
+     register_identity(app, templates, db, time.time)
+     from .views_rules import register as register_rules
+     register_rules(app, templates, db, cfg)
++    from .views_explain import register as register_explain
++    register_explain(app, templates, db, time.time)
+ 
+     # Starlette: the last middleware added runs first. Host check, then headers, then CSRF.
+     app.add_middleware(CsrfMiddleware, tokens=tokens)
 diff --git a/src/recommender/explainer/service.py b/src/recommender/explainer/service.py
-index e4c313c..6fb67f1 100644
+index 6fb67f1..7999cf5 100644
 --- a/src/recommender/explainer/service.py
 +++ b/src/recommender/explainer/service.py
-@@ -16,6 +16,15 @@
- - `write_missing()`: queues every live pick with no explanation row yet, at most today's remaining units (an
-   explanation from older facts is replaced when its page is opened, E5.5).
- - `about_on()` / `set_about(on)`: the About switch, `kv.explain_about`, on by default (E1.8).
-+- `batch_pass()` (T9, every 60 s, plan §2.5): while a post-run window is open (`batch_window_h` after a live run
-+  that finished ok, triggered by the schedule, by hand or a top-off), queue that run's picks without a current
-+  ok explanation, then every other live pick without one, newest first, within today's remaining units. Per pick
-+  and window at most 2 units: a model failure is retried after 10 minutes, a withheld result not until the next
-+  window (or a click). It upserts the run's follow-up line (`run_followup`, kind 'explain').
-+- `stop()`: the console is stopping: the worker finishes its current unit and drains no more.
-+A withheld pick is re-batched in a later window once; after two withheld results for the same facts it waits
-+for a click, so a pick that always withholds can't spend a unit in every window (T9 review). A pick settled in
-+a window isn't re-checked in that window (a facts change mid-window is picked up on opening or next window).
+@@ -39,6 +39,7 @@ opening for 10 minutes (the batch retry rule, T9); failures on our side (busy, e
  
- Each unit has one deadline: an on-demand unit gets `timeout_s` in all (E4.3, the page polls for 75 s), a batch
- unit three batch timeouts. The required why part runs first (its retry only if 10 s are left), then About with
-@@ -54,6 +63,8 @@ ABOUT_STATUS = {"ok": "ok", "unknown": "unknown_film", "withheld": "withheld", "
- NO_ANSWER_HOLD_S = 600                              # a model failure isn't retried on opening for 10 minutes
- OUR_SIDE = ("busy", "error", "not_saved")           # never block a retry
- MAX_ERRORS = 3                                      # unit errors in a row before a pass gives up
-+TRIGGERS = ("schedule", "manual", "topoff")         # the live runs that open a post-run window
-+MAX_WITHHELD = 2                                    # withheld results for the same facts before the batch stops
- Key = tuple[int, str, int]
+ from __future__ import annotations
  
- 
-@@ -81,6 +92,8 @@ class ExplainService:
-         self._jobs: dict[Key, Job] = {}
-         self._errors = 0                              # unit errors in a row, across passes (a success resets it)
-         self.save_busy_ms: int | None = None          # None: the connection's 30 s (tests shorten it)
-+        self._stopping = False
-+        self._window: dict[str, Any] = {"run_id": None, "start": 0.0, "units": {}, "settled": set(), "limited": set()}
-         self._seq = 0
- 
-     # --- the queue --------------------------------------------------------------------------------------
-@@ -155,7 +168,7 @@ class ExplainService:
- 
-     def _drain(self) -> int:
-         n = 0
--        while (nxt := self._next()) is not None:
-+        while not self._stopping and (nxt := self._next()) is not None:
-             key, job = nxt
-             try:
-                 state, detail = self._unit(key, job.origin)
-@@ -175,6 +188,12 @@ class ExplainService:
-                 raise RuntimeError(f"explainer: {self._errors} units failed in a row; {self.queued()} left queued")
-         return n
- 
-+    def stop(self) -> tuple[int, bool]:
-+        """Drain no more units (the current one finishes, if the process lives long enough). Returns how many
-+        stay queued (lost with the process) and whether a unit is in progress."""
-+        self._stopping = True
-+        return self.queued(), self._worker.locked()
-+
-     def queued(self) -> int:
-         with self._lock:
-             return sum(1 for j in self._jobs.values() if j.state == "queued")
-@@ -196,7 +215,7 @@ class ExplainService:
-             return "skipped", "not a pick of this run"
-         x = explain(self.db, run_id=run_id, media_type=mt, tmdb_id=tid)
-         facts = build_facts(self.db, x)
--        if origin != "rewrite" and self._current(key, facts["facts_hash"]):
-+        if origin != "rewrite" and self._current(key, facts["facts_hash"], ok_only=origin == "batch"):
-             return "done", "exists"                   # written meanwhile (a click raced the batch): no second unit
-         now = self.clock()
-         try:
-@@ -269,9 +288,12 @@ class ExplainService:
-             " SELECT 1 FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ? AND outcome IN ('picked', 'pinned')"
-             " LIMIT 1", (run_id, media_type, tmdb_id) * 2).fetchone())
- 
--    def _current(self, key: Key, facts_hash: str) -> bool:
-+    def _current(self, key: Key, facts_hash: str, ok_only: bool = False) -> bool:
-+        """A current row for these facts and prompt. The batch counts only an ok one: a withheld pick is retried
-+        in the next window (§2.5); a click on a withheld pick changes it only through Try again (a rewrite)."""
++import json
+ import logging
+ import sqlite3
+ import threading
+@@ -293,7 +294,20 @@ class ExplainService:
+         in the next window (§2.5); a click on a withheld pick changes it only through Try again (a rewrite)."""
          r = store.current_for(self.db.conn, *key)
--        return bool(r and r["facts_hash"] == facts_hash and r["prompt_version"] == prompt.PROMPT_VERSION)
-+        return bool(r and r["facts_hash"] == facts_hash and r["prompt_version"] == prompt.PROMPT_VERSION
-+                    and (not ok_only or r["why_status"] == "ok"))
+         return bool(r and r["facts_hash"] == facts_hash and r["prompt_version"] == prompt.PROMPT_VERSION
+-                    and (not ok_only or r["why_status"] == "ok"))
++                    and (not ok_only or r["why_status"] == "ok") and not self._drifted(r))
++
++    @staticmethod
++    def _drifted(row: dict[str, Any]) -> bool:
++        """An ok row whose stored template, rendered today from the facts it was written from, no longer gives the
++        text the checks passed (`why_text`), e.g. render.py's wording changed: not current, so it's replaced (one
++        rule for the page, open_pick, a unit's skip and the batch; T10 re-check). Unrenderable counts as drifted."""
++        if row.get("why_status") != "ok" or row.get("why_text") is None:
++            return False
++        try:
++            template, payload = json.loads(row["why_template"]), json.loads(row["based_on"])
++            return render.plain(render.render_why(template, payload)) != row["why_text"]
++        except (TypeError, ValueError, KeyError, AttributeError):
++            return True
  
      def _finish(self, attempt: int, outcome: str, calls: int, detail: str | None) -> None:
          try:
-@@ -339,3 +361,174 @@ class ExplainService:
+@@ -322,23 +336,36 @@ class ExplainService:
+         if row and row["why_status"] != "ok" and row["origin"] == "rewrite":
+             why_row = next((r for r in rows[1:] if r["why_status"] == "ok" and r["facts_hash"] == row["facts_hash"]), row)
+         def old(r):
+-            return bool(r and (r["facts_hash"] != facts_hash or r["prompt_version"] != prompt.PROMPT_VERSION))
++            return bool(r and (r["facts_hash"] != facts_hash or r["prompt_version"] != prompt.PROMPT_VERSION
++                               or self._drifted(r)))
+         return {"row": row, "why_row": why_row, "stale": old(row), "why_stale": old(why_row),
+                 "job": self.job(run_id, media_type, tmdb_id)}
  
-     def set_about(self, on: bool) -> None:
-         self.store.write_now(lambda c: kv_set(c, ABOUT_KEY, "on" if on else "off"), busy_ms=BUSY_MS)
++    def opening(self, s: dict[str, Any], now: float) -> str:
++        """What opening the pick does, given `shown(...)`: one rule for the service and the page (T10 review).
++        "current" (nothing to write), "active" (queued or writing), "limit" (today's units are used up),
++        "held" (a model failure less than 10 minutes ago), "skipped" (can't be explained), else "queue". A
++        failure on our side (busy, error, not_saved) never holds."""
++        job = s["job"]
++        if job is not None and job.state in ("queued", "writing"):
++            return "active"
++        if s["row"] is not None and not s["stale"]:
++            return "current"
++        if job is not None and job.state == "limit" and job.detail == str(store.day_start(now)):
++            return "limit"
++        if job is not None and job.state == "no_answer" and job.detail not in OUR_SIDE \
++                and job.finished_at is not None and now - job.finished_at < NO_ANSWER_HOLD_S:
++            return "held"
++        if job is not None and job.state == "skipped":
++            return "skipped"
++        return "queue"
 +
-+    # --- the post-run batch (T9) ------------------------------------------------------------------------
+     def open_pick(self, run_id: int, media_type: str, tmdb_id: int, facts_hash: str) -> dict[str, Any]:
+-        """A why page opening: queue a unit when there is no current explanation, or it's stale (E4.2, E5.5)."""
++        """A why page opening: queue a unit when there is no current explanation, or it's stale (E4.2, E5.5),
++        unless `opening` says otherwise."""
+         s = self.shown(run_id, media_type, tmdb_id, facts_hash)
+-        job = s["job"]
+-        now = self.clock()
+-        limited = job and job.state == "limit" and job.detail == str(store.day_start(now))
+-        # a model failure waits 10 minutes (or Try again); a failure on our side never blocks (E5.1)
+-        held = job and job.state == "no_answer" and job.detail not in OUR_SIDE \
+-            and job.finished_at is not None and now - job.finished_at < NO_ANSWER_HOLD_S
+-        if (s["row"] is None or s["stale"]) and not (job and job.state in ("queued", "writing")) \
+-                and not limited and not held:
+-            if not self._pruned(run_id):
+-                s["job"] = self.request(run_id, media_type, tmdb_id, "on_demand")
++        if self.opening(s, self.clock()) == "queue" and not self._pruned(run_id):
++            s["job"] = self.request(run_id, media_type, tmdb_id, "on_demand")
+         return s
+ 
+     # --- bulk and switches ------------------------------------------------------------------------------
+@@ -461,7 +488,7 @@ class ExplainService:
+         if r["facts_hash"] != build_facts(self.db, x)["facts_hash"]:
+             return "todo"                               # outdated (E5.1 "or with an outdated one")
+         if r["why_status"] == "ok":
+-            return "settled"
++            return "todo" if self._drifted(dict(r)) else "settled"
+         withheld = self.db.conn.execute(
+             "SELECT COUNT(*) FROM explanation WHERE run_id = ? AND media_type = ? AND tmdb_id = ? AND facts_hash = ?"
+             " AND prompt_version = ? AND why_status = 'withheld'", key + (r["facts_hash"], prompt.PROMPT_VERSION)).fetchone()[0]
+diff --git a/tests/test_explain_service.py b/tests/test_explain_service.py
+index e0ea69b..df95c64 100644
+--- a/tests/test_explain_service.py
++++ b/tests/test_explain_service.py
+@@ -912,3 +912,20 @@ def test_rewrite_on_a_batch_job_queues_behind_earlier_clicks(env):
+     svc.request(run, *b, "on_demand")
+     svc.request(run, *a, "rewrite")
+     assert svc.ahead(run, *b) == 0 and svc.ahead(run, *a) == 1 and svc.job(run, *a).origin == "rewrite"
 +
-+    def window_run(self) -> tuple[int, float] | None:
-+        """The live run whose post-run window is open now, and when it finished, or None. A live run with no
-+        trigger (its lineage write failed) counts too: it's still that week's run (T9 review)."""
-+        since = self.clock() - self.cfg.explain.batch_window_h * 3600
-+        r = self.db.conn.execute(
-+            "SELECT id, finished_at FROM run WHERE kind = 'run' AND status = 'ok'"
-+            " AND (run_trigger IN (?, ?, ?) OR run_trigger IS NULL)"
-+            " AND finished_at IS NOT NULL AND finished_at >= ? ORDER BY finished_at DESC LIMIT 1",
-+            TRIGGERS + (since,)).fetchone()
-+        return (r[0], r[1]) if r else None
 +
-+    def batch_pass(self) -> dict[str, Any]:
-+        win = self.window_run()
-+        queued, errors = 0, 0
-+        if win is not None:
-+            queued, errors = self._queue_window(*win)
-+        # every follow-up still "writing" is kept up to date after its window closes (T9 review)
-+        open_lines = {r[0] for r in self.db.conn.execute(
-+            "SELECT run_id FROM run_followup WHERE kind = 'explain' AND status = 'writing'")}
-+        for run_id in open_lines | ({win[0]} if win else set()):
-+            self._write_followup(run_id)
-+        if errors:
-+            log.warning("explainer: %d pick(s) couldn't be checked in this batch pass", errors)
-+        return {"window": win[0] if win else None, "queued": queued, "errors": errors}
++def test_drifted_row_is_not_current_for_the_service(env):
++    """A stored ok text that today's render.py no longer reproduces is replaced: shown, _current and the batch
++    agree (T10 re-check)."""
++    d, run, live = env
++    svc, _ = make(d)
++    key = (run, *picks(live, 1)[0])
++    svc.request(*key)
++    svc.work_pass()
++    d.conn.execute("UPDATE explanation SET why_text = 'what the checks saw then'")
++    d.conn.commit()
++    h = fh(d, *key)
++    assert svc.shown(*key, h)["stale"] and not svc._current(key, h)
++    assert svc._batch_state(key, own=True) == "todo"
++    svc.open_pick(*key, h)
++    assert svc.job(*key).state == "queued"
+diff --git a/tests/test_web_perf.py b/tests/test_web_perf.py
+index d4f9c3a..5e045c8 100644
+--- a/tests/test_web_perf.py
++++ b/tests/test_web_perf.py
+@@ -129,3 +129,52 @@ def test_pages_under_2s_synthetic_year(tmp_path):
+         took = time.perf_counter() - t
+         assert r.status_code == 200, path
+         assert took < 2.0, (path, took)
 +
-+    def _queue_window(self, run_id: int, started: float) -> tuple[int, int]:
-+        w = self._window
-+        if w["run_id"] != run_id:                       # a new window: fresh per-pick unit counts
-+            w.update(run_id=run_id, start=started, units={}, settled=set(), limited=set())
-+        left = self.cfg.explain.daily_limit - store.units_today(self.db.conn, self.clock()) - self.queued()
-+        queued, errors = 0, 0
-+        now = self.clock()
-+        own = set(self._run_picks(run_id))
-+        for key in self._batch_order(run_id):
-+            if key in w["settled"]:
-+                continue
-+            job = self.job(*key)
-+            if job and job.state in ("queued", "writing"):
-+                continue
-+            # units already spent on this pick in this window, by the batch or by a click (T9 review)
-+            in_window = job is not None and job.finished_at is not None and job.finished_at >= w["start"]
-+            used = max(w["units"].get(key, 0), 1 if in_window else 0)
-+            if in_window and job.state != "no_answer":
-+                continue                                # done (ok or withheld), limit, skipped: not again this window
-+            if in_window and (used >= 2 or now - job.finished_at < NO_ANSWER_HOLD_S):
-+                continue                                # a model failure: once more, after 10 minutes
-+            if left <= 0:                               # no units left today: don't rebuild facts that can't be used
-+                w["limited"].add(key)                   # (the follow-up counts a written pick by its shown row first)
-+                continue
-+            try:
-+                state = self._batch_state(key, own=key in own)
-+            except Exception:                           # one bad pick never stalls the batch: skip and count
-+                log.exception("explainer: batch couldn't check run %s %s %s", *key)
-+                errors += 1
-+                continue
-+            if state == "settled":
-+                w["settled"].add(key)
-+                continue
-+            self.request(*key, origin="batch")
-+            if key in own and used:                     # the window run's retry goes ahead of older picks
-+                self._to_front(key)
-+            w["units"][key] = used + 1
-+            w["limited"].discard(key)
-+            queued += 1
-+            left -= 1
-+        return queued, errors
 +
-+    def _to_front(self, key: Key) -> None:
-+        with self._lock:
-+            batch = [j.seq for j in self._jobs.values() if j.state == "queued" and PRIORITY[j.origin] == 1]
-+            job = self._jobs.get(key)
-+            if job and batch:
-+                job.seq = min(batch) - 1
++def test_why_pages_under_2s_synthetic_year_with_explainer(tmp_path):
++    """pick-explainer T10 / plan §4: a year of data, the explainer on, and a worker stuck in a hung model: why
++    pages, fragments and the write POST stay under 2 s (E4.1, X3). Stored explanations are on some picks."""
++    import threading
 +
-+    def _run_picks(self, run_id: int) -> list[Key]:
-+        return [tuple(r) for r in self.db.conn.execute(
-+            "SELECT run_id, media_type, tmdb_id FROM recommendation WHERE run_id = ?", (run_id,))]
++    import httpx
 +
-+    def _batch_order(self, run_id: int) -> list[Key]:
-+        """That run's added picks first, then every other live pick, newest run first (the picks list's order)."""
-+        rows = self.db.conn.execute(
-+            "SELECT rec.run_id, rec.media_type, rec.tmdb_id FROM recommendation rec JOIN run r ON r.id = rec.run_id"
-+            " WHERE r.kind = 'run' ORDER BY rec.run_id != ?, r.started_at DESC, rec.lane, rec.score DESC, rec.id",
-+            (run_id,)).fetchall()
-+        return [tuple(r) for r in rows]
++    from recommender.explainer.client import LiteLlm
++    d = DB(tmp_path / "engine.db")
++    rec_id, run = synthetic_year(d)
++    cfg = _cfg(tmp_path)
++    cfg.explain.enabled = True
++    cfg.urls.litellm = "http://litellm.test/v1"
++    app, _, _ = build(cfg, _secrets().model_copy(update={"litellm_api_key": "k"}), d)
++    release = threading.Event()
 +
-+    def _batch_state(self, key: Key, own: bool) -> str:
-+        """"settled" when the pick has a current ok explanation, or a current withheld one that was already
-+        withheld twice for these facts: a withheld pick gets one more try in a later window, then waits for a
-+        click, so a pick that always withholds can't spend a unit in every window (T9 review). Else "todo"."""
-+        r = store.current_for(self.db.conn, *key)
-+        if not r or r["prompt_version"] != prompt.PROMPT_VERSION or r["why_status"] not in ("ok", "withheld"):
-+            return "todo"
-+        x = explain(self.db, run_id=key[0], media_type=key[1], tmdb_id=key[2])
-+        if r["facts_hash"] != build_facts(self.db, x)["facts_hash"]:
-+            return "todo"                               # outdated (E5.1 "or with an outdated one")
-+        if r["why_status"] == "ok":
-+            return "settled"
-+        withheld = self.db.conn.execute(
-+            "SELECT COUNT(*) FROM explanation WHERE run_id = ? AND media_type = ? AND tmdb_id = ? AND facts_hash = ?"
-+            " AND prompt_version = ? AND why_status = 'withheld'", key + (r["facts_hash"], prompt.PROMPT_VERSION)).fetchone()[0]
-+        return "settled" if withheld >= MAX_WITHHELD else "todo"
-+
-+    def _shown_ok(self, key: Key) -> str | None:
-+        """What the why page shows for the follow-up count (the same rule as `shown`): "ok", "withheld" or None."""
-+        rows = [dict(r) for r in self.db.conn.execute(
-+            "SELECT why_status, origin, facts_hash FROM explanation WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
-+            " ORDER BY id DESC", key)]
-+        if not rows:
-+            return None
-+        row = rows[0]
-+        if row["why_status"] != "ok" and row["origin"] == "rewrite" and any(
-+                r["why_status"] == "ok" and r["facts_hash"] == row["facts_hash"] for r in rows[1:]):
-+            return "ok"
-+        return row["why_status"]
-+
-+    def followup(self, run_id: int) -> tuple[str, str] | None:
-+        """The run's explain follow-up: (status, detail), e.g. ("partial", "5 of 7 written; 2 not: model didn't
-+        answer (1), withheld by the checks (1)"). None for a run with no added picks."""
-+        picks = self._run_picks(run_id)
-+        if not picks:
-+            return None
-+        limited = self._window["limited"] if self._window["run_id"] == run_id else set()
-+        written, why_not = 0, {}
-+        for key in picks:
-+            shown = self._shown_ok(key)
-+            job = self.job(*key)
-+            if shown == "ok":
-+                written += 1
-+                continue
-+            if shown == "withheld":
-+                reason = "withheld by the checks"
-+            elif job and job.state in ("queued", "writing"):
-+                reason = "still being written"
-+            elif (job and job.state == "limit") or key in limited:
-+                reason = "daily limit reached"
-+            elif job and job.state == "no_answer" and job.detail in OUR_SIDE:
-+                reason = "not saved (database busy or an error)"
-+            elif job and job.state == "no_answer":
-+                reason = "model didn't answer"
-+            else:
-+                reason = "not tried yet"
-+            why_not[reason] = why_not.get(reason, 0) + 1
-+        n = len(picks)
-+        detail = f"{written} of {n} written"
-+        if why_not:
-+            detail += f"; {n - written} not: " + ", ".join(f"{k} ({v})" for k, v in sorted(why_not.items()))
-+        status = "complete" if written == n else "writing" if "still being written" in why_not else "partial"
-+        return status, detail
-+
-+    def _write_followup(self, run_id: int) -> None:
-+        line = self.followup(run_id)
-+        if line is None:
-+            return
-+        status, detail = line
-+        stored = self.db.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'explain'",
-+                                      (run_id,)).fetchone()
-+        if stored and tuple(stored) == (status, detail):
-+            return                                      # unchanged: no write lock taken
-+        try:
-+            self.store.write_now(lambda c: c.execute(
-+                "INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'explain', ?, ?, ?)"
-+                " ON CONFLICT (run_id, kind) DO UPDATE SET status = excluded.status, detail = excluded.detail,"
-+                " at = excluded.at", (run_id, status, detail, self.clock())), busy_ms=BUSY_MS)
-+        except sqlite3.OperationalError as e:
-+            if not is_busy(e):
-+                raise
-+            log.warning("explainer: database busy, follow-up for run %s not updated (next pass)", run_id)
-diff --git a/tests/test_explain_batch.py b/tests/test_explain_batch.py
++    def hang(request):
++        release.wait(30)
++        return httpx.Response(500, text="down")
++    svc = app.state.explainer
++    svc.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(hang))
++    other = d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation WHERE id != ? LIMIT 1",
++                           (rec_id,)).fetchone()
++    svc.request(*other)
++    worker = threading.Thread(target=svc.work_pass, daemon=True)
++    worker.start()                                                    # stuck in the hung call for the whole test
++    try:
++        client = TestClient(app, base_url=BASE)
++        tok = app.state.csrf.issue()
++        tid = d.conn.execute("SELECT tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1",
++                             (run,)).fetchone()[0]
++        for method, path in (("GET", f"/picks/{rec_id}"), ("GET", f"/picks/{rec_id}/explanation"),
++                             ("POST", f"/picks/{rec_id}/explanation/write"), ("GET", f"/picks/{rec_id}/explanation"),
++                             ("GET", f"/runs/{run}/why/movie/{tid}"), ("GET", f"/runs/{run}/why/movie/{tid}/explanation")):
++            t = time.perf_counter()
++            r = (client.post(path, headers={"Origin": BASE, "X-CSRF-Token": tok}) if method == "POST"
++                 else client.get(path))
++            took = time.perf_counter() - t
++            assert r.status_code == 200, (path, r.status_code)
++            assert took < 2.0, (path, took)
++            if "/why/" in path or path == f"/picks/{rec_id}" or path.endswith("/explanation"):
++                assert '<section id="explanation"' in r.text, path       # the area was really built at this scale
++                assert "can&#39;t be" not in r.text and "can't be" not in r.text, path
++        assert worker.is_alive()                                      # the model really was hanging meanwhile
++    finally:
++        release.set()
++        worker.join(10)
+diff --git a/tests/test_web_picks.py b/tests/test_web_picks.py
+index a75caaf..0b68364 100644
+--- a/tests/test_web_picks.py
++++ b/tests/test_web_picks.py
+@@ -129,13 +129,21 @@ def test_run_page_never_shows_the_raw_config_and_joins_what_was_added(tmp_path):
+ 
+ 
+ def test_only_allowed_post_routes(tmp_path):
+-    """M1.10: the console changes only owner rules, the identity map and the feedback switch."""
++    """M1.10: the console changes only owner rules, the identity map, the feedback switch and (pick-explainer)
++    explanations: write / try again / rewrite, exactly these paths (plan §2.6)."""
++    import re
+     allowed = ("/rules", "/identity", "/feedback-switch")
++    explainer = re.compile(r"^(/picks/\{rec_id\}|/runs/\{run_id\}/why/\{media_type\}/\{tmdb_id\})"
++                           r"/explanation/(write|again|rewrite)$")
+     app, _ = client_for(tmp_path, DB(tmp_path / "engine.db"))
++    seen = set()
+     for route in app.routes:
+         methods = getattr(route, "methods", set()) or set()
+         if methods - {"GET", "HEAD"}:
+-            assert route.path.startswith(allowed), (route.path, methods)
++            assert route.path.startswith(allowed) or explainer.match(route.path), (route.path, methods)
++            if explainer.match(route.path):
++                seen.add(route.path)
++    assert len(seen) == 6
+ 
+ 
+ def test_pages_are_usable_at_phone_width(tmp_path):
+diff --git a/src/recommender/console/templates/_explanation.html b/src/recommender/console/templates/_explanation.html
 new file mode 100644
-index 0000000..f21db6f
+index 0000000..72eb585
 --- /dev/null
-+++ b/tests/test_explain_batch.py
-@@ -0,0 +1,675 @@
-+"""pick-explainer T9: the post-run batch window, the run follow-up and the console wiring. No network."""
++++ b/src/recommender/console/templates/_explanation.html
+@@ -0,0 +1,45 @@
++{# The why page's written explanation (pick-explainer T10). Rendered in the page and as an htmx fragment.
++   Every segment is autoescaped text; titles in <em>. No inline script or style (CSP). #}
++{% macro segs(items) %}{% for kind, t in items %}{% if kind == "title" %}<em>{{ t }}</em>{% else %}{{ t }}{% endif %}{% endfor %}{% endmacro %}
++{% if e.state == "error" %}
++<section id="explanation" class="explanation"><h2>Why it was picked</h2><p class="gap">{{ e.message }}</p></section>
++{% else %}
++<section id="explanation" class="explanation"
++  {%- if e.poll %} hx-get="{{ e.base }}/explanation?t={{ e.t0 }}" hx-trigger="load delay:3s" hx-swap="outerHTML"
++  {%- elif e.write %} hx-post="{{ e.base }}/explanation/write" hx-trigger="load" hx-swap="outerHTML"{% endif %}>
++  {% if e.about %}
++  <h2>About the film</h2>
++  <p class="muted small">About the film: the model's own description, not checked against the records · {{ e.about.label }}</p>
++  <p class="about">{{ e.about.text }}</p>
++  {% endif %}
++  <h2>Why it was picked</h2>
++  {% if e.why %}
++  <p class="why">{{ segs(e.why.segments) }}</p>
++  {% if e.why.viewers %}<p class="viewers"><span class="muted">From the viewing records:</span> {{ segs(e.why.viewers) }}</p>{% endif %}
++  <p class="muted small">{{ e.why.label }}{% if e.why.stale %} · <span class="gap">Written from an older version of the facts</span>{% endif %}</p>
++  <details class="basis"><summary>Based on</summary><ul>{% for line in e.why.based_on %}<li>{{ line }}</li>{% endfor %}</ul></details>
++  {% endif %}
++  {% if e.state == "withheld" %}
++  <p class="gap">An explanation was written but withheld: it mentioned something not in the records.</p>
++  {% elif e.state == "rewrite_withheld" %}
++  <p class="gap">A rewrite was written but withheld: it mentioned something not in the records. The earlier explanation is shown.</p>
++  {% elif e.state == "not_saved" %}
++  <p class="muted">The last explanation wasn't saved (a problem on the console's side). Writing it again…</p>
++  {% elif e.state == "writing" %}
++  <p class="muted" role="status">Writing an explanation…{% if e.ahead %} ({{ e.ahead }} ahead){% endif %}</p>
++  {% elif e.state == "slow" %}
++  <p class="muted" role="status">Still writing: the model can take a few minutes, or other explanations are ahead of it. Reload the page later.</p>
++  {% elif e.state == "no_answer" %}
++  <p class="gap">Explanation unavailable: the model didn't answer. The facts below are the full record.</p>
++  {% elif e.state == "limit" %}
++  <p class="gap">Today's limit of {{ e.limit }} explanations is used up; the facts below are the full record.</p>
++  {% elif e.state == "skipped" %}
++  <p class="gap">This pick's details are no longer stored, so it can't be explained.</p>
++  {% endif %}
++  {% if e.state in ("withheld", "rewrite_withheld", "no_answer") and not e.write %}
++  <p><button type="button" hx-post="{{ e.base }}/explanation/again" hx-target="#explanation" hx-swap="outerHTML">Try again</button></p>
++  {% elif e.why and e.can_rewrite and not e.poll %}
++  <p><button type="button" class="secondary" hx-post="{{ e.base }}/explanation/rewrite" hx-target="#explanation" hx-swap="outerHTML">Rewrite</button></p>
++  {% endif %}
++</section>
++{% endif %}
+diff --git a/src/recommender/console/views_explain.py b/src/recommender/console/views_explain.py
+new file mode 100644
+index 0000000..3842fcb
+--- /dev/null
++++ b/src/recommender/console/views_explain.py
+@@ -0,0 +1,265 @@
++"""Console: the why page's written explanation (pick-explainer T10, plan §2.6).
 +
++The why page renders instantly from `explain()`, the TMDB cache and the stored explanation row (E4.1): stored,
++current text is in the first response. When nothing is current, the area is a fragment that POSTs `…/write` on
++load (queueing a unit; nothing waits on the model) and then polls `GET …/explanation` every 3 s for at most 75 s.
++GETs never queue anything; their only write is `first_shown_at` / `about_shown_at` (best-effort, 1 s busy).
++
++Routes, for live picks (`/picks/{rec_id}/explanation…`) and for dry-run and preview picks
++(`/runs/{run}/why/{mt}/{tmdb}/explanation…`):
++- `GET …/explanation`: the fragment's current state (`?t=` = when polling started);
++- `POST …/explanation/write`: on load: queue a unit if there's no current explanation (`open_pick`);
++- `POST …/explanation/again`: Try again: a rewrite when the shown explanation is current (a withheld one), else
++  a fresh unit (an on-demand request bypasses the 10-minute hold after a model failure);
++- `POST …/explanation/rewrite`: Rewrite (T11 limits how often).
++Only picks of their run get an explanation (`is_pick`); anything else is a 404 (an error fragment, which the
++page's htmx config swaps in). With the explainer off there's no explanation area and these routes are 404 (the
++why page's order changed for everyone: the template reason now sits under "What viewers see", E3.3).
++
++Viewers: the model's paragraph is shown as written; the viewer sentences (code's, `render.viewer_lines`) are a
++separate line under it, headed "From the viewing records" (it holds "finished" and "started or requested"
++sentences alike, so the heading claims neither; plan §8 option A).
++
++Never a broken page (G2): any error building the area leaves the why page as it is without the explainer, and
++a fragment route answers with an error fragment, never a 500. When to queue on opening is the service's one
++rule (`ExplainService.opening`). A stored text is re-rendered from its template and the facts it was written
++from; if that no longer reproduces the checked text (`why_text`, e.g. render.py's wording changed), it's shown
++as written from older facts and replaced.
++"""
++
++from __future__ import annotations
++
++import datetime as dt
++import json
++import logging
++import math
++import sqlite3
++from typing import Any
++
++from fastapi import HTTPException, Path, Request
++from fastapi.responses import HTMLResponse
++
++from ..db import DB
++from ..explain import explain
++from ..explainer import render, store
++from ..explainer.facts import based_on, build_facts
++from ..explainer.labels import UNKNOWN as UNKNOWN_LABEL
++from ..explainer.service import OUR_SIDE
++from ..feedback.schedule import TZ
++from ..feedback.store import is_busy
++from .views_picks import MAX_ID
++
++log = logging.getLogger(__name__)
++
++POLL_S = 75                                         # the page stops polling after this (the unit carries on)
++SHOWN_BUSY_MS = 1000
++WITHHELD = "An explanation was written but withheld: it mentioned something not in the records."
++UNAVAILABLE = "Explanation unavailable: the model didn't answer. The facts below are the full record."
++ABOUT_HEADING = "About the film: the model's own description, not checked against the records"
++
++
++def _day(ts: float | None) -> str:
++    return dt.datetime.fromtimestamp(ts, TZ).strftime("%-d %b %Y") if ts else "date not recorded"
++
++
++def _label(label: str | None, at: float | None, basis: str) -> str:
++    return f"Written by home-ai · {label or UNKNOWN_LABEL} · {_day(at)} · {basis}"
++
++
++def _loads(v: Any) -> Any:
++    if v is None or not isinstance(v, str):
++        return v
++    try:
++        return json.loads(v)
++    except ValueError:
++        return None
++
++
++def _why_part(row: dict[str, Any], stale: bool) -> dict[str, Any] | None:
++    """The stored why part, rendered from the template and the facts it was written from (`based_on`)."""
++    template, payload = _loads(row["why_template"]), _loads(row["based_on"])
++    if row["why_status"] != "ok" or not isinstance(template, dict) or not isinstance(payload, dict) \
++            or not (isinstance(template.get("main"), str) and template["main"].strip()):
++        return None
++    try:
++        segs = render.render_why(template, payload)
++        viewers = render.viewer_lines(payload)
++        basis = based_on(payload)
++    except (KeyError, TypeError, ValueError, AttributeError):   # an older payload shape: show the facts instead
++        log.warning("explainer: stored explanation %s can't be rendered", row.get("id"))
++        return None
++    model = segs[:len(segs) - len(viewers)] if viewers else segs
++    drifted = row.get("why_text") is not None and render.plain(segs) != row["why_text"]
++    return {"segments": model, "viewers": viewers[1:] if viewers and viewers[0] == ("code", " ") else viewers,
++            "label": _label(row.get("why_label"), row["created_at"], "from the recorded facts"),
++            "stale": stale or drifted, "drifted": drifted, "based_on": basis}
++
++
++def _about_part(row: dict[str, Any], on: bool) -> dict[str, Any] | None:
++    if not on or row["about_status"] not in ("ok", "unknown_film") or not row["about_text"]:
++        return None
++    return {"text": row["about_text"],
++            "label": _label(row.get("about_label"), row["created_at"], "from the model's general knowledge")}
++
++
++def explanation_context(db: DB, svc: Any, x: dict[str, Any], *, base: str, now: float, t0: float | None = None,
++                        just_queued: bool = False) -> dict[str, Any] | None:
++    """The explanation area's state for one pick (None: no area: the explainer is off or it isn't a pick)."""
++    if svc is None:
++        return None
++    key = (x["run_id"], x["media_type"], x["tmdb_id"])
++    if not svc.is_pick(*key):
++        return None
++    facts = build_facts(db, x)
++    s = svc.shown(*key, facts["facts_hash"])
++    row, why_row, job = s["row"], s["why_row"], s["job"]
++    e: dict[str, Any] = {"base": base, "state": None, "why": None, "about": None, "poll": False, "write": False,
++                         "t0": t0 or now, "ahead": 0, "limit": svc.cfg.explain.daily_limit, "can_rewrite": False}
++    if why_row is not None:
++        e["why"] = _why_part(why_row, s["why_stale"])
++        if why_row["why_status"] == "withheld":
++            e["state"] = "withheld"
++    if row is not None:
++        e["about"] = _about_part(row, svc.about_on())
++        e["ids"] = {"row": row["id"], "why_row": why_row["id"] if why_row else None}
++        e["can_rewrite"] = True
++    if row is not None and row["why_status"] != "ok" and why_row is not None and why_row["id"] != row["id"]:
++        e["state"] = "rewrite_withheld"                 # the earlier text is shown; say the rewrite failed
++    decision = svc.opening(s, now)
++    if decision == "active":
++        if now - e["t0"] > POLL_S:
++            e["state"] = "slow"                         # stop polling; the unit finishes in the background
++        else:
++            e["state"], e["poll"], e["ahead"] = "writing", True, svc.ahead(*key)
++    elif decision == "limit":
++        e["state"] = "limit"
++    elif decision == "held":
++        e["state"] = "no_answer"
++    elif decision == "skipped":
++        e["state"] = "skipped"
++    elif decision == "queue" and not just_queued:
++        e["write"] = True                               # the fragment POSTs …/write on load (never a GET side effect)
++        if job is not None and job.state == "no_answer" and job.detail in OUR_SIDE:
++            e["state"] = e["state"] or "not_saved"
++        e["state"] = e["state"] or "writing"
++    e["marks"] = {"why": why_row is not None and e["why"] is not None and why_row.get("first_shown_at") is None,
++                  "about": row is not None and e["about"] is not None and row.get("about_shown_at") is None}
++    return e
++
++
++def mark_shown(svc: Any, e: dict[str, Any] | None, now: float) -> None:
++    """Best-effort: the first time a stored part is rendered (rates, X2b)."""
++    if not e or not e.get("ids"):
++        return
++    parts = []
++    if e["marks"].get("why"):                       # only parts not marked yet: no write lock on every view
++        parts.append(("why", e["ids"]["why_row"]))
++    if e["marks"].get("about"):
++        parts.append(("about", e["ids"]["row"]))
++    if not parts:
++        return
++    try:
++        svc.store.write_now(lambda c: [store.mark_shown(c, i, now, (p,)) for p, i in parts], busy_ms=SHOWN_BUSY_MS)
++    except sqlite3.OperationalError as err:
++        if not is_busy(err):
++            raise
++        log.info("explainer: database busy; first-shown time not recorded this view")
++
++
++def register(app, templates, db: DB, clock) -> None:
++
++    def service(request: Request):
++        svc = getattr(request.app.state, "explainer", None)
++        if svc is None:
++            raise HTTPException(404, "the explainer is off")
++        return svc
++
++    def from_rec(rec_id: int) -> tuple[dict[str, Any], str]:
++        r = db.conn.execute("SELECT id FROM recommendation WHERE id = ?", (rec_id,)).fetchone()
++        if r is None:
++            raise HTTPException(404, "no such pick")
++        return explain(db, rec_id=rec_id), f"/picks/{rec_id}"
++
++    def from_run(run_id: int, media_type: str, tmdb_id: int) -> tuple[dict[str, Any], str]:
++        if media_type not in ("movie", "tv"):
++            raise HTTPException(404, "no such title")
++        try:
++            x = explain(db, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
++        except LookupError:
++            raise HTTPException(404, "no such run") from None
++        return x, f"/runs/{run_id}/why/{media_type}/{tmdb_id}"
++
++    def error(request: Request, message: str, status: int = 200):
++        return templates.TemplateResponse(request, "_explanation.html",
++                                          {"e": {"state": "error", "message": message, "base": ""}}, status_code=status)
++
++    def fragment(request: Request, svc, x, base, *, t0=None, just_queued=False):
++        now = clock()
++        if t0 is None or not math.isfinite(t0):
++            t0 = None
++        else:
++            t0 = min(t0, now)                           # a future or odd ?t= can't keep it polling
++        try:
++            e = explanation_context(db, svc, x, base=base, now=now, t0=t0, just_queued=just_queued)
++        except Exception:                               # never a 500: the facts below are still the full record
++            log.exception("explainer: the explanation area failed for run %s %s %s", x["run_id"], x["media_type"],
++                          x["tmdb_id"])
++            return error(request, "The explanation can't be shown right now; the facts below are the full record.")
++        if e is None:
++            return error(request, "This title isn't a pick of its run, so it has no explanation.", 404)
++        try:
++            mark_shown(svc, e, now)
++        except Exception:
++            log.exception("explainer: first-shown time not recorded")
++        return templates.TemplateResponse(request, "_explanation.html", {"e": e})
++
++    def act(request: Request, x, base, action: str):
++        svc = service(request)
++        key = (x["run_id"], x["media_type"], x["tmdb_id"])
++        if not svc.is_pick(*key):
++            return error(request, "This title isn't a pick of its run, so it has no explanation.", 404)
++        try:
++            facts = build_facts(db, x)
++        except Exception:                               # the same as the GET path: a fragment, never a 500
++            log.exception("explainer: facts failed for run %s %s %s", *key)
++            return error(request, "The explanation can't be written right now; the facts below are the full record.")
++        if action == "write":
++            svc.open_pick(*key, facts["facts_hash"])
++        elif action == "again":
++            s = svc.shown(*key, facts["facts_hash"])
++            svc.request(*key, "rewrite" if s["row"] is not None and not s["stale"] else "on_demand")
++        else:
++            svc.request(*key, "rewrite")
++        return fragment(request, svc, x, base, t0=clock(), just_queued=True)
++
++    @app.get("/picks/{rec_id}/explanation", response_class=HTMLResponse)
++    def rec_fragment(request: Request, rec_id: int = Path(ge=1, le=MAX_ID), t: float | None = None) -> Any:
++        svc = service(request)
++        x, base = from_rec(rec_id)
++        return fragment(request, svc, x, base, t0=t)
++
++    @app.get("/runs/{run_id}/why/{media_type}/{tmdb_id}/explanation", response_class=HTMLResponse)
++    def run_fragment(request: Request, media_type: str, run_id: int = Path(ge=1, le=MAX_ID),
++                     tmdb_id: int = Path(ge=1, le=MAX_ID), t: float | None = None) -> Any:
++        svc = service(request)
++        x, base = from_run(run_id, media_type, tmdb_id)
++        return fragment(request, svc, x, base, t0=t)
++
++    def routes(action: str):
++        # built per action by a factory: a default argument would become a query parameter in FastAPI
++        def rec_post(request: Request, rec_id: int = Path(ge=1, le=MAX_ID)) -> Any:
++            x, base = from_rec(rec_id)
++            return act(request, x, base, action)
++
++        def run_post(request: Request, media_type: str, run_id: int = Path(ge=1, le=MAX_ID),
++                     tmdb_id: int = Path(ge=1, le=MAX_ID)) -> Any:
++            x, base = from_run(run_id, media_type, tmdb_id)
++            return act(request, x, base, action)
++        return rec_post, run_post
++
++    for action in ("write", "again", "rewrite"):
++        rec_post, run_post = routes(action)
++        app.add_api_route(f"/picks/{{rec_id}}/explanation/{action}", rec_post, methods=["POST"],
++                          response_class=HTMLResponse, name=f"explanation_{action}_rec")
++        app.add_api_route(f"/runs/{{run_id}}/why/{{media_type}}/{{tmdb_id}}/explanation/{action}", run_post,
++                          methods=["POST"], response_class=HTMLResponse, name=f"explanation_{action}_run")
+diff --git a/tests/test_web_explain.py b/tests/test_web_explain.py
+new file mode 100644
+index 0000000..c42bb49
+--- /dev/null
++++ b/tests/test_web_explain.py
+@@ -0,0 +1,682 @@
++"""pick-explainer T10: the why page's written explanation (htmx under the CSP). No network: a mock model."""
++
++import json
++import re
++import resource
 +import time
 +
++import httpx
 +import pytest
-+from test_explain_service import add_recs, chicago, make, picks, rows
++from fastapi.testclient import TestClient
++from test_explain_service import Model, add_recs
 +from test_replay import recorded_run
++from test_web import BASE, _cfg, _secrets
 +
-+from recommender.explainer import service as service_mod
++from recommender.console.main import build
++from recommender.explainer.client import LiteLlm
 +
-+NOW = chicago(2026, 12, 7, 11)                                   # a Monday, an hour after the 10:00 run
++
++def make_app(tmp_path, mode="good", kind="run", recs=True, **explain):
++    d, run, live = recorded_run(tmp_path, kind=kind)
++    if recs:
++        add_recs(d, run, live)
++    cfg = _cfg(tmp_path)
++    cfg.explain.enabled = True
++    cfg.urls.litellm = "http://litellm.test/v1"
++    for k, v in explain.items():
++        setattr(cfg.explain, k, v)
++    app, _sup, _health = build(cfg, _secrets().model_copy(update={"litellm_api_key": "k"}), d)
++    model = Model(mode)
++    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(model))
++    return d, run, live, app, TestClient(app, base_url=BASE), model
 +
 +
-+def finish(d, run, trigger="schedule", status="ok", at=NOW - 3600, kind=None):
-+    d.conn.execute("UPDATE run SET status = ?, run_trigger = ?, finished_at = ?, started_at = ?" +
-+                   (", kind = ?" if kind else "") + " WHERE id = ?",
-+                   (status, trigger, at, at - 600) + ((kind,) if kind else ()) + (run,))
++def post(app, client, url):
++    return client.post(url, headers={"Origin": BASE, "X-CSRF-Token": app.state.csrf.issue()})
++
++
++def first_rec(d):
++    return d.conn.execute("SELECT id, run_id, media_type, tmdb_id, title FROM recommendation ORDER BY id").fetchone()
++
++
++def write_now(app, d):
++    r = first_rec(d)
++    app.state.explainer.request(r["run_id"], r["media_type"], r["tmdb_id"])
++    app.state.explainer.work_pass()
++    return r
++
++
++def section(page):
++    m = re.search(r'<section id="explanation".*?</section>', page, re.S)
++    return m.group(0) if m else None
++
++
++def test_why_page_complete_with_model_down(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, mode="down")
++    r = first_rec(d)
++    page = c.get(f"/picks/{r['id']}").text
++    for part in ("From TMDB", "What viewers see", "Score", "Why it was picked"):
++        assert part in page, part
++    s = section(page)
++    assert f'hx-post="/picks/{r["id"]}/explanation/write"' in s and 'hx-trigger="load"' in s
++    assert model.requests == [] and app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]) is None
++
++
++def test_why_page_under_2s_with_explainer(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++
++    def hang(request):
++        time.sleep(30)
++        raise AssertionError("never reached")
++    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(hang))
++    r = first_rec(d)
++    t = time.monotonic()
++    assert c.get(f"/picks/{r['id']}").status_code == 200
++    assert post(app, c, f"/picks/{r['id']}/explanation/write").status_code == 200   # queues; never calls the model
++    assert time.monotonic() - t < 2
++
++
++def test_stored_text_rendered_server_side(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    s = section(c.get(f"/picks/{r['id']}").text)
++    opening = s.split(">", 1)[0]
++    assert 'class="why"' in s and "hx-post" not in opening and "hx-get" not in opening   # first response, no polling
++    assert "<em>" in s and "Rewrite" in s
++
++
++def test_fragment_get_has_no_side_effects(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = first_rec(d)
++    frag = c.get(f"/picks/{r['id']}/explanation")
++    assert frag.status_code == 200 and 'hx-post="' in frag.text                 # it asks for a POST, never queues
++    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]) is None
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation_attempt").fetchone()[0] == 0
++    write_now(app, d)
++    assert d.conn.execute("SELECT first_shown_at FROM explanation").fetchone()[0] is None
++    c.get(f"/picks/{r['id']}/explanation")
++    assert d.conn.execute("SELECT first_shown_at FROM explanation").fetchone()[0] is not None   # the only write
++
++
++def test_write_requires_csrf(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = first_rec(d)
++    for action in ("write", "again", "rewrite"):
++        assert c.post(f"/picks/{r['id']}/explanation/{action}", headers={"Origin": BASE}).status_code == 403
++    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]) is None
++
++
++def test_htmx_csp_safe(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = first_rec(d)
++    resp = c.get(f"/picks/{r['id']}")
++    page = resp.text
++    assert all("src=" in tag for tag in re.findall(r"<script[^>]*>", page))      # no inline script
++    assert "<style" not in page and " style=" not in page                        # no inline style
++    assert '<script src="/static/vendor/htmx.min.js" defer></script>' in page
++    meta = re.search(r'<meta name="htmx-config" content=\'([^\']*)\'>', page).group(1)
++    assert '"includeIndicatorStyles":false' in meta and '"allowEval":false' in meta
++    assert "default-src 'self'" in resp.headers["content-security-policy"]
++    assert "unsafe-inline" not in resp.headers["content-security-policy"]
++
++
++def test_writing_then_filled_via_poll(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = first_rec(d)
++    frag = post(app, c, f"/picks/{r['id']}/explanation/write").text
++    assert "Writing an explanation" in frag and f'hx-get="/picks/{r["id"]}/explanation?t=' in frag
++    assert 'hx-trigger="load delay:3s"' in frag
++    app.state.explainer.work_pass()
++    t0 = re.search(r"explanation\?t=([0-9.]+)", frag).group(1)
++    filled = c.get(f"/picks/{r['id']}/explanation?t={t0}").text
++    assert 'class="why"' in filled and "hx-get" not in filled
++
++
++def test_polling_stops_after_75s(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = first_rec(d)
++    post(app, c, f"/picks/{r['id']}/explanation/write")
++    frag = c.get(f"/picks/{r['id']}/explanation?t={time.time() - 80}").text
++    assert "Still writing" in frag and "hx-get" not in frag and "60" not in frag   # no promise of 60 s
++
++
++def test_unavailable_shows_facts_and_try_again(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, mode="down")
++    r = first_rec(d)
++    post(app, c, f"/picks/{r['id']}/explanation/write")
++    app.state.explainer.work_pass()
++    page = c.get(f"/picks/{r['id']}").text
++    s = section(page)
++    assert "Explanation unavailable: the model didn't answer. The facts below are the full record." in s
++    assert "Try again" in s and "hx-post" in s and "Score" in page
++    frag = post(app, c, f"/picks/{r['id']}/explanation/again").text
++    assert "Writing an explanation" in frag
++    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]).state == "queued"
++
++
++def test_withheld_message(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, mode="bad")
++    r = write_now(app, d)
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert "An explanation was written but withheld: it mentioned something not in the records." in s
++    assert "Try again" in s and 'class="why"' not in s
++    post(app, c, f"/picks/{r['id']}/explanation/again")                         # a withheld row: Try again = rewrite
++    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]).origin == "rewrite"
++
++
++def test_stale_label_and_requeue(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    d.conn.execute("UPDATE candidate SET rank = 77 WHERE run_id = ? AND tmdb_id = ? AND outcome = 'picked'",
++                   (r["run_id"], r["tmdb_id"]))
 +    d.conn.commit()
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert "Written from an older version of the facts" in s and 'class="why"' in s   # never shown as current
++    assert 'hx-post="/picks/' in s                                                   # its replacement is queued on load
++    post(app, c, f"/picks/{r['id']}/explanation/write")
++    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]).state == "queued"
 +
 +
-+@pytest.fixture
-+def env(tmp_path):
++def test_labels_model_date_basis(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    s = section(c.get(f"/picks/{r['id']}").text)
++    import datetime as dt
++
++    from recommender.feedback.schedule import TZ
++    day = dt.datetime.now(TZ).strftime("%-d %b %Y")                   # the code's zone, not the host's
++    assert f"Written by home-ai · the desktop model (Qwen 3.6) · {day} · from the recorded facts" in s
++    assert f"Written by home-ai · the desktop model (Qwen 3.6) · {day} · from the model&#39;s general knowledge" in s
++
++
++def test_about_label_text(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert "About the film: the model's own description, not checked against the records" in s
++    app.state.explainer.set_about(False)
++    assert "About the film" not in section(c.get(f"/picks/{r['id']}").text)   # off: stored About parts hidden too
++
++
++def test_based_on_list(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert "<summary>Based on</summary>" in s and "<li>Slot: " in s
++
++
++def test_viewer_sentences_are_a_separate_line(tmp_path):
++    """Two or more viewer sentences, incl. "started or requested": a neutral heading, spaces kept (T10 review)."""
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    row = d.conn.execute("SELECT based_on FROM explanation").fetchone()[0]
++    import json
++    payload = json.loads(row)
++    payload["seeds"] = [{"ref": "S1", "title": "Paper Lanterns", "year": 2019, "weight": 0.4,
++                         "link": "recommended from it on TMDB", "finished_by": ["Marisol", "Teodor"],
++                         "engaged_by": ["Linnea"], "overview": None, "genres": [], "shared_genres": []}]
++    d.conn.execute("UPDATE explanation SET based_on = ?, why_text = NULL", (json.dumps(payload),))
++    d.conn.commit()
++    s = section(c.get(f"/picks/{r['id']}").text)
++    line = re.search(r'<p class="viewers">(.*?)</p>', s, re.S).group(1)
++    assert line == ('<span class="muted">From the viewing records:</span> Marisol and Teodor finished '
++                    '<em>Paper Lanterns</em>. Linnea started or requested <em>Paper Lanterns</em>.')
++    assert "Who finished" not in s
++    why = re.search(r'<p class="why">(.*?)</p>', s, re.S).group(1)
++    assert "Marisol" not in why and "finished" not in why
++
++def test_template_reason_still_shown(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = first_rec(d)
++    page = c.get(f"/picks/{r['id']}").text
++    from recommender.explain import explain
++    reason = explain(d, rec_id=r["id"])["reason"]
++    assert "<h2>What viewers see</h2>" in page and 'class="reason"' in page
++    assert reason.replace("'", "&#39;") in page
++    assert page.index("Why it was picked") < page.index("What viewers see") < page.index("<h2>Score</h2>")
++
++
++def test_dry_run_pick_on_demand(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, kind="dry-run", recs=False)
++    p = live[0].picks[0].c
++    base = f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}"
++    assert f'hx-post="{base}/explanation/write"' in c.get(base).text
++    post(app, c, f"{base}/explanation/write")
++    app.state.explainer.work_pass()
++    assert 'class="why"' in section(c.get(base).text)
++
++
++def test_page_renders_while_job_running(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = first_rec(d)
++    app.state.explainer.request(r["run_id"], r["media_type"], r["tmdb_id"])
++    app.state.explainer._next()                                     # the worker has claimed it
++    page = c.get(f"/picks/{r['id']}")
++    assert page.status_code == 200 and "Writing an explanation" in section(page.text)
++
++
++def test_bounded_ids_422(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    for url in ("/picks/0/explanation", "/picks/99999999999999999999/explanation",
++                f"/runs/{run}/why/movie/0/explanation"):
++        assert c.get(url).status_code == 422, url
++    assert post(app, c, "/picks/0/explanation/write").status_code == 422
++    assert c.get("/picks/999999/explanation").status_code == 404
++    assert c.get(f"/runs/{run}/why/book/1/explanation").status_code == 404
++
++
++def test_runner_up_has_no_explanation_area(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    ps = {(p.c.media_type, p.c.tmdb_id) for lane in live for p in lane.picks}
++    ru = next((r[0], r[1]) for r in d.conn.execute(
++        "SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'ranked'", (run,))
++        if (r[0], r[1]) not in ps)
++    base = f"/runs/{run}/why/{ru[0]}/{ru[1]}"
++    assert section(c.get(base).text) is None
++    assert c.get(f"{base}/explanation").status_code == 404 and post(app, c, f"{base}/explanation/write").status_code == 404
++
++
++def test_explainer_off_page_as_before(tmp_path):
 +    d, run, live = recorded_run(tmp_path)
 +    add_recs(d, run, live)
-+    finish(d, run)
-+    return d, run, live
++    app, _s, _h = build(_cfg(tmp_path), _secrets(), d)
++    c = TestClient(app, base_url=BASE)
++    r = first_rec(d)
++    page = c.get(f"/picks/{r['id']}").text
++    assert section(page) is None and "htmx" not in page and "What viewers see" in page
++    assert c.get(f"/picks/{r['id']}/explanation").status_code == 404
 +
 +
-+def older_run(d, live, at):
-+    """An older live run with its own picks (other ids), finished long ago."""
-+    old = d.start_run("run")
-+    for i, (mt, tid) in enumerate(picks(live, 3)):
-+        d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources,"
-+                       " reason, features, added_at, status) VALUES (?, 'movie', ?, ?, ?, 2019, 0.5, '[]', 'r', '{}', 1,"
-+                       " 'added')", (old, mt, 900000 + i, f"Old {i}"))
-+    finish(d, old, at=at)
-+    return old
++def test_titles_escaped_in_the_explanation(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = first_rec(d)
++    d.conn.execute("UPDATE candidate SET title = 'A <b>Bold</b> & Co' WHERE run_id = ? AND tmdb_id = ?",
++                   (r["run_id"], r["tmdb_id"]))
++    d.conn.execute("UPDATE recommendation SET title = 'A <b>Bold</b> & Co' WHERE id = ?", (r["id"],))
++    d.conn.commit()
++    write_now(app, d)
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert "<b>Bold</b>" not in s and "&lt;b&gt;Bold&lt;/b&gt; &amp; Co" in s
 +
 +
-+@pytest.mark.parametrize("trigger", ["schedule", "manual", "topoff"])
-+def test_window_after_schedule_manual_topoff(env, trigger):
-+    d, run, live = env
-+    finish(d, run, trigger=trigger)
-+    svc, _ = make(d, clock=lambda: NOW)
-+    assert svc.window_run()[0] == run
-+    r = svc.batch_pass()
-+    assert r == {"window": run, "queued": len(picks(live)), "errors": 0}
++# --- T10 tester additions: the fragment for each state, failing safe, escaping ---------------------------------
++
++def other_rec(d, n=1):
++    return d.conn.execute("SELECT id, run_id, media_type, tmdb_id FROM recommendation ORDER BY id").fetchall()[n]
 +
 +
-+@pytest.mark.parametrize("trigger,status", [("schedule", "failed"), ("schedule", "running")])
-+def test_no_window_for_other_runs(env, trigger, status):
-+    d, run, live = env
-+    finish(d, run, trigger=trigger, status=status)
-+    svc, _ = make(d, clock=lambda: NOW)
-+    assert svc.window_run() is None and svc.batch_pass() == {"window": None, "queued": 0, "errors": 0}
++def key(r):
++    return (r["run_id"], r["media_type"], r["tmdb_id"])
 +
 +
-+@pytest.mark.parametrize("kind", ["dry-run", "preview"])
-+def test_dry_run_and_preview_never_batched(tmp_path, kind):
-+    d, run, live = recorded_run(tmp_path, kind=kind)
-+    finish(d, run, trigger="manual")
-+    svc, model = make(d, clock=lambda: NOW)
-+    assert svc.batch_pass() == {"window": None, "queued": 0, "errors": 0}
++def test_fragment_writing_with_n_ahead(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    a, b = other_rec(d, 0), other_rec(d, 1)
++    svc = app.state.explainer
++    svc.request(*key(a))
++    svc.request(*key(b))
++    frag = c.get(f"/picks/{b['id']}/explanation").text
++    assert "Writing an explanation" in frag and "(1 ahead)" in frag and "hx-get" in frag
++    assert "(0 ahead)" not in c.get(f"/picks/{a['id']}/explanation").text
++
++
++def test_fragment_slow_after_75s_keeps_no_poll(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = first_rec(d)
++    app.state.explainer.request(*key(r))
++    ok = c.get(f"/picks/{r['id']}/explanation?t={time.time() - 70}").text
++    slow = c.get(f"/picks/{r['id']}/explanation?t={time.time() - 76}").text
++    assert "Writing an explanation" in ok and "hx-get" in ok
++    assert "Still writing" in slow and "hx-get" not in slow and "hx-post" not in slow
++
++
++def test_fragment_limit_state(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, daily_limit=1)
++    a, b = other_rec(d, 0), other_rec(d, 1)
++    svc = app.state.explainer
++    svc.request(*key(a))
 +    svc.work_pass()
-+    assert model.requests == []
-+
-+
-+def test_window_closes_after_2h(env):
-+    d, run, live = env
-+    t = [NOW]
-+    svc, _ = make(d, clock=lambda: t[0])
-+    finish(d, run, at=NOW - 2 * 3600 + 30)
-+    assert svc.window_run()[0] == run
-+    t[0] += 60
-+    assert svc.window_run() is None and svc.batch_pass()["window"] is None
-+
-+
-+def test_older_missing_newest_first(env):
-+    d, run, live = env
-+    old = older_run(d, live, at=NOW - 30 * 86400)
-+    svc, _ = make(d, clock=lambda: NOW)
-+    svc.batch_pass()
++    svc.request(*key(b))
 +    svc.work_pass()
-+    order = [r["run_id"] for r in rows(d)]
-+    n = len(picks(live))
-+    assert order == [run] * n + [old] * 3                         # this run's picks first, then older ones
-+
-+
-+def test_batch_skips_current_ok_and_respects_the_limit(env):
-+    d, run, live = env
-+    svc, _ = make(d, clock=lambda: NOW, daily_limit=2)
-+    assert svc.batch_pass()["queued"] == 2                         # bounded by today's units
++    assert svc.job(*key(b)).state == "limit"
++    frag = c.get(f"/picks/{b['id']}/explanation").text
++    assert "Today's limit of 1 explanations is used up; the facts below are the full record." in frag
++    assert "hx-get" not in frag and "hx-post" not in frag          # no polling, no re-queue on load
++    n = len(model.requests)
++    post(app, c, f"/picks/{b['id']}/explanation/write")
 +    svc.work_pass()
-+    svc2, model = make(d, clock=lambda: NOW + 86400, daily_limit=100)
-+    run2 = d.start_run("run")                                      # the next day's run opens a new window
-+    finish(d, run2, at=NOW + 86400 - 3600)                         # (moving the old run would change its facts)
-+    svc2.batch_pass()
-+    queued = [svc2.job(run, *p) for p in picks(live)]
-+    assert sum(1 for j in queued if j) == len(picks(live)) - 2     # the two written ones are settled
++    assert len(model.requests) == n                                # still blocked for the rest of the day
 +
 +
-+def test_no_answer_retried_once_per_window_withheld_not(env):
-+    d, run, live = env
-+    t = [NOW]
-+    svc, model = make(d, mode="down", clock=lambda: t[0])
-+    first = picks(live, 1)[0]
-+    svc.batch_pass()
++def test_fragment_skipped_preview(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, kind="preview", recs=False)
++    d.conn.execute("UPDATE run SET lineage_gaps = ? WHERE id = ?", ('["details pruned after 30 days"]', run))
++    d.conn.commit()
++    p = live[0].picks[0].c
++    base = f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}"
++    svc = app.state.explainer
++    svc.request(run, p.media_type, p.tmdb_id)
 +    svc.work_pass()
-+    assert svc.job(run, *first).state == "no_answer"
-+    calls = len(model.requests)
-+    svc.batch_pass()                                               # too soon: no retry
-+    assert svc.job(run, *first).state == "no_answer"
-+    t[0] += 601
-+    svc.batch_pass()                                               # after 10 minutes: the second unit
-+    assert svc.job(run, *first).state == "queued"
++    assert svc.job(run, p.media_type, p.tmdb_id).state == "skipped"
++    s = section(c.get(base).text)
++    frag = c.get(f"{base}/explanation").text
++    assert "can't be explained" in frag and "hx-get" not in frag and "hx-post" not in frag
++    assert s is not None and model.requests == []
++
++
++def test_stale_row_with_job_running_shows_label_and_writing(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    d.conn.execute("UPDATE candidate SET rank = 77 WHERE run_id = ? AND tmdb_id = ? AND outcome = 'picked'",
++                   (r["run_id"], r["tmdb_id"]))
++    d.conn.commit()
++    svc = app.state.explainer
++    svc.request(*key(r))
++    svc._next()                                                    # claimed: writing
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert "Written from an older version of the facts" in s and "Written by home-ai" in s
++    assert "Writing an explanation" in s and 'class="why"' in s
++    assert "Rewrite" not in s                                      # no button while a unit is polling
++
++
++def test_try_again_on_no_answer_bypasses_the_hold(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, mode="down")
++    r = first_rec(d)
++    svc = app.state.explainer
++    post(app, c, f"/picks/{r['id']}/explanation/write")
 +    svc.work_pass()
-+    t[0] += 601
-+    svc.batch_pass()                                               # at most 2 units per pick and window
-+    assert svc.job(run, *first).state == "no_answer" and len(model.requests) == 2 * calls
-+
-+    bad, bmodel = make(d, mode="bad", clock=lambda: t[0])          # a withheld pick isn't retried in the window
-+    bad.batch_pass()
-+    bad.work_pass()
-+    assert all(r["why_status"] == "withheld" for r in rows(d))
-+    n = len(bmodel.requests)
-+    t[0] += 601
-+    bad.batch_pass()
-+    bad.work_pass()
-+    assert len(bmodel.requests) == n
-+
-+
-+def test_withheld_retried_in_the_next_window(env):
-+    d, run, live = env
-+    bad, _ = make(d, mode="bad", clock=lambda: NOW)
-+    bad.batch_pass()
-+    bad.work_pass()
-+    n = len(rows(d))
-+    later = NOW + 7 * 86400
-+    run2 = d.start_run("run")
-+    finish(d, run2, at=later - 3600)                               # next Monday's run (no picks of its own)
-+    good, _ = make(d, clock=lambda: later)
-+    good.batch_pass()
-+    good.work_pass()
-+    assert len(rows(d)) == 2 * n and rows(d)[-1]["why_status"] == "ok"
-+
-+
-+def test_followup_counts(env):
-+    d, run, live = env
-+    n = len(picks(live))
-+    svc, _ = make(d, clock=lambda: NOW, daily_limit=2)
-+    svc.batch_pass()
++    j = svc.job(*key(r))
++    assert j.state == "no_answer" and j.detail not in ("busy", "error", "not_saved")   # a held failure
++    n = len(model.requests)
++    post(app, c, f"/picks/{r['id']}/explanation/write")            # opening the page again: held
 +    svc.work_pass()
-+    svc.batch_pass()                                               # upserts the line
-+    status, detail = d.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'explain'",
-+                                    (run,)).fetchone()
-+    assert status == "partial" and detail == f"2 of {n} written; {n - 2} not: daily limit reached ({n - 2})"
-+    bad, _ = make(d, mode="bad", clock=lambda: NOW + 86400)
-+    for p in picks(live)[2:4]:
-+        bad.request(run, *p)
-+    bad.work_pass()
-+    assert bad.followup(run) == ("partial", f"2 of {n} written; {n - 2} not: not tried yet ({n - 4}), "
-+                                            f"withheld by the checks (2)")
-+    down, _ = make(d, mode="down", clock=lambda: NOW + 86400)
-+    down.request(run, *picks(live)[4])
-+    down.work_pass()
-+    assert "model didn't answer (1)" in down.followup(run)[1]
-+
-+
-+def test_followup_complete_and_shown_on_the_run_page(env):
-+    from test_web_picks import client_for
-+    d, run, live = env
-+    svc, _ = make(d, clock=lambda: NOW)
-+    svc.batch_pass()
++    assert svc.job(*key(r)).state == "no_answer" and len(model.requests) == n
++    frag = post(app, c, f"/picks/{r['id']}/explanation/again").text    # Try again: not held
++    assert svc.job(*key(r)).state == "queued" and "Writing an explanation" in frag
 +    svc.work_pass()
-+    svc.batch_pass()
-+    n = len(picks(live))
-+    assert svc.followup(run) == ("complete", f"{n} of {n} written")
-+    _, client = client_for(d.path and __import__("pathlib").Path(d.path).parent, d)
-+    page = client.get(f"/runs/{run}").text
-+    assert "Explanations" in page and f"{n} of {n} written" in page
++    assert len(model.requests) > n
 +
 +
-+def snapshot(d):
-+    skip = {"explanation", "explanation_flag", "explanation_attempt", "kv", "run_followup", "sqlite_sequence"}
-+    tables = [r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'") if r[0] not in skip]
-+    return {t: d.conn.execute(f"SELECT * FROM {t} ORDER BY rowid").fetchall() for t in tables}
-+
-+
-+@pytest.mark.parametrize("mode", ["good", "down", "bad"])
-+def test_batch_writes_only_v6_kv_followup(env, mode):
-+    d, run, live = env
-+    before = snapshot(d)
-+    svc, _ = make(d, mode=mode, clock=lambda: NOW)
-+    svc.batch_pass()
++def test_withheld_rewrite_still_shows_previous_ok_text_and_label(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    before = section(c.get(f"/picks/{r['id']}").text)
++    why = re.search(r'<p class="why">(.*?)</p>', before, re.S).group(1)
++    model.mode = "bad"
++    svc = app.state.explainer
++    svc.request(*key(r), "rewrite")
 +    svc.work_pass()
-+    svc.batch_pass()
-+    after = snapshot(d)
-+    assert {t: [tuple(r) for r in v] for t, v in before.items()} == {t: [tuple(r) for r in v] for t, v in after.items()}
++    rows = d.conn.execute("SELECT why_status, origin FROM explanation ORDER BY id").fetchall()
++    assert [x["why_status"] for x in rows][-1] == "withheld" and rows[-1]["origin"] == "rewrite"
++    for page in (c.get(f"/picks/{r['id']}").text, c.get(f"/picks/{r['id']}/explanation").text):
++        s = section(page)
++        assert why in s and "Written by home-ai" in s                # the previous ok text and its label
++        assert "Rewrite" in s or "Try again" in s                    # the owner can act on it
 +
 +
-+def test_model_down_run_rows_untouched(env):
-+    d, run, live = env
-+    before = [tuple(r) for r in d.conn.execute("SELECT * FROM run")] + \
-+        [tuple(r) for r in d.conn.execute("SELECT * FROM recommendation ORDER BY id")]
-+    svc, _ = make(d, mode="down", clock=lambda: NOW)
-+    svc.batch_pass()
++def test_mark_shown_busy_database_page_still_200(tmp_path, caplog):
++    import sqlite3
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    svc = app.state.explainer
++
++    def busy(fn, busy_ms=None):
++        raise sqlite3.OperationalError("database is locked")
++    svc.store.write_now = busy
++    for url in (f"/picks/{r['id']}", f"/picks/{r['id']}/explanation"):
++        resp = c.get(url)
++        assert resp.status_code == 200 and 'class="why"' in resp.text, url
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation WHERE first_shown_at IS NOT NULL").fetchone()[0] == 0
++
++
++def test_htmx_attributes_are_valid_in_every_state(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, mode="down")
++    r = first_rec(d)
++    svc = app.state.explainer
++    frames = [c.get(f"/picks/{r['id']}").text]                     # write on load
++    post(app, c, f"/picks/{r['id']}/explanation/write")
++    frames.append(c.get(f"/picks/{r['id']}/explanation").text)     # polling
 +    svc.work_pass()
-+    after = [tuple(r) for r in d.conn.execute("SELECT * FROM run")] + \
-+        [tuple(r) for r in d.conn.execute("SELECT * FROM recommendation ORDER BY id")]
-+    assert before == after and rows(d) == []
++    frames.append(c.get(f"/picks/{r['id']}/explanation").text)     # no_answer: Try again
++    model.mode = "good"
++    post(app, c, f"/picks/{r['id']}/explanation/again")
++    svc.work_pass()
++    frames.append(c.get(f"/picks/{r['id']}/explanation").text)     # filled: Rewrite
++    assert 'class="secondary"' in frames[-1] and "/explanation/rewrite" in frames[-1]
++    for f in frames:
++        s = section(f) if "<html" in f else f
++        assert s.count('id="explanation"') == 1
++        for tag in re.findall(r"<(?:section|button)[^>]*>", s):
++            if "hx-post" in tag or "hx-get" in tag:
++                assert 'hx-swap="outerHTML"' in tag, tag
++                tgt = re.search(r'hx-target="([^"]+)"', tag)
++                assert tgt is None or tgt.group(1) == "#explanation", tag   # buttons name the section id
++                if "<button" in tag:
++                    assert tgt is not None
++                assert f"/picks/{r['id']}/explanation" in tag
++        assert "onclick" not in s and "<script" not in s and "style=" not in s
 +
 +
-+def test_stop_drains_no_more(env, monkeypatch):
-+    d, run, live = env
-+    svc, _ = make(d, clock=lambda: NOW)
++def test_page_with_about_off_is_complete(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    app.state.explainer.set_about(False)
++    r = write_now(app, d)
++    page = c.get(f"/picks/{r['id']}").text
++    s = section(page)
++    assert 'class="why"' in s and "About the film" not in page and 'class="about"' not in s
++    assert "Score" in page and "Rewrite" in s
++
++
++@pytest.mark.parametrize("bad", ["{not json", '{"x": 1}', '[1, 2]', "null"])
++def test_unrenderable_stored_row_shows_facts_not_500(tmp_path, bad, caplog):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    d.conn.execute("UPDATE explanation SET why_template = ?", (bad,))
++    d.conn.commit()
++    for url in (f"/picks/{r['id']}", f"/picks/{r['id']}/explanation"):
++        resp = c.get(url)
++        assert resp.status_code == 200, url
++        assert 'class="why"' not in resp.text                     # no fields: the facts, never an empty paragraph
++    assert "Score" in c.get(f"/picks/{r['id']}").text
++    d.conn.execute("UPDATE explanation SET why_template = ?, based_on = ?",
++                   ('{"main": "It is {pick}."}', "{not json"))
++    d.conn.commit()
++    assert c.get(f"/picks/{r['id']}").status_code == 200
++
++
++def test_runs_path_and_picks_path_agree(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    a = c.get(f"/picks/{r['id']}/explanation")
++    b = c.get(f"/runs/{r['run_id']}/why/{r['media_type']}/{r['tmdb_id']}/explanation")
++    assert a.status_code == b.status_code == 200
++    norm = lambda t, base: t.replace(base, "BASE")
++    assert norm(a.text, f"/picks/{r['id']}") == norm(b.text, f"/runs/{r['run_id']}/why/{r['media_type']}/{r['tmdb_id']}")
++    # and the POST routes queue the same unit
++    p2 = other_rec(d, 1)
++    post(app, c, f"/runs/{p2['run_id']}/why/{p2['media_type']}/{p2['tmdb_id']}/explanation/write")
++    assert app.state.explainer.job(*key(p2)).state == "queued"
++
++
++def test_model_html_in_free_text_never_reaches_the_page_raw(tmp_path):
++    class Evil(Model):
++        def __call__(self, request):
++            resp = super().__call__(request)
++            body = resp.json()
++            msg = body["choices"][0]["message"]["content"]
++            if '"known"' not in json.loads(request.content)["messages"][0]["content"]:
++                msg = msg.replace("It is", "<script>alert(1)</script> It is", 1)
++            body["choices"][0]["message"]["content"] = msg
++            return httpx.Response(200, json=body)
++    d, run, live, app, c, model = make_app(tmp_path)
++    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Evil()))
++    r = write_now(app, d)
++    for url in (f"/picks/{r['id']}", f"/picks/{r['id']}/explanation"):
++        t = c.get(url).text
++        assert "<script>alert" not in t and "alert(1)" not in (section(t) or "")   # withheld by the checks
++    # defence in depth: even a stored (checked-bypassed) free segment is escaped by the template
++    d.conn.execute("UPDATE explanation SET why_status = 'ok', why_template = ?, about_text = ?, about_status = 'ok'",
++                   (json.dumps({"main": "x <img src=x onerror=1> & {pick}"}), "<b>about</b> <script>1</script>"))
++    d.conn.commit()
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert "<img" not in s and "<b>about" not in s and "<script" not in s
++    assert "&lt;img src=x onerror=1&gt; &amp;" in s and "&lt;b&gt;about&lt;/b&gt;" in s
++
++
++def test_peak_rss_over_20_generations(tmp_path, capsys):
++    """Recorded in test-results.md (target: +15 MB at most). tracemalloc, not ru_maxrss (a process-wide peak an
++    earlier test may already have set, T10 review)."""
++    import tracemalloc
++    d, run, live, app, c, model = make_app(tmp_path)
++    svc = app.state.explainer
++    keys = [(r["run_id"], r["media_type"], r["tmdb_id"]) for r in d.conn.execute("SELECT * FROM recommendation")]
++    tracemalloc.start()
++    try:
++        base, _ = tracemalloc.get_traced_memory()
++        for i in range(20):
++            k = keys[i % len(keys)]
++            svc.request(*k, "rewrite")
++            svc.work_pass()
++            c.get(f"/picks/{d.conn.execute('SELECT id FROM recommendation WHERE tmdb_id = ?', (k[2],)).fetchone()[0]}")
++        _, peak = tracemalloc.get_traced_memory()
++    finally:
++        tracemalloc.stop()
++    grown_mb = (peak - base) / 1e6
++    print(f"PEAK_TRACED_GROWTH_MB={grown_mb:.1f}")
++    assert grown_mb < 15
++
++
++
++# --- T10 review ----------------------------------------------------------------------------------------
++
++def test_limit_state_on_the_page(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, daily_limit=1)
++    recs = d.conn.execute("SELECT id, run_id, media_type, tmdb_id FROM recommendation ORDER BY id").fetchall()
++    svc = app.state.explainer
++    svc.request(recs[0]["run_id"], recs[0]["media_type"], recs[0]["tmdb_id"])
++    svc.request(recs[1]["run_id"], recs[1]["media_type"], recs[1]["tmdb_id"])
++    svc.work_pass()
++    s = section(c.get(f"/picks/{recs[1]['id']}").text)
++    assert "Today's limit of 1 explanations is used up; the facts below are the full record." in s
++    assert "hx-post" not in s.split(">", 1)[0] and "Try again" not in s
++
++
++def test_opening_after_the_hold_queues_and_our_side_never_blocks(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, mode="down")
++    svc = app.state.explainer
++    r = first_rec(d)
++    key = (r["run_id"], r["media_type"], r["tmdb_id"])
++    post(app, c, f"/picks/{r['id']}/explanation/write")
++    svc.work_pass()
++    assert "Explanation unavailable" in section(c.get(f"/picks/{r['id']}").text)    # held for 10 minutes
++    svc._jobs[key].finished_at -= 601                                                # the hold has passed
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert 'hx-post="/picks/' in s.split(">", 1)[0] and "Explanation unavailable" not in s
++    svc._set(key, "no_answer", "not_saved")                                          # a failure on our side
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert "wasn't saved" in s and "the model didn" not in s and 'hx-post="' in s.split(">", 1)[0]
++
++
++def test_why_page_still_200_when_the_area_fails(tmp_path, monkeypatch):
++    from recommender.console import views_explain
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = first_rec(d)
++    monkeypatch.setattr(views_explain, "build_facts", lambda *a: (_ for _ in ()).throw(RuntimeError("broken")))
++    page = c.get(f"/picks/{r['id']}")
++    assert page.status_code == 200 and section(page.text) is None and "Score" in page.text
++    frag = c.get(f"/picks/{r['id']}/explanation")
++    assert frag.status_code == 200 and "can&#39;t be shown right now" in frag.text
++
++
++def test_rewrite_flow_replaces_the_text(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    frag = post(app, c, f"/picks/{r['id']}/explanation/rewrite").text
++    assert "Writing an explanation" in frag and "hx-get" in frag
++    app.state.explainer.work_pass()
++    assert [x[0] for x in d.conn.execute("SELECT origin FROM explanation ORDER BY id")] == ["on_demand", "rewrite"]
++    assert 'class="why"' in c.get(f"/picks/{r['id']}/explanation").text
++
++
++def test_rewrite_withheld_says_so_and_offers_try_again(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("bad")))
++    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
++    app.state.explainer.work_pass()
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert 'class="why"' in s and "A rewrite was written but withheld" in s and "Try again" in s
++
++
++def test_runs_path_again_and_rewrite(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, kind="dry-run", recs=False)
++    p = live[0].picks[0].c
++    base = f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}"
++    assert post(app, c, f"{base}/explanation/again").status_code == 200
++    app.state.explainer.work_pass()
++    assert 'class="why"' in c.get(f"{base}/explanation").text
++    assert "Writing" in post(app, c, f"{base}/explanation/rewrite").text
++
++
++def test_drifted_render_is_shown_as_older_and_replaced(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    d.conn.execute("UPDATE explanation SET why_text = 'text the checks saw, different from today''s render'")
++    d.conn.commit()
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert "Written from an older version of the facts" in s and 'hx-post="/picks/' in s.split(">", 1)[0]
++    post(app, c, f"/picks/{r['id']}/explanation/write")                    # the replacement really is queued...
++    svc = app.state.explainer
++    assert svc.job(r["run_id"], r["media_type"], r["tmdb_id"]).state == "queued"
++    svc.work_pass()                                                         # ...written, and shown as current
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert "older version" not in s and "hx-post" not in s.split(">", 1)[0] and 'class="why"' in s
++    run2 = d.start_run("run")                                               # and the batch agrees it's current
++    d.conn.execute("UPDATE run SET status = 'ok', run_trigger = 'schedule', finished_at = ? WHERE id = ?",
++                   (time.time() - 60, run2))
++    d.conn.commit()
 +    svc.batch_pass()
-+    real = service_mod.generate.write_why
++    assert svc.job(r["run_id"], r["media_type"], r["tmdb_id"]).state == "done"
++
++
++@pytest.mark.parametrize("t", ["nan", "inf", str(time.time() + 3600)])
++def test_odd_poll_start_times_cannot_poll_forever(tmp_path, t):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = first_rec(d)
++    post(app, c, f"/picks/{r['id']}/explanation/write")
++    frag = c.get(f"/picks/{r['id']}/explanation?t={t}").text
++    m = re.search(r"explanation\?t=([0-9.]+)", frag)
++    assert m and float(m.group(1)) <= time.time() + 1                       # restarted from now, never later
++
++
++def test_mark_shown_takes_no_lock_once_marked(tmp_path, monkeypatch):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    c.get(f"/picks/{r['id']}")                                             # first view marks
 +    calls = []
-+
-+    def stop_during_first(*a, **k):
-+        if not calls:
-+            calls.append(svc.stop())
-+        return real(*a, **k)
-+    monkeypatch.setattr(service_mod.generate, "write_why", stop_during_first)
-+    assert svc.work_pass() == 1 and calls == [(len(picks(live)) - 1, True)]   # the current unit finishes, the rest stay
-+
-+
-+def _console_cfg(tmp_path, enabled, url):
-+    from test_web_picks import _cfg
-+    cfg = _cfg(tmp_path)
-+    cfg.explain.enabled = enabled
-+    cfg.urls.litellm = url
-+    return cfg
-+
-+
-+@pytest.mark.parametrize("enabled,url,key,built", [
-+    (True, "http://litellm.test/v1", "k", True), (False, "http://litellm.test/v1", "k", False),
-+    (True, "", "k", False), (True, "http://litellm.test/v1", "", False), (True, "http://litellm.test/v1", "  ", False)])
-+def test_service_not_built_without_key_or_disabled(tmp_path, enabled, url, key, built):
-+    from test_web_picks import _secrets
-+
-+    from recommender.console.main import build
-+    from recommender.db import DB
-+    d = DB(tmp_path / "engine.db")
-+    secrets = _secrets().model_copy(update={"litellm_api_key": key})
-+    app, supervisor, _ = build(_console_cfg(tmp_path, enabled, url), secrets, d)
-+    loops = set(supervisor.states())
-+    assert (app.state.explainer is not None) is built
-+    assert ({"explain_work", "explain_batch", "explain_prune"} <= loops) is built
-+    assert not ({"explain_work", "explain_batch", "explain_prune"} & loops) or built
-+
-+
-+def test_prune_loop_removes_old_previews_explanations(tmp_path):
-+    from recommender.db import DB
-+    from recommender.explainer import store
-+    d = DB(tmp_path / "e.db")
-+    p = d.start_run("preview")
-+    d.conn.execute("UPDATE run SET started_at = ? WHERE id = ?", (time.time() - 31 * 86400, p))
-+    store.save_explanation(d.conn, {"run_id": p, "media_type": "movie", "tmdb_id": 1, "facts_hash": "h", "prompt_version": 1,
-+                                    "origin": "on_demand", "created_at": 1, "why_status": "ok", "about_status": "off",
-+                                    "based_on": {}})
-+    assert store.prune(d.conn, time.time())["explanations"] == 1
-+
-+
-+# --- T9 first-pass probes (tester) -----------------------------------------------------------------------
-+
-+def attempts(d, key=None):
-+    q, a = "SELECT * FROM explanation_attempt", ()
-+    if key:
-+        q, a = q + " WHERE run_id = ? AND media_type = ? AND tmdb_id = ?", key
-+    return d.conn.execute(q, a).fetchall()
-+
-+
-+def test_two_runs_in_one_window_newer_wins_and_unit_counts_reset(env):
-+    d, run, live = env
-+    t = [NOW]
-+    svc, model = make(d, mode="down", clock=lambda: t[0])
-+    first = picks(live, 1)[0]
-+    svc.batch_pass(); svc.work_pass()
-+    t[0] += 601
-+    svc.batch_pass(); svc.work_pass()                              # unit 2 for the first pick of run A
-+    assert svc._window["units"][(run, *first)] == 2
-+    t[0] += 601
-+    svc.batch_pass()
-+    assert svc.job(run, *first).state == "no_answer"               # capped at 2 within the window
-+    run_b = d.start_run("run")
-+    finish(d, run_b, at=t[0] - 600)                                # a newer run finishes inside the same 2 h
-+    assert svc.window_run()[0] == run_b
-+    svc.batch_pass()
-+    assert svc._window["run_id"] == run_b and svc._window["units"].get((run, *first)) == 1
-+    assert svc.job(run, *first).state == "queued"                  # the reset allowed one more unit
-+
-+
-+def test_click_during_window_is_one_unit_not_two(env):
-+    d, run, live = env
-+    svc, model = make(d, clock=lambda: NOW)
-+    mt, tid = picks(live, 1)[0]
-+    svc.request(run, mt, tid, origin="on_demand")                  # a click first
-+    assert svc.batch_pass()["queued"] == len(picks(live)) - 1      # the batch doesn't add a second job for it
-+    svc.work_pass()
-+    assert len(attempts(d, (run, mt, tid))) == 1
-+    svc.batch_pass(); svc.work_pass()
-+    assert len(attempts(d, (run, mt, tid))) == 1 and len(attempts(d)) == len(picks(live))
-+
-+
-+def test_click_while_batch_queued_then_written_is_one_unit(env):
-+    d, run, live = env
-+    svc, _ = make(d, clock=lambda: NOW)
-+    mt, tid = picks(live, 1)[0]
-+    svc.batch_pass()
-+    svc.request(run, mt, tid, origin="on_demand")                  # a click after the batch queued it
-+    svc.work_pass()
-+    assert len(attempts(d, (run, mt, tid))) == 1
-+    assert svc.job(run, mt, tid).state == "done"
-+
-+
-+def test_followup_without_recommendation_rows(tmp_path):
-+    d, run, live = recorded_run(tmp_path)                          # no add_recs: a failed add
-+    finish(d, run)
-+    svc, _ = make(d, clock=lambda: NOW)
-+    assert svc.window_run()[0] == run
-+    svc.batch_pass()
-+    row = d.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'explain'",
-+                         (run,)).fetchone()
-+    # a run with no added picks has no follow-up line (never "0 of 0 written", T9 review), and no crash
-+    assert row is None and svc.followup(run) is None
-+
-+
-+def test_followup_daily_limit_reached(env):
-+    d, run, live = env
-+    svc, _ = make(d, clock=lambda: NOW, daily_limit=1)
-+    a, b = picks(live)[:2]
-+    svc.request(run, *a); svc.request(run, *b)
-+    svc.work_pass()
-+    assert svc.job(run, *b).state == "limit"
-+    n = len(picks(live))
-+    assert svc.followup(run) == ("partial", f"1 of {n} written; {n - 1} not: daily limit reached (1), "
-+                                            f"not tried yet ({n - 2})")
-+
-+
-+def test_followup_limit_hit_by_batch_alone(env):
-+    """The batch stops queuing at the limit; the rest read 'daily limit reached' (T9 review)."""
-+    d, run, live = env
-+    svc, _ = make(d, clock=lambda: NOW, daily_limit=2)
-+    svc.batch_pass(); svc.work_pass(); svc.batch_pass()
-+    status, detail = svc.followup(run)
-+    n = len(picks(live))
-+    assert status == "partial" and detail == f"2 of {n} written; {n - 2} not: daily limit reached ({n - 2})"
-+
-+
-+def test_followup_upsert_does_not_rewrite_unchanged_row(env):
-+    d, run, live = env
-+    t = [NOW]
-+    svc, _ = make(d, clock=lambda: t[0], daily_limit=2)
-+    svc.batch_pass(); svc.work_pass(); svc.batch_pass()
-+    q = "SELECT at, status, detail FROM run_followup WHERE run_id = ? AND kind = 'explain'"
-+    first = tuple(d.conn.execute(q, (run,)).fetchone())
-+    t[0] += 120
-+    before = d.conn.total_changes
-+    svc.batch_pass()
-+    assert tuple(d.conn.execute(q, (run,)).fetchone()) == first    # same status and detail: `at` untouched
-+    assert d.conn.total_changes == before
-+    svc2, _ = make(d, clock=lambda: t[0], daily_limit=100)
-+    svc2.batch_pass(); svc2.work_pass(); svc2.batch_pass()
-+    assert tuple(d.conn.execute(q, (run,)).fetchone())[0] == t[0]  # a changed count does rewrite it
-+
-+
-+def test_settled_batch_pass_costs_no_facts_builds_after_first_settle(env, monkeypatch):
-+    d, run, live = env
-+    svc, _ = make(d, clock=lambda: NOW)
-+    svc.batch_pass(); svc.work_pass(); svc.batch_pass()            # everything written and settled
-+    calls = {"explain": 0, "facts": 0}
-+    real_e, real_f = service_mod.explain, service_mod.build_facts
-+    monkeypatch.setattr(service_mod, "explain", lambda *a, **k: calls.__setitem__("explain", calls["explain"] + 1) or real_e(*a, **k))
-+    monkeypatch.setattr(service_mod, "build_facts", lambda *a, **k: calls.__setitem__("facts", calls["facts"] + 1) or real_f(*a, **k))
-+    for _ in range(3):
-+        assert svc.batch_pass()["queued"] == 0
-+    assert calls == {"explain": 0, "facts": 0}
-+
-+
-+def test_unsettled_pass_cost_is_bounded_by_picks(env, monkeypatch):
-+    """Picks that stay unwritten (withheld) are re-checked each pass: the cost to expect per pass."""
-+    d, run, live = env
-+    bad, _ = make(d, mode="bad", clock=lambda: NOW)
-+    bad.batch_pass(); bad.work_pass()
-+    n, calls = len(picks(live)), [0]
-+    real = service_mod.build_facts
-+    monkeypatch.setattr(service_mod, "build_facts", lambda *a, **k: calls.__setitem__(0, calls[0] + 1) or real(*a, **k))
-+    bad.batch_pass()
-+    assert calls[0] <= n                                            # at most one facts build per pick per pass
-+
-+
-+def test_changed_facts_mid_window(env):
-+    """A pick settled earlier in the window is not re-checked until the next window (the cost trade-off); the
-+    same change is rewritten by a fresh window (new run) or when the page is opened (E5.5)."""
-+    from test_explain_service import fh
-+    d, run, live = env
-+    svc, _ = make(d, clock=lambda: NOW)
-+    svc.batch_pass(); svc.work_pass(); svc.batch_pass()
-+    mt, tid = picks(live, 1)[0]
-+    base, old = len(rows(d)), fh(d, run, mt, tid)
-+    d.conn.execute("UPDATE candidate SET rank = 77 WHERE run_id = ? AND tmdb_id = ? AND outcome = 'picked'", (run, tid))
-+    d.conn.commit()
-+    assert fh(d, run, mt, tid) != old                               # the fixture change does move the facts
-+    assert svc.batch_pass()["queued"] == 0                          # same window: settled, not re-checked
-+    run2 = d.start_run("run")
-+    finish(d, run2, at=NOW + 60)                                    # a new window (after that unit) re-checks
-+    r = svc.batch_pass()
-+    svc.work_pass()
-+    assert r["queued"] == 1 and len(rows(d)) == base + 1
-+
-+
-+def test_run_page_with_and_without_followup(env):
-+    from pathlib import Path
-+
-+    from test_web_picks import client_for
-+    d, run, live = env
-+    _, client = client_for(Path(d.path).parent, d)
-+    assert "Explanations" not in client.get(f"/runs/{run}").text
-+    d.conn.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'explain', 'partial',"
-+                   " '5 of 7 written; 2 not: <b>x</b>', 1)", (run,))
-+    d.conn.commit()
-+    page = client.get(f"/runs/{run}").text
-+    assert "5 of 7 written; 2 not: &lt;b&gt;x&lt;/b&gt;" in page and "<b>x</b>" not in page
-+
-+
-+def _built(tmp_path, enabled):
-+    from test_web_picks import _secrets
-+
-+    from recommender.console.main import build
-+    from recommender.db import DB
-+    d = DB(tmp_path / f"e{enabled}.db")
-+    app, sup, health = build(_console_cfg(tmp_path, enabled, "http://litellm.test/v1"), _secrets().model_copy(
-+        update={"litellm_api_key": "k"}), d)
-+    return app, sup, health
-+
-+
-+def test_console_registers_exactly_three_loops_and_no_health_condition(tmp_path):
-+    on_app, on_sup, on_health = _built(tmp_path, True)
-+    off_app, off_sup, off_health = _built(tmp_path, False)
-+    added = set(on_sup.states()) - set(off_sup.states())
-+    assert added == {"explain_work", "explain_batch", "explain_prune"}
-+    assert set(off_sup.states()) - set(on_sup.states()) == set()
-+    ok_on, body_on = on_health.check()
-+    ok_off, body_off = off_health.check()
-+    assert ok_on == ok_off and body_on.get("problems") == body_off.get("problems")
-+
-+
-+def test_shutdown_stop_with_queued_units(env, caplog):
-+    d, run, live = env
-+    svc, model = make(d, clock=lambda: NOW)
-+    svc.batch_pass()
-+    n = len(picks(live))
-+    assert svc.stop() == (n, False)                                 # all queued, none in progress
-+    assert svc.work_pass() == 0 and model.requests == []
-+    assert svc.queued() == n
-+
-+
-+def test_serve_finally_logs_dropped_units(tmp_path, caplog, monkeypatch):
-+    """Drive serve()'s finally block: the warning names the count of queued units."""
-+    import asyncio
-+    import logging
-+
-+    from test_web_picks import _secrets
-+
-+    from recommender.console import main as cmain
-+    cfg = _console_cfg(tmp_path, True, "http://litellm.test/v1")
-+    real_build = cmain.build
-+
-+    def build_and_queue(*a, **k):
-+        app, sup, health = real_build(*a, **k)
-+        for i in range(3):
-+            app.state.explainer.request(1, "movie", i)
-+        return app, sup, health
-+    monkeypatch.setattr(cmain, "build", build_and_queue)
-+
-+    class Boom(Exception):
-+        pass
-+
-+    async def run():
-+        async def fake_wait(*a, **k):
-+            raise Boom
-+        monkeypatch.setattr(cmain.asyncio, "wait", fake_wait)
-+        try:
-+            await cmain.serve(cfg, _secrets().model_copy(update={"litellm_api_key": "k"}))
-+        except BaseException:
-+            pass
-+    with caplog.at_level(logging.WARNING):
-+        try:
-+            asyncio.run(run())
-+        except BaseException:
-+            pass
-+    if not any("dropped at shutdown" in r.getMessage() for r in caplog.records):
-+        pytest.skip("serve() could not be driven offline in this harness")
-+    assert any("3 queued" in r.getMessage() for r in caplog.records)
-+
-+
-+
-+# --- T9 review ---------------------------------------------------------------------------------------------
-+
-+def test_followup_kept_up_to_date_after_the_window_closes(env):
-+    d, run, live = env
-+    t = [NOW]
-+    svc, _ = make(d, clock=lambda: t[0])
-+    svc.batch_pass()                                               # queued, the line says "still being written"
-+    assert d.conn.execute("SELECT status FROM run_followup WHERE run_id = ?", (run,)).fetchone()[0] == "writing"
-+    t[0] = NOW + 3 * 3600                                          # the window closed; the queued units run now
-+    svc.work_pass()
-+    assert svc.window_run() is None
-+    svc.batch_pass()
-+    n = len(picks(live))
-+    assert tuple(d.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ?", (run,)).fetchone()) == (
-+        "complete", f"{n} of {n} written")
-+
-+
-+def test_one_bad_pick_doesnt_stall_the_batch(env, monkeypatch):
-+    d, run, live = env
-+    svc, _ = make(d, clock=lambda: NOW)
-+    svc.batch_pass()
-+    svc.work_pass()                                                # all written: the next window re-checks them
-+    run2 = d.start_run("run")
-+    finish(d, run2, at=NOW + 60)
-+    real = service_mod.explain
-+    bad = picks(live)[0]
-+
-+    def explain_or_boom(db, *, run_id, media_type, tmdb_id):
-+        if (media_type, tmdb_id) == bad:
-+            raise RuntimeError("broken pick")
-+        return real(db, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
-+    monkeypatch.setattr(service_mod, "explain", explain_or_boom)
-+    r = svc.batch_pass()
-+    assert r["errors"] == 1 and r["window"] == run2                # skipped and counted; the pass completes
-+    assert d.conn.execute("SELECT detail FROM run_followup WHERE run_id = ?", (run,)).fetchone()[0].startswith(
-+        f"{len(picks(live))} of")
-+
-+
-+def test_explain_batch_and_explain_work_in_healthz():
-+    from recommender.console.health import EXPLAIN_WORK_MAX_FAILURES, LOOP_MAX_AGE, Health
-+    from recommender.console.supervisor import LoopState
-+    assert LOOP_MAX_AGE["explain_batch"] == 30 * 60 and "explain_work" not in LOOP_MAX_AGE
-+
-+    class Sup:
-+        def __init__(self, states):
-+            self._s = states
-+
-+        def states(self):
-+            return self._s
-+    h = Health.__new__(Health)
-+    h.loop_max_age, h.started_at, h.clock = dict(LOOP_MAX_AGE), 0.0, lambda: 31 * 60
-+    h.supervisor = Sup({"explain_batch": LoopState("explain_batch", 60),
-+                        "explain_work": LoopState("explain_work", 2, failures=EXPLAIN_WORK_MAX_FAILURES, last_error="x")})
-+    problems = h._loop_problems()
-+    assert any(p.startswith("explain_batch: no successful pass") for p in problems)
-+    assert any(p.startswith("explain_work: 3 failed passes") for p in problems)
-+    h.supervisor = Sup({"explain_work": LoopState("explain_work", 2, failures=2)})
-+    assert h._loop_problems() == []
-+
-+
-+def test_null_trigger_live_run_opens_a_window(env):
-+    d, run, live = env
-+    finish(d, run, trigger=None)
-+    svc, _ = make(d, clock=lambda: NOW)
-+    assert svc.window_run()[0] == run
-+
-+
-+def test_click_in_the_window_counts_as_a_unit(env):
-+    d, run, live = env
-+    t = [NOW]
-+    svc, model = make(d, mode="down", clock=lambda: t[0])
-+    key = picks(live, 1)[0]
-+    svc.request(run, *key)                                         # a click fails in the window
-+    svc.work_pass()
-+    svc.batch_pass()
-+    assert svc.job(run, *key).state == "no_answer"                 # held 10 minutes, not retried at once
-+    svc2, _ = make(d, mode="bad", clock=lambda: t[0])
-+    svc2.request(run, *key)
-+    svc2.work_pass()                                               # a click comes back withheld
-+    svc2.batch_pass()
-+    assert svc2.job(run, *key).state == "done"                     # not re-batched in this window
-+
-+
-+def test_window_run_retry_goes_ahead_of_older_picks(env):
-+    d, run, live = env
-+    older_run(d, live, at=NOW - 30 * 86400)
-+    t = [NOW]
-+    svc, _ = make(d, mode="down", clock=lambda: t[0])
-+    svc.batch_pass()                                               # everything queued (this run first)
-+    (_, *key), _job = svc._next()                                  # the first unit: claimed...
-+    svc._set((run, *key), "no_answer", "timeout")                  # ...and failed
-+    t[0] += 601
-+    svc.batch_pass()
-+    assert svc.job(run, *key).state == "queued" and svc.ahead(run, *key) == 0
-+
-+
-+def test_window_reset_in_one_service(env):
-+    d, run, live = env
-+    svc, _ = make(d, mode="bad", clock=lambda: NOW)
-+    svc.batch_pass()
-+    svc.work_pass()
-+    assert svc._window["run_id"] == run and svc._window["units"]
-+    run2 = d.start_run("run")
-+    finish(d, run2, at=NOW + 60)
-+    svc.batch_pass()
-+    assert svc._window["run_id"] == run2 and svc._window["start"] == NOW + 60
-+
-+
-+def test_withheld_retried_once_in_a_later_window_then_waits(env):
-+    d, run, live = env
-+    svc, model = make(d, mode="bad", clock=lambda: NOW)
-+    svc.batch_pass()
-+    svc.work_pass()
-+    n = len(rows(d))
-+    for i in (1, 2):
-+        r2 = d.start_run("run")
-+        finish(d, r2, at=NOW + i * 7 * 86400)
-+        svc.clock = lambda i=i: NOW + i * 7 * 86400 + 60
-+        svc.batch_pass()
-+        svc.work_pass()
-+    assert len(rows(d)) == 2 * n                                   # one retry in the next window, none after
-+
-+
-+def test_outdated_ok_row_of_an_older_run_is_rewritten(env):
-+    d, run, live = env
-+    svc, _ = make(d, clock=lambda: NOW)
-+    svc.batch_pass()
-+    svc.work_pass()
-+    mt, tid = picks(live, 1)[0]                                     # one pick's recorded facts change
-+    d.conn.execute("UPDATE candidate SET rank = 77 WHERE run_id = ? AND tmdb_id = ? AND outcome = 'picked'", (run, tid))
-+    d.conn.commit()
-+    r2 = d.start_run("run")
-+    finish(d, r2, at=NOW + 7 * 86400)
-+    svc.clock = lambda: NOW + 7 * 86400 + 60
-+    assert svc.batch_pass()["queued"] == 1
-+
-+
-+def test_older_runs_newest_first(env):
-+    d, run, live = env
-+    a = older_run(d, live, at=NOW - 60 * 86400)
-+    b = d.start_run("run")
-+    for i, (mt, tid) in enumerate(picks(live, 2)):
-+        d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, year, score, sources,"
-+                       " reason, features, added_at, status) VALUES (?, 'movie', ?, ?, ?, 2019, 0.5, '[]', 'r', '{}', 1,"
-+                       " 'added')", (b, mt, 800000 + i, f"Mid {i}"))
-+    finish(d, b, at=NOW - 30 * 86400)
-+    svc, _ = make(d, clock=lambda: NOW)
-+    order = [k[0] for k in svc._batch_order(run)]
-+    n = len(picks(live))
-+    assert order == [run] * n + [b] * 2 + [a] * 3
-+
-+
-+def test_registered_prune_loop_runs(tmp_path):
-+    import asyncio
-+
-+    from test_web_picks import _secrets
-+
-+    from recommender.console.main import build
-+    from recommender.db import DB
-+    d = DB(tmp_path / "engine.db")
-+    app, supervisor, _ = build(_console_cfg(tmp_path, True, "http://litellm.test/v1"),
-+                               _secrets().model_copy(update={"litellm_api_key": "k"}), d)
-+    assert asyncio.run(supervisor.run_pass("explain_prune")) is True
-+
-+
-+
-+def test_limit_used_up_makes_no_facts_builds(env, monkeypatch):
-+    """Once today's units are used up, later passes don't rebuild facts that can't be used (T9 re-check)."""
-+    d, run, live = env
-+    svc, _ = make(d, clock=lambda: NOW, daily_limit=1)
-+    svc.batch_pass()
-+    svc.work_pass()
-+    calls = []
-+    real = service_mod.build_facts
-+    monkeypatch.setattr(service_mod, "build_facts", lambda *a: (calls.append(1), real(*a))[1])
-+    svc.batch_pass()
-+    assert calls == [] and "daily limit reached" in svc.followup(run)[1]
++    real = app.state.explainer.store.write_now
++    monkeypatch.setattr(app.state.explainer.store, "write_now", lambda fn, busy_ms=None: (calls.append(1), real(fn, busy_ms))[1])
++    c.get(f"/picks/{r['id']}")
++    c.get(f"/picks/{r['id']}/explanation")
++    assert calls == []
++
++
++def test_error_fragments_are_swapped_by_htmx(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = first_rec(d)
++    page = c.get(f"/picks/{r['id']}").text
++    assert '"responseHandling":[{"code":"204","swap":false},{"code":"[2345]..","swap":true}]' in page
++    ps = {(p.c.media_type, p.c.tmdb_id) for lane in live for p in lane.picks}
++    ru = next((x[0], x[1]) for x in d.conn.execute(
++        "SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'ranked'", (run,)) if (x[0], x[1]) not in ps)
++    resp = post(app, c, f"/runs/{run}/why/{ru[0]}/{ru[1]}/explanation/write")
++    assert resp.status_code == 404 and '<section id="explanation"' in resp.text      # a fragment, not JSON
++
++
++def test_phone_width_with_an_explanation(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    page = c.get(f"/picks/{r['id']}").text
++    assert 'name="viewport" content="width=device-width' in page
++    css = c.get("/static/console.css").text
++    assert ".explanation .why, .explanation .about { max-width: 70ch; }" in css     # wraps, never a fixed width

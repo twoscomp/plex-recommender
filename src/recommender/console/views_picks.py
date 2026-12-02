@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 from typing import Any
 
 from fastapi import HTTPException, Path, Query, Request
@@ -26,6 +27,8 @@ from ..feedback.schedule import TZ
 LIBRARIES = {"movie": "Movies", "tv": "TV", "anime_tv": "Anime", "anime_movie": "Anime Movies"}
 STATUSES = ("added", "imported", "converted", "not_converted", "failed_download")
 NOT_LIVE_KINDS = ("dry-run", "preview")
+log = logging.getLogger(__name__)
+
 # The picks list's order, also used by the why page's Previous / Next (E8.1): one constant each, so they agree.
 # Callers must use the aliases r (run), rec (recommendation) and c (candidate).
 LIVE_ORDER = "r.started_at DESC, rec.lane, rec.score DESC, rec.id"
@@ -175,7 +178,19 @@ def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
 
 
 def register(app, templates, db: DB, clock) -> None:
-    """GET routes only: these pages change nothing (M1.10)."""
+    """GET routes only: these pages change nothing (M1.10), apart from an explanation's first-shown time."""
+
+    def _with_explanation(request: Request, ctx: dict[str, Any], base: str) -> None:
+        """The written explanation (pick-explainer T10): stored text rendered now; nothing waits on the model."""
+        from .views_explain import explanation_context, mark_shown
+        svc = getattr(request.app.state, "explainer", None)
+        now = clock()
+        try:                                    # never a broken why page (G2): without the area, it's as before
+            ctx["exp"] = explanation_context(db, svc, ctx["x"], base=base, now=now)
+            mark_shown(svc, ctx["exp"], now)
+        except Exception:
+            log.exception("explainer: the explanation area failed; the why page renders without it")
+            ctx["exp"] = None
 
     @app.get("/picks")
     def picks(request: Request, lane: str = "", status: str = "", live: int = 1,
@@ -189,6 +204,7 @@ def register(app, templates, db: DB, clock) -> None:
             ctx = why_context(db, rec_id=rec_id)
         except LookupError:
             raise HTTPException(404, "no such pick") from None
+        _with_explanation(request, ctx, f"/picks/{rec_id}")
         return templates.TemplateResponse(request, "picks_why.html", ctx)
 
     @app.get("/runs/{run_id}/why/{media_type}/{tmdb_id}")
@@ -202,6 +218,7 @@ def register(app, templates, db: DB, clock) -> None:
             raise HTTPException(404, "no such run") from None
         if ctx["x"]["outcome"] == "unknown" and ctx["x"]["rec_id"] is None:
             raise HTTPException(404, "that title isn't in this run")
+        _with_explanation(request, ctx, f"/runs/{run_id}/why/{media_type}/{tmdb_id}")
         return templates.TemplateResponse(request, "picks_why.html", ctx)
 
     @app.get("/runs/{run_id}")

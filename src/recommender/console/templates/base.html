@@ -6,6 +6,7 @@
   <meta name="csrf-token" content="{{ csrf_token() }}">
   <title>{% block title %}Recommender console{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', path='console.css') }}">
+  {% block head %}{% endblock %}
 </head>
 {# htmx sends this header on every request it makes; plain forms use {% from "_forms.html" import csrf_field %}{{ csrf_field() }}. #}
 <body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>

@@ -39,6 +39,7 @@ opening for 10 minutes (the batch retry rule, T9); failures on our side (busy, e
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -293,7 +294,20 @@ class ExplainService:
         in the next window (§2.5); a click on a withheld pick changes it only through Try again (a rewrite)."""
         r = store.current_for(self.db.conn, *key)
         return bool(r and r["facts_hash"] == facts_hash and r["prompt_version"] == prompt.PROMPT_VERSION
-                    and (not ok_only or r["why_status"] == "ok"))
+                    and (not ok_only or r["why_status"] == "ok") and not self._drifted(r))
+
+    @staticmethod
+    def _drifted(row: dict[str, Any]) -> bool:
+        """An ok row whose stored template, rendered today from the facts it was written from, no longer gives the
+        text the checks passed (`why_text`), e.g. render.py's wording changed: not current, so it's replaced (one
+        rule for the page, open_pick, a unit's skip and the batch; T10 re-check). Unrenderable counts as drifted."""
+        if row.get("why_status") != "ok" or row.get("why_text") is None:
+            return False
+        try:
+            template, payload = json.loads(row["why_template"]), json.loads(row["based_on"])
+            return render.plain(render.render_why(template, payload)) != row["why_text"]
+        except (TypeError, ValueError, KeyError, AttributeError):
+            return True
 
     def _finish(self, attempt: int, outcome: str, calls: int, detail: str | None) -> None:
         try:
@@ -322,23 +336,36 @@ class ExplainService:
         if row and row["why_status"] != "ok" and row["origin"] == "rewrite":
             why_row = next((r for r in rows[1:] if r["why_status"] == "ok" and r["facts_hash"] == row["facts_hash"]), row)
         def old(r):
-            return bool(r and (r["facts_hash"] != facts_hash or r["prompt_version"] != prompt.PROMPT_VERSION))
+            return bool(r and (r["facts_hash"] != facts_hash or r["prompt_version"] != prompt.PROMPT_VERSION
+                               or self._drifted(r)))
         return {"row": row, "why_row": why_row, "stale": old(row), "why_stale": old(why_row),
                 "job": self.job(run_id, media_type, tmdb_id)}
 
-    def open_pick(self, run_id: int, media_type: str, tmdb_id: int, facts_hash: str) -> dict[str, Any]:
-        """A why page opening: queue a unit when there is no current explanation, or it's stale (E4.2, E5.5)."""
-        s = self.shown(run_id, media_type, tmdb_id, facts_hash)
+    def opening(self, s: dict[str, Any], now: float) -> str:
+        """What opening the pick does, given `shown(...)`: one rule for the service and the page (T10 review).
+        "current" (nothing to write), "active" (queued or writing), "limit" (today's units are used up),
+        "held" (a model failure less than 10 minutes ago), "skipped" (can't be explained), else "queue". A
+        failure on our side (busy, error, not_saved) never holds."""
         job = s["job"]
-        now = self.clock()
-        limited = job and job.state == "limit" and job.detail == str(store.day_start(now))
-        # a model failure waits 10 minutes (or Try again); a failure on our side never blocks (E5.1)
-        held = job and job.state == "no_answer" and job.detail not in OUR_SIDE \
-            and job.finished_at is not None and now - job.finished_at < NO_ANSWER_HOLD_S
-        if (s["row"] is None or s["stale"]) and not (job and job.state in ("queued", "writing")) \
-                and not limited and not held:
-            if not self._pruned(run_id):
-                s["job"] = self.request(run_id, media_type, tmdb_id, "on_demand")
+        if job is not None and job.state in ("queued", "writing"):
+            return "active"
+        if s["row"] is not None and not s["stale"]:
+            return "current"
+        if job is not None and job.state == "limit" and job.detail == str(store.day_start(now)):
+            return "limit"
+        if job is not None and job.state == "no_answer" and job.detail not in OUR_SIDE \
+                and job.finished_at is not None and now - job.finished_at < NO_ANSWER_HOLD_S:
+            return "held"
+        if job is not None and job.state == "skipped":
+            return "skipped"
+        return "queue"
+
+    def open_pick(self, run_id: int, media_type: str, tmdb_id: int, facts_hash: str) -> dict[str, Any]:
+        """A why page opening: queue a unit when there is no current explanation, or it's stale (E4.2, E5.5),
+        unless `opening` says otherwise."""
+        s = self.shown(run_id, media_type, tmdb_id, facts_hash)
+        if self.opening(s, self.clock()) == "queue" and not self._pruned(run_id):
+            s["job"] = self.request(run_id, media_type, tmdb_id, "on_demand")
         return s
 
     # --- bulk and switches ------------------------------------------------------------------------------
@@ -461,7 +488,7 @@ class ExplainService:
         if r["facts_hash"] != build_facts(self.db, x)["facts_hash"]:
             return "todo"                               # outdated (E5.1 "or with an outdated one")
         if r["why_status"] == "ok":
-            return "settled"
+            return "todo" if self._drifted(dict(r)) else "settled"
         withheld = self.db.conn.execute(
             "SELECT COUNT(*) FROM explanation WHERE run_id = ? AND media_type = ? AND tmdb_id = ? AND facts_hash = ?"
             " AND prompt_version = ? AND why_status = 'withheld'", key + (r["facts_hash"], prompt.PROMPT_VERSION)).fetchone()[0]
