@@ -11,7 +11,12 @@ Routes, for live picks (`/picks/{rec_id}/explanation…`) and for dry-run and pr
 - `POST …/explanation/write`: on load: queue a unit if there's no current explanation (`open_pick`);
 - `POST …/explanation/again`: Try again: a rewrite when the shown explanation is current (a withheld one), else
   a fresh unit (an on-demand request bypasses the 10-minute hold after a model failure);
-- `POST …/explanation/rewrite`: Rewrite (T11 limits how often).
+- `POST …/explanation/rewrite`: Rewrite (a unit like any other: the daily limit applies, one per pick at a time).
+
+T11 (plan §2.7): `POST /explanations/{id}/flag` (part, optional one-line note ≤ 500 chars; the why flag goes on
+the row whose why text is shown, the About flag on the latest row), `POST /explanations/about` (the switch),
+`POST /explanations/write-missing` (the backfill button) and `GET /explanations` (usage, follow-ups, X1, X2,
+X2b). These write only the v6 tables and `kv.explain_about` (E6.3).
 Only picks of their run get an explanation (`is_pick`); anything else is a 404 (an error fragment, which the
 page's htmx config swaps in). With the explainer off there's no explanation area and these routes are 404 (the
 why page's order changed for everyone: the template reason now sits under "What viewers see", E3.3).
@@ -36,8 +41,8 @@ import math
 import sqlite3
 from typing import Any
 
-from fastapi import HTTPException, Path, Request
-from fastapi.responses import HTMLResponse
+from fastapi import Form, HTTPException, Path, Query, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ..db import DB
 from ..explain import explain
@@ -52,6 +57,10 @@ from .views_picks import MAX_ID
 log = logging.getLogger(__name__)
 
 POLL_S = 75                                         # the page stops polling after this (the unit carries on)
+NOTE_MAX = 500
+RATES_DAYS = 28                                     # X2 / X2b over the last four weeks
+X1_HOURS = 2
+X2B_WARN = 0.2                                      # above 1 in 5 About parts flagged: consider turning About off
 SHOWN_BUSY_MS = 1000
 WITHHELD = "An explanation was written but withheld: it mentioned something not in the records."
 UNAVAILABLE = "Explanation unavailable: the model didn't answer. The facts below are the full record."
@@ -142,9 +151,78 @@ def explanation_context(db: DB, svc: Any, x: dict[str, Any], *, base: str, now: 
         if job is not None and job.state == "no_answer" and job.detail in OUR_SIDE:
             e["state"] = e["state"] or "not_saved"
         e["state"] = e["state"] or "writing"
+    if row is not None and job is not None and job.origin == "rewrite" and not s["stale"] and e["state"] is None:
+        if job.state == "no_answer":                    # say a Rewrite failed (and whose side); the old text stays
+            e["state"] = "rewrite_not_saved" if job.detail in OUR_SIDE else "rewrite_failed"
+        elif job.state == "limit" and job.detail == str(store.day_start(now)):
+            e["state"], e["can_rewrite"] = "rewrite_limited", False   # refused by the limit: no dead button today
+    flags = {}
+    ids = [i for i in (row["id"] if row else None, why_row["id"] if why_row else None) if i is not None]
+    if ids:
+        flags = {(f[0], f[1]) for f in db.conn.execute(
+            f"SELECT explanation_id, part FROM explanation_flag WHERE explanation_id IN ({','.join('?' * len(ids))})", ids)}
+    if e["why"] is not None:
+        e["why"]["flagged"] = (why_row["id"], "why") in flags
+        e["why"]["id"] = why_row["id"]
+    if e["about"] is not None:
+        e["about"]["flagged"] = (row["id"], "about") in flags
+        e["about"]["id"] = row["id"]
     e["marks"] = {"why": why_row is not None and e["why"] is not None and why_row.get("first_shown_at") is None,
                   "about": row is not None and e["about"] is not None and row.get("about_shown_at") is None}
     return e
+
+
+def clean_note(note: str | None) -> str | None:
+    """One line, at most 500 characters (E6.1); empty means no note."""
+    text = " ".join((note or "").split())[:NOTE_MAX]
+    return text or None
+
+
+def explanations_context(db: DB, svc: Any, now: float) -> dict[str, Any]:  # noqa: C901
+    """/explanations: today's units, per live run the follow-up line and X1, X2 and X2b over 4 weeks, the About
+    switch and the Write-missing count."""
+    since = now - RATES_DAYS * 86400
+    r = store.rates(db.conn, since)
+    units = r["units"]
+    withheld = units.get("withheld", 0)
+    written = withheld + units.get("ok", 0)             # X2's denominator: units that wrote something (T11 review)
+    no_answer = units.get("no_answer", 0) + units.get("not_saved", 0)
+    first = db.conn.execute("SELECT MIN(created_at) FROM explanation").fetchone()[0]
+    runs = []
+    for run in db.conn.execute(
+            "SELECT id, finished_at FROM run r WHERE kind = 'run' AND status = 'ok' AND finished_at IS NOT NULL"
+            " AND EXISTS (SELECT 1 FROM recommendation rec WHERE rec.run_id = r.id)"
+            " ORDER BY finished_at DESC LIMIT 8"):
+        picks = db.conn.execute("SELECT COUNT(*) FROM recommendation WHERE run_id = ?", (run["id"],)).fetchone()[0]
+        ready = db.conn.execute(
+            "SELECT COUNT(DISTINCT rec.id) FROM recommendation rec JOIN explanation e ON e.run_id = rec.run_id"
+            " AND e.media_type = rec.media_type AND e.tmdb_id = rec.tmdb_id"
+            " WHERE rec.run_id = ? AND e.why_status = 'ok' AND e.created_at <= ?",
+            (run["id"], run["finished_at"] + X1_HOURS * 3600)).fetchone()[0]
+        live = svc.followup(run["id"]) if svc is not None else None   # computed now, for every run (T11 review)
+        stored = db.conn.execute("SELECT detail FROM run_followup WHERE run_id = ? AND kind = 'explain'",
+                                 (run["id"],)).fetchone()
+        line = live[1] if live else (stored[0] if stored else "no follow-up line (the explainer is off)")
+        before = first is None or run["finished_at"] + X1_HOURS * 3600 < first
+        runs.append({"id": run["id"], "day": _day(run["finished_at"]), "picks": picks, "ready": ready,
+                     "x1": round(100 * ready / picks), "before": before, "line": line})
+
+    def share(a: int, b: int) -> str:
+        return f"{a} of {b}" + (f" ({round(100 * a / b)}%)" if b else "")
+    about_rate = r["about_flagged"] / r["about_shown"] if r["about_shown"] else 0.0
+    return {"on": svc is not None,
+            "today": store.units_today(db.conn, now), "limit": svc.cfg.explain.daily_limit if svc else None,
+            "runs": runs,
+            "x2_withheld": share(withheld, written), "no_answer": no_answer,
+            "x2_flagged": share(r["why_flagged"], r["why_shown"]),
+            "x2b": share(r["about_flagged"], r["about_shown"]),
+            "x2b_warn": r["about_shown"] >= 5 and about_rate > X2B_WARN and bool(svc and svc.about_on()),
+            "about_on": svc.about_on() if svc else None,
+            "flags": [dict(f) for f in db.conn.execute(
+                "SELECT f.part, f.note, f.created_at, e.run_id, e.media_type, e.tmdb_id FROM explanation_flag f"
+                " JOIN explanation e ON e.id = f.explanation_id WHERE f.created_at >= ? ORDER BY f.id DESC LIMIT 20",
+                (since,))],
+            "missing": svc.missing_count() if svc else None, "days": RATES_DAYS}
 
 
 def mark_shown(svc: Any, e: dict[str, Any] | None, now: float) -> None:
@@ -193,7 +271,7 @@ def register(app, templates, db: DB, clock) -> None:
         return templates.TemplateResponse(request, "_explanation.html",
                                           {"e": {"state": "error", "message": message, "base": ""}}, status_code=status)
 
-    def fragment(request: Request, svc, x, base, *, t0=None, just_queued=False):
+    def fragment(request: Request, svc, x, base, *, t0=None, just_queued=False, notice=None):
         now = clock()
         if t0 is None or not math.isfinite(t0):
             t0 = None
@@ -211,6 +289,7 @@ def register(app, templates, db: DB, clock) -> None:
             mark_shown(svc, e, now)
         except Exception:
             log.exception("explainer: first-shown time not recorded")
+        e["notice"] = notice
         return templates.TemplateResponse(request, "_explanation.html", {"e": e})
 
     def act(request: Request, x, base, action: str):
@@ -263,3 +342,69 @@ def register(app, templates, db: DB, clock) -> None:
                           response_class=HTMLResponse, name=f"explanation_{action}_rec")
         app.add_api_route(f"/runs/{{run_id}}/why/{{media_type}}/{{tmdb_id}}/explanation/{action}", run_post,
                           methods=["POST"], response_class=HTMLResponse, name=f"explanation_{action}_run")
+
+    # --- T11: flags, the About switch, write missing, the page ------------------------------------------
+
+    def pick_base(run_id: int, media_type: str, tmdb_id: int) -> tuple[dict[str, Any], str]:
+        rec = db.conn.execute("SELECT id FROM recommendation WHERE run_id = ? AND media_type = ? AND tmdb_id = ?",
+                              (run_id, media_type, tmdb_id)).fetchone()
+        return from_rec(rec[0]) if rec else from_run(run_id, media_type, tmdb_id)
+
+    @app.post("/explanations/{explanation_id}/flag", response_class=HTMLResponse)
+    def flag(request: Request, explanation_id: int = Path(ge=1, le=MAX_ID), part: str = Form(...),
+             note: str = Form("")) -> Any:
+        svc = service(request)
+        if part not in ("why", "about"):
+            raise HTTPException(422, "part must be why or about")
+        row = db.conn.execute("SELECT id, run_id, media_type, tmdb_id, why_status, about_status FROM explanation"
+                              " WHERE id = ?", (explanation_id,)).fetchone()
+        if row is None or (part == "why" and row["why_status"] != "ok") or \
+                (part == "about" and row["about_status"] not in ("ok", "unknown_film")):
+            return error(request, "That part isn't shown, so it can't be flagged.", 404)
+        text = clean_note(note)
+        x, base = pick_base(row["run_id"], row["media_type"], row["tmdb_id"])
+        try:
+            svc.store.write_now(lambda c: store.add_flag(c, explanation_id, part, text, clock()), busy_ms=2000)
+        except sqlite3.OperationalError as err:
+            if not is_busy(err):
+                raise
+            # the text and the form stay; nothing was saved (checklist T32)
+            return fragment(request, svc, x, base,
+                            notice="The database is busy (probably the Monday run): the flag wasn't saved. Try again.")
+        log.info("explainer: owner flagged the %s part of explanation %s", part, explanation_id)
+        return fragment(request, svc, x, base)
+
+    @app.post("/explanations/about")
+    def about_switch(request: Request, on: str = Form(...)) -> Any:
+        svc = service(request)
+        if on not in ("on", "off"):
+            raise HTTPException(422, "on or off")
+        try:
+            svc.set_about(on == "on")
+        except sqlite3.OperationalError as err:
+            if not is_busy(err):
+                raise
+            return RedirectResponse("/explanations?done=busy", status_code=303)
+        return RedirectResponse(f"/explanations?done=about_{on}", status_code=303)
+
+    @app.post("/explanations/write-missing")
+    def write_missing(request: Request) -> Any:
+        svc = service(request)
+        r = svc.write_missing()
+        log.info("explainer: owner queued %s missing explanations (%s over today's limit)", r["queued"], r["over_limit"])
+        return RedirectResponse(f"/explanations?done=queued&n={r['queued']}&over={r['over_limit']}", status_code=303)
+
+    DONE = {"about_on": "The About part is on. Picks written while it was off get one when rewritten or when their"
+                        " facts change.", "about_off": "The About part is off (stored ones are hidden too).",
+            "busy": "The database is busy (probably the Monday run): nothing was changed. Try again in a minute."}
+
+    @app.get("/explanations")
+    def explanations_page(request: Request, done: str = "", n: int = Query(0, ge=0, le=MAX_ID),
+                          over: int = Query(0, ge=0, le=MAX_ID)) -> Any:
+        svc = getattr(request.app.state, "explainer", None)
+        ctx = explanations_context(db, svc, clock())
+        if done == "queued":
+            ctx["done"] = f"Queued {n} explanation(s)." + (f" {over} more are over today's limit." if over else "")
+        else:
+            ctx["done"] = DONE.get(done)
+        return templates.TemplateResponse(request, "explanations.html", ctx)

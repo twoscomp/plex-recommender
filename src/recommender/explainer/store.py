@@ -107,15 +107,17 @@ def rates(conn: sqlite3.Connection, since: float) -> dict[str, Any]:
                                            " GROUP BY outcome", (since,))}
     shown_why = conn.execute("SELECT COUNT(*) FROM explanation WHERE why_status = 'ok' AND first_shown_at >= ?",
                              (since,)).fetchone()[0]
-    shown_about = conn.execute("SELECT COUNT(*) FROM explanation WHERE about_status = 'ok' AND about_shown_at >= ?",
-                               (since,)).fetchone()[0]
+    # About parts shown include "the model has no description" (unknown_film): the page shows and flags those too
+    shown_about = conn.execute("SELECT COUNT(*) FROM explanation WHERE about_status IN ('ok', 'unknown_film')"
+                               " AND about_shown_at >= ?", (since,)).fetchone()[0]
     # the same population as "shown": a part's flags count only for parts shown since the cutoff, once each
     why_flagged = conn.execute(
         "SELECT COUNT(DISTINCT f.explanation_id) FROM explanation_flag f JOIN explanation e ON e.id = f.explanation_id"
         " WHERE f.part = 'why' AND e.why_status = 'ok' AND e.first_shown_at >= ?", (since,)).fetchone()[0]
     about_flagged = conn.execute(
         "SELECT COUNT(DISTINCT f.explanation_id) FROM explanation_flag f JOIN explanation e ON e.id = f.explanation_id"
-        " WHERE f.part = 'about' AND e.about_status = 'ok' AND e.about_shown_at >= ?", (since,)).fetchone()[0]
+        " WHERE f.part = 'about' AND e.about_status IN ('ok', 'unknown_film') AND e.about_shown_at >= ?",
+        (since,)).fetchone()[0]
     return {"units": by, "why_shown": shown_why, "why_flagged": why_flagged,
             "about_shown": shown_about, "about_flagged": about_flagged}
 

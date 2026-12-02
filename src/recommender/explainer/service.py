@@ -370,8 +370,9 @@ class ExplainService:
 
     # --- bulk and switches ------------------------------------------------------------------------------
 
-    def write_missing(self, origin: str = "backfill") -> dict[str, int]:
-        """Queue every live pick without an explanation (newest run first), at most today's remaining units."""
+    def _missing(self) -> tuple[list[Key], list[Key], int]:
+        """Live picks with no explanation row (newest run first), those not already queued, and today's room:
+        the one selection behind both the /explanations count and the button (T11 review)."""
         left = max(0, self.cfg.explain.daily_limit - store.units_today(self.db.conn, self.clock()) - self.queued())
         missing = [tuple(r) for r in self.db.conn.execute(
             "SELECT rec.run_id, rec.media_type, rec.tmdb_id FROM recommendation rec JOIN run r ON r.id = rec.run_id"
@@ -379,6 +380,17 @@ class ExplainService:
             " AND e.media_type = rec.media_type AND e.tmdb_id = rec.tmdb_id)"
             " ORDER BY r.started_at DESC, rec.lane, rec.score DESC, rec.id")]
         todo = [k for k in missing if not ((j := self.job(*k)) and j.state in ("queued", "writing"))]
+        return missing, todo, left
+
+    def missing_count(self) -> dict[str, int]:
+        """What "Write missing explanations now" would queue, without queueing (the /explanations page's count)."""
+        missing, todo, left = self._missing()
+        return {"missing": len(missing), "queued": len(missing) - len(todo), "would_queue": min(left, len(todo)),
+                "left_today": left, "limit_caps": len(todo) > left}
+
+    def write_missing(self, origin: str = "backfill") -> dict[str, int]:
+        """Queue every live pick without an explanation (newest run first), at most today's remaining units."""
+        missing, todo, left = self._missing()
         for key in todo[:left]:
             self.request(*key, origin=origin)
         return {"missing": len(missing), "queued": min(left, len(todo)), "over_limit": max(0, len(todo) - left)}

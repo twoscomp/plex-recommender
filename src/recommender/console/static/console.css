@@ -38,3 +38,6 @@ nav.pager { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; ma
 .explanation .small { font-size: .85em; }
 .explanation .why, .explanation .about { max-width: 70ch; }
 .explanation button.secondary { opacity: .85; }
+.explanation .flagged { color: var(--gap, #a33); font-size: .85em; }
+.explanation details.flag { font-size: .85em; }
+.explanation details.flag input[type=text] { width: 100%; max-width: 40ch; }

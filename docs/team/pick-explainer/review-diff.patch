@@ -1,1344 +1,1088 @@
 diff --git a/src/recommender/console/static/console.css b/src/recommender/console/static/console.css
-index 53dcb55..349f8cd 100644
+index 349f8cd..dce78d8 100644
 --- a/src/recommender/console/static/console.css
 +++ b/src/recommender/console/static/console.css
-@@ -35,3 +35,6 @@ form.result { display: block; margin: .4rem 0; }
- .cols.two { grid-template-columns: 1fr 1fr; }
- @media (max-width: 600px) { .cols.two { grid-template-columns: 1fr; } }
- nav.pager { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; margin-bottom: .5rem; }
-+.explanation .small { font-size: .85em; }
-+.explanation .why, .explanation .about { max-width: 70ch; }
-+.explanation button.secondary { opacity: .85; }
+@@ -38,3 +38,6 @@ nav.pager { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; ma
+ .explanation .small { font-size: .85em; }
+ .explanation .why, .explanation .about { max-width: 70ch; }
+ .explanation button.secondary { opacity: .85; }
++.explanation .flagged { color: var(--gap, #a33); font-size: .85em; }
++.explanation details.flag { font-size: .85em; }
++.explanation details.flag input[type=text] { width: 100%; max-width: 40ch; }
+diff --git a/src/recommender/console/templates/_explanation.html b/src/recommender/console/templates/_explanation.html
+index 72eb585..d3c838f 100644
+--- a/src/recommender/console/templates/_explanation.html
++++ b/src/recommender/console/templates/_explanation.html
+@@ -1,5 +1,13 @@
+ {# The why page's written explanation (pick-explainer T10). Rendered in the page and as an htmx fragment.
+    Every segment is autoescaped text; titles in <em>. No inline script or style (CSP). #}
++{% macro flag(part, item) %}{% if e.poll %}{% elif item.flagged %}<p class="flagged">Flagged by you</p>{% else %}
++<details class="flag"><summary>Flag as wrong</summary>
++  <form hx-post="/explanations/{{ item.id }}/flag" hx-target="#explanation" hx-swap="outerHTML">
++    <input type="hidden" name="part" value="{{ part }}">
++    <label>Note (optional) <input type="text" name="note" maxlength="500"></label>
++    <button type="submit">Flag the {{ "About" if part == "about" else "why" }} part</button>
++  </form>
++</details>{% endif %}{% endmacro %}
+ {% macro segs(items) %}{% for kind, t in items %}{% if kind == "title" %}<em>{{ t }}</em>{% else %}{{ t }}{% endif %}{% endfor %}{% endmacro %}
+ {% if e.state == "error" %}
+ <section id="explanation" class="explanation"><h2>Why it was picked</h2><p class="gap">{{ e.message }}</p></section>
+@@ -11,18 +19,27 @@
+   <h2>About the film</h2>
+   <p class="muted small">About the film: the model's own description, not checked against the records · {{ e.about.label }}</p>
+   <p class="about">{{ e.about.text }}</p>
++  {{ flag("about", e.about) }}
+   {% endif %}
+   <h2>Why it was picked</h2>
++  {% if e.notice %}<p class="gap" role="status">{{ e.notice }}</p>{% endif %}
+   {% if e.why %}
+   <p class="why">{{ segs(e.why.segments) }}</p>
+   {% if e.why.viewers %}<p class="viewers"><span class="muted">From the viewing records:</span> {{ segs(e.why.viewers) }}</p>{% endif %}
+   <p class="muted small">{{ e.why.label }}{% if e.why.stale %} · <span class="gap">Written from an older version of the facts</span>{% endif %}</p>
+   <details class="basis"><summary>Based on</summary><ul>{% for line in e.why.based_on %}<li>{{ line }}</li>{% endfor %}</ul></details>
++  {{ flag("why", e.why) }}
+   {% endif %}
+   {% if e.state == "withheld" %}
+   <p class="gap">An explanation was written but withheld: it mentioned something not in the records.</p>
+   {% elif e.state == "rewrite_withheld" %}
+   <p class="gap">A rewrite was written but withheld: it mentioned something not in the records. The earlier explanation is shown.</p>
++  {% elif e.state == "rewrite_failed" %}
++  <p class="gap">The rewrite got no answer from the model; the earlier explanation is shown.</p>
++  {% elif e.state == "rewrite_not_saved" %}
++  <p class="gap">The rewrite wasn't saved (a problem on the console's side); the earlier explanation is shown.</p>
++  {% elif e.state == "rewrite_limited" %}
++  <p class="gap">Today's limit of {{ e.limit }} explanations is used up, so the rewrite wasn't written; the earlier explanation is shown.</p>
+   {% elif e.state == "not_saved" %}
+   <p class="muted">The last explanation wasn't saved (a problem on the console's side). Writing it again…</p>
+   {% elif e.state == "writing" %}
+@@ -36,7 +53,7 @@
+   {% elif e.state == "skipped" %}
+   <p class="gap">This pick's details are no longer stored, so it can't be explained.</p>
+   {% endif %}
+-  {% if e.state in ("withheld", "rewrite_withheld", "no_answer") and not e.write %}
++  {% if e.state in ("withheld", "rewrite_withheld", "rewrite_failed", "rewrite_not_saved", "no_answer") and not e.write %}
+   <p><button type="button" hx-post="{{ e.base }}/explanation/again" hx-target="#explanation" hx-swap="outerHTML">Try again</button></p>
+   {% elif e.why and e.can_rewrite and not e.poll %}
+   <p><button type="button" class="secondary" hx-post="{{ e.base }}/explanation/rewrite" hx-target="#explanation" hx-swap="outerHTML">Rewrite</button></p>
 diff --git a/src/recommender/console/templates/base.html b/src/recommender/console/templates/base.html
-index 06e5cab..6d0fa6a 100644
+index 6d0fa6a..3bf1b46 100644
 --- a/src/recommender/console/templates/base.html
 +++ b/src/recommender/console/templates/base.html
-@@ -6,6 +6,7 @@
-   <meta name="csrf-token" content="{{ csrf_token() }}">
-   <title>{% block title %}Recommender console{% endblock %}</title>
-   <link rel="stylesheet" href="{{ url_for('static', path='console.css') }}">
-+  {% block head %}{% endblock %}
- </head>
- {# htmx sends this header on every request it makes; plain forms use {% from "_forms.html" import csrf_field %}{{ csrf_field() }}. #}
+@@ -12,7 +12,7 @@
  <body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>
-diff --git a/src/recommender/console/templates/picks_why.html b/src/recommender/console/templates/picks_why.html
-index 3b7ddef..c47b950 100644
---- a/src/recommender/console/templates/picks_why.html
-+++ b/src/recommender/console/templates/picks_why.html
-@@ -1,6 +1,13 @@
- {% extends "base.html" %}
- {% block title %}Why {{ x.title }} · Recommender console{% endblock %}
- {% macro show(v) %}{% if v is string %}<span class="gap">{{ v }}</span>{% else %}{{ v }}{% endif %}{% endmacro %}
-+{% block head %}{% if exp %}
-+  {# htmx (vendored, from self): its indicator CSS is an inline style the CSP blocks, so it's off; no eval #}
-+  {# responseHandling: error fragments (4xx/5xx) are swapped in too, so a failed request never leaves
-+     "Writing an explanation…" on screen #}
-+  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"responseHandling":[{"code":"204","swap":false},{"code":"[2345]..","swap":true}]}'>
-+  <script src="/static/vendor/htmx.min.js" defer></script>
-+{% endif %}{% endblock %}
- {% block content %}
- {% if nav %}<nav class="pager"><span class="muted">{{ nav.label }}</span>
-   {% if nav.prev %}<a href="{{ nav.prev.href }}" rel="prev">← Previous: {{ nav.prev.title }}</a>{% endif %}
-@@ -9,7 +16,6 @@
- <h1>{{ x.title }} ({% if x.year is number %}{{ x.year }}{% else %}{{ show(x.year) }}{% endif %})</h1>
- {% if not_live %}<p class="notlive">Not live: this is from a {{ x.run_kind }}. Nothing was added.</p>{% endif %}
- <p class="muted">{{ library }} · <a href="/runs/{{ x.run_id }}">run {{ x.run_id }}</a> ({{ x.run_kind }}, {{ x.run_trigger }}, {{ x.run_started }}) · lineage {{ x.lineage }} · {{ x.outcome }}{% if x.drop_reason != "not dropped" %}: {{ x.drop_reason }}{% endif %}</p>
--<p class="reason">{{ x.reason }}</p>
- {% if x.rec_id %}<p><a href="/graph?rec={{ x.rec_id }}">Lineage graph</a></p>{% endif %}
- 
- <h2>From TMDB</h2>
-@@ -18,6 +24,11 @@
- <p>{% if tmdb.overview %}{{ tmdb.overview }}{% else %}<span class="gap">TMDB has no description for this title.</span>{% endif %}</p>
- {% endif %}
- 
-+{% if exp %}{% with e = exp %}{% include "_explanation.html" %}{% endwith %}{% endif %}
+   <header>
+     <a class="brand" href="/">Recommender console</a>
+-    <nav><a href="/picks">Picks</a> <a href="/scoreboard">Scoreboard</a> <a href="/taste">Taste</a> <a href="/feedback">Feedback</a> <a href="/identity">Identity</a> <a href="/rules">Rules</a></nav>
++    <nav><a href="/picks">Picks</a> <a href="/scoreboard">Scoreboard</a> <a href="/taste">Taste</a> <a href="/feedback">Feedback</a> <a href="/identity">Identity</a> <a href="/rules">Rules</a> <a href="/explanations">Explanations</a></nav>
+   </header>
+   <main>
+     {% block content %}{% endblock %}
+diff --git a/src/recommender/console/views_explain.py b/src/recommender/console/views_explain.py
+index 3842fcb..6243386 100644
+--- a/src/recommender/console/views_explain.py
++++ b/src/recommender/console/views_explain.py
+@@ -11,7 +11,12 @@ Routes, for live picks (`/picks/{rec_id}/explanation…`) and for dry-run and pr
+ - `POST …/explanation/write`: on load: queue a unit if there's no current explanation (`open_pick`);
+ - `POST …/explanation/again`: Try again: a rewrite when the shown explanation is current (a withheld one), else
+   a fresh unit (an on-demand request bypasses the 10-minute hold after a model failure);
+-- `POST …/explanation/rewrite`: Rewrite (T11 limits how often).
++- `POST …/explanation/rewrite`: Rewrite (a unit like any other: the daily limit applies, one per pick at a time).
 +
-+<h2>What viewers see</h2>
-+<p class="reason">{{ x.reason }}</p>
-+
- <h2>Score</h2>
- <p>{{ "%.4f"|format(x.score) if x.score is number else x.score }} ·
-   rank {% if x.rank is mapping %}{{ x.rank.rank }} of {{ x.rank.of }}{% else %}{{ show(x.rank) }}{% endif %}
-diff --git a/src/recommender/console/views_picks.py b/src/recommender/console/views_picks.py
-index 6281938..05486cf 100644
---- a/src/recommender/console/views_picks.py
-+++ b/src/recommender/console/views_picks.py
-@@ -14,6 +14,7 @@ from __future__ import annotations
- 
- import datetime as dt
- import json
-+import logging
++T11 (plan §2.7): `POST /explanations/{id}/flag` (part, optional one-line note ≤ 500 chars; the why flag goes on
++the row whose why text is shown, the About flag on the latest row), `POST /explanations/about` (the switch),
++`POST /explanations/write-missing` (the backfill button) and `GET /explanations` (usage, follow-ups, X1, X2,
++X2b). These write only the v6 tables and `kv.explain_about` (E6.3).
+ Only picks of their run get an explanation (`is_pick`); anything else is a 404 (an error fragment, which the
+ page's htmx config swaps in). With the explainer off there's no explanation area and these routes are 404 (the
+ why page's order changed for everyone: the template reason now sits under "What viewers see", E3.3).
+@@ -36,8 +41,8 @@ import math
+ import sqlite3
  from typing import Any
  
- from fastapi import HTTPException, Path, Query, Request
-@@ -26,6 +27,8 @@ from ..feedback.schedule import TZ
- LIBRARIES = {"movie": "Movies", "tv": "TV", "anime_tv": "Anime", "anime_movie": "Anime Movies"}
- STATUSES = ("added", "imported", "converted", "not_converted", "failed_download")
- NOT_LIVE_KINDS = ("dry-run", "preview")
-+log = logging.getLogger(__name__)
-+
- # The picks list's order, also used by the why page's Previous / Next (E8.1): one constant each, so they agree.
- # Callers must use the aliases r (run), rec (recommendation) and c (candidate).
- LIVE_ORDER = "r.started_at DESC, rec.lane, rec.score DESC, rec.id"
-@@ -175,7 +178,19 @@ def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
+-from fastapi import HTTPException, Path, Request
+-from fastapi.responses import HTMLResponse
++from fastapi import Form, HTTPException, Path, Query, Request
++from fastapi.responses import HTMLResponse, RedirectResponse
+ 
+ from ..db import DB
+ from ..explain import explain
+@@ -52,6 +57,10 @@ from .views_picks import MAX_ID
+ log = logging.getLogger(__name__)
+ 
+ POLL_S = 75                                         # the page stops polling after this (the unit carries on)
++NOTE_MAX = 500
++RATES_DAYS = 28                                     # X2 / X2b over the last four weeks
++X1_HOURS = 2
++X2B_WARN = 0.2                                      # above 1 in 5 About parts flagged: consider turning About off
+ SHOWN_BUSY_MS = 1000
+ WITHHELD = "An explanation was written but withheld: it mentioned something not in the records."
+ UNAVAILABLE = "Explanation unavailable: the model didn't answer. The facts below are the full record."
+@@ -142,11 +151,80 @@ def explanation_context(db: DB, svc: Any, x: dict[str, Any], *, base: str, now:
+         if job is not None and job.state == "no_answer" and job.detail in OUR_SIDE:
+             e["state"] = e["state"] or "not_saved"
+         e["state"] = e["state"] or "writing"
++    if row is not None and job is not None and job.origin == "rewrite" and not s["stale"] and e["state"] is None:
++        if job.state == "no_answer":                    # say a Rewrite failed (and whose side); the old text stays
++            e["state"] = "rewrite_not_saved" if job.detail in OUR_SIDE else "rewrite_failed"
++        elif job.state == "limit" and job.detail == str(store.day_start(now)):
++            e["state"], e["can_rewrite"] = "rewrite_limited", False   # refused by the limit: no dead button today
++    flags = {}
++    ids = [i for i in (row["id"] if row else None, why_row["id"] if why_row else None) if i is not None]
++    if ids:
++        flags = {(f[0], f[1]) for f in db.conn.execute(
++            f"SELECT explanation_id, part FROM explanation_flag WHERE explanation_id IN ({','.join('?' * len(ids))})", ids)}
++    if e["why"] is not None:
++        e["why"]["flagged"] = (why_row["id"], "why") in flags
++        e["why"]["id"] = why_row["id"]
++    if e["about"] is not None:
++        e["about"]["flagged"] = (row["id"], "about") in flags
++        e["about"]["id"] = row["id"]
+     e["marks"] = {"why": why_row is not None and e["why"] is not None and why_row.get("first_shown_at") is None,
+                   "about": row is not None and e["about"] is not None and row.get("about_shown_at") is None}
+     return e
  
  
- def register(app, templates, db: DB, clock) -> None:
--    """GET routes only: these pages change nothing (M1.10)."""
-+    """GET routes only: these pages change nothing (M1.10), apart from an explanation's first-shown time."""
++def clean_note(note: str | None) -> str | None:
++    """One line, at most 500 characters (E6.1); empty means no note."""
++    text = " ".join((note or "").split())[:NOTE_MAX]
++    return text or None
 +
-+    def _with_explanation(request: Request, ctx: dict[str, Any], base: str) -> None:
-+        """The written explanation (pick-explainer T10): stored text rendered now; nothing waits on the model."""
-+        from .views_explain import explanation_context, mark_shown
++
++def explanations_context(db: DB, svc: Any, now: float) -> dict[str, Any]:  # noqa: C901
++    """/explanations: today's units, per live run the follow-up line and X1, X2 and X2b over 4 weeks, the About
++    switch and the Write-missing count."""
++    since = now - RATES_DAYS * 86400
++    r = store.rates(db.conn, since)
++    units = r["units"]
++    withheld = units.get("withheld", 0)
++    written = withheld + units.get("ok", 0)             # X2's denominator: units that wrote something (T11 review)
++    no_answer = units.get("no_answer", 0) + units.get("not_saved", 0)
++    first = db.conn.execute("SELECT MIN(created_at) FROM explanation").fetchone()[0]
++    runs = []
++    for run in db.conn.execute(
++            "SELECT id, finished_at FROM run r WHERE kind = 'run' AND status = 'ok' AND finished_at IS NOT NULL"
++            " AND EXISTS (SELECT 1 FROM recommendation rec WHERE rec.run_id = r.id)"
++            " ORDER BY finished_at DESC LIMIT 8"):
++        picks = db.conn.execute("SELECT COUNT(*) FROM recommendation WHERE run_id = ?", (run["id"],)).fetchone()[0]
++        ready = db.conn.execute(
++            "SELECT COUNT(DISTINCT rec.id) FROM recommendation rec JOIN explanation e ON e.run_id = rec.run_id"
++            " AND e.media_type = rec.media_type AND e.tmdb_id = rec.tmdb_id"
++            " WHERE rec.run_id = ? AND e.why_status = 'ok' AND e.created_at <= ?",
++            (run["id"], run["finished_at"] + X1_HOURS * 3600)).fetchone()[0]
++        live = svc.followup(run["id"]) if svc is not None else None   # computed now, for every run (T11 review)
++        stored = db.conn.execute("SELECT detail FROM run_followup WHERE run_id = ? AND kind = 'explain'",
++                                 (run["id"],)).fetchone()
++        line = live[1] if live else (stored[0] if stored else "no follow-up line (the explainer is off)")
++        before = first is None or run["finished_at"] + X1_HOURS * 3600 < first
++        runs.append({"id": run["id"], "day": _day(run["finished_at"]), "picks": picks, "ready": ready,
++                     "x1": round(100 * ready / picks), "before": before, "line": line})
++
++    def share(a: int, b: int) -> str:
++        return f"{a} of {b}" + (f" ({round(100 * a / b)}%)" if b else "")
++    about_rate = r["about_flagged"] / r["about_shown"] if r["about_shown"] else 0.0
++    return {"on": svc is not None,
++            "today": store.units_today(db.conn, now), "limit": svc.cfg.explain.daily_limit if svc else None,
++            "runs": runs,
++            "x2_withheld": share(withheld, written), "no_answer": no_answer,
++            "x2_flagged": share(r["why_flagged"], r["why_shown"]),
++            "x2b": share(r["about_flagged"], r["about_shown"]),
++            "x2b_warn": r["about_shown"] >= 5 and about_rate > X2B_WARN and bool(svc and svc.about_on()),
++            "about_on": svc.about_on() if svc else None,
++            "flags": [dict(f) for f in db.conn.execute(
++                "SELECT f.part, f.note, f.created_at, e.run_id, e.media_type, e.tmdb_id FROM explanation_flag f"
++                " JOIN explanation e ON e.id = f.explanation_id WHERE f.created_at >= ? ORDER BY f.id DESC LIMIT 20",
++                (since,))],
++            "missing": svc.missing_count() if svc else None, "days": RATES_DAYS}
++
++
+ def mark_shown(svc: Any, e: dict[str, Any] | None, now: float) -> None:
+     """Best-effort: the first time a stored part is rendered (rates, X2b)."""
+     if not e or not e.get("ids"):
+@@ -193,7 +271,7 @@ def register(app, templates, db: DB, clock) -> None:
+         return templates.TemplateResponse(request, "_explanation.html",
+                                           {"e": {"state": "error", "message": message, "base": ""}}, status_code=status)
+ 
+-    def fragment(request: Request, svc, x, base, *, t0=None, just_queued=False):
++    def fragment(request: Request, svc, x, base, *, t0=None, just_queued=False, notice=None):
+         now = clock()
+         if t0 is None or not math.isfinite(t0):
+             t0 = None
+@@ -211,6 +289,7 @@ def register(app, templates, db: DB, clock) -> None:
+             mark_shown(svc, e, now)
+         except Exception:
+             log.exception("explainer: first-shown time not recorded")
++        e["notice"] = notice
+         return templates.TemplateResponse(request, "_explanation.html", {"e": e})
+ 
+     def act(request: Request, x, base, action: str):
+@@ -263,3 +342,69 @@ def register(app, templates, db: DB, clock) -> None:
+                           response_class=HTMLResponse, name=f"explanation_{action}_rec")
+         app.add_api_route(f"/runs/{{run_id}}/why/{{media_type}}/{{tmdb_id}}/explanation/{action}", run_post,
+                           methods=["POST"], response_class=HTMLResponse, name=f"explanation_{action}_run")
++
++    # --- T11: flags, the About switch, write missing, the page ------------------------------------------
++
++    def pick_base(run_id: int, media_type: str, tmdb_id: int) -> tuple[dict[str, Any], str]:
++        rec = db.conn.execute("SELECT id FROM recommendation WHERE run_id = ? AND media_type = ? AND tmdb_id = ?",
++                              (run_id, media_type, tmdb_id)).fetchone()
++        return from_rec(rec[0]) if rec else from_run(run_id, media_type, tmdb_id)
++
++    @app.post("/explanations/{explanation_id}/flag", response_class=HTMLResponse)
++    def flag(request: Request, explanation_id: int = Path(ge=1, le=MAX_ID), part: str = Form(...),
++             note: str = Form("")) -> Any:
++        svc = service(request)
++        if part not in ("why", "about"):
++            raise HTTPException(422, "part must be why or about")
++        row = db.conn.execute("SELECT id, run_id, media_type, tmdb_id, why_status, about_status FROM explanation"
++                              " WHERE id = ?", (explanation_id,)).fetchone()
++        if row is None or (part == "why" and row["why_status"] != "ok") or \
++                (part == "about" and row["about_status"] not in ("ok", "unknown_film")):
++            return error(request, "That part isn't shown, so it can't be flagged.", 404)
++        text = clean_note(note)
++        x, base = pick_base(row["run_id"], row["media_type"], row["tmdb_id"])
++        try:
++            svc.store.write_now(lambda c: store.add_flag(c, explanation_id, part, text, clock()), busy_ms=2000)
++        except sqlite3.OperationalError as err:
++            if not is_busy(err):
++                raise
++            # the text and the form stay; nothing was saved (checklist T32)
++            return fragment(request, svc, x, base,
++                            notice="The database is busy (probably the Monday run): the flag wasn't saved. Try again.")
++        log.info("explainer: owner flagged the %s part of explanation %s", part, explanation_id)
++        return fragment(request, svc, x, base)
++
++    @app.post("/explanations/about")
++    def about_switch(request: Request, on: str = Form(...)) -> Any:
++        svc = service(request)
++        if on not in ("on", "off"):
++            raise HTTPException(422, "on or off")
++        try:
++            svc.set_about(on == "on")
++        except sqlite3.OperationalError as err:
++            if not is_busy(err):
++                raise
++            return RedirectResponse("/explanations?done=busy", status_code=303)
++        return RedirectResponse(f"/explanations?done=about_{on}", status_code=303)
++
++    @app.post("/explanations/write-missing")
++    def write_missing(request: Request) -> Any:
++        svc = service(request)
++        r = svc.write_missing()
++        log.info("explainer: owner queued %s missing explanations (%s over today's limit)", r["queued"], r["over_limit"])
++        return RedirectResponse(f"/explanations?done=queued&n={r['queued']}&over={r['over_limit']}", status_code=303)
++
++    DONE = {"about_on": "The About part is on. Picks written while it was off get one when rewritten or when their"
++                        " facts change.", "about_off": "The About part is off (stored ones are hidden too).",
++            "busy": "The database is busy (probably the Monday run): nothing was changed. Try again in a minute."}
++
++    @app.get("/explanations")
++    def explanations_page(request: Request, done: str = "", n: int = Query(0, ge=0, le=MAX_ID),
++                          over: int = Query(0, ge=0, le=MAX_ID)) -> Any:
 +        svc = getattr(request.app.state, "explainer", None)
-+        now = clock()
-+        try:                                    # never a broken why page (G2): without the area, it's as before
-+            ctx["exp"] = explanation_context(db, svc, ctx["x"], base=base, now=now)
-+            mark_shown(svc, ctx["exp"], now)
-+        except Exception:
-+            log.exception("explainer: the explanation area failed; the why page renders without it")
-+            ctx["exp"] = None
- 
-     @app.get("/picks")
-     def picks(request: Request, lane: str = "", status: str = "", live: int = 1,
-@@ -189,6 +204,7 @@ def register(app, templates, db: DB, clock) -> None:
-             ctx = why_context(db, rec_id=rec_id)
-         except LookupError:
-             raise HTTPException(404, "no such pick") from None
-+        _with_explanation(request, ctx, f"/picks/{rec_id}")
-         return templates.TemplateResponse(request, "picks_why.html", ctx)
- 
-     @app.get("/runs/{run_id}/why/{media_type}/{tmdb_id}")
-@@ -202,6 +218,7 @@ def register(app, templates, db: DB, clock) -> None:
-             raise HTTPException(404, "no such run") from None
-         if ctx["x"]["outcome"] == "unknown" and ctx["x"]["rec_id"] is None:
-             raise HTTPException(404, "that title isn't in this run")
-+        _with_explanation(request, ctx, f"/runs/{run_id}/why/{media_type}/{tmdb_id}")
-         return templates.TemplateResponse(request, "picks_why.html", ctx)
- 
-     @app.get("/runs/{run_id}")
-diff --git a/src/recommender/console/web.py b/src/recommender/console/web.py
-index 4bf7885..6e0589f 100644
---- a/src/recommender/console/web.py
-+++ b/src/recommender/console/web.py
-@@ -218,6 +218,8 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None =
-     register_identity(app, templates, db, time.time)
-     from .views_rules import register as register_rules
-     register_rules(app, templates, db, cfg)
-+    from .views_explain import register as register_explain
-+    register_explain(app, templates, db, time.time)
- 
-     # Starlette: the last middleware added runs first. Host check, then headers, then CSRF.
-     app.add_middleware(CsrfMiddleware, tokens=tokens)
++        ctx = explanations_context(db, svc, clock())
++        if done == "queued":
++            ctx["done"] = f"Queued {n} explanation(s)." + (f" {over} more are over today's limit." if over else "")
++        else:
++            ctx["done"] = DONE.get(done)
++        return templates.TemplateResponse(request, "explanations.html", ctx)
 diff --git a/src/recommender/explainer/service.py b/src/recommender/explainer/service.py
-index 6fb67f1..7999cf5 100644
+index 7999cf5..95e6f5e 100644
 --- a/src/recommender/explainer/service.py
 +++ b/src/recommender/explainer/service.py
-@@ -39,6 +39,7 @@ opening for 10 minutes (the batch retry rule, T9); failures on our side (busy, e
- 
- from __future__ import annotations
- 
-+import json
- import logging
- import sqlite3
- import threading
-@@ -293,7 +294,20 @@ class ExplainService:
-         in the next window (§2.5); a click on a withheld pick changes it only through Try again (a rewrite)."""
-         r = store.current_for(self.db.conn, *key)
-         return bool(r and r["facts_hash"] == facts_hash and r["prompt_version"] == prompt.PROMPT_VERSION
--                    and (not ok_only or r["why_status"] == "ok"))
-+                    and (not ok_only or r["why_status"] == "ok") and not self._drifted(r))
-+
-+    @staticmethod
-+    def _drifted(row: dict[str, Any]) -> bool:
-+        """An ok row whose stored template, rendered today from the facts it was written from, no longer gives the
-+        text the checks passed (`why_text`), e.g. render.py's wording changed: not current, so it's replaced (one
-+        rule for the page, open_pick, a unit's skip and the batch; T10 re-check). Unrenderable counts as drifted."""
-+        if row.get("why_status") != "ok" or row.get("why_text") is None:
-+            return False
-+        try:
-+            template, payload = json.loads(row["why_template"]), json.loads(row["based_on"])
-+            return render.plain(render.render_why(template, payload)) != row["why_text"]
-+        except (TypeError, ValueError, KeyError, AttributeError):
-+            return True
- 
-     def _finish(self, attempt: int, outcome: str, calls: int, detail: str | None) -> None:
-         try:
-@@ -322,23 +336,36 @@ class ExplainService:
-         if row and row["why_status"] != "ok" and row["origin"] == "rewrite":
-             why_row = next((r for r in rows[1:] if r["why_status"] == "ok" and r["facts_hash"] == row["facts_hash"]), row)
-         def old(r):
--            return bool(r and (r["facts_hash"] != facts_hash or r["prompt_version"] != prompt.PROMPT_VERSION))
-+            return bool(r and (r["facts_hash"] != facts_hash or r["prompt_version"] != prompt.PROMPT_VERSION
-+                               or self._drifted(r)))
-         return {"row": row, "why_row": why_row, "stale": old(row), "why_stale": old(why_row),
-                 "job": self.job(run_id, media_type, tmdb_id)}
- 
-+    def opening(self, s: dict[str, Any], now: float) -> str:
-+        """What opening the pick does, given `shown(...)`: one rule for the service and the page (T10 review).
-+        "current" (nothing to write), "active" (queued or writing), "limit" (today's units are used up),
-+        "held" (a model failure less than 10 minutes ago), "skipped" (can't be explained), else "queue". A
-+        failure on our side (busy, error, not_saved) never holds."""
-+        job = s["job"]
-+        if job is not None and job.state in ("queued", "writing"):
-+            return "active"
-+        if s["row"] is not None and not s["stale"]:
-+            return "current"
-+        if job is not None and job.state == "limit" and job.detail == str(store.day_start(now)):
-+            return "limit"
-+        if job is not None and job.state == "no_answer" and job.detail not in OUR_SIDE \
-+                and job.finished_at is not None and now - job.finished_at < NO_ANSWER_HOLD_S:
-+            return "held"
-+        if job is not None and job.state == "skipped":
-+            return "skipped"
-+        return "queue"
-+
-     def open_pick(self, run_id: int, media_type: str, tmdb_id: int, facts_hash: str) -> dict[str, Any]:
--        """A why page opening: queue a unit when there is no current explanation, or it's stale (E4.2, E5.5)."""
-+        """A why page opening: queue a unit when there is no current explanation, or it's stale (E4.2, E5.5),
-+        unless `opening` says otherwise."""
-         s = self.shown(run_id, media_type, tmdb_id, facts_hash)
--        job = s["job"]
--        now = self.clock()
--        limited = job and job.state == "limit" and job.detail == str(store.day_start(now))
--        # a model failure waits 10 minutes (or Try again); a failure on our side never blocks (E5.1)
--        held = job and job.state == "no_answer" and job.detail not in OUR_SIDE \
--            and job.finished_at is not None and now - job.finished_at < NO_ANSWER_HOLD_S
--        if (s["row"] is None or s["stale"]) and not (job and job.state in ("queued", "writing")) \
--                and not limited and not held:
--            if not self._pruned(run_id):
--                s["job"] = self.request(run_id, media_type, tmdb_id, "on_demand")
-+        if self.opening(s, self.clock()) == "queue" and not self._pruned(run_id):
-+            s["job"] = self.request(run_id, media_type, tmdb_id, "on_demand")
-         return s
+@@ -370,8 +370,9 @@ class ExplainService:
  
      # --- bulk and switches ------------------------------------------------------------------------------
-@@ -461,7 +488,7 @@ class ExplainService:
-         if r["facts_hash"] != build_facts(self.db, x)["facts_hash"]:
-             return "todo"                               # outdated (E5.1 "or with an outdated one")
-         if r["why_status"] == "ok":
--            return "settled"
-+            return "todo" if self._drifted(dict(r)) else "settled"
-         withheld = self.db.conn.execute(
-             "SELECT COUNT(*) FROM explanation WHERE run_id = ? AND media_type = ? AND tmdb_id = ? AND facts_hash = ?"
-             " AND prompt_version = ? AND why_status = 'withheld'", key + (r["facts_hash"], prompt.PROMPT_VERSION)).fetchone()[0]
-diff --git a/tests/test_explain_service.py b/tests/test_explain_service.py
-index e0ea69b..df95c64 100644
---- a/tests/test_explain_service.py
-+++ b/tests/test_explain_service.py
-@@ -912,3 +912,20 @@ def test_rewrite_on_a_batch_job_queues_behind_earlier_clicks(env):
-     svc.request(run, *b, "on_demand")
-     svc.request(run, *a, "rewrite")
-     assert svc.ahead(run, *b) == 0 and svc.ahead(run, *a) == 1 and svc.job(run, *a).origin == "rewrite"
-+
-+
-+def test_drifted_row_is_not_current_for_the_service(env):
-+    """A stored ok text that today's render.py no longer reproduces is replaced: shown, _current and the batch
-+    agree (T10 re-check)."""
-+    d, run, live = env
-+    svc, _ = make(d)
-+    key = (run, *picks(live, 1)[0])
-+    svc.request(*key)
-+    svc.work_pass()
-+    d.conn.execute("UPDATE explanation SET why_text = 'what the checks saw then'")
-+    d.conn.commit()
-+    h = fh(d, *key)
-+    assert svc.shown(*key, h)["stale"] and not svc._current(key, h)
-+    assert svc._batch_state(key, own=True) == "todo"
-+    svc.open_pick(*key, h)
-+    assert svc.job(*key).state == "queued"
-diff --git a/tests/test_web_perf.py b/tests/test_web_perf.py
-index d4f9c3a..5e045c8 100644
---- a/tests/test_web_perf.py
-+++ b/tests/test_web_perf.py
-@@ -129,3 +129,52 @@ def test_pages_under_2s_synthetic_year(tmp_path):
-         took = time.perf_counter() - t
-         assert r.status_code == 200, path
-         assert took < 2.0, (path, took)
-+
-+
-+def test_why_pages_under_2s_synthetic_year_with_explainer(tmp_path):
-+    """pick-explainer T10 / plan §4: a year of data, the explainer on, and a worker stuck in a hung model: why
-+    pages, fragments and the write POST stay under 2 s (E4.1, X3). Stored explanations are on some picks."""
-+    import threading
-+
-+    import httpx
-+
-+    from recommender.explainer.client import LiteLlm
-+    d = DB(tmp_path / "engine.db")
-+    rec_id, run = synthetic_year(d)
-+    cfg = _cfg(tmp_path)
-+    cfg.explain.enabled = True
-+    cfg.urls.litellm = "http://litellm.test/v1"
-+    app, _, _ = build(cfg, _secrets().model_copy(update={"litellm_api_key": "k"}), d)
-+    release = threading.Event()
-+
-+    def hang(request):
-+        release.wait(30)
-+        return httpx.Response(500, text="down")
-+    svc = app.state.explainer
-+    svc.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(hang))
-+    other = d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation WHERE id != ? LIMIT 1",
-+                           (rec_id,)).fetchone()
-+    svc.request(*other)
-+    worker = threading.Thread(target=svc.work_pass, daemon=True)
-+    worker.start()                                                    # stuck in the hung call for the whole test
-+    try:
-+        client = TestClient(app, base_url=BASE)
-+        tok = app.state.csrf.issue()
-+        tid = d.conn.execute("SELECT tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'picked' LIMIT 1",
-+                             (run,)).fetchone()[0]
-+        for method, path in (("GET", f"/picks/{rec_id}"), ("GET", f"/picks/{rec_id}/explanation"),
-+                             ("POST", f"/picks/{rec_id}/explanation/write"), ("GET", f"/picks/{rec_id}/explanation"),
-+                             ("GET", f"/runs/{run}/why/movie/{tid}"), ("GET", f"/runs/{run}/why/movie/{tid}/explanation")):
-+            t = time.perf_counter()
-+            r = (client.post(path, headers={"Origin": BASE, "X-CSRF-Token": tok}) if method == "POST"
-+                 else client.get(path))
-+            took = time.perf_counter() - t
-+            assert r.status_code == 200, (path, r.status_code)
-+            assert took < 2.0, (path, took)
-+            if "/why/" in path or path == f"/picks/{rec_id}" or path.endswith("/explanation"):
-+                assert '<section id="explanation"' in r.text, path       # the area was really built at this scale
-+                assert "can&#39;t be" not in r.text and "can't be" not in r.text, path
-+        assert worker.is_alive()                                      # the model really was hanging meanwhile
-+    finally:
-+        release.set()
-+        worker.join(10)
-diff --git a/tests/test_web_picks.py b/tests/test_web_picks.py
-index a75caaf..0b68364 100644
---- a/tests/test_web_picks.py
-+++ b/tests/test_web_picks.py
-@@ -129,13 +129,21 @@ def test_run_page_never_shows_the_raw_config_and_joins_what_was_added(tmp_path):
  
+-    def write_missing(self, origin: str = "backfill") -> dict[str, int]:
+-        """Queue every live pick without an explanation (newest run first), at most today's remaining units."""
++    def _missing(self) -> tuple[list[Key], list[Key], int]:
++        """Live picks with no explanation row (newest run first), those not already queued, and today's room:
++        the one selection behind both the /explanations count and the button (T11 review)."""
+         left = max(0, self.cfg.explain.daily_limit - store.units_today(self.db.conn, self.clock()) - self.queued())
+         missing = [tuple(r) for r in self.db.conn.execute(
+             "SELECT rec.run_id, rec.media_type, rec.tmdb_id FROM recommendation rec JOIN run r ON r.id = rec.run_id"
+@@ -379,6 +380,17 @@ class ExplainService:
+             " AND e.media_type = rec.media_type AND e.tmdb_id = rec.tmdb_id)"
+             " ORDER BY r.started_at DESC, rec.lane, rec.score DESC, rec.id")]
+         todo = [k for k in missing if not ((j := self.job(*k)) and j.state in ("queued", "writing"))]
++        return missing, todo, left
++
++    def missing_count(self) -> dict[str, int]:
++        """What "Write missing explanations now" would queue, without queueing (the /explanations page's count)."""
++        missing, todo, left = self._missing()
++        return {"missing": len(missing), "queued": len(missing) - len(todo), "would_queue": min(left, len(todo)),
++                "left_today": left, "limit_caps": len(todo) > left}
++
++    def write_missing(self, origin: str = "backfill") -> dict[str, int]:
++        """Queue every live pick without an explanation (newest run first), at most today's remaining units."""
++        missing, todo, left = self._missing()
+         for key in todo[:left]:
+             self.request(*key, origin=origin)
+         return {"missing": len(missing), "queued": min(left, len(todo)), "over_limit": max(0, len(todo) - left)}
+diff --git a/src/recommender/explainer/store.py b/src/recommender/explainer/store.py
+index 76f123f..836fde7 100644
+--- a/src/recommender/explainer/store.py
++++ b/src/recommender/explainer/store.py
+@@ -107,15 +107,17 @@ def rates(conn: sqlite3.Connection, since: float) -> dict[str, Any]:
+                                            " GROUP BY outcome", (since,))}
+     shown_why = conn.execute("SELECT COUNT(*) FROM explanation WHERE why_status = 'ok' AND first_shown_at >= ?",
+                              (since,)).fetchone()[0]
+-    shown_about = conn.execute("SELECT COUNT(*) FROM explanation WHERE about_status = 'ok' AND about_shown_at >= ?",
+-                               (since,)).fetchone()[0]
++    # About parts shown include "the model has no description" (unknown_film): the page shows and flags those too
++    shown_about = conn.execute("SELECT COUNT(*) FROM explanation WHERE about_status IN ('ok', 'unknown_film')"
++                               " AND about_shown_at >= ?", (since,)).fetchone()[0]
+     # the same population as "shown": a part's flags count only for parts shown since the cutoff, once each
+     why_flagged = conn.execute(
+         "SELECT COUNT(DISTINCT f.explanation_id) FROM explanation_flag f JOIN explanation e ON e.id = f.explanation_id"
+         " WHERE f.part = 'why' AND e.why_status = 'ok' AND e.first_shown_at >= ?", (since,)).fetchone()[0]
+     about_flagged = conn.execute(
+         "SELECT COUNT(DISTINCT f.explanation_id) FROM explanation_flag f JOIN explanation e ON e.id = f.explanation_id"
+-        " WHERE f.part = 'about' AND e.about_status = 'ok' AND e.about_shown_at >= ?", (since,)).fetchone()[0]
++        " WHERE f.part = 'about' AND e.about_status IN ('ok', 'unknown_film') AND e.about_shown_at >= ?",
++        (since,)).fetchone()[0]
+     return {"units": by, "why_shown": shown_why, "why_flagged": why_flagged,
+             "about_shown": shown_about, "about_flagged": about_flagged}
  
- def test_only_allowed_post_routes(tmp_path):
--    """M1.10: the console changes only owner rules, the identity map and the feedback switch."""
-+    """M1.10: the console changes only owner rules, the identity map, the feedback switch and (pick-explainer)
-+    explanations: write / try again / rewrite, exactly these paths (plan §2.6)."""
-+    import re
-     allowed = ("/rules", "/identity", "/feedback-switch")
-+    explainer = re.compile(r"^(/picks/\{rec_id\}|/runs/\{run_id\}/why/\{media_type\}/\{tmdb_id\})"
-+                           r"/explanation/(write|again|rewrite)$")
-     app, _ = client_for(tmp_path, DB(tmp_path / "engine.db"))
-+    seen = set()
-     for route in app.routes:
-         methods = getattr(route, "methods", set()) or set()
-         if methods - {"GET", "HEAD"}:
--            assert route.path.startswith(allowed), (route.path, methods)
-+            assert route.path.startswith(allowed) or explainer.match(route.path), (route.path, methods)
-+            if explainer.match(route.path):
-+                seen.add(route.path)
-+    assert len(seen) == 6
- 
- 
- def test_pages_are_usable_at_phone_width(tmp_path):
-diff --git a/src/recommender/console/templates/_explanation.html b/src/recommender/console/templates/_explanation.html
-new file mode 100644
-index 0000000..72eb585
---- /dev/null
-+++ b/src/recommender/console/templates/_explanation.html
-@@ -0,0 +1,45 @@
-+{# The why page's written explanation (pick-explainer T10). Rendered in the page and as an htmx fragment.
-+   Every segment is autoescaped text; titles in <em>. No inline script or style (CSP). #}
-+{% macro segs(items) %}{% for kind, t in items %}{% if kind == "title" %}<em>{{ t }}</em>{% else %}{{ t }}{% endif %}{% endfor %}{% endmacro %}
-+{% if e.state == "error" %}
-+<section id="explanation" class="explanation"><h2>Why it was picked</h2><p class="gap">{{ e.message }}</p></section>
-+{% else %}
-+<section id="explanation" class="explanation"
-+  {%- if e.poll %} hx-get="{{ e.base }}/explanation?t={{ e.t0 }}" hx-trigger="load delay:3s" hx-swap="outerHTML"
-+  {%- elif e.write %} hx-post="{{ e.base }}/explanation/write" hx-trigger="load" hx-swap="outerHTML"{% endif %}>
-+  {% if e.about %}
-+  <h2>About the film</h2>
-+  <p class="muted small">About the film: the model's own description, not checked against the records · {{ e.about.label }}</p>
-+  <p class="about">{{ e.about.text }}</p>
-+  {% endif %}
-+  <h2>Why it was picked</h2>
-+  {% if e.why %}
-+  <p class="why">{{ segs(e.why.segments) }}</p>
-+  {% if e.why.viewers %}<p class="viewers"><span class="muted">From the viewing records:</span> {{ segs(e.why.viewers) }}</p>{% endif %}
-+  <p class="muted small">{{ e.why.label }}{% if e.why.stale %} · <span class="gap">Written from an older version of the facts</span>{% endif %}</p>
-+  <details class="basis"><summary>Based on</summary><ul>{% for line in e.why.based_on %}<li>{{ line }}</li>{% endfor %}</ul></details>
-+  {% endif %}
-+  {% if e.state == "withheld" %}
-+  <p class="gap">An explanation was written but withheld: it mentioned something not in the records.</p>
-+  {% elif e.state == "rewrite_withheld" %}
-+  <p class="gap">A rewrite was written but withheld: it mentioned something not in the records. The earlier explanation is shown.</p>
-+  {% elif e.state == "not_saved" %}
-+  <p class="muted">The last explanation wasn't saved (a problem on the console's side). Writing it again…</p>
-+  {% elif e.state == "writing" %}
-+  <p class="muted" role="status">Writing an explanation…{% if e.ahead %} ({{ e.ahead }} ahead){% endif %}</p>
-+  {% elif e.state == "slow" %}
-+  <p class="muted" role="status">Still writing: the model can take a few minutes, or other explanations are ahead of it. Reload the page later.</p>
-+  {% elif e.state == "no_answer" %}
-+  <p class="gap">Explanation unavailable: the model didn't answer. The facts below are the full record.</p>
-+  {% elif e.state == "limit" %}
-+  <p class="gap">Today's limit of {{ e.limit }} explanations is used up; the facts below are the full record.</p>
-+  {% elif e.state == "skipped" %}
-+  <p class="gap">This pick's details are no longer stored, so it can't be explained.</p>
-+  {% endif %}
-+  {% if e.state in ("withheld", "rewrite_withheld", "no_answer") and not e.write %}
-+  <p><button type="button" hx-post="{{ e.base }}/explanation/again" hx-target="#explanation" hx-swap="outerHTML">Try again</button></p>
-+  {% elif e.why and e.can_rewrite and not e.poll %}
-+  <p><button type="button" class="secondary" hx-post="{{ e.base }}/explanation/rewrite" hx-target="#explanation" hx-swap="outerHTML">Rewrite</button></p>
-+  {% endif %}
-+</section>
-+{% endif %}
-diff --git a/src/recommender/console/views_explain.py b/src/recommender/console/views_explain.py
-new file mode 100644
-index 0000000..3842fcb
---- /dev/null
-+++ b/src/recommender/console/views_explain.py
-@@ -0,0 +1,265 @@
-+"""Console: the why page's written explanation (pick-explainer T10, plan §2.6).
-+
-+The why page renders instantly from `explain()`, the TMDB cache and the stored explanation row (E4.1): stored,
-+current text is in the first response. When nothing is current, the area is a fragment that POSTs `…/write` on
-+load (queueing a unit; nothing waits on the model) and then polls `GET …/explanation` every 3 s for at most 75 s.
-+GETs never queue anything; their only write is `first_shown_at` / `about_shown_at` (best-effort, 1 s busy).
-+
-+Routes, for live picks (`/picks/{rec_id}/explanation…`) and for dry-run and preview picks
-+(`/runs/{run}/why/{mt}/{tmdb}/explanation…`):
-+- `GET …/explanation`: the fragment's current state (`?t=` = when polling started);
-+- `POST …/explanation/write`: on load: queue a unit if there's no current explanation (`open_pick`);
-+- `POST …/explanation/again`: Try again: a rewrite when the shown explanation is current (a withheld one), else
-+  a fresh unit (an on-demand request bypasses the 10-minute hold after a model failure);
-+- `POST …/explanation/rewrite`: Rewrite (T11 limits how often).
-+Only picks of their run get an explanation (`is_pick`); anything else is a 404 (an error fragment, which the
-+page's htmx config swaps in). With the explainer off there's no explanation area and these routes are 404 (the
-+why page's order changed for everyone: the template reason now sits under "What viewers see", E3.3).
-+
-+Viewers: the model's paragraph is shown as written; the viewer sentences (code's, `render.viewer_lines`) are a
-+separate line under it, headed "From the viewing records" (it holds "finished" and "started or requested"
-+sentences alike, so the heading claims neither; plan §8 option A).
-+
-+Never a broken page (G2): any error building the area leaves the why page as it is without the explainer, and
-+a fragment route answers with an error fragment, never a 500. When to queue on opening is the service's one
-+rule (`ExplainService.opening`). A stored text is re-rendered from its template and the facts it was written
-+from; if that no longer reproduces the checked text (`why_text`, e.g. render.py's wording changed), it's shown
-+as written from older facts and replaced.
-+"""
-+
-+from __future__ import annotations
-+
-+import datetime as dt
-+import json
-+import logging
-+import math
-+import sqlite3
-+from typing import Any
-+
-+from fastapi import HTTPException, Path, Request
-+from fastapi.responses import HTMLResponse
-+
-+from ..db import DB
-+from ..explain import explain
-+from ..explainer import render, store
-+from ..explainer.facts import based_on, build_facts
-+from ..explainer.labels import UNKNOWN as UNKNOWN_LABEL
-+from ..explainer.service import OUR_SIDE
-+from ..feedback.schedule import TZ
-+from ..feedback.store import is_busy
-+from .views_picks import MAX_ID
-+
-+log = logging.getLogger(__name__)
-+
-+POLL_S = 75                                         # the page stops polling after this (the unit carries on)
-+SHOWN_BUSY_MS = 1000
-+WITHHELD = "An explanation was written but withheld: it mentioned something not in the records."
-+UNAVAILABLE = "Explanation unavailable: the model didn't answer. The facts below are the full record."
-+ABOUT_HEADING = "About the film: the model's own description, not checked against the records"
-+
-+
-+def _day(ts: float | None) -> str:
-+    return dt.datetime.fromtimestamp(ts, TZ).strftime("%-d %b %Y") if ts else "date not recorded"
-+
-+
-+def _label(label: str | None, at: float | None, basis: str) -> str:
-+    return f"Written by home-ai · {label or UNKNOWN_LABEL} · {_day(at)} · {basis}"
-+
-+
-+def _loads(v: Any) -> Any:
-+    if v is None or not isinstance(v, str):
-+        return v
-+    try:
-+        return json.loads(v)
-+    except ValueError:
-+        return None
-+
-+
-+def _why_part(row: dict[str, Any], stale: bool) -> dict[str, Any] | None:
-+    """The stored why part, rendered from the template and the facts it was written from (`based_on`)."""
-+    template, payload = _loads(row["why_template"]), _loads(row["based_on"])
-+    if row["why_status"] != "ok" or not isinstance(template, dict) or not isinstance(payload, dict) \
-+            or not (isinstance(template.get("main"), str) and template["main"].strip()):
-+        return None
-+    try:
-+        segs = render.render_why(template, payload)
-+        viewers = render.viewer_lines(payload)
-+        basis = based_on(payload)
-+    except (KeyError, TypeError, ValueError, AttributeError):   # an older payload shape: show the facts instead
-+        log.warning("explainer: stored explanation %s can't be rendered", row.get("id"))
-+        return None
-+    model = segs[:len(segs) - len(viewers)] if viewers else segs
-+    drifted = row.get("why_text") is not None and render.plain(segs) != row["why_text"]
-+    return {"segments": model, "viewers": viewers[1:] if viewers and viewers[0] == ("code", " ") else viewers,
-+            "label": _label(row.get("why_label"), row["created_at"], "from the recorded facts"),
-+            "stale": stale or drifted, "drifted": drifted, "based_on": basis}
-+
-+
-+def _about_part(row: dict[str, Any], on: bool) -> dict[str, Any] | None:
-+    if not on or row["about_status"] not in ("ok", "unknown_film") or not row["about_text"]:
-+        return None
-+    return {"text": row["about_text"],
-+            "label": _label(row.get("about_label"), row["created_at"], "from the model's general knowledge")}
-+
-+
-+def explanation_context(db: DB, svc: Any, x: dict[str, Any], *, base: str, now: float, t0: float | None = None,
-+                        just_queued: bool = False) -> dict[str, Any] | None:
-+    """The explanation area's state for one pick (None: no area: the explainer is off or it isn't a pick)."""
-+    if svc is None:
-+        return None
-+    key = (x["run_id"], x["media_type"], x["tmdb_id"])
-+    if not svc.is_pick(*key):
-+        return None
-+    facts = build_facts(db, x)
-+    s = svc.shown(*key, facts["facts_hash"])
-+    row, why_row, job = s["row"], s["why_row"], s["job"]
-+    e: dict[str, Any] = {"base": base, "state": None, "why": None, "about": None, "poll": False, "write": False,
-+                         "t0": t0 or now, "ahead": 0, "limit": svc.cfg.explain.daily_limit, "can_rewrite": False}
-+    if why_row is not None:
-+        e["why"] = _why_part(why_row, s["why_stale"])
-+        if why_row["why_status"] == "withheld":
-+            e["state"] = "withheld"
-+    if row is not None:
-+        e["about"] = _about_part(row, svc.about_on())
-+        e["ids"] = {"row": row["id"], "why_row": why_row["id"] if why_row else None}
-+        e["can_rewrite"] = True
-+    if row is not None and row["why_status"] != "ok" and why_row is not None and why_row["id"] != row["id"]:
-+        e["state"] = "rewrite_withheld"                 # the earlier text is shown; say the rewrite failed
-+    decision = svc.opening(s, now)
-+    if decision == "active":
-+        if now - e["t0"] > POLL_S:
-+            e["state"] = "slow"                         # stop polling; the unit finishes in the background
-+        else:
-+            e["state"], e["poll"], e["ahead"] = "writing", True, svc.ahead(*key)
-+    elif decision == "limit":
-+        e["state"] = "limit"
-+    elif decision == "held":
-+        e["state"] = "no_answer"
-+    elif decision == "skipped":
-+        e["state"] = "skipped"
-+    elif decision == "queue" and not just_queued:
-+        e["write"] = True                               # the fragment POSTs …/write on load (never a GET side effect)
-+        if job is not None and job.state == "no_answer" and job.detail in OUR_SIDE:
-+            e["state"] = e["state"] or "not_saved"
-+        e["state"] = e["state"] or "writing"
-+    e["marks"] = {"why": why_row is not None and e["why"] is not None and why_row.get("first_shown_at") is None,
-+                  "about": row is not None and e["about"] is not None and row.get("about_shown_at") is None}
-+    return e
-+
-+
-+def mark_shown(svc: Any, e: dict[str, Any] | None, now: float) -> None:
-+    """Best-effort: the first time a stored part is rendered (rates, X2b)."""
-+    if not e or not e.get("ids"):
-+        return
-+    parts = []
-+    if e["marks"].get("why"):                       # only parts not marked yet: no write lock on every view
-+        parts.append(("why", e["ids"]["why_row"]))
-+    if e["marks"].get("about"):
-+        parts.append(("about", e["ids"]["row"]))
-+    if not parts:
-+        return
-+    try:
-+        svc.store.write_now(lambda c: [store.mark_shown(c, i, now, (p,)) for p, i in parts], busy_ms=SHOWN_BUSY_MS)
-+    except sqlite3.OperationalError as err:
-+        if not is_busy(err):
-+            raise
-+        log.info("explainer: database busy; first-shown time not recorded this view")
-+
-+
-+def register(app, templates, db: DB, clock) -> None:
-+
-+    def service(request: Request):
-+        svc = getattr(request.app.state, "explainer", None)
-+        if svc is None:
-+            raise HTTPException(404, "the explainer is off")
-+        return svc
-+
-+    def from_rec(rec_id: int) -> tuple[dict[str, Any], str]:
-+        r = db.conn.execute("SELECT id FROM recommendation WHERE id = ?", (rec_id,)).fetchone()
-+        if r is None:
-+            raise HTTPException(404, "no such pick")
-+        return explain(db, rec_id=rec_id), f"/picks/{rec_id}"
-+
-+    def from_run(run_id: int, media_type: str, tmdb_id: int) -> tuple[dict[str, Any], str]:
-+        if media_type not in ("movie", "tv"):
-+            raise HTTPException(404, "no such title")
-+        try:
-+            x = explain(db, run_id=run_id, media_type=media_type, tmdb_id=tmdb_id)
-+        except LookupError:
-+            raise HTTPException(404, "no such run") from None
-+        return x, f"/runs/{run_id}/why/{media_type}/{tmdb_id}"
-+
-+    def error(request: Request, message: str, status: int = 200):
-+        return templates.TemplateResponse(request, "_explanation.html",
-+                                          {"e": {"state": "error", "message": message, "base": ""}}, status_code=status)
-+
-+    def fragment(request: Request, svc, x, base, *, t0=None, just_queued=False):
-+        now = clock()
-+        if t0 is None or not math.isfinite(t0):
-+            t0 = None
-+        else:
-+            t0 = min(t0, now)                           # a future or odd ?t= can't keep it polling
-+        try:
-+            e = explanation_context(db, svc, x, base=base, now=now, t0=t0, just_queued=just_queued)
-+        except Exception:                               # never a 500: the facts below are still the full record
-+            log.exception("explainer: the explanation area failed for run %s %s %s", x["run_id"], x["media_type"],
-+                          x["tmdb_id"])
-+            return error(request, "The explanation can't be shown right now; the facts below are the full record.")
-+        if e is None:
-+            return error(request, "This title isn't a pick of its run, so it has no explanation.", 404)
-+        try:
-+            mark_shown(svc, e, now)
-+        except Exception:
-+            log.exception("explainer: first-shown time not recorded")
-+        return templates.TemplateResponse(request, "_explanation.html", {"e": e})
-+
-+    def act(request: Request, x, base, action: str):
-+        svc = service(request)
-+        key = (x["run_id"], x["media_type"], x["tmdb_id"])
-+        if not svc.is_pick(*key):
-+            return error(request, "This title isn't a pick of its run, so it has no explanation.", 404)
-+        try:
-+            facts = build_facts(db, x)
-+        except Exception:                               # the same as the GET path: a fragment, never a 500
-+            log.exception("explainer: facts failed for run %s %s %s", *key)
-+            return error(request, "The explanation can't be written right now; the facts below are the full record.")
-+        if action == "write":
-+            svc.open_pick(*key, facts["facts_hash"])
-+        elif action == "again":
-+            s = svc.shown(*key, facts["facts_hash"])
-+            svc.request(*key, "rewrite" if s["row"] is not None and not s["stale"] else "on_demand")
-+        else:
-+            svc.request(*key, "rewrite")
-+        return fragment(request, svc, x, base, t0=clock(), just_queued=True)
-+
-+    @app.get("/picks/{rec_id}/explanation", response_class=HTMLResponse)
-+    def rec_fragment(request: Request, rec_id: int = Path(ge=1, le=MAX_ID), t: float | None = None) -> Any:
-+        svc = service(request)
-+        x, base = from_rec(rec_id)
-+        return fragment(request, svc, x, base, t0=t)
-+
-+    @app.get("/runs/{run_id}/why/{media_type}/{tmdb_id}/explanation", response_class=HTMLResponse)
-+    def run_fragment(request: Request, media_type: str, run_id: int = Path(ge=1, le=MAX_ID),
-+                     tmdb_id: int = Path(ge=1, le=MAX_ID), t: float | None = None) -> Any:
-+        svc = service(request)
-+        x, base = from_run(run_id, media_type, tmdb_id)
-+        return fragment(request, svc, x, base, t0=t)
-+
-+    def routes(action: str):
-+        # built per action by a factory: a default argument would become a query parameter in FastAPI
-+        def rec_post(request: Request, rec_id: int = Path(ge=1, le=MAX_ID)) -> Any:
-+            x, base = from_rec(rec_id)
-+            return act(request, x, base, action)
-+
-+        def run_post(request: Request, media_type: str, run_id: int = Path(ge=1, le=MAX_ID),
-+                     tmdb_id: int = Path(ge=1, le=MAX_ID)) -> Any:
-+            x, base = from_run(run_id, media_type, tmdb_id)
-+            return act(request, x, base, action)
-+        return rec_post, run_post
-+
-+    for action in ("write", "again", "rewrite"):
-+        rec_post, run_post = routes(action)
-+        app.add_api_route(f"/picks/{{rec_id}}/explanation/{action}", rec_post, methods=["POST"],
-+                          response_class=HTMLResponse, name=f"explanation_{action}_rec")
-+        app.add_api_route(f"/runs/{{run_id}}/why/{{media_type}}/{{tmdb_id}}/explanation/{action}", run_post,
-+                          methods=["POST"], response_class=HTMLResponse, name=f"explanation_{action}_run")
+diff --git a/tests/test_explain_batch.py b/tests/test_explain_batch.py
+index f21db6f..09a5fab 100644
+--- a/tests/test_explain_batch.py
++++ b/tests/test_explain_batch.py
+@@ -416,7 +416,7 @@ def test_run_page_with_and_without_followup(env):
+     from test_web_picks import client_for
+     d, run, live = env
+     _, client = client_for(Path(d.path).parent, d)
+-    assert "Explanations" not in client.get(f"/runs/{run}").text
++    assert "<dt>Explanations</dt>" not in client.get(f"/runs/{run}").text      # (the nav link has the word)
+     d.conn.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'explain', 'partial',"
+                    " '5 of 7 written; 2 not: <b>x</b>', 1)", (run,))
+     d.conn.commit()
 diff --git a/tests/test_web_explain.py b/tests/test_web_explain.py
-new file mode 100644
-index 0000000..c42bb49
---- /dev/null
+index c42bb49..e244d34 100644
+--- a/tests/test_web_explain.py
 +++ b/tests/test_web_explain.py
-@@ -0,0 +1,682 @@
-+"""pick-explainer T10: the why page's written explanation (htmx under the CSP). No network: a mock model."""
-+
-+import json
-+import re
-+import resource
-+import time
-+
-+import httpx
-+import pytest
-+from fastapi.testclient import TestClient
-+from test_explain_service import Model, add_recs
-+from test_replay import recorded_run
-+from test_web import BASE, _cfg, _secrets
-+
-+from recommender.console.main import build
-+from recommender.explainer.client import LiteLlm
+@@ -680,3 +680,651 @@ def test_phone_width_with_an_explanation(tmp_path):
+     assert 'name="viewport" content="width=device-width' in page
+     css = c.get("/static/console.css").text
+     assert ".explanation .why, .explanation .about { max-width: 70ch; }" in css     # wraps, never a fixed width
 +
 +
-+def make_app(tmp_path, mode="good", kind="run", recs=True, **explain):
-+    d, run, live = recorded_run(tmp_path, kind=kind)
-+    if recs:
-+        add_recs(d, run, live)
-+    cfg = _cfg(tmp_path)
-+    cfg.explain.enabled = True
-+    cfg.urls.litellm = "http://litellm.test/v1"
-+    for k, v in explain.items():
-+        setattr(cfg.explain, k, v)
-+    app, _sup, _health = build(cfg, _secrets().model_copy(update={"litellm_api_key": "k"}), d)
-+    model = Model(mode)
-+    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(model))
-+    return d, run, live, app, TestClient(app, base_url=BASE), model
++# --- pick-explainer T11: flags, Rewrite, the About switch and /explanations ------------------------------
++
++def flag(app, c, eid, part, note=""):
++    return c.post(f"/explanations/{eid}/flag", data={"part": part, "note": note},
++                  headers={"Origin": BASE, "X-CSRF-Token": app.state.csrf.issue()})
 +
 +
-+def post(app, client, url):
-+    return client.post(url, headers={"Origin": BASE, "X-CSRF-Token": app.state.csrf.issue()})
++def form_post(app, c, url, data=None):
++    return c.post(url, data={**(data or {}), "csrf_token": app.state.csrf.issue()}, headers={"Origin": BASE},
++                  follow_redirects=False)
 +
 +
-+def first_rec(d):
-+    return d.conn.execute("SELECT id, run_id, media_type, tmdb_id, title FROM recommendation ORDER BY id").fetchone()
++def test_flag_part_with_note_stored(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
++    resp = flag(app, c, eid, "why", "the seed link is wrong")
++    assert resp.status_code == 200 and "Flagged by you" in resp.text
++    f = d.conn.execute("SELECT explanation_id, part, note FROM explanation_flag").fetchone()
++    assert tuple(f) == (eid, "why", "the seed link is wrong")
++    row = d.conn.execute("SELECT why_text, why_label, facts_hash FROM explanation WHERE id = ?", (eid,)).fetchone()
++    assert all(row)                                                 # stored with the text, model label and facts
 +
 +
-+def write_now(app, d):
-+    r = first_rec(d)
-+    app.state.explainer.request(r["run_id"], r["media_type"], r["tmdb_id"])
++def test_flag_about_part(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
++    s = section(flag(app, c, eid, "about").text)
++    about = s.split("<h2>Why it was picked</h2>")[0]
++    assert "Flagged by you" in about and "Flagged by you" not in s.split("<h2>Why it was picked</h2>")[1]
++    assert d.conn.execute("SELECT part, note FROM explanation_flag").fetchone()[:] == ("about", None)
++
++
++def test_flagged_mark_until_rewrite(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
++    flag(app, c, eid, "why")
++    assert "Flagged by you" in section(c.get(f"/picks/{r['id']}").text)
++    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
 +    app.state.explainer.work_pass()
-+    return r
-+
-+
-+def section(page):
-+    m = re.search(r'<section id="explanation".*?</section>', page, re.S)
-+    return m.group(0) if m else None
-+
-+
-+def test_why_page_complete_with_model_down(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, mode="down")
-+    r = first_rec(d)
-+    page = c.get(f"/picks/{r['id']}").text
-+    for part in ("From TMDB", "What viewers see", "Score", "Why it was picked"):
-+        assert part in page, part
-+    s = section(page)
-+    assert f'hx-post="/picks/{r["id"]}/explanation/write"' in s and 'hx-trigger="load"' in s
-+    assert model.requests == [] and app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]) is None
-+
-+
-+def test_why_page_under_2s_with_explainer(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+
-+    def hang(request):
-+        time.sleep(30)
-+        raise AssertionError("never reached")
-+    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(hang))
-+    r = first_rec(d)
-+    t = time.monotonic()
-+    assert c.get(f"/picks/{r['id']}").status_code == 200
-+    assert post(app, c, f"/picks/{r['id']}/explanation/write").status_code == 200   # queues; never calls the model
-+    assert time.monotonic() - t < 2
-+
-+
-+def test_stored_text_rendered_server_side(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
 +    s = section(c.get(f"/picks/{r['id']}").text)
-+    opening = s.split(">", 1)[0]
-+    assert 'class="why"' in s and "hx-post" not in opening and "hx-get" not in opening   # first response, no polling
-+    assert "<em>" in s and "Rewrite" in s
++    assert "Flagged by you" not in s and "Flag as wrong" in s           # the newer row isn't flagged
 +
 +
-+def test_fragment_get_has_no_side_effects(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = first_rec(d)
-+    frag = c.get(f"/picks/{r['id']}/explanation")
-+    assert frag.status_code == 200 and 'hx-post="' in frag.text                 # it asks for a POST, never queues
-+    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]) is None
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_attempt").fetchone()[0] == 0
-+    write_now(app, d)
-+    assert d.conn.execute("SELECT first_shown_at FROM explanation").fetchone()[0] is None
-+    c.get(f"/picks/{r['id']}/explanation")
-+    assert d.conn.execute("SELECT first_shown_at FROM explanation").fetchone()[0] is not None   # the only write
-+
-+
-+def test_write_requires_csrf(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = first_rec(d)
-+    for action in ("write", "again", "rewrite"):
-+        assert c.post(f"/picks/{r['id']}/explanation/{action}", headers={"Origin": BASE}).status_code == 403
-+    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]) is None
-+
-+
-+def test_htmx_csp_safe(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = first_rec(d)
-+    resp = c.get(f"/picks/{r['id']}")
-+    page = resp.text
-+    assert all("src=" in tag for tag in re.findall(r"<script[^>]*>", page))      # no inline script
-+    assert "<style" not in page and " style=" not in page                        # no inline style
-+    assert '<script src="/static/vendor/htmx.min.js" defer></script>' in page
-+    meta = re.search(r'<meta name="htmx-config" content=\'([^\']*)\'>', page).group(1)
-+    assert '"includeIndicatorStyles":false' in meta and '"allowEval":false' in meta
-+    assert "default-src 'self'" in resp.headers["content-security-policy"]
-+    assert "unsafe-inline" not in resp.headers["content-security-policy"]
-+
-+
-+def test_writing_then_filled_via_poll(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = first_rec(d)
-+    frag = post(app, c, f"/picks/{r['id']}/explanation/write").text
-+    assert "Writing an explanation" in frag and f'hx-get="/picks/{r["id"]}/explanation?t=' in frag
-+    assert 'hx-trigger="load delay:3s"' in frag
-+    app.state.explainer.work_pass()
-+    t0 = re.search(r"explanation\?t=([0-9.]+)", frag).group(1)
-+    filled = c.get(f"/picks/{r['id']}/explanation?t={t0}").text
-+    assert 'class="why"' in filled and "hx-get" not in filled
-+
-+
-+def test_polling_stops_after_75s(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = first_rec(d)
-+    post(app, c, f"/picks/{r['id']}/explanation/write")
-+    frag = c.get(f"/picks/{r['id']}/explanation?t={time.time() - 80}").text
-+    assert "Still writing" in frag and "hx-get" not in frag and "60" not in frag   # no promise of 60 s
-+
-+
-+def test_unavailable_shows_facts_and_try_again(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, mode="down")
-+    r = first_rec(d)
-+    post(app, c, f"/picks/{r['id']}/explanation/write")
-+    app.state.explainer.work_pass()
-+    page = c.get(f"/picks/{r['id']}").text
-+    s = section(page)
-+    assert "Explanation unavailable: the model didn't answer. The facts below are the full record." in s
-+    assert "Try again" in s and "hx-post" in s and "Score" in page
-+    frag = post(app, c, f"/picks/{r['id']}/explanation/again").text
-+    assert "Writing an explanation" in frag
-+    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]).state == "queued"
-+
-+
-+def test_withheld_message(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, mode="bad")
-+    r = write_now(app, d)
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "An explanation was written but withheld: it mentioned something not in the records." in s
-+    assert "Try again" in s and 'class="why"' not in s
-+    post(app, c, f"/picks/{r['id']}/explanation/again")                         # a withheld row: Try again = rewrite
-+    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]).origin == "rewrite"
-+
-+
-+def test_stale_label_and_requeue(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    d.conn.execute("UPDATE candidate SET rank = 77 WHERE run_id = ? AND tmdb_id = ? AND outcome = 'picked'",
-+                   (r["run_id"], r["tmdb_id"]))
-+    d.conn.commit()
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "Written from an older version of the facts" in s and 'class="why"' in s   # never shown as current
-+    assert 'hx-post="/picks/' in s                                                   # its replacement is queued on load
-+    post(app, c, f"/picks/{r['id']}/explanation/write")
-+    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]).state == "queued"
-+
-+
-+def test_labels_model_date_basis(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    import datetime as dt
-+
-+    from recommender.feedback.schedule import TZ
-+    day = dt.datetime.now(TZ).strftime("%-d %b %Y")                   # the code's zone, not the host's
-+    assert f"Written by home-ai · the desktop model (Qwen 3.6) · {day} · from the recorded facts" in s
-+    assert f"Written by home-ai · the desktop model (Qwen 3.6) · {day} · from the model&#39;s general knowledge" in s
-+
-+
-+def test_about_label_text(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "About the film: the model's own description, not checked against the records" in s
-+    app.state.explainer.set_about(False)
-+    assert "About the film" not in section(c.get(f"/picks/{r['id']}").text)   # off: stored About parts hidden too
-+
-+
-+def test_based_on_list(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "<summary>Based on</summary>" in s and "<li>Slot: " in s
-+
-+
-+def test_viewer_sentences_are_a_separate_line(tmp_path):
-+    """Two or more viewer sentences, incl. "started or requested": a neutral heading, spaces kept (T10 review)."""
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    row = d.conn.execute("SELECT based_on FROM explanation").fetchone()[0]
-+    import json
-+    payload = json.loads(row)
-+    payload["seeds"] = [{"ref": "S1", "title": "Paper Lanterns", "year": 2019, "weight": 0.4,
-+                         "link": "recommended from it on TMDB", "finished_by": ["Marisol", "Teodor"],
-+                         "engaged_by": ["Linnea"], "overview": None, "genres": [], "shared_genres": []}]
-+    d.conn.execute("UPDATE explanation SET based_on = ?, why_text = NULL", (json.dumps(payload),))
-+    d.conn.commit()
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    line = re.search(r'<p class="viewers">(.*?)</p>', s, re.S).group(1)
-+    assert line == ('<span class="muted">From the viewing records:</span> Marisol and Teodor finished '
-+                    '<em>Paper Lanterns</em>. Linnea started or requested <em>Paper Lanterns</em>.')
-+    assert "Who finished" not in s
-+    why = re.search(r'<p class="why">(.*?)</p>', s, re.S).group(1)
-+    assert "Marisol" not in why and "finished" not in why
-+
-+def test_template_reason_still_shown(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = first_rec(d)
-+    page = c.get(f"/picks/{r['id']}").text
-+    from recommender.explain import explain
-+    reason = explain(d, rec_id=r["id"])["reason"]
-+    assert "<h2>What viewers see</h2>" in page and 'class="reason"' in page
-+    assert reason.replace("'", "&#39;") in page
-+    assert page.index("Why it was picked") < page.index("What viewers see") < page.index("<h2>Score</h2>")
-+
-+
-+def test_dry_run_pick_on_demand(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, kind="dry-run", recs=False)
-+    p = live[0].picks[0].c
-+    base = f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}"
-+    assert f'hx-post="{base}/explanation/write"' in c.get(base).text
-+    post(app, c, f"{base}/explanation/write")
-+    app.state.explainer.work_pass()
-+    assert 'class="why"' in section(c.get(base).text)
-+
-+
-+def test_page_renders_while_job_running(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = first_rec(d)
-+    app.state.explainer.request(r["run_id"], r["media_type"], r["tmdb_id"])
-+    app.state.explainer._next()                                     # the worker has claimed it
-+    page = c.get(f"/picks/{r['id']}")
-+    assert page.status_code == 200 and "Writing an explanation" in section(page.text)
-+
-+
-+def test_bounded_ids_422(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    for url in ("/picks/0/explanation", "/picks/99999999999999999999/explanation",
-+                f"/runs/{run}/why/movie/0/explanation"):
-+        assert c.get(url).status_code == 422, url
-+    assert post(app, c, "/picks/0/explanation/write").status_code == 422
-+    assert c.get("/picks/999999/explanation").status_code == 404
-+    assert c.get(f"/runs/{run}/why/book/1/explanation").status_code == 404
-+
-+
-+def test_runner_up_has_no_explanation_area(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    ps = {(p.c.media_type, p.c.tmdb_id) for lane in live for p in lane.picks}
-+    ru = next((r[0], r[1]) for r in d.conn.execute(
-+        "SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'ranked'", (run,))
-+        if (r[0], r[1]) not in ps)
-+    base = f"/runs/{run}/why/{ru[0]}/{ru[1]}"
-+    assert section(c.get(base).text) is None
-+    assert c.get(f"{base}/explanation").status_code == 404 and post(app, c, f"{base}/explanation/write").status_code == 404
-+
-+
-+def test_explainer_off_page_as_before(tmp_path):
-+    d, run, live = recorded_run(tmp_path)
-+    add_recs(d, run, live)
-+    app, _s, _h = build(_cfg(tmp_path), _secrets(), d)
-+    c = TestClient(app, base_url=BASE)
-+    r = first_rec(d)
-+    page = c.get(f"/picks/{r['id']}").text
-+    assert section(page) is None and "htmx" not in page and "What viewers see" in page
-+    assert c.get(f"/picks/{r['id']}/explanation").status_code == 404
-+
-+
-+def test_titles_escaped_in_the_explanation(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = first_rec(d)
-+    d.conn.execute("UPDATE candidate SET title = 'A <b>Bold</b> & Co' WHERE run_id = ? AND tmdb_id = ?",
-+                   (r["run_id"], r["tmdb_id"]))
-+    d.conn.execute("UPDATE recommendation SET title = 'A <b>Bold</b> & Co' WHERE id = ?", (r["id"],))
-+    d.conn.commit()
-+    write_now(app, d)
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "<b>Bold</b>" not in s and "&lt;b&gt;Bold&lt;/b&gt; &amp; Co" in s
-+
-+
-+# --- T10 tester additions: the fragment for each state, failing safe, escaping ---------------------------------
-+
-+def other_rec(d, n=1):
-+    return d.conn.execute("SELECT id, run_id, media_type, tmdb_id FROM recommendation ORDER BY id").fetchall()[n]
-+
-+
-+def key(r):
-+    return (r["run_id"], r["media_type"], r["tmdb_id"])
-+
-+
-+def test_fragment_writing_with_n_ahead(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    a, b = other_rec(d, 0), other_rec(d, 1)
-+    svc = app.state.explainer
-+    svc.request(*key(a))
-+    svc.request(*key(b))
-+    frag = c.get(f"/picks/{b['id']}/explanation").text
-+    assert "Writing an explanation" in frag and "(1 ahead)" in frag and "hx-get" in frag
-+    assert "(0 ahead)" not in c.get(f"/picks/{a['id']}/explanation").text
-+
-+
-+def test_fragment_slow_after_75s_keeps_no_poll(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = first_rec(d)
-+    app.state.explainer.request(*key(r))
-+    ok = c.get(f"/picks/{r['id']}/explanation?t={time.time() - 70}").text
-+    slow = c.get(f"/picks/{r['id']}/explanation?t={time.time() - 76}").text
-+    assert "Writing an explanation" in ok and "hx-get" in ok
-+    assert "Still writing" in slow and "hx-get" not in slow and "hx-post" not in slow
-+
-+
-+def test_fragment_limit_state(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=1)
-+    a, b = other_rec(d, 0), other_rec(d, 1)
-+    svc = app.state.explainer
-+    svc.request(*key(a))
-+    svc.work_pass()
-+    svc.request(*key(b))
-+    svc.work_pass()
-+    assert svc.job(*key(b)).state == "limit"
-+    frag = c.get(f"/picks/{b['id']}/explanation").text
-+    assert "Today's limit of 1 explanations is used up; the facts below are the full record." in frag
-+    assert "hx-get" not in frag and "hx-post" not in frag          # no polling, no re-queue on load
-+    n = len(model.requests)
-+    post(app, c, f"/picks/{b['id']}/explanation/write")
-+    svc.work_pass()
-+    assert len(model.requests) == n                                # still blocked for the rest of the day
-+
-+
-+def test_fragment_skipped_preview(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, kind="preview", recs=False)
-+    d.conn.execute("UPDATE run SET lineage_gaps = ? WHERE id = ?", ('["details pruned after 30 days"]', run))
-+    d.conn.commit()
-+    p = live[0].picks[0].c
-+    base = f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}"
-+    svc = app.state.explainer
-+    svc.request(run, p.media_type, p.tmdb_id)
-+    svc.work_pass()
-+    assert svc.job(run, p.media_type, p.tmdb_id).state == "skipped"
-+    s = section(c.get(base).text)
-+    frag = c.get(f"{base}/explanation").text
-+    assert "can't be explained" in frag and "hx-get" not in frag and "hx-post" not in frag
-+    assert s is not None and model.requests == []
-+
-+
-+def test_stale_row_with_job_running_shows_label_and_writing(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    d.conn.execute("UPDATE candidate SET rank = 77 WHERE run_id = ? AND tmdb_id = ? AND outcome = 'picked'",
-+                   (r["run_id"], r["tmdb_id"]))
-+    d.conn.commit()
-+    svc = app.state.explainer
-+    svc.request(*key(r))
-+    svc._next()                                                    # claimed: writing
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "Written from an older version of the facts" in s and "Written by home-ai" in s
-+    assert "Writing an explanation" in s and 'class="why"' in s
-+    assert "Rewrite" not in s                                      # no button while a unit is polling
-+
-+
-+def test_try_again_on_no_answer_bypasses_the_hold(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, mode="down")
-+    r = first_rec(d)
-+    svc = app.state.explainer
-+    post(app, c, f"/picks/{r['id']}/explanation/write")
-+    svc.work_pass()
-+    j = svc.job(*key(r))
-+    assert j.state == "no_answer" and j.detail not in ("busy", "error", "not_saved")   # a held failure
-+    n = len(model.requests)
-+    post(app, c, f"/picks/{r['id']}/explanation/write")            # opening the page again: held
-+    svc.work_pass()
-+    assert svc.job(*key(r)).state == "no_answer" and len(model.requests) == n
-+    frag = post(app, c, f"/picks/{r['id']}/explanation/again").text    # Try again: not held
-+    assert svc.job(*key(r)).state == "queued" and "Writing an explanation" in frag
-+    svc.work_pass()
-+    assert len(model.requests) > n
-+
-+
-+def test_withheld_rewrite_still_shows_previous_ok_text_and_label(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    before = section(c.get(f"/picks/{r['id']}").text)
-+    why = re.search(r'<p class="why">(.*?)</p>', before, re.S).group(1)
-+    model.mode = "bad"
-+    svc = app.state.explainer
-+    svc.request(*key(r), "rewrite")
-+    svc.work_pass()
-+    rows = d.conn.execute("SELECT why_status, origin FROM explanation ORDER BY id").fetchall()
-+    assert [x["why_status"] for x in rows][-1] == "withheld" and rows[-1]["origin"] == "rewrite"
-+    for page in (c.get(f"/picks/{r['id']}").text, c.get(f"/picks/{r['id']}/explanation").text):
-+        s = section(page)
-+        assert why in s and "Written by home-ai" in s                # the previous ok text and its label
-+        assert "Rewrite" in s or "Try again" in s                    # the owner can act on it
-+
-+
-+def test_mark_shown_busy_database_page_still_200(tmp_path, caplog):
-+    import sqlite3
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    svc = app.state.explainer
-+
-+    def busy(fn, busy_ms=None):
-+        raise sqlite3.OperationalError("database is locked")
-+    svc.store.write_now = busy
-+    for url in (f"/picks/{r['id']}", f"/picks/{r['id']}/explanation"):
-+        resp = c.get(url)
-+        assert resp.status_code == 200 and 'class="why"' in resp.text, url
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation WHERE first_shown_at IS NOT NULL").fetchone()[0] == 0
-+
-+
-+def test_htmx_attributes_are_valid_in_every_state(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, mode="down")
-+    r = first_rec(d)
-+    svc = app.state.explainer
-+    frames = [c.get(f"/picks/{r['id']}").text]                     # write on load
-+    post(app, c, f"/picks/{r['id']}/explanation/write")
-+    frames.append(c.get(f"/picks/{r['id']}/explanation").text)     # polling
-+    svc.work_pass()
-+    frames.append(c.get(f"/picks/{r['id']}/explanation").text)     # no_answer: Try again
-+    model.mode = "good"
-+    post(app, c, f"/picks/{r['id']}/explanation/again")
-+    svc.work_pass()
-+    frames.append(c.get(f"/picks/{r['id']}/explanation").text)     # filled: Rewrite
-+    assert 'class="secondary"' in frames[-1] and "/explanation/rewrite" in frames[-1]
-+    for f in frames:
-+        s = section(f) if "<html" in f else f
-+        assert s.count('id="explanation"') == 1
-+        for tag in re.findall(r"<(?:section|button)[^>]*>", s):
-+            if "hx-post" in tag or "hx-get" in tag:
-+                assert 'hx-swap="outerHTML"' in tag, tag
-+                tgt = re.search(r'hx-target="([^"]+)"', tag)
-+                assert tgt is None or tgt.group(1) == "#explanation", tag   # buttons name the section id
-+                if "<button" in tag:
-+                    assert tgt is not None
-+                assert f"/picks/{r['id']}/explanation" in tag
-+        assert "onclick" not in s and "<script" not in s and "style=" not in s
-+
-+
-+def test_page_with_about_off_is_complete(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    app.state.explainer.set_about(False)
-+    r = write_now(app, d)
-+    page = c.get(f"/picks/{r['id']}").text
-+    s = section(page)
-+    assert 'class="why"' in s and "About the film" not in page and 'class="about"' not in s
-+    assert "Score" in page and "Rewrite" in s
-+
-+
-+@pytest.mark.parametrize("bad", ["{not json", '{"x": 1}', '[1, 2]', "null"])
-+def test_unrenderable_stored_row_shows_facts_not_500(tmp_path, bad, caplog):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    d.conn.execute("UPDATE explanation SET why_template = ?", (bad,))
-+    d.conn.commit()
-+    for url in (f"/picks/{r['id']}", f"/picks/{r['id']}/explanation"):
-+        resp = c.get(url)
-+        assert resp.status_code == 200, url
-+        assert 'class="why"' not in resp.text                     # no fields: the facts, never an empty paragraph
-+    assert "Score" in c.get(f"/picks/{r['id']}").text
-+    d.conn.execute("UPDATE explanation SET why_template = ?, based_on = ?",
-+                   ('{"main": "It is {pick}."}', "{not json"))
-+    d.conn.commit()
-+    assert c.get(f"/picks/{r['id']}").status_code == 200
-+
-+
-+def test_runs_path_and_picks_path_agree(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    a = c.get(f"/picks/{r['id']}/explanation")
-+    b = c.get(f"/runs/{r['run_id']}/why/{r['media_type']}/{r['tmdb_id']}/explanation")
-+    assert a.status_code == b.status_code == 200
-+    norm = lambda t, base: t.replace(base, "BASE")
-+    assert norm(a.text, f"/picks/{r['id']}") == norm(b.text, f"/runs/{r['run_id']}/why/{r['media_type']}/{r['tmdb_id']}")
-+    # and the POST routes queue the same unit
-+    p2 = other_rec(d, 1)
-+    post(app, c, f"/runs/{p2['run_id']}/why/{p2['media_type']}/{p2['tmdb_id']}/explanation/write")
-+    assert app.state.explainer.job(*key(p2)).state == "queued"
-+
-+
-+def test_model_html_in_free_text_never_reaches_the_page_raw(tmp_path):
-+    class Evil(Model):
-+        def __call__(self, request):
-+            resp = super().__call__(request)
-+            body = resp.json()
-+            msg = body["choices"][0]["message"]["content"]
-+            if '"known"' not in json.loads(request.content)["messages"][0]["content"]:
-+                msg = msg.replace("It is", "<script>alert(1)</script> It is", 1)
-+            body["choices"][0]["message"]["content"] = msg
-+            return httpx.Response(200, json=body)
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Evil()))
-+    r = write_now(app, d)
-+    for url in (f"/picks/{r['id']}", f"/picks/{r['id']}/explanation"):
-+        t = c.get(url).text
-+        assert "<script>alert" not in t and "alert(1)" not in (section(t) or "")   # withheld by the checks
-+    # defence in depth: even a stored (checked-bypassed) free segment is escaped by the template
-+    d.conn.execute("UPDATE explanation SET why_status = 'ok', why_template = ?, about_text = ?, about_status = 'ok'",
-+                   (json.dumps({"main": "x <img src=x onerror=1> & {pick}"}), "<b>about</b> <script>1</script>"))
-+    d.conn.commit()
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "<img" not in s and "<b>about" not in s and "<script" not in s
-+    assert "&lt;img src=x onerror=1&gt; &amp;" in s and "&lt;b&gt;about&lt;/b&gt;" in s
-+
-+
-+def test_peak_rss_over_20_generations(tmp_path, capsys):
-+    """Recorded in test-results.md (target: +15 MB at most). tracemalloc, not ru_maxrss (a process-wide peak an
-+    earlier test may already have set, T10 review)."""
-+    import tracemalloc
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    svc = app.state.explainer
-+    keys = [(r["run_id"], r["media_type"], r["tmdb_id"]) for r in d.conn.execute("SELECT * FROM recommendation")]
-+    tracemalloc.start()
-+    try:
-+        base, _ = tracemalloc.get_traced_memory()
-+        for i in range(20):
-+            k = keys[i % len(keys)]
-+            svc.request(*k, "rewrite")
-+            svc.work_pass()
-+            c.get(f"/picks/{d.conn.execute('SELECT id FROM recommendation WHERE tmdb_id = ?', (k[2],)).fetchone()[0]}")
-+        _, peak = tracemalloc.get_traced_memory()
-+    finally:
-+        tracemalloc.stop()
-+    grown_mb = (peak - base) / 1e6
-+    print(f"PEAK_TRACED_GROWTH_MB={grown_mb:.1f}")
-+    assert grown_mb < 15
-+
-+
-+
-+# --- T10 review ----------------------------------------------------------------------------------------
-+
-+def test_limit_state_on_the_page(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=1)
-+    recs = d.conn.execute("SELECT id, run_id, media_type, tmdb_id FROM recommendation ORDER BY id").fetchall()
-+    svc = app.state.explainer
-+    svc.request(recs[0]["run_id"], recs[0]["media_type"], recs[0]["tmdb_id"])
-+    svc.request(recs[1]["run_id"], recs[1]["media_type"], recs[1]["tmdb_id"])
-+    svc.work_pass()
-+    s = section(c.get(f"/picks/{recs[1]['id']}").text)
-+    assert "Today's limit of 1 explanations is used up; the facts below are the full record." in s
-+    assert "hx-post" not in s.split(">", 1)[0] and "Try again" not in s
-+
-+
-+def test_opening_after_the_hold_queues_and_our_side_never_blocks(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, mode="down")
-+    svc = app.state.explainer
-+    r = first_rec(d)
-+    key = (r["run_id"], r["media_type"], r["tmdb_id"])
-+    post(app, c, f"/picks/{r['id']}/explanation/write")
-+    svc.work_pass()
-+    assert "Explanation unavailable" in section(c.get(f"/picks/{r['id']}").text)    # held for 10 minutes
-+    svc._jobs[key].finished_at -= 601                                                # the hold has passed
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert 'hx-post="/picks/' in s.split(">", 1)[0] and "Explanation unavailable" not in s
-+    svc._set(key, "no_answer", "not_saved")                                          # a failure on our side
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "wasn't saved" in s and "the model didn" not in s and 'hx-post="' in s.split(">", 1)[0]
-+
-+
-+def test_why_page_still_200_when_the_area_fails(tmp_path, monkeypatch):
-+    from recommender.console import views_explain
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = first_rec(d)
-+    monkeypatch.setattr(views_explain, "build_facts", lambda *a: (_ for _ in ()).throw(RuntimeError("broken")))
-+    page = c.get(f"/picks/{r['id']}")
-+    assert page.status_code == 200 and section(page.text) is None and "Score" in page.text
-+    frag = c.get(f"/picks/{r['id']}/explanation")
-+    assert frag.status_code == 200 and "can&#39;t be shown right now" in frag.text
-+
-+
-+def test_rewrite_flow_replaces_the_text(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    frag = post(app, c, f"/picks/{r['id']}/explanation/rewrite").text
-+    assert "Writing an explanation" in frag and "hx-get" in frag
-+    app.state.explainer.work_pass()
-+    assert [x[0] for x in d.conn.execute("SELECT origin FROM explanation ORDER BY id")] == ["on_demand", "rewrite"]
-+    assert 'class="why"' in c.get(f"/picks/{r['id']}/explanation").text
-+
-+
-+def test_rewrite_withheld_says_so_and_offers_try_again(tmp_path):
++def test_flag_targets_the_shown_why_row(tmp_path):
++    """A withheld rewrite shows the earlier ok text: its flag goes on that row, not the withheld one (T8 note)."""
 +    d, run, live, app, c, model = make_app(tmp_path)
 +    r = write_now(app, d)
 +    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("bad")))
 +    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
 +    app.state.explainer.work_pass()
++    ok_id = d.conn.execute("SELECT id FROM explanation WHERE why_status = 'ok'").fetchone()[0]
 +    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert 'class="why"' in s and "A rewrite was written but withheld" in s and "Try again" in s
++    assert f'hx-post="/explanations/{ok_id}/flag"' in s
 +
 +
-+def test_runs_path_again_and_rewrite(tmp_path):
++def test_rewrite_limited(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, daily_limit=2)
++    r = write_now(app, d)                                            # unit 1
++    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
++    post(app, c, f"/picks/{r['id']}/explanation/rewrite")            # one per pick at a time (deduplicated)
++    app.state.explainer.work_pass()                                  # unit 2
++    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
++    app.state.explainer.work_pass()                                  # over the limit
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation").fetchone()[0] == 2
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation_attempt").fetchone()[0] == 2
++    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]).state == "limit"
++
++
++def test_rewrite_without_answer_says_so(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("down")))
++    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
++    app.state.explainer.work_pass()
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert 'class="why"' in s and "The rewrite got no answer from the model" in s and "Try again" in s
++
++
++def test_about_switch_kv_roundtrip(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    page = c.get("/explanations").text
++    assert "The About part is <strong>on</strong>" in page
++    resp = form_post(app, c, "/explanations/about", {"on": "off"})
++    assert resp.status_code == 303 and resp.headers["location"] == "/explanations?done=about_off"
++    assert d.conn.execute("SELECT value FROM kv WHERE key = 'explain_about'").fetchone()[0] == "off"
++    assert "The About part is <strong>off</strong>" in c.get("/explanations?done=about_off").text
++    form_post(app, c, "/explanations/about", {"on": "on"})
++    assert app.state.explainer.about_on()
++    assert form_post(app, c, "/explanations/about", {"on": "maybe"}).status_code == 422
++
++
++def test_write_missing_button_queues_and_shows_count(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, daily_limit=3)
++    n = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
++    page = c.get("/explanations").text
++    assert f"{n} live pick(s) have no explanation yet; this would queue 3 now" in page
++    assert "Write missing explanations now" in page
++    resp = form_post(app, c, "/explanations/write-missing")
++    assert resp.status_code == 303 and "n=3" in resp.headers["location"]
++    assert app.state.explainer.queued() == 3
++    assert f"Queued 3 explanation(s). {n - 3} more are over today" in c.get(resp.headers["location"]).text
++
++
++def test_rates_x1_x2_x2b(tmp_path):
++    from recommender.explainer import store
++    d, run, live, app, c, model = make_app(tmp_path)
++    d.conn.execute("UPDATE run SET status = 'ok', finished_at = ? WHERE id = ?", (time.time() - 600, run))
++    d.conn.commit()
++    svc = app.state.explainer
++    recs = d.conn.execute("SELECT id, run_id, media_type, tmdb_id FROM recommendation ORDER BY id").fetchall()
++    for x in recs[:2]:
++        svc.request(x["run_id"], x["media_type"], x["tmdb_id"])
++    svc.work_pass()
++    for x in recs[:2]:
++        c.get(f"/picks/{x['id']}")                                   # shown (first_shown_at)
++    eid = d.conn.execute("SELECT id FROM explanation ORDER BY id").fetchone()[0]
++    flag(app, c, eid, "why")
++    flag(app, c, eid, "about")
++    page = c.get("/explanations").text
++    n = len(recs)
++    assert f"2 of {n} ({round(200 / n)}%)" in page                  # X1: ready within 2 h
++    assert "Why parts flagged as wrong (X2): 1 of 2 (50%)" in page
++    assert "About parts flagged as wrong (X2b): 1 of 2 (50%)" in page
++    assert "Withheld by the checks (X2): 0 of 2" in page
++
++
++def test_x2b_warning_above_one_in_five(tmp_path):
++    from recommender.console.views_explain import explanations_context
++    d, run, live, app, c, model = make_app(tmp_path)
++    svc = app.state.explainer
++    for x in d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation").fetchall()[:6]:
++        svc.request(*x)
++    svc.work_pass()
++    ids = [r[0] for r in d.conn.execute("SELECT id FROM explanation")]
++    d.conn.execute("UPDATE explanation SET about_shown_at = ?", (time.time(),))
++    for i in ids[:2]:
++        d.conn.execute("INSERT INTO explanation_flag (explanation_id, part, note, created_at) VALUES (?, 'about', NULL, ?)",
++                       (i, time.time()))
++    d.conn.commit()
++    assert explanations_context(d, svc, time.time())["x2b_warn"]
++
++
++def test_usage_today_shown(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, daily_limit=50)
++    write_now(app, d)
++    assert "Today: 1 of 50 explanations used." in c.get("/explanations").text
++
++
++def test_explanations_page_with_the_explainer_off(tmp_path):
++    from test_web import _cfg as cfg_off
++    d, run, live = recorded_run(tmp_path)
++    app, _s, _h = build(cfg_off(tmp_path), _secrets(), d)
++    c = TestClient(app, base_url=BASE)
++    page = c.get("/explanations")
++    assert page.status_code == 200 and "The explainer is off" in page.text
++    assert form_post(app, c, "/explanations/write-missing").status_code == 404
++
++
++def test_note_one_line_500_chars(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    write_now(app, d)
++    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
++    flag(app, c, eid, "why", "line one\nline two\r\n" + "x" * 600)
++    note = d.conn.execute("SELECT note FROM explanation_flag").fetchone()[0]
++    assert "\n" not in note and len(note) == 500 and note.startswith("line one line two x")
++    assert flag(app, c, eid, "nonsense").status_code == 422
++    assert flag(app, c, 999999, "why").status_code == 404
++
++
++def test_flag_requires_csrf(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    write_now(app, d)
++    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
++    assert c.post(f"/explanations/{eid}/flag", data={"part": "why"}, headers={"Origin": BASE}).status_code == 403
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
++
++
++def _non_v6(d):
++    skip = {"explanation", "explanation_flag", "explanation_attempt", "sqlite_sequence"}
++    out = {}
++    for (t,) in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'"):
++        if t in skip:
++            continue
++        rows = d.conn.execute(f"SELECT * FROM {t} ORDER BY rowid").fetchall()
++        out[t] = [tuple(r) for r in rows if not (t == "kv" and r[0] == "explain_about")]
++    return out
++
++
++def test_controls_change_no_other_table(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    before = _non_v6(d)
++    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
++    flag(app, c, eid, "why", "wrong")
++    flag(app, c, eid, "about")
++    form_post(app, c, "/explanations/about", {"on": "off"})
++    form_post(app, c, "/explanations/about", {"on": "on"})
++    form_post(app, c, "/explanations/write-missing")
++    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
++    app.state.explainer.work_pass()
++    assert _non_v6(d) == before                                     # E6.3: picks, scores, rules, viewers untouched
++
++
++# --- T11 tester probes ------------------------------------------------------------------------------------
++
++def _eid(d):
++    return d.conn.execute("SELECT id FROM explanation ORDER BY id").fetchone()[0]
++
++
++def test_flag_busy_database_error_fragment_nothing_saved(tmp_path):
++    import sqlite3
++    d, run, live, app, c, model = make_app(tmp_path)
++    write_now(app, d)
++    eid = _eid(d)
++
++    def busy(fn, busy_ms=None):
++        raise sqlite3.OperationalError("database is locked")
++    app.state.explainer.store.write_now = busy
++    resp = flag(app, c, eid, "why", "wrong")
++    assert resp.status_code == 200 and "the flag wasn&#39;t saved" in resp.text and 'id="explanation"' in resp.text
++    assert "Flagged by you" not in resp.text
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
++
++
++def test_flag_non_busy_operational_error_is_not_swallowed(tmp_path):
++    import sqlite3
++    d, run, live, app, c, model = make_app(tmp_path)
++    write_now(app, d)
++    eid = _eid(d)
++
++    def broken(fn, busy_ms=None):
++        raise sqlite3.OperationalError("no such table: explanation_flag")
++    app.state.explainer.store.write_now = broken
++    cl = TestClient(app, base_url=BASE, raise_server_exceptions=False)
++    resp = cl.post(f"/explanations/{eid}/flag", data={"part": "why"},
++                   headers={"Origin": BASE, "X-CSRF-Token": app.state.csrf.issue()})
++    assert resp.status_code == 500 and "no such table" not in resp.text      # not shown as "busy"; no detail leaks
++
++
++def test_flag_dry_run_pick_fragment_uses_runs_base(tmp_path):
 +    d, run, live, app, c, model = make_app(tmp_path, kind="dry-run", recs=False)
 +    p = live[0].picks[0].c
 +    base = f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}"
-+    assert post(app, c, f"{base}/explanation/again").status_code == 200
++    post(app, c, f"{base}/explanation/write")
 +    app.state.explainer.work_pass()
-+    assert 'class="why"' in c.get(f"{base}/explanation").text
-+    assert "Writing" in post(app, c, f"{base}/explanation/rewrite").text
++    eid = _eid(d)
++    resp = flag(app, c, eid, "why", "no")
++    assert resp.status_code == 200 and "Flagged by you" in resp.text
++    # the About flag form (still unflagged) posts to the flag route; the Rewrite button uses the /runs base
++    assert f'hx-post="{base}/explanation/rewrite"' in resp.text and "/picks/" not in resp.text
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 1
 +
 +
-+def test_drifted_render_is_shown_as_older_and_replaced(tmp_path):
++def test_two_flags_on_the_same_part_count_once(tmp_path):
 +    d, run, live, app, c, model = make_app(tmp_path)
 +    r = write_now(app, d)
-+    d.conn.execute("UPDATE explanation SET why_text = 'text the checks saw, different from today''s render'")
-+    d.conn.commit()
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "Written from an older version of the facts" in s and 'hx-post="/picks/' in s.split(">", 1)[0]
-+    post(app, c, f"/picks/{r['id']}/explanation/write")                    # the replacement really is queued...
-+    svc = app.state.explainer
-+    assert svc.job(r["run_id"], r["media_type"], r["tmdb_id"]).state == "queued"
-+    svc.work_pass()                                                         # ...written, and shown as current
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "older version" not in s and "hx-post" not in s.split(">", 1)[0] and 'class="why"' in s
-+    run2 = d.start_run("run")                                               # and the batch agrees it's current
-+    d.conn.execute("UPDATE run SET status = 'ok', run_trigger = 'schedule', finished_at = ? WHERE id = ?",
-+                   (time.time() - 60, run2))
-+    d.conn.commit()
-+    svc.batch_pass()
-+    assert svc.job(r["run_id"], r["media_type"], r["tmdb_id"]).state == "done"
-+
-+
-+@pytest.mark.parametrize("t", ["nan", "inf", str(time.time() + 3600)])
-+def test_odd_poll_start_times_cannot_poll_forever(tmp_path, t):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = first_rec(d)
-+    post(app, c, f"/picks/{r['id']}/explanation/write")
-+    frag = c.get(f"/picks/{r['id']}/explanation?t={t}").text
-+    m = re.search(r"explanation\?t=([0-9.]+)", frag)
-+    assert m and float(m.group(1)) <= time.time() + 1                       # restarted from now, never later
-+
-+
-+def test_mark_shown_takes_no_lock_once_marked(tmp_path, monkeypatch):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    c.get(f"/picks/{r['id']}")                                             # first view marks
-+    calls = []
-+    real = app.state.explainer.store.write_now
-+    monkeypatch.setattr(app.state.explainer.store, "write_now", lambda fn, busy_ms=None: (calls.append(1), real(fn, busy_ms))[1])
 +    c.get(f"/picks/{r['id']}")
-+    c.get(f"/picks/{r['id']}/explanation")
-+    assert calls == []
++    eid = _eid(d)
++    assert flag(app, c, eid, "why", "a").status_code == 200
++    assert flag(app, c, eid, "why", "b").status_code == 200           # form is gone in the UI, but a replay is safe
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 2
++    page = c.get("/explanations").text
++    assert "Why parts flagged as wrong (X2): 1 of 1 (100%)" in page   # one explanation, not two flags
 +
 +
-+def test_error_fragments_are_swapped_by_htmx(tmp_path):
++def test_note_unicode_kept_and_whitespace_only_is_none(tmp_path):
 +    d, run, live, app, c, model = make_app(tmp_path)
-+    r = first_rec(d)
-+    page = c.get(f"/picks/{r['id']}").text
-+    assert '"responseHandling":[{"code":"204","swap":false},{"code":"[2345]..","swap":true}]' in page
-+    ps = {(p.c.media_type, p.c.tmdb_id) for lane in live for p in lane.picks}
-+    ru = next((x[0], x[1]) for x in d.conn.execute(
-+        "SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? AND outcome = 'ranked'", (run,)) if (x[0], x[1]) not in ps)
-+    resp = post(app, c, f"/runs/{run}/why/{ru[0]}/{ru[1]}/explanation/write")
-+    assert resp.status_code == 404 and '<section id="explanation"' in resp.text      # a fragment, not JSON
++    write_now(app, d)
++    eid = _eid(d)
++    flag(app, c, eid, "why", "wrong: é中文 \U0001F3AC")
++    flag(app, c, eid, "about", " \t\n  \r\n ")
++    notes = {r[0]: r[1] for r in d.conn.execute("SELECT part, note FROM explanation_flag")}
++    assert notes["why"] == "wrong: é中文 \U0001F3AC" and notes["about"] is None
++    # 500 characters, not bytes
++    flag(app, c, eid, "why", "é" * 700)
++    assert d.conn.execute("SELECT note FROM explanation_flag ORDER BY id DESC LIMIT 1").fetchone()[0] == "é" * 500
 +
 +
-+def test_phone_width_with_an_explanation(tmp_path):
++def test_clean_note_unit():
++    from recommender.console.views_explain import clean_note
++    assert clean_note(None) is None and clean_note("") is None and clean_note("  \n ") is None
++    assert clean_note(" a \n b ") == "a b" and len(clean_note("y" * 501)) == 500
++
++
++def test_explanations_page_no_runs_at_all(tmp_path):
++    from recommender.db import DB
++    cfg = _cfg(tmp_path)
++    cfg.explain.enabled = True
++    cfg.urls.litellm = "http://litellm.test/v1"
++    app, _s, _h = build(cfg, _secrets().model_copy(update={"litellm_api_key": "k"}), DB(tmp_path / "empty.db"))
++    c = TestClient(app, base_url=BASE)
++    page = c.get("/explanations")
++    assert page.status_code == 200 and "No live runs with picks yet." in page.text
++    assert "0 live pick(s) have no explanation yet." in page.text
++    assert "Write missing explanations now" not in page.text           # nothing missing: no button
++    assert "0 of 0" in page.text                                       # no division by zero in the rates
++
++
++def test_explanations_page_runs_without_picks_skipped(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, recs=False)
++    d.conn.execute("UPDATE run SET finished_at = ? WHERE id = ?", (time.time() - 600, run))
++    d.conn.commit()
++    other = d.start_run("run")
++    d.finish_run(other, "ok")
++    page = c.get("/explanations")
++    assert page.status_code == 200 and "No live runs with picks yet." in page.text
++
++
++def test_explanations_page_phone_width(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    d.conn.execute("UPDATE run SET finished_at = ? WHERE id = ?", (time.time() - 600, run))
++    d.conn.commit()
++    page = c.get("/explanations").text
++    assert 'name="viewport" content="width=device-width' in page
++    assert '<div class="scroll"><table>' in page                      # the wide table scrolls, not the page
++    assert 'href="/explanations">Explanations</a>' in page            # nav link
++    assert "style=" not in page and "<script" not in page.replace('<script src="/static/', "")
++
++
++def _live_ok_run(d, run, age=600):
++    d.conn.execute("UPDATE run SET status = 'ok', finished_at = ? WHERE id = ?", (time.time() - age, run))
++    d.conn.commit()
++
++
++def test_x1_counts_only_explanations_within_two_hours(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    _live_ok_run(d, run)
++    svc = app.state.explainer
++    recs = d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation ORDER BY id").fetchall()
++    for x in recs[:3]:
++        svc.request(*x)
++    svc.work_pass()
++    ids = [r[0] for r in d.conn.execute("SELECT id FROM explanation ORDER BY id")]
++    fin = d.conn.execute("SELECT finished_at FROM run WHERE id = ?", (run,)).fetchone()[0]
++    d.conn.execute("UPDATE explanation SET created_at = ? WHERE id = ?", (fin + 7200 + 60, ids[0]))   # late
++    d.conn.execute("UPDATE explanation SET created_at = ? WHERE id = ?", (fin + 7200 - 60, ids[1]))   # on time
++    d.conn.execute("UPDATE explanation SET created_at = ? WHERE id = ?", (fin - 5, ids[2]))           # before the end
++    d.conn.commit()
++    n = len(recs)
++    assert f"2 of {n} ({round(200 / n)}%)" in c.get("/explanations").text
++
++
++def test_x1_ignores_withheld_and_dry_run(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    _live_ok_run(d, run)
++    svc = app.state.explainer
++    svc.request(*d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation").fetchone())
++    svc.work_pass()
++    d.conn.execute("UPDATE explanation SET why_status = 'withheld'")
++    d.conn.commit()
++    n = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
++    assert f"0 of {n} (0%)" in c.get("/explanations").text
++
++
++def test_x2_withheld_share_uses_attempts_in_28_day_window(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    now = time.time()
++    cols = [r[1] for r in d.conn.execute("PRAGMA table_info(explanation_attempt)")]
++    assert "outcome" in cols and "at" in cols
++    def att(outcome, at):
++        vals = {"outcome": outcome, "at": at}
++        for r in d.conn.execute("PRAGMA table_info(explanation_attempt)"):
++            if r[1] not in vals and r[3] and r[4] is None and not r[5]:
++                vals[r[1]] = {"INTEGER": 0, "REAL": 0, "TEXT": "x"}.get(r[2].upper(), "x")
++        d.conn.execute(f"INSERT INTO explanation_attempt ({','.join(vals)}) VALUES ({','.join('?' * len(vals))})",
++                       tuple(vals.values()))
++    for _ in range(2):
++        att("withheld", now - 86400)                     # in the window
++    for _ in range(2):
++        att("ok", now - 86400)
++    for _ in range(10):
++        att("withheld", now - 40 * 86400)                # out of the window: must not count
++        att("ok", now - 40 * 86400)
++    d.conn.commit()
++    assert "Withheld by the checks (X2): 2 of 4 (50%)" in c.get("/explanations").text
++
++
++def test_write_missing_nothing_missing_shows_no_button(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, daily_limit=100)
++    svc = app.state.explainer
++    for x in d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation").fetchall():
++        svc.request(*x)
++    svc.work_pass()
++    page = c.get("/explanations").text
++    assert "0 live pick(s) have no explanation yet." in page
++    assert "Write missing explanations now" not in page
++    resp = form_post(app, c, "/explanations/write-missing")             # a stale form still does nothing harmful
++    assert resp.status_code == 303 and "n=0" in resp.headers["location"]
++    assert app.state.explainer.queued() == 0
++
++
++def test_write_missing_button_hidden_when_limit_exhausted(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, daily_limit=1)
++    write_now(app, d)                                                   # the limit is used up
++    page = c.get("/explanations").text
++    assert "have no explanation yet; this would queue 0 now" in page and "Write missing explanations now" not in page
++
++
++def test_about_switch_busy_database(tmp_path):
++    import sqlite3
++    d, run, live, app, c, model = make_app(tmp_path)
++
++    def busy(fn, busy_ms=None):
++        raise sqlite3.OperationalError("database is locked")
++    app.state.explainer.store.write_now = busy
++    resp = form_post(app, c, "/explanations/about", {"on": "off"})
++    assert resp.status_code == 303 and resp.headers["location"] == "/explanations?done=busy"
++    assert "nothing was changed" in c.get(resp.headers["location"]).text
++    assert d.conn.execute("SELECT COUNT(*) FROM kv WHERE key = 'explain_about'").fetchone()[0] == 0
++    assert app.state.explainer.about_on()                               # fails safe: unchanged
++
++
++def test_about_switch_non_busy_error_not_swallowed(tmp_path):
++    import sqlite3
++    d, run, live, app, c, model = make_app(tmp_path)
++
++    def broken(fn, busy_ms=None):
++        raise sqlite3.OperationalError("disk I/O error")
++    app.state.explainer.store.write_now = broken
++    cl = TestClient(app, base_url=BASE, raise_server_exceptions=False)
++    resp = cl.post("/explanations/about", data={"on": "off", "csrf_token": app.state.csrf.issue()},
++                   headers={"Origin": BASE}, follow_redirects=False)
++    assert resp.status_code == 500
++
++
++def test_about_off_hides_stored_about_on_why_page(tmp_path):
 +    d, run, live, app, c, model = make_app(tmp_path)
 +    r = write_now(app, d)
-+    page = c.get(f"/picks/{r['id']}").text
-+    assert 'name="viewport" content="width=device-width' in page
-+    css = c.get("/static/console.css").text
-+    assert ".explanation .why, .explanation .about { max-width: 70ch; }" in css     # wraps, never a fixed width
++    assert "About the film" in c.get(f"/picks/{r['id']}").text
++    form_post(app, c, "/explanations/about", {"on": "off"})
++    assert "About the film" not in section(c.get(f"/picks/{r['id']}").text)
++
++
++def test_every_new_post_requires_csrf_and_origin(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    write_now(app, d)
++    eid = _eid(d)
++    before = _non_v6(d)
++    reqs = [(f"/explanations/{eid}/flag", {"part": "why"}), ("/explanations/about", {"on": "off"}),
++            ("/explanations/write-missing", {})]
++    for url, data in reqs:
++        assert c.post(url, data=data, headers={"Origin": BASE}, follow_redirects=False).status_code == 403, url
++        bad = c.post(url, data={**data, "csrf_token": "forged"}, headers={"Origin": BASE},
++                     follow_redirects=False)
++        assert bad.status_code == 403, url
++        evil = c.post(url, data={**data, "csrf_token": app.state.csrf.issue()},
++                      headers={"Origin": "http://evil.test"}, follow_redirects=False)
++        assert evil.status_code == 403, url
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
++    assert app.state.explainer.about_on() and app.state.explainer.queued() == 0
++    assert _non_v6(d) == before
++
++
++def test_get_explanations_has_no_side_effects(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    write_now(app, d)
++    snap = [tuple(r) for r in d.conn.execute("SELECT * FROM explanation")], app.state.explainer.queued()
++    c.get("/explanations?done=queued&n=5&over=2")
++    assert ([tuple(r) for r in d.conn.execute("SELECT * FROM explanation")], app.state.explainer.queued()) == snap
++    assert c.get("/explanations?n=-1").status_code == 422
++    assert "<script>" not in c.get("/explanations?done=%3Cscript%3E").text
++
++
++def test_rewrite_failed_state_shown_but_not_over_a_current_ok_when_succeeded(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("down")))
++    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
++    app.state.explainer.work_pass()
++    assert "rewrite got no answer" in c.get(f"/picks/{r['id']}").text
++    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("good")))
++    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
++    app.state.explainer.work_pass()
++    assert "rewrite got no answer" not in c.get(f"/picks/{r['id']}").text
++
++
++# --- T11 review --------------------------------------------------------------------------------------------
++
++def test_rewrite_refused_by_the_limit_says_so(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, daily_limit=1)
++    r = write_now(app, d)                                            # the day's only unit
++    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
++    app.state.explainer.work_pass()
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert "Today's limit of 1 explanations is used up, so the rewrite wasn't written" in s
++    assert 'class="why"' in s and "/explanation/rewrite" not in s     # no dead Rewrite button today
++
++
++def test_x2b_warning_on_the_page_and_its_boundaries(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    svc = app.state.explainer
++    for x in d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation").fetchall()[:6]:
++        svc.request(*x)
++    svc.work_pass()
++    ids = [r[0] for r in d.conn.execute("SELECT id FROM explanation ORDER BY id")]
++    now = time.time()
++
++    def setup(shown, flagged):
++        d.conn.execute("DELETE FROM explanation_flag")
++        d.conn.execute("UPDATE explanation SET about_shown_at = NULL")
++        for i in ids[:shown]:
++            d.conn.execute("UPDATE explanation SET about_shown_at = ? WHERE id = ?", (now, i))
++        for i in ids[:flagged]:
++            d.conn.execute("INSERT INTO explanation_flag (explanation_id, part, note, created_at) VALUES (?, 'about', NULL, ?)",
++                           (i, now))
++        d.conn.commit()
++        return "consider turning the About part off" in c.get("/explanations").text
++    assert setup(5, 1) is False                                       # 1 in 5 exactly: no warning
++    assert setup(5, 2) is True
++    assert setup(4, 4) is False                                       # fewer than 5 shown: no warning even at 100%
++    svc.set_about(False)
++    assert setup(5, 2) is False                                       # About already off: no advice to turn it off
++
++
++def test_owner_posts_404_when_the_explainer_is_off(tmp_path):
++    from test_web import _cfg as cfg_off
++    d, run, live = recorded_run(tmp_path)
++    app, _s, _h = build(cfg_off(tmp_path), _secrets(), d)
++    c = TestClient(app, base_url=BASE)
++    assert form_post(app, c, "/explanations/about", {"on": "off"}).status_code == 404
++    assert c.post("/explanations/1/flag", data={"part": "why"},
++                  headers={"Origin": BASE, "X-CSRF-Token": app.state.csrf.issue()}).status_code == 404
++
++
++def test_controls_take_effect_and_change_no_other_table(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    before = _non_v6(d)
++    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
++    flag(app, c, eid, "why", "wrong")
++    flag(app, c, eid, "about")
++    form_post(app, c, "/explanations/about", {"on": "off"})
++    assert d.conn.execute("SELECT value FROM kv WHERE key = 'explain_about'").fetchone()[0] == "off"
++    form_post(app, c, "/explanations/about", {"on": "on"})
++    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
++    app.state.explainer.work_pass()
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 2
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation").fetchone()[0] == 2     # the rewrite's new row
++    assert _non_v6(d) == before
++
++
++def test_flag_busy_keeps_the_text_and_the_form(tmp_path, monkeypatch):
++    d, run, live, app, c, model = make_app(tmp_path)
++    write_now(app, d)
++    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
++    svc = app.state.explainer
++    real = svc.store.write_now
++
++    def busy_flag(fn, busy_ms=None):
++        if busy_ms == 2000:
++            import sqlite3
++            raise sqlite3.OperationalError("database is locked")
++        return real(fn, busy_ms)
++    monkeypatch.setattr(svc.store, "write_now", busy_flag)
++    resp = flag(app, c, eid, "why", "x")
++    assert resp.status_code == 200 and "the flag wasn&#39;t saved" in resp.text
++    assert 'class="why"' in resp.text and "Flag as wrong" in resp.text
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
++
++
++def test_x2_withheld_share_counts_written_units_only(tmp_path):
++    from recommender.console.views_explain import explanations_context
++    d, run, live, app, c, model = make_app(tmp_path)
++    now = time.time()
++    for outcome, n in (("ok", 2), ("withheld", 2), ("no_answer", 6)):
++        for _ in range(n):
++            d.conn.execute("INSERT INTO explanation_attempt (at, run_id, media_type, tmdb_id, origin, outcome)"
++                           " VALUES (?, ?, 'movie', 1, 'batch', ?)", (now, run, outcome))
++    d.conn.commit()
++    ctx = explanations_context(d, app.state.explainer, now)
++    assert ctx["x2_withheld"] == "2 of 4 (50%)" and ctx["no_answer"] == 6
++    assert "(6 more got no answer or weren't saved)" in c.get("/explanations").text
++
++
++def test_run_line_computed_for_runs_without_a_followup_row(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    d.conn.execute("UPDATE run SET status = 'ok', finished_at = ? WHERE id = ?", (time.time() - 30 * 86400, run))
++    d.conn.commit()
++    app.state.explainer.write_missing()
++    app.state.explainer.work_pass()
++    n = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
++    page = c.get("/explanations").text
++    assert f"{n} of {n} written" in page and "no explanations recorded" not in page
++    assert "before the explainer" in page                             # a pre-launch run's X1 isn't read as 0%
++
++
++def test_write_missing_count_after_queueing_blames_nothing(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    n = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
++    form_post(app, c, "/explanations/write-missing")
++    page = c.get("/explanations").text
++    assert f"{n} live pick(s) have no explanation yet, {n} of them already queued." in page
++    assert "today's limit leaves" not in page
++
++
++def test_no_flag_forms_while_polling(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    frag = post(app, c, f"/picks/{r['id']}/explanation/rewrite").text    # polling over the old text
++    assert "hx-get" in frag and "Flag as wrong" not in frag
++
++
++def test_flag_refused_for_parts_not_shown(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path, mode="bad")
++    write_now(app, d)
++    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
++    assert flag(app, c, eid, "why").status_code == 404                 # a withheld why part isn't shown
++    app.state.explainer.set_about(False)
++    d.conn.execute("UPDATE explanation SET about_status = 'off'")
++    d.conn.commit()
++    assert flag(app, c, eid, "about").status_code == 404
++    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
++
++
++def test_recent_flags_listed_with_notes(tmp_path):
++    d, run, live, app, c, model = make_app(tmp_path)
++    write_now(app, d)
++    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
++    flag(app, c, eid, "why", "the link is backwards")
++    assert "the link is backwards" in c.get("/explanations").text
++
++
++def test_rewrite_not_saved_is_worded_as_ours(tmp_path, monkeypatch):
++    from recommender.explainer import service as service_mod
++    d, run, live, app, c, model = make_app(tmp_path)
++    r = write_now(app, d)
++    monkeypatch.setattr(service_mod.ExplainService, "_write", lambda self, *a, **k: ("no_answer", "not_saved"))
++    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
++    app.state.explainer.work_pass()
++    s = section(c.get(f"/picks/{r['id']}").text)
++    assert "The rewrite wasn't saved (a problem on the console's side)" in s and "the model" not in s.split("<h2>Why")[1].split("Written by")[0]
++
++
++def test_x2b_counts_unknown_film_parts(tmp_path):
++    from recommender.explainer import store
++    d, run, live, app, c, model = make_app(tmp_path)
++    write_now(app, d)
++    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
++    d.conn.execute("UPDATE explanation SET about_status = 'unknown_film', about_text = 'The model has no description of this title.'")
++    d.conn.commit()
++    flag(app, c, eid, "about")                                         # also marks it shown
++    r = store.rates(d.conn, 0)
++    assert (r["about_shown"], r["about_flagged"]) == (1, 1)
+diff --git a/tests/test_web_picks.py b/tests/test_web_picks.py
+index 0b68364..53bd118 100644
+--- a/tests/test_web_picks.py
++++ b/tests/test_web_picks.py
+@@ -133,6 +133,7 @@ def test_only_allowed_post_routes(tmp_path):
+     explanations: write / try again / rewrite, exactly these paths (plan §2.6)."""
+     import re
+     allowed = ("/rules", "/identity", "/feedback-switch")
++    owner = {"/explanations/{explanation_id}/flag", "/explanations/about", "/explanations/write-missing"}   # T11
+     explainer = re.compile(r"^(/picks/\{rec_id\}|/runs/\{run_id\}/why/\{media_type\}/\{tmdb_id\})"
+                            r"/explanation/(write|again|rewrite)$")
+     app, _ = client_for(tmp_path, DB(tmp_path / "engine.db"))
+@@ -140,7 +141,8 @@ def test_only_allowed_post_routes(tmp_path):
+     for route in app.routes:
+         methods = getattr(route, "methods", set()) or set()
+         if methods - {"GET", "HEAD"}:
+-            assert route.path.startswith(allowed) or explainer.match(route.path), (route.path, methods)
++            assert route.path.startswith(allowed) or explainer.match(route.path) or route.path in owner, \
++                (route.path, methods)
+             if explainer.match(route.path):
+                 seen.add(route.path)
+     assert len(seen) == 6
+diff --git a/src/recommender/console/templates/explanations.html b/src/recommender/console/templates/explanations.html
+new file mode 100644
+index 0000000..911186e
+--- /dev/null
++++ b/src/recommender/console/templates/explanations.html
+@@ -0,0 +1,45 @@
++{% extends "base.html" %}
++{% from "_forms.html" import csrf_field %}
++{% block title %}Explanations · Recommender console{% endblock %}
++{% block content %}
++<h1>Explanations</h1>
++{% if done %}<p class="done" role="status">{{ done }}</p>{% endif %}
++{% if not on %}
++<p class="gap">The explainer is off (it needs <code>explain.enabled</code>, <code>urls.litellm</code> and the LiteLLM key). The why pages show the recorded facts only.</p>
++{% else %}
++<p>Today: {{ today }} of {{ limit }} explanations used.</p>
++
++<h2>Write missing explanations</h2>
++<p>{{ missing.missing }} live pick(s) have no explanation yet{% if missing.queued %}, {{ missing.queued }} of them already queued{% endif %}{% if missing.missing > missing.queued %}; this would queue {{ missing.would_queue }} now{% if missing.limit_caps %} (today's limit leaves {{ missing.left_today }}){% endif %}{% endif %}.</p>
++{% if missing.would_queue %}<form method="post" action="/explanations/write-missing">{{ csrf_field() }}<button type="submit">Write missing explanations now</button></form>{% endif %}
++
++<h2>About the film</h2>
++<p>The About part is <strong>{{ "on" if about_on else "off" }}</strong>.</p>
++<form method="post" action="/explanations/about">{{ csrf_field() }}
++  <input type="hidden" name="on" value="{{ 'off' if about_on else 'on' }}">
++  <button type="submit">Turn it {{ "off" if about_on else "on" }}</button>
++</form>
++{% endif %}
++
++<h2>Last {{ days }} days</h2>
++<ul>
++  <li>Withheld by the checks (X2): {{ x2_withheld }} explanations written{% if no_answer %} ({{ no_answer }} more got no answer or weren't saved){% endif %}</li>
++  <li>Why parts flagged as wrong (X2): {{ x2_flagged }} shown</li>
++  <li>About parts flagged as wrong (X2b): {{ x2b }} shown{% if x2b_warn %} · <span class="gap">above 1 in 5: consider turning the About part off</span>{% endif %}</li>
++</ul>
++
++<h2>Live runs</h2>
++{% if runs %}
++<div class="scroll"><table>
++  <thead><tr><th>Run</th><th>Finished</th><th>Ready within 2 h (X1)</th><th>Follow-up</th></tr></thead>
++  <tbody>{% for r in runs %}
++    <tr><td><a href="/runs/{{ r.id }}">run {{ r.id }}</a></td><td>{{ r.day }}</td><td>{% if r.before %}<span class="muted">before the explainer</span>{% else %}{{ r.ready }} of {{ r.picks }} ({{ r.x1 }}%){% endif %}</td><td>{{ r.line }}</td></tr>
++  {% endfor %}</tbody>
++</table></div>
++{% else %}<p class="muted">No live runs with picks yet.</p>{% endif %}
++
++<h2>Recent flags</h2>
++{% if flags %}<ul>{% for f in flags %}
++  <li>{{ "About" if f.part == "about" else "Why" }} part · <a href="/runs/{{ f.run_id }}/why/{{ f.media_type }}/{{ f.tmdb_id }}">run {{ f.run_id }} pick</a>{% if f.note %} · {{ f.note }}{% endif %}</li>
++{% endfor %}</ul>{% else %}<p class="muted">No flags in the last {{ days }} days.</p>{% endif %}
++{% endblock %}

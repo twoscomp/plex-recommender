@@ -416,7 +416,7 @@ def test_run_page_with_and_without_followup(env):
     from test_web_picks import client_for
     d, run, live = env
     _, client = client_for(Path(d.path).parent, d)
-    assert "Explanations" not in client.get(f"/runs/{run}").text
+    assert "<dt>Explanations</dt>" not in client.get(f"/runs/{run}").text      # (the nav link has the word)
     d.conn.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'explain', 'partial',"
                    " '5 of 7 written; 2 not: <b>x</b>', 1)", (run,))
     d.conn.commit()

@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% from "_forms.html" import csrf_field %}
+{% block title %}Explanations · Recommender console{% endblock %}
+{% block content %}
+<h1>Explanations</h1>
+{% if done %}<p class="done" role="status">{{ done }}</p>{% endif %}
+{% if not on %}
+<p class="gap">The explainer is off (it needs <code>explain.enabled</code>, <code>urls.litellm</code> and the LiteLLM key). The why pages show the recorded facts only.</p>
+{% else %}
+<p>Today: {{ today }} of {{ limit }} explanations used.</p>
+
+<h2>Write missing explanations</h2>
+<p>{{ missing.missing }} live pick(s) have no explanation yet{% if missing.queued %}, {{ missing.queued }} of them already queued{% endif %}{% if missing.missing > missing.queued %}; this would queue {{ missing.would_queue }} now{% if missing.limit_caps %} (today's limit leaves {{ missing.left_today }}){% endif %}{% endif %}.</p>
+{% if missing.would_queue %}<form method="post" action="/explanations/write-missing">{{ csrf_field() }}<button type="submit">Write missing explanations now</button></form>{% endif %}
+
+<h2>About the film</h2>
+<p>The About part is <strong>{{ "on" if about_on else "off" }}</strong>.</p>
+<form method="post" action="/explanations/about">{{ csrf_field() }}
+  <input type="hidden" name="on" value="{{ 'off' if about_on else 'on' }}">
+  <button type="submit">Turn it {{ "off" if about_on else "on" }}</button>
+</form>
+{% endif %}
+
+<h2>Last {{ days }} days</h2>
+<ul>
+  <li>Withheld by the checks (X2): {{ x2_withheld }} explanations written{% if no_answer %} ({{ no_answer }} more got no answer or weren't saved){% endif %}</li>
+  <li>Why parts flagged as wrong (X2): {{ x2_flagged }} shown</li>
+  <li>About parts flagged as wrong (X2b): {{ x2b }} shown{% if x2b_warn %} · <span class="gap">above 1 in 5: consider turning the About part off</span>{% endif %}</li>
+</ul>
+
+<h2>Live runs</h2>
+{% if runs %}
+<div class="scroll"><table>
+  <thead><tr><th>Run</th><th>Finished</th><th>Ready within 2 h (X1)</th><th>Follow-up</th></tr></thead>
+  <tbody>{% for r in runs %}
+    <tr><td><a href="/runs/{{ r.id }}">run {{ r.id }}</a></td><td>{{ r.day }}</td><td>{% if r.before %}<span class="muted">before the explainer</span>{% else %}{{ r.ready }} of {{ r.picks }} ({{ r.x1 }}%){% endif %}</td><td>{{ r.line }}</td></tr>
+  {% endfor %}</tbody>
+</table></div>
+{% else %}<p class="muted">No live runs with picks yet.</p>{% endif %}
+
+<h2>Recent flags</h2>
+{% if flags %}<ul>{% for f in flags %}
+  <li>{{ "About" if f.part == "about" else "Why" }} part · <a href="/runs/{{ f.run_id }}/why/{{ f.media_type }}/{{ f.tmdb_id }}">run {{ f.run_id }} pick</a>{% if f.note %} · {{ f.note }}{% endif %}</li>
+{% endfor %}</ul>{% else %}<p class="muted">No flags in the last {{ days }} days.</p>{% endif %}
+{% endblock %}

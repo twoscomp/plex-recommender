@@ -680,3 +680,651 @@ def test_phone_width_with_an_explanation(tmp_path):
     assert 'name="viewport" content="width=device-width' in page
     css = c.get("/static/console.css").text
     assert ".explanation .why, .explanation .about { max-width: 70ch; }" in css     # wraps, never a fixed width
+
+
+# --- pick-explainer T11: flags, Rewrite, the About switch and /explanations ------------------------------
+
+def flag(app, c, eid, part, note=""):
+    return c.post(f"/explanations/{eid}/flag", data={"part": part, "note": note},
+                  headers={"Origin": BASE, "X-CSRF-Token": app.state.csrf.issue()})
+
+
+def form_post(app, c, url, data=None):
+    return c.post(url, data={**(data or {}), "csrf_token": app.state.csrf.issue()}, headers={"Origin": BASE},
+                  follow_redirects=False)
+
+
+def test_flag_part_with_note_stored(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    r = write_now(app, d)
+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
+    resp = flag(app, c, eid, "why", "the seed link is wrong")
+    assert resp.status_code == 200 and "Flagged by you" in resp.text
+    f = d.conn.execute("SELECT explanation_id, part, note FROM explanation_flag").fetchone()
+    assert tuple(f) == (eid, "why", "the seed link is wrong")
+    row = d.conn.execute("SELECT why_text, why_label, facts_hash FROM explanation WHERE id = ?", (eid,)).fetchone()
+    assert all(row)                                                 # stored with the text, model label and facts
+
+
+def test_flag_about_part(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    r = write_now(app, d)
+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
+    s = section(flag(app, c, eid, "about").text)
+    about = s.split("<h2>Why it was picked</h2>")[0]
+    assert "Flagged by you" in about and "Flagged by you" not in s.split("<h2>Why it was picked</h2>")[1]
+    assert d.conn.execute("SELECT part, note FROM explanation_flag").fetchone()[:] == ("about", None)
+
+
+def test_flagged_mark_until_rewrite(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    r = write_now(app, d)
+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
+    flag(app, c, eid, "why")
+    assert "Flagged by you" in section(c.get(f"/picks/{r['id']}").text)
+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
+    app.state.explainer.work_pass()
+    s = section(c.get(f"/picks/{r['id']}").text)
+    assert "Flagged by you" not in s and "Flag as wrong" in s           # the newer row isn't flagged
+
+
+def test_flag_targets_the_shown_why_row(tmp_path):
+    """A withheld rewrite shows the earlier ok text: its flag goes on that row, not the withheld one (T8 note)."""
+    d, run, live, app, c, model = make_app(tmp_path)
+    r = write_now(app, d)
+    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("bad")))
+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
+    app.state.explainer.work_pass()
+    ok_id = d.conn.execute("SELECT id FROM explanation WHERE why_status = 'ok'").fetchone()[0]
+    s = section(c.get(f"/picks/{r['id']}").text)
+    assert f'hx-post="/explanations/{ok_id}/flag"' in s
+
+
+def test_rewrite_limited(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=2)
+    r = write_now(app, d)                                            # unit 1
+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")            # one per pick at a time (deduplicated)
+    app.state.explainer.work_pass()                                  # unit 2
+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
+    app.state.explainer.work_pass()                                  # over the limit
+    assert d.conn.execute("SELECT COUNT(*) FROM explanation").fetchone()[0] == 2
+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_attempt").fetchone()[0] == 2
+    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]).state == "limit"
+
+
+def test_rewrite_without_answer_says_so(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    r = write_now(app, d)
+    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("down")))
+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
+    app.state.explainer.work_pass()
+    s = section(c.get(f"/picks/{r['id']}").text)
+    assert 'class="why"' in s and "The rewrite got no answer from the model" in s and "Try again" in s
+
+
+def test_about_switch_kv_roundtrip(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    page = c.get("/explanations").text
+    assert "The About part is <strong>on</strong>" in page
+    resp = form_post(app, c, "/explanations/about", {"on": "off"})
+    assert resp.status_code == 303 and resp.headers["location"] == "/explanations?done=about_off"
+    assert d.conn.execute("SELECT value FROM kv WHERE key = 'explain_about'").fetchone()[0] == "off"
+    assert "The About part is <strong>off</strong>" in c.get("/explanations?done=about_off").text
+    form_post(app, c, "/explanations/about", {"on": "on"})
+    assert app.state.explainer.about_on()
+    assert form_post(app, c, "/explanations/about", {"on": "maybe"}).status_code == 422
+
+
+def test_write_missing_button_queues_and_shows_count(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=3)
+    n = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
+    page = c.get("/explanations").text
+    assert f"{n} live pick(s) have no explanation yet; this would queue 3 now" in page
+    assert "Write missing explanations now" in page
+    resp = form_post(app, c, "/explanations/write-missing")
+    assert resp.status_code == 303 and "n=3" in resp.headers["location"]
+    assert app.state.explainer.queued() == 3
+    assert f"Queued 3 explanation(s). {n - 3} more are over today" in c.get(resp.headers["location"]).text
+
+
+def test_rates_x1_x2_x2b(tmp_path):
+    from recommender.explainer import store
+    d, run, live, app, c, model = make_app(tmp_path)
+    d.conn.execute("UPDATE run SET status = 'ok', finished_at = ? WHERE id = ?", (time.time() - 600, run))
+    d.conn.commit()
+    svc = app.state.explainer
+    recs = d.conn.execute("SELECT id, run_id, media_type, tmdb_id FROM recommendation ORDER BY id").fetchall()
+    for x in recs[:2]:
+        svc.request(x["run_id"], x["media_type"], x["tmdb_id"])
+    svc.work_pass()
+    for x in recs[:2]:
+        c.get(f"/picks/{x['id']}")                                   # shown (first_shown_at)
+    eid = d.conn.execute("SELECT id FROM explanation ORDER BY id").fetchone()[0]
+    flag(app, c, eid, "why")
+    flag(app, c, eid, "about")
+    page = c.get("/explanations").text
+    n = len(recs)
+    assert f"2 of {n} ({round(200 / n)}%)" in page                  # X1: ready within 2 h
+    assert "Why parts flagged as wrong (X2): 1 of 2 (50%)" in page
+    assert "About parts flagged as wrong (X2b): 1 of 2 (50%)" in page
+    assert "Withheld by the checks (X2): 0 of 2" in page
+
+
+def test_x2b_warning_above_one_in_five(tmp_path):
+    from recommender.console.views_explain import explanations_context
+    d, run, live, app, c, model = make_app(tmp_path)
+    svc = app.state.explainer
+    for x in d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation").fetchall()[:6]:
+        svc.request(*x)
+    svc.work_pass()
+    ids = [r[0] for r in d.conn.execute("SELECT id FROM explanation")]
+    d.conn.execute("UPDATE explanation SET about_shown_at = ?", (time.time(),))
+    for i in ids[:2]:
+        d.conn.execute("INSERT INTO explanation_flag (explanation_id, part, note, created_at) VALUES (?, 'about', NULL, ?)",
+                       (i, time.time()))
+    d.conn.commit()
+    assert explanations_context(d, svc, time.time())["x2b_warn"]
+
+
+def test_usage_today_shown(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=50)
+    write_now(app, d)
+    assert "Today: 1 of 50 explanations used." in c.get("/explanations").text
+
+
+def test_explanations_page_with_the_explainer_off(tmp_path):
+    from test_web import _cfg as cfg_off
+    d, run, live = recorded_run(tmp_path)
+    app, _s, _h = build(cfg_off(tmp_path), _secrets(), d)
+    c = TestClient(app, base_url=BASE)
+    page = c.get("/explanations")
+    assert page.status_code == 200 and "The explainer is off" in page.text
+    assert form_post(app, c, "/explanations/write-missing").status_code == 404
+
+
+def test_note_one_line_500_chars(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    write_now(app, d)
+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
+    flag(app, c, eid, "why", "line one\nline two\r\n" + "x" * 600)
+    note = d.conn.execute("SELECT note FROM explanation_flag").fetchone()[0]
+    assert "\n" not in note and len(note) == 500 and note.startswith("line one line two x")
+    assert flag(app, c, eid, "nonsense").status_code == 422
+    assert flag(app, c, 999999, "why").status_code == 404
+
+
+def test_flag_requires_csrf(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    write_now(app, d)
+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
+    assert c.post(f"/explanations/{eid}/flag", data={"part": "why"}, headers={"Origin": BASE}).status_code == 403
+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
+
+
+def _non_v6(d):
+    skip = {"explanation", "explanation_flag", "explanation_attempt", "sqlite_sequence"}
+    out = {}
+    for (t,) in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'"):
+        if t in skip:
+            continue
+        rows = d.conn.execute(f"SELECT * FROM {t} ORDER BY rowid").fetchall()
+        out[t] = [tuple(r) for r in rows if not (t == "kv" and r[0] == "explain_about")]
+    return out
+
+
+def test_controls_change_no_other_table(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    r = write_now(app, d)
+    before = _non_v6(d)
+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
+    flag(app, c, eid, "why", "wrong")
+    flag(app, c, eid, "about")
+    form_post(app, c, "/explanations/about", {"on": "off"})
+    form_post(app, c, "/explanations/about", {"on": "on"})
+    form_post(app, c, "/explanations/write-missing")
+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
+    app.state.explainer.work_pass()
+    assert _non_v6(d) == before                                     # E6.3: picks, scores, rules, viewers untouched
+
+
+# --- T11 tester probes ------------------------------------------------------------------------------------
+
+def _eid(d):
+    return d.conn.execute("SELECT id FROM explanation ORDER BY id").fetchone()[0]
+
+
+def test_flag_busy_database_error_fragment_nothing_saved(tmp_path):
+    import sqlite3
+    d, run, live, app, c, model = make_app(tmp_path)
+    write_now(app, d)
+    eid = _eid(d)
+
+    def busy(fn, busy_ms=None):
+        raise sqlite3.OperationalError("database is locked")
+    app.state.explainer.store.write_now = busy
+    resp = flag(app, c, eid, "why", "wrong")
+    assert resp.status_code == 200 and "the flag wasn&#39;t saved" in resp.text and 'id="explanation"' in resp.text
+    assert "Flagged by you" not in resp.text
+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
+
+
+def test_flag_non_busy_operational_error_is_not_swallowed(tmp_path):
+    import sqlite3
+    d, run, live, app, c, model = make_app(tmp_path)
+    write_now(app, d)
+    eid = _eid(d)
+
+    def broken(fn, busy_ms=None):
+        raise sqlite3.OperationalError("no such table: explanation_flag")
+    app.state.explainer.store.write_now = broken
+    cl = TestClient(app, base_url=BASE, raise_server_exceptions=False)
+    resp = cl.post(f"/explanations/{eid}/flag", data={"part": "why"},
+                   headers={"Origin": BASE, "X-CSRF-Token": app.state.csrf.issue()})
+    assert resp.status_code == 500 and "no such table" not in resp.text      # not shown as "busy"; no detail leaks
+
+
+def test_flag_dry_run_pick_fragment_uses_runs_base(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path, kind="dry-run", recs=False)
+    p = live[0].picks[0].c
+    base = f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}"
+    post(app, c, f"{base}/explanation/write")
+    app.state.explainer.work_pass()
+    eid = _eid(d)
+    resp = flag(app, c, eid, "why", "no")
+    assert resp.status_code == 200 and "Flagged by you" in resp.text
+    # the About flag form (still unflagged) posts to the flag route; the Rewrite button uses the /runs base
+    assert f'hx-post="{base}/explanation/rewrite"' in resp.text and "/picks/" not in resp.text
+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 1
+
+
+def test_two_flags_on_the_same_part_count_once(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    r = write_now(app, d)
+    c.get(f"/picks/{r['id']}")
+    eid = _eid(d)
+    assert flag(app, c, eid, "why", "a").status_code == 200
+    assert flag(app, c, eid, "why", "b").status_code == 200           # form is gone in the UI, but a replay is safe
+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 2
+    page = c.get("/explanations").text
+    assert "Why parts flagged as wrong (X2): 1 of 1 (100%)" in page   # one explanation, not two flags
+
+
+def test_note_unicode_kept_and_whitespace_only_is_none(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    write_now(app, d)
+    eid = _eid(d)
+    flag(app, c, eid, "why", "wrong: é中文 \U0001F3AC")
+    flag(app, c, eid, "about", " \t\n  \r\n ")
+    notes = {r[0]: r[1] for r in d.conn.execute("SELECT part, note FROM explanation_flag")}
+    assert notes["why"] == "wrong: é中文 \U0001F3AC" and notes["about"] is None
+    # 500 characters, not bytes
+    flag(app, c, eid, "why", "é" * 700)
+    assert d.conn.execute("SELECT note FROM explanation_flag ORDER BY id DESC LIMIT 1").fetchone()[0] == "é" * 500
+
+
+def test_clean_note_unit():
+    from recommender.console.views_explain import clean_note
+    assert clean_note(None) is None and clean_note("") is None and clean_note("  \n ") is None
+    assert clean_note(" a \n b ") == "a b" and len(clean_note("y" * 501)) == 500
+
+
+def test_explanations_page_no_runs_at_all(tmp_path):
+    from recommender.db import DB
+    cfg = _cfg(tmp_path)
+    cfg.explain.enabled = True
+    cfg.urls.litellm = "http://litellm.test/v1"
+    app, _s, _h = build(cfg, _secrets().model_copy(update={"litellm_api_key": "k"}), DB(tmp_path / "empty.db"))
+    c = TestClient(app, base_url=BASE)
+    page = c.get("/explanations")
+    assert page.status_code == 200 and "No live runs with picks yet." in page.text
+    assert "0 live pick(s) have no explanation yet." in page.text
+    assert "Write missing explanations now" not in page.text           # nothing missing: no button
+    assert "0 of 0" in page.text                                       # no division by zero in the rates
+
+
+def test_explanations_page_runs_without_picks_skipped(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path, recs=False)
+    d.conn.execute("UPDATE run SET finished_at = ? WHERE id = ?", (time.time() - 600, run))
+    d.conn.commit()
+    other = d.start_run("run")
+    d.finish_run(other, "ok")
+    page = c.get("/explanations")
+    assert page.status_code == 200 and "No live runs with picks yet." in page.text
+
+
+def test_explanations_page_phone_width(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    d.conn.execute("UPDATE run SET finished_at = ? WHERE id = ?", (time.time() - 600, run))
+    d.conn.commit()
+    page = c.get("/explanations").text
+    assert 'name="viewport" content="width=device-width' in page
+    assert '<div class="scroll"><table>' in page                      # the wide table scrolls, not the page
+    assert 'href="/explanations">Explanations</a>' in page            # nav link
+    assert "style=" not in page and "<script" not in page.replace('<script src="/static/', "")
+
+
+def _live_ok_run(d, run, age=600):
+    d.conn.execute("UPDATE run SET status = 'ok', finished_at = ? WHERE id = ?", (time.time() - age, run))
+    d.conn.commit()
+
+
+def test_x1_counts_only_explanations_within_two_hours(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    _live_ok_run(d, run)
+    svc = app.state.explainer
+    recs = d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation ORDER BY id").fetchall()
+    for x in recs[:3]:
+        svc.request(*x)
+    svc.work_pass()
+    ids = [r[0] for r in d.conn.execute("SELECT id FROM explanation ORDER BY id")]
+    fin = d.conn.execute("SELECT finished_at FROM run WHERE id = ?", (run,)).fetchone()[0]
+    d.conn.execute("UPDATE explanation SET created_at = ? WHERE id = ?", (fin + 7200 + 60, ids[0]))   # late
+    d.conn.execute("UPDATE explanation SET created_at = ? WHERE id = ?", (fin + 7200 - 60, ids[1]))   # on time
+    d.conn.execute("UPDATE explanation SET created_at = ? WHERE id = ?", (fin - 5, ids[2]))           # before the end
+    d.conn.commit()
+    n = len(recs)
+    assert f"2 of {n} ({round(200 / n)}%)" in c.get("/explanations").text
+
+
+def test_x1_ignores_withheld_and_dry_run(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    _live_ok_run(d, run)
+    svc = app.state.explainer
+    svc.request(*d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation").fetchone())
+    svc.work_pass()
+    d.conn.execute("UPDATE explanation SET why_status = 'withheld'")
+    d.conn.commit()
+    n = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
+    assert f"0 of {n} (0%)" in c.get("/explanations").text
+
+
+def test_x2_withheld_share_uses_attempts_in_28_day_window(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    now = time.time()
+    cols = [r[1] for r in d.conn.execute("PRAGMA table_info(explanation_attempt)")]
+    assert "outcome" in cols and "at" in cols
+    def att(outcome, at):
+        vals = {"outcome": outcome, "at": at}
+        for r in d.conn.execute("PRAGMA table_info(explanation_attempt)"):
+            if r[1] not in vals and r[3] and r[4] is None and not r[5]:
+                vals[r[1]] = {"INTEGER": 0, "REAL": 0, "TEXT": "x"}.get(r[2].upper(), "x")
+        d.conn.execute(f"INSERT INTO explanation_attempt ({','.join(vals)}) VALUES ({','.join('?' * len(vals))})",
+                       tuple(vals.values()))
+    for _ in range(2):
+        att("withheld", now - 86400)                     # in the window
+    for _ in range(2):
+        att("ok", now - 86400)
+    for _ in range(10):
+        att("withheld", now - 40 * 86400)                # out of the window: must not count
+        att("ok", now - 40 * 86400)
+    d.conn.commit()
+    assert "Withheld by the checks (X2): 2 of 4 (50%)" in c.get("/explanations").text
+
+
+def test_write_missing_nothing_missing_shows_no_button(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=100)
+    svc = app.state.explainer
+    for x in d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation").fetchall():
+        svc.request(*x)
+    svc.work_pass()
+    page = c.get("/explanations").text
+    assert "0 live pick(s) have no explanation yet." in page
+    assert "Write missing explanations now" not in page
+    resp = form_post(app, c, "/explanations/write-missing")             # a stale form still does nothing harmful
+    assert resp.status_code == 303 and "n=0" in resp.headers["location"]
+    assert app.state.explainer.queued() == 0
+
+
+def test_write_missing_button_hidden_when_limit_exhausted(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=1)
+    write_now(app, d)                                                   # the limit is used up
+    page = c.get("/explanations").text
+    assert "have no explanation yet; this would queue 0 now" in page and "Write missing explanations now" not in page
+
+
+def test_about_switch_busy_database(tmp_path):
+    import sqlite3
+    d, run, live, app, c, model = make_app(tmp_path)
+
+    def busy(fn, busy_ms=None):
+        raise sqlite3.OperationalError("database is locked")
+    app.state.explainer.store.write_now = busy
+    resp = form_post(app, c, "/explanations/about", {"on": "off"})
+    assert resp.status_code == 303 and resp.headers["location"] == "/explanations?done=busy"
+    assert "nothing was changed" in c.get(resp.headers["location"]).text
+    assert d.conn.execute("SELECT COUNT(*) FROM kv WHERE key = 'explain_about'").fetchone()[0] == 0
+    assert app.state.explainer.about_on()                               # fails safe: unchanged
+
+
+def test_about_switch_non_busy_error_not_swallowed(tmp_path):
+    import sqlite3
+    d, run, live, app, c, model = make_app(tmp_path)
+
+    def broken(fn, busy_ms=None):
+        raise sqlite3.OperationalError("disk I/O error")
+    app.state.explainer.store.write_now = broken
+    cl = TestClient(app, base_url=BASE, raise_server_exceptions=False)
+    resp = cl.post("/explanations/about", data={"on": "off", "csrf_token": app.state.csrf.issue()},
+                   headers={"Origin": BASE}, follow_redirects=False)
+    assert resp.status_code == 500
+
+
+def test_about_off_hides_stored_about_on_why_page(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    r = write_now(app, d)
+    assert "About the film" in c.get(f"/picks/{r['id']}").text
+    form_post(app, c, "/explanations/about", {"on": "off"})
+    assert "About the film" not in section(c.get(f"/picks/{r['id']}").text)
+
+
+def test_every_new_post_requires_csrf_and_origin(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    write_now(app, d)
+    eid = _eid(d)
+    before = _non_v6(d)
+    reqs = [(f"/explanations/{eid}/flag", {"part": "why"}), ("/explanations/about", {"on": "off"}),
+            ("/explanations/write-missing", {})]
+    for url, data in reqs:
+        assert c.post(url, data=data, headers={"Origin": BASE}, follow_redirects=False).status_code == 403, url
+        bad = c.post(url, data={**data, "csrf_token": "forged"}, headers={"Origin": BASE},
+                     follow_redirects=False)
+        assert bad.status_code == 403, url
+        evil = c.post(url, data={**data, "csrf_token": app.state.csrf.issue()},
+                      headers={"Origin": "http://evil.test"}, follow_redirects=False)
+        assert evil.status_code == 403, url
+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
+    assert app.state.explainer.about_on() and app.state.explainer.queued() == 0
+    assert _non_v6(d) == before
+
+
+def test_get_explanations_has_no_side_effects(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    write_now(app, d)
+    snap = [tuple(r) for r in d.conn.execute("SELECT * FROM explanation")], app.state.explainer.queued()
+    c.get("/explanations?done=queued&n=5&over=2")
+    assert ([tuple(r) for r in d.conn.execute("SELECT * FROM explanation")], app.state.explainer.queued()) == snap
+    assert c.get("/explanations?n=-1").status_code == 422
+    assert "<script>" not in c.get("/explanations?done=%3Cscript%3E").text
+
+
+def test_rewrite_failed_state_shown_but_not_over_a_current_ok_when_succeeded(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    r = write_now(app, d)
+    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("down")))
+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
+    app.state.explainer.work_pass()
+    assert "rewrite got no answer" in c.get(f"/picks/{r['id']}").text
+    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("good")))
+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
+    app.state.explainer.work_pass()
+    assert "rewrite got no answer" not in c.get(f"/picks/{r['id']}").text
+
+
+# --- T11 review --------------------------------------------------------------------------------------------
+
+def test_rewrite_refused_by_the_limit_says_so(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=1)
+    r = write_now(app, d)                                            # the day's only unit
+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
+    app.state.explainer.work_pass()
+    s = section(c.get(f"/picks/{r['id']}").text)
+    assert "Today's limit of 1 explanations is used up, so the rewrite wasn't written" in s
+    assert 'class="why"' in s and "/explanation/rewrite" not in s     # no dead Rewrite button today
+
+
+def test_x2b_warning_on_the_page_and_its_boundaries(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    svc = app.state.explainer
+    for x in d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation").fetchall()[:6]:
+        svc.request(*x)
+    svc.work_pass()
+    ids = [r[0] for r in d.conn.execute("SELECT id FROM explanation ORDER BY id")]
+    now = time.time()
+
+    def setup(shown, flagged):
+        d.conn.execute("DELETE FROM explanation_flag")
+        d.conn.execute("UPDATE explanation SET about_shown_at = NULL")
+        for i in ids[:shown]:
+            d.conn.execute("UPDATE explanation SET about_shown_at = ? WHERE id = ?", (now, i))
+        for i in ids[:flagged]:
+            d.conn.execute("INSERT INTO explanation_flag (explanation_id, part, note, created_at) VALUES (?, 'about', NULL, ?)",
+                           (i, now))
+        d.conn.commit()
+        return "consider turning the About part off" in c.get("/explanations").text
+    assert setup(5, 1) is False                                       # 1 in 5 exactly: no warning
+    assert setup(5, 2) is True
+    assert setup(4, 4) is False                                       # fewer than 5 shown: no warning even at 100%
+    svc.set_about(False)
+    assert setup(5, 2) is False                                       # About already off: no advice to turn it off
+
+
+def test_owner_posts_404_when_the_explainer_is_off(tmp_path):
+    from test_web import _cfg as cfg_off
+    d, run, live = recorded_run(tmp_path)
+    app, _s, _h = build(cfg_off(tmp_path), _secrets(), d)
+    c = TestClient(app, base_url=BASE)
+    assert form_post(app, c, "/explanations/about", {"on": "off"}).status_code == 404
+    assert c.post("/explanations/1/flag", data={"part": "why"},
+                  headers={"Origin": BASE, "X-CSRF-Token": app.state.csrf.issue()}).status_code == 404
+
+
+def test_controls_take_effect_and_change_no_other_table(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    r = write_now(app, d)
+    before = _non_v6(d)
+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
+    flag(app, c, eid, "why", "wrong")
+    flag(app, c, eid, "about")
+    form_post(app, c, "/explanations/about", {"on": "off"})
+    assert d.conn.execute("SELECT value FROM kv WHERE key = 'explain_about'").fetchone()[0] == "off"
+    form_post(app, c, "/explanations/about", {"on": "on"})
+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
+    app.state.explainer.work_pass()
+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 2
+    assert d.conn.execute("SELECT COUNT(*) FROM explanation").fetchone()[0] == 2     # the rewrite's new row
+    assert _non_v6(d) == before
+
+
+def test_flag_busy_keeps_the_text_and_the_form(tmp_path, monkeypatch):
+    d, run, live, app, c, model = make_app(tmp_path)
+    write_now(app, d)
+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
+    svc = app.state.explainer
+    real = svc.store.write_now
+
+    def busy_flag(fn, busy_ms=None):
+        if busy_ms == 2000:
+            import sqlite3
+            raise sqlite3.OperationalError("database is locked")
+        return real(fn, busy_ms)
+    monkeypatch.setattr(svc.store, "write_now", busy_flag)
+    resp = flag(app, c, eid, "why", "x")
+    assert resp.status_code == 200 and "the flag wasn&#39;t saved" in resp.text
+    assert 'class="why"' in resp.text and "Flag as wrong" in resp.text
+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
+
+
+def test_x2_withheld_share_counts_written_units_only(tmp_path):
+    from recommender.console.views_explain import explanations_context
+    d, run, live, app, c, model = make_app(tmp_path)
+    now = time.time()
+    for outcome, n in (("ok", 2), ("withheld", 2), ("no_answer", 6)):
+        for _ in range(n):
+            d.conn.execute("INSERT INTO explanation_attempt (at, run_id, media_type, tmdb_id, origin, outcome)"
+                           " VALUES (?, ?, 'movie', 1, 'batch', ?)", (now, run, outcome))
+    d.conn.commit()
+    ctx = explanations_context(d, app.state.explainer, now)
+    assert ctx["x2_withheld"] == "2 of 4 (50%)" and ctx["no_answer"] == 6
+    assert "(6 more got no answer or weren't saved)" in c.get("/explanations").text
+
+
+def test_run_line_computed_for_runs_without_a_followup_row(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    d.conn.execute("UPDATE run SET status = 'ok', finished_at = ? WHERE id = ?", (time.time() - 30 * 86400, run))
+    d.conn.commit()
+    app.state.explainer.write_missing()
+    app.state.explainer.work_pass()
+    n = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
+    page = c.get("/explanations").text
+    assert f"{n} of {n} written" in page and "no explanations recorded" not in page
+    assert "before the explainer" in page                             # a pre-launch run's X1 isn't read as 0%
+
+
+def test_write_missing_count_after_queueing_blames_nothing(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    n = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
+    form_post(app, c, "/explanations/write-missing")
+    page = c.get("/explanations").text
+    assert f"{n} live pick(s) have no explanation yet, {n} of them already queued." in page
+    assert "today's limit leaves" not in page
+
+
+def test_no_flag_forms_while_polling(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    r = write_now(app, d)
+    frag = post(app, c, f"/picks/{r['id']}/explanation/rewrite").text    # polling over the old text
+    assert "hx-get" in frag and "Flag as wrong" not in frag
+
+
+def test_flag_refused_for_parts_not_shown(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path, mode="bad")
+    write_now(app, d)
+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
+    assert flag(app, c, eid, "why").status_code == 404                 # a withheld why part isn't shown
+    app.state.explainer.set_about(False)
+    d.conn.execute("UPDATE explanation SET about_status = 'off'")
+    d.conn.commit()
+    assert flag(app, c, eid, "about").status_code == 404
+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
+
+
+def test_recent_flags_listed_with_notes(tmp_path):
+    d, run, live, app, c, model = make_app(tmp_path)
+    write_now(app, d)
+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
+    flag(app, c, eid, "why", "the link is backwards")
+    assert "the link is backwards" in c.get("/explanations").text
+
+
+def test_rewrite_not_saved_is_worded_as_ours(tmp_path, monkeypatch):
+    from recommender.explainer import service as service_mod
+    d, run, live, app, c, model = make_app(tmp_path)
+    r = write_now(app, d)
+    monkeypatch.setattr(service_mod.ExplainService, "_write", lambda self, *a, **k: ("no_answer", "not_saved"))
+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
+    app.state.explainer.work_pass()
+    s = section(c.get(f"/picks/{r['id']}").text)
+    assert "The rewrite wasn't saved (a problem on the console's side)" in s and "the model" not in s.split("<h2>Why")[1].split("Written by")[0]
+
+
+def test_x2b_counts_unknown_film_parts(tmp_path):
+    from recommender.explainer import store
+    d, run, live, app, c, model = make_app(tmp_path)
+    write_now(app, d)
+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
+    d.conn.execute("UPDATE explanation SET about_status = 'unknown_film', about_text = 'The model has no description of this title.'")
+    d.conn.commit()
+    flag(app, c, eid, "about")                                         # also marks it shown
+    r = store.rates(d.conn, 0)
+    assert (r["about_shown"], r["about_flagged"]) == (1, 1)
