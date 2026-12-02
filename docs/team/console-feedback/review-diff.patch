@@ -1,913 +1,1108 @@
-diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
-index 8bb0284..53db892 100644
---- a/src/recommender/lineage.py
-+++ b/src/recommender/lineage.py
-@@ -74,7 +74,7 @@ def run_inputs(results: list[Any]) -> dict:
+diff --git a/src/recommender/clients/tmdb.py b/src/recommender/clients/tmdb.py
+index 697d1a8..b394de9 100644
+--- a/src/recommender/clients/tmdb.py
++++ b/src/recommender/clients/tmdb.py
+@@ -89,11 +89,11 @@ class Tmdb(BaseClient):
+             self.db.cache_put(self.cache_key(f"/tv/{tmdb_id}"), {})
+             return {}
  
- def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
-                   trigger: str | None, lineage: str = "native", gaps: list[str] | tuple = (),
--                  before=None, after=None) -> dict[str, int]:
-+                  before=None, after=None, busy_ms: int | None = None) -> dict[str, int]:
-     """Write the cycle's lineage in one `write_now` transaction. Returns row counts.
-     `before(conn)` runs first and `after(conn)` last inside the same transaction (the backfill's
-     re-check and corrections); either may raise to roll everything back."""
-@@ -140,7 +140,7 @@ def persist_cycle(db: DB, run_id: int, results: list[Any], *, cfg: Config, snaps
-             after(c)
-         return n
- 
--    return FeedbackStore(db).write_now(write)
-+    return FeedbackStore(db).write_now(write, busy_ms=busy_ms)
+-    def search(self, media_type: str, query: str, year: int | None = None) -> list[dict]:
++    def search(self, media_type: str, query: str, year: int | None = None, max_age_s: float = 30 * DAY) -> list[dict]:
+         params = {"query": query}
+         if year:
+             params["year" if media_type == "movie" else "first_air_date_year"] = year
+-        return self.cached(f"/search/{media_type}", 30 * DAY, **params).get("results", [])
++        return self.cached(f"/search/{media_type}", max_age_s, **params).get("results", [])
  
  
- def record_lineage(db: DB, run_id: int, results: list[Any], *, cfg: Config, snapshot_run_id: int | None,
+ CONSOLE_PREFIX = "console:"
+diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
+index 825fd12..a18953c 100644
+--- a/src/recommender/console/main.py
++++ b/src/recommender/console/main.py
+@@ -63,6 +63,11 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
+     health = Health(db=db, supervisor=supervisor, store=store, discord_enabled=bool(token), bot=bot_state)
+     app = create_app(cfg, db, health)
+     app.state.store = store
++    # the rules pages' search, details and previews: someone is waiting, so fail fast (no retries, 5 s), unlike
++    # the poller's client; the same console: cache keys
++    app.state.tmdb = Tmdb(secrets.tmdb_api_key, ConsoleCacheView(db), retries=0, timeout=5)
++    from ..preview import prune_previews
++    supervisor.every("preview_prune", 86400, lambda: prune_previews(db), initial_delay=3600)
+     holder = BotHolder(bot_state) if bot_state else None
+     app.state.bot = holder
+     if token and cfg.discord.guild_id:          # the identity page's member search (M4.2): REST, no gateway
+diff --git a/src/recommender/console/static/console.css b/src/recommender/console/static/console.css
+index e035149..20cb3f8 100644
+--- a/src/recommender/console/static/console.css
++++ b/src/recommender/console/static/console.css
+@@ -31,3 +31,6 @@ tr.top td { font-weight: 600; }
+ nav a { margin-right: 12px; }
+ form.inline { display: inline; }
+ .notice { padding: .4rem .6rem; border-left: 3px solid var(--muted); }
++form.result { display: block; margin: .4rem 0; }
++.cols.two { grid-template-columns: 1fr 1fr; }
++@media (max-width: 600px) { .cols.two { grid-template-columns: 1fr; } }
+diff --git a/src/recommender/console/templates/base.html b/src/recommender/console/templates/base.html
+index a07c8a4..06e5cab 100644
+--- a/src/recommender/console/templates/base.html
++++ b/src/recommender/console/templates/base.html
+@@ -11,7 +11,7 @@
+ <body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>
+   <header>
+     <a class="brand" href="/">Recommender console</a>
+-    <nav><a href="/picks">Picks</a> <a href="/scoreboard">Scoreboard</a> <a href="/taste">Taste</a> <a href="/feedback">Feedback</a> <a href="/identity">Identity</a></nav>
++    <nav><a href="/picks">Picks</a> <a href="/scoreboard">Scoreboard</a> <a href="/taste">Taste</a> <a href="/feedback">Feedback</a> <a href="/identity">Identity</a> <a href="/rules">Rules</a></nav>
+   </header>
+   <main>
+     {% block content %}{% endblock %}
+diff --git a/src/recommender/console/web.py b/src/recommender/console/web.py
+index 4abe1b5..4bf7885 100644
+--- a/src/recommender/console/web.py
++++ b/src/recommender/console/web.py
+@@ -200,7 +200,8 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None =
+     @app.get("/")
+     def home(request: Request) -> Any:
+         rows = db.conn.execute(
+-            "SELECT id, kind, status, started_at, finished_at FROM run ORDER BY id DESC LIMIT 5").fetchall()
++            "SELECT id, kind, status, started_at, finished_at FROM run WHERE kind != 'preview'"   # previews: /rules
++            " ORDER BY id DESC LIMIT 5").fetchall()
+         runs = [{**dict(r), "started": time.strftime("%a %d %b %Y %H:%M", time.localtime(r["started_at"]))}
+                 for r in rows]
+         return templates.TemplateResponse(request, "home.html", {"runs": runs, "discord": health.discord_enabled})
+@@ -215,6 +216,8 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None =
+     register_feedback(app, templates, db, cfg, time.time)
+     from .views_identity import register as register_identity
+     register_identity(app, templates, db, time.time)
++    from .views_rules import register as register_rules
++    register_rules(app, templates, db, cfg)
+ 
+     # Starlette: the last middleware added runs first. Host check, then headers, then CSRF.
+     app.add_middleware(CsrfMiddleware, tokens=tokens)
+diff --git a/src/recommender/explain.py b/src/recommender/explain.py
+index a25bc94..dc9b4e3 100644
+--- a/src/recommender/explain.py
++++ b/src/recommender/explain.py
+@@ -218,7 +218,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
+     nr = "not recorded for this run"
+     out: dict[str, Any] = {
+         "run_id": run_id, "run_kind": run["kind"],
+-        "run_trigger": run["run_trigger"] or ("none (dry run)" if run["kind"] == "dry-run" else nr),
++        "run_trigger": run["run_trigger"] or ({"dry-run": "none (dry run)", "preview": "none (preview)"}.get(run["kind"]) or nr),
+         "run_started": _iso(run["started_at"]), "lineage": run["lineage"] or "none", "gaps": gaps,
+         "media_type": media_type, "tmdb_id": tmdb_id, "rec_id": rec["id"] if rec else None,
+         "title": "unknown title", "year": "year unknown", "lane": "unknown lane", "other_lanes": [],
 diff --git a/src/recommender/preview.py b/src/recommender/preview.py
-new file mode 100644
-index 0000000..7c3a6c6
---- /dev/null
+index 7c3a6c6..bbd43b9 100644
+--- a/src/recommender/preview.py
 +++ b/src/recommender/preview.py
-@@ -0,0 +1,296 @@
-+"""Before/after preview of an owner rule (M3.3, G2): what the next run would pick with the change.
+@@ -218,8 +218,10 @@ def preview(db: DB, cfg, tmdb, *, add: dict[str, Any] | None = None, remove_id:
+     today = dt.date.fromisoformat(snap["collected_at"][:10])
+     common = dict(today=today, recommended=recommended, llm_suggestions=llm)
+     t = _any_age(tmdb) if tmdb is not None else tmdb
+-    cur = run_cycle(cfg, snap, t, db, None, exclusions=excl, pick_rules=pick, **common)
+-    new = run_cycle(cfg, snap, t, db, None, exclusions=ex2, pick_rules=pick2, **common)
++    from .rules import _quiet_cycle_logs
++    with _quiet_cycle_logs():                 # a preview mustn't look like real cycles in the console log
++        cur = run_cycle(cfg, snap, t, db, None, exclusions=excl, pick_rules=pick, **common)
++        new = run_cycle(cfg, snap, t, db, None, exclusions=ex2, pick_rules=pick2, **common)
+     change_reason = None
+     if add and add["kind"] in ("seed_title", "seed_genre"):
+         change_reason = next((w for w in list(ex2.titles.values()) + list(ex2.genres.values())
+diff --git a/tests/test_web_perf.py b/tests/test_web_perf.py
+index e4cc344..d4f9c3a 100644
+--- a/tests/test_web_perf.py
++++ b/tests/test_web_perf.py
+@@ -123,7 +123,7 @@ def test_pages_under_2s_synthetic_year(tmp_path):
+                  f"/picks/{rec_id}",
+                  f"/runs/{run}", f"/runs/{run}/why/movie/{tid}", f"/api/graph?rec={rec_id}",
+                  f"/api/graph?rec={rec_id}&widen=week", f"/api/graph?run={run}", f"/graph?rec={rec_id}",
+-                 "/scoreboard", "/taste", "/identity", "/feedback"):
++                 "/scoreboard", "/taste", "/identity", "/feedback", "/rules"):
+         t = time.perf_counter()
+         r = client.get(path)
+         took = time.perf_counter() - t
+diff --git a/src/recommender/console/templates/rules.html b/src/recommender/console/templates/rules.html
+new file mode 100644
+index 0000000..e37c663
+--- /dev/null
++++ b/src/recommender/console/templates/rules.html
+@@ -0,0 +1,69 @@
++{% extends "base.html" %}
++{% from "_forms.html" import csrf_field %}
++{% block title %}Owner rules{% endblock %}
++{% block content %}
++<h1>Owner rules</h1>
++{% if done %}<p class="notice">{{ done }}</p>{% endif %}
++<p class="muted">Rules take effect at the next Monday run with no further review. Preview a rule before saving it; remove one in one click (it stays in the history).</p>
 +
-+Two cycles over the latest snapshot, the current `recommended` set and the rules in force: one as is,
-+one with the proposed change (a new rule, or a rule removed). That's "the next run on the latest data":
-+this week's picks are already in `recommended`, so a rule acts on what comes next, which is what the owner
-+decides about (decision for T32; the page says so and shows the snapshot's date). The LLM is held
-+constant: each lane's suggestions come from the latest live run's recorded inputs, because a changed
-+profile changes the LLM prompt, and a fresh answer would make LLM picks vanish spuriously. TMDB reads the
-+cache at any age and fetches only true misses (the 10 s budget can't absorb re-fetching aged rows).
++<h2>In force</h2>
++<div class="scroll"><table>
++  <thead><tr><th>Rule</th><th>Lane</th><th>Saved</th><th>Note</th><th>Changed the picks</th><th></th></tr></thead>
++  <tbody>
++    <tr><td><strong>Standing rule:</strong> kids titles (labelled maintainerr_keep_kids) are left out of seeds</td><td>all</td><td>built in</td><td></td><td class="muted">see each run's report</td><td class="muted">can't be removed</td></tr>
++  {% for r in active %}
++    <tr><td>{{ r.kind|capitalize }}: {{ r.target }}</td><td>{{ r.lane or "all" }}</td><td>{{ r.saved }}</td><td>{{ r.note }}</td>
++      <td>{% if r.affected_n %}{{ r.affected_n }} live run{{ "s" if r.affected_n != 1 }}{% for a in r.affected %} · <a href="/runs/{{ a.run_id }}">{{ a.when }}</a>{% endfor %}{% else %}<span class="muted">not yet</span>{% endif %}</td>
++      <td><form method="post" action="/rules/{{ r.id }}/remove" class="inline">{{ csrf_field() }}<button>Remove</button></form></td></tr>
++  {% endfor %}
++  </tbody>
++</table></div>
++{% if not active %}<p class="muted">No owner rules yet.</p>{% endif %}
 +
-+The diff per lane: picks before → after; the runners-up (top 20) that moved, what the change removed
-+first, then the biggest moves, with the weighted feature behind each move; titles that only shifted
-+one place because another left are counted, not listed; the seeds the change leaves out (and K more);
-+notes (a lane whose taste profile becomes empty, a pin that would be skipped and why).
++<h2>Add a rule</h2>
++<form method="get" action="/rules">
++  <label>Rule <select name="kind">
++    {% for k, w in kinds.items() %}<option value="{{ k }}" {% if k == kind %}selected{% endif %}>{{ w|capitalize }}</option>{% endfor %}
++  </select></label>
++  {% if kind != "seed_genre" %}
++  <label>Find <select name="media_type"><option value="movie" {% if media_type == "movie" %}selected{% endif %}>Movie</option><option value="tv" {% if media_type == "tv" %}selected{% endif %}>Show</option></select></label>
++  <input name="q" value="{{ q }}" placeholder="Title" maxlength="100">
++  {% endif %}
++  <button>{{ "Search TMDB" if kind != "seed_genre" else "Choose a genre" }}</button>
++</form>
++<p class="muted">Block: never picked in any lane. Pin: picked at the next live run (it takes a slot, never adds one). Seed exclusion: a title (or every title of a genre) stops shaping the taste profile; it can still be recommended.</p>
++{% if search_error %}<p class="gap">{{ search_error }}</p>{% endif %}
 +
-+Only the proposed cycle is persisted, as a `kind='preview'` run, through `write_now` with short busy
-+waits; if the DB is busy the preview still returns its diff, unsaved, and says so. The diff is the run's
-+summary, kept; `prune_previews` drops a preview's lineage and inputs after 30 days. A preview never adds
-+anything and never uses up a pin.
++{% if kind == "seed_genre" %}
++<form method="post" action="/rules/preview">{{ csrf_field() }}
++  <input type="hidden" name="kind" value="seed_genre">
++  <label>Genre <select name="genre_id">{% for gid, name in genres %}<option value="{{ gid }}">{{ name }}</option>{% endfor %}</select></label>
++  <label>Note <input name="note" maxlength="500"></label>
++  <button>Preview</button>
++</form>
++{% elif q %}
++  {% if not results and not search_error %}<p class="gap">Nothing on TMDB matches that.</p>{% endif %}
++  {% for t in results %}
++  <form method="post" action="/rules/preview" class="result">{{ csrf_field() }}
++    <input type="hidden" name="kind" value="{{ kind }}"><input type="hidden" name="media_type" value="{{ media_type }}">
++    <input type="hidden" name="tmdb_id" value="{{ t.tmdb_id }}">
++    {{ t.title }}{% if t.year %} ({{ t.year }}){% endif %}
++    <label>Note <input name="note" maxlength="500"></label>
++    <button>Preview {{ kinds[kind] }}</button>
++  </form>
++  {% endfor %}
++{% endif %}
++
++{% if history %}
++<h2>History</h2>
++<table>
++  <thead><tr><th>Rule</th><th>Saved</th><th>Ended</th><th>Changed the picks</th><th>Note</th></tr></thead>
++  <tbody>
++  {% for r in history %}
++    <tr><td>{{ r.kind|capitalize }}: {{ r.target }}{% if r.lane %} ({{ r.lane }}){% endif %}</td><td>{{ r.saved }}</td><td>{{ r.ended }}</td>
++      <td>{% if r.affected_n %}{{ r.affected_n }} live run{{ "s" if r.affected_n != 1 }}{% else %}<span class="muted">no</span>{% endif %}</td><td>{{ r.note }}</td></tr>
++  {% endfor %}
++  </tbody>
++</table>
++{% endif %}
++{% endblock %}
+diff --git a/src/recommender/console/templates/rules_preview.html b/src/recommender/console/templates/rules_preview.html
+new file mode 100644
+index 0000000..1bbd3d6
+--- /dev/null
++++ b/src/recommender/console/templates/rules_preview.html
+@@ -0,0 +1,38 @@
++{% extends "base.html" %}
++{% from "_forms.html" import csrf_field %}
++{% block title %}Rule preview{% endblock %}
++{% block content %}
++<h1>Rule preview</h1>
++{% if error %}
++<p class="gap">{{ error }}</p>
++<p><a href="/rules">Back to the rules</a></p>
++{% else %}
++<p><strong>{{ rule.kind|capitalize }}: {{ rule.target }}</strong>{% if rule.lane %} ({{ rule.lane }}){% endif %}{% if form.note %}. Note: {{ form.note }}{% endif %}</p>
++{% if error_soft %}<p class="gap">{{ error_soft }}</p>{% endif %}
++{% if pv %}
++<p class="muted">What the next run would pick on the latest data (snapshot {{ pv.snapshot }}), with and without this rule. This week's picks are already added, so a rule changes what comes next.{% if pv.llm_held_from %} LLM suggestions held from {{ pv.llm_held_from }}.{% endif %} Details older than a month may be used, so treat it as close, not exact.</p>
++{% for n in pv.notes %}<p class="gap">{{ n }}</p>{% endfor %}
++{% for lane, v in pv.lanes.items() %}
++<h2>{{ v.library }}{% if not v.changed %} <span class="muted">· no change to the picks</span>{% endif %}</h2>
++<div class="cols two">
++  <div><h3>Without the rule</h3><ol>{% for p in v.before %}<li>{{ p.title }}</li>{% endfor %}</ol></div>
++  <div><h3>With the rule</h3><ol>{% for p in v.after %}<li>{% if p.key not in v.before|map(attribute="key")|list %}<strong>{{ p.title }}</strong>{% else %}{{ p.title }}{% endif %}</li>{% endfor %}</ol></div>
++</div>
++{% if v.movers %}
++<table><thead><tr><th>Runner-up</th><th>Rank now</th><th>With the rule</th><th>Why</th></tr></thead><tbody>
++{% for m in v.movers %}<tr><td>{{ m.title }}</td><td>{{ m.rank_before or "—" }}</td><td>{{ m.rank_after or "out of the top 20" }}</td><td>{{ m.why }}</td></tr>{% endfor %}
++</tbody></table>
++{% endif %}
++{% if v.shifted %}<p class="muted">{{ v.shifted }} other titles moved one place.</p>{% endif %}
++{% if v.more_movers %}<p class="muted">And {{ v.more_movers }} more moved.</p>{% endif %}
++{% if v.seeds.titles %}<p>Seeds {{ v.seeds.verb }}: {{ v.seeds.titles|join(", ") }}{% if v.seeds.more %}, and {{ v.seeds.more }} more{% endif %}.</p>{% endif %}
++{% for n in v.notes %}<p class="gap">{{ n }}</p>{% endfor %}
++{% endfor %}
++{% endif %}
++<form method="post" action="/rules/save" class="inline">{{ csrf_field() }}
++  {% for k in ("kind", "media_type", "tmdb_id", "genre_id", "lane", "note") %}<input type="hidden" name="{{ k }}" value="{{ form[k] }}">{% endfor %}
++  <button>Save the rule</button>
++</form>
++<a href="/rules">Cancel</a>
++{% endif %}
++{% endblock %}
+diff --git a/src/recommender/console/views_rules.py b/src/recommender/console/views_rules.py
+new file mode 100644
+index 0000000..9862b78
+--- /dev/null
++++ b/src/recommender/console/views_rules.py
+@@ -0,0 +1,213 @@
++"""Console pages: owner rules (M3.3–M3.6, M1.10). The owner's write page for the engine's picks.
++
++- `/rules`: the standing kids rule (built in: it can't be removed, M3.6), the rules in force with when
++  they were saved, their note and which live runs they changed (M3.5), the history (removed and used-up
++  rules stay listed), and the add form: a title chosen from TMDB search results (never free text) or a
++  genre from the list (M3.4).
++- `POST /rules/preview`: validates the proposed rule against the latest data (`rules.validate`, with the
++  title's TMDB details fetched first) and shows the before/after (`preview.preview`) of the next run on
++  the latest data. One preview at a time (a lock). Refusals and a TMDB outage are shown, never a 500.
++- `POST /rules/save` saves it (`rules.add_rule` re-validates inside the write); `POST /rules/<id>/remove`
++  removes one in one action (soft: it stays in the history).
++Every POST passes the CSRF middleware; writes go through `FeedbackStore.write_now` with a short wait.
 +"""
 +
 +from __future__ import annotations
 +
-+import copy
 +import datetime as dt
-+import json
 +import logging
-+import time
++import sqlite3
++import threading
 +from typing import Any
 +
-+from .db import DB
-+from .feedback.schedule import TZ
-+from .feedback.store import FeedbackStore, is_busy
-+from .lineage import persist_cycle
-+from .pipeline import run_cycle
-+from .rules import PIN_REFUSALS, PickRules, SeedExclusions, load_pick_rules, load_seed_exclusions
++from fastapi import Form, Path, Request
++from fastapi.responses import RedirectResponse
++
++from ..clients.base import ApiError
++from ..db import DB
++from ..feedback.schedule import TZ
++from ..feedback.store import FeedbackStore, is_busy
++from ..profile import GENRE_NAMES
++from ..rules import (KIND_WORDS, LANE_WORDS, RuleRefused, active_rules, add_rule, affected_runs, all_rules,
++                     context_from, normalise, remove_rule, validate)
++from .views_picks import MAX_ID
 +
 +log = logging.getLogger(__name__)
 +
-+TOP = 20
-+MAX_MOVERS = 10
-+PREVIEW_KEEP_DAYS = 30
 +BUSY_MS = 2000
-+LANE_WORDS = {"movie": "Movies", "tv": "TV", "anime_movie": "Anime Movies", "anime_tv": "Anime"}
-+PROPOSED_ID = 0                               # the rule being previewed has no id yet
-+PROPOSED = "the proposed rule"
++SEARCH_MAX_AGE_S = 86400                       # interactive search: a day-old answer at most (new titles show up)
++PREVIEW_WAIT_S = 20
++DONE = {"saved": "Saved. It takes effect at the next Monday run.", "removed": "Removed. It stays in the history below.",
++        "not_found": "That rule isn't in force (already removed or used up).",
++        "busy": "The database is busy (probably the Monday run): nothing was changed. Try again in a minute."}
 +
 +
-+def held_llm(db: DB) -> tuple[dict[str, list[dict]], str | None]:
-+    """Each lane's LLM suggestions from the latest live run (and its Chicago date), or ({}, None) when
-+    that run recorded none. Malformed entries are skipped."""
-+    row = db.conn.execute(
-+        "SELECT ri.inputs, r.started_at FROM run_input ri JOIN run r ON r.id = ri.run_id"
-+        " WHERE r.kind = 'run' AND r.status = 'ok' ORDER BY r.id DESC LIMIT 1").fetchone()
-+    if row is None:
-+        return {}, None
-+    try:
-+        llm = json.loads(row["inputs"]).get("llm") or {}
-+        sugg = {lane: [x for x in (v.get("suggestions") or []) if isinstance(x, dict)] for lane, v in llm.items()}
-+    except (ValueError, AttributeError, TypeError):
-+        return {}, None
-+    if not sum(map(len, sugg.values())):      # nothing recorded (e.g. the LLM failed in every lane)
-+        return {}, None
-+    return sugg, dt.datetime.fromtimestamp(row["started_at"], TZ).strftime("%a %d %b %Y")
++def _day(ts: float | None) -> str:
++    return dt.datetime.fromtimestamp(ts, TZ).strftime("%a %d %b %Y") if ts else ""
 +
 +
-+def _reason(kind: str, genre: str | None = None) -> str:
-+    return f"{PROPOSED} (genre exclusion: {genre})" if kind == "seed_genre" else f"{PROPOSED} (seed exclusion)"
++def _target(r) -> str:
++    if r.kind == "seed_genre":
++        return r.genre or f"genre {r.genre_id}"
++    kind = "movie" if r.media_type == "movie" else "show"
++    return f"{r.title} ({kind})"
 +
 +
-+def with_change(excl: SeedExclusions, pick: PickRules | None, *, add: dict[str, Any] | None = None,
-+                remove_id: int | None = None) -> tuple[SeedExclusions, PickRules]:
-+    """The current exclusions and pick rules, plus a proposed rule (already validated by `rules.validate`)
-+    or minus an existing one."""
-+    from .profile import GENRE_NAMES
-+    from .rules import _without
-+    ex2, pick2 = (excl, pick or PickRules()) if remove_id is None else _without(remove_id, excl, pick or PickRules())
-+    ex2 = SeedExclusions(titles=dict(ex2.titles), genres=dict(ex2.genres), kids=ex2.kids,
-+                         rules=list(ex2.rules) if ex2.rules is not None else None, notes=list(ex2.notes))
-+    pick2 = PickRules(blocks=dict(pick2.blocks), pins=list(pick2.pins))
-+    if add:
-+        kind = add["kind"]
-+        key = (add["media_type"], add["tmdb_id"]) if add.get("tmdb_id") is not None else None
-+        if kind == "block":
-+            pick2.blocks[key] = PROPOSED_ID
-+        elif kind == "pin":
-+            pick2.pins.append((PROPOSED_ID, add["lane"], key))
-+        elif kind == "seed_title":
-+            ex2.titles.setdefault(key, _reason("seed_title"))
-+        elif kind == "seed_genre":
-+            gid = add["genre_id"]
-+            ex2.genres.setdefault(gid, _reason("seed_genre", GENRE_NAMES.get(gid, str(gid))))
-+    return ex2, pick2
++def rules_context(db: DB, *, q: str = "", media_type: str = "movie", kind: str = "block", results=None,
++                  search_error: str | None = None) -> dict[str, Any]:
++    rows = []
++    for r in all_rules(db.conn):
++        runs = affected_runs(db.conn, r.id)
++        rows.append({"id": r.id, "kind": KIND_WORDS[r.kind], "target": _target(r),
++                     "lane": LANE_WORDS.get(r.lane, "") if r.lane else "", "note": r.note or "",
++                     "saved": _day(r.created_at), "active": r.active,
++                     "ended": ("removed " + _day(r.removed_at)) if r.removed_at else
++                              (f"used up by run {r.consumed_run_id}" if r.consumed_run_id else ""),
++                     "affected": [{"run_id": a["run_id"], "when": _day(a["started_at"])} for a in runs[:5]],
++                     "affected_n": len(runs)})
++    return {"active": [r for r in rows if r["active"]], "history": [r for r in rows if not r["active"]],
++            "genres": sorted(GENRE_NAMES.items(), key=lambda kv: kv[1]), "kinds": KIND_WORDS,
++            "q": q, "media_type": media_type, "kind": kind, "results": results or [], "search_error": search_error}
 +
 +
-+def _why_moved(before, after, weights: dict[str, float]) -> str:
-+    """The weighted feature behind a move (weight x change), in owner words."""
-+    deltas = {k: weights.get(k, 0) * (after.features.get(k, 0) - before.features.get(k, 0)) for k in after.features}
-+    k, v = max(deltas.items(), key=lambda kv: abs(kv[1]), default=("score", 0.0))
-+    return f"{k.replace('_', ' ')} {'up' if v > 0 else 'down'}" if abs(v) >= 0.001 else "others moved"
++def _int(v: str | None) -> int | None:
++    """A form field as an int, or None: ASCII digits only, at most 19 (never a 500 on junk, T23 checklist)."""
++    v = (v or "").strip()
++    return int(v) if v.isascii() and v.isdecimal() and len(v) <= 19 else None
 +
 +
-+def diff_cycles(cur: list, new: list, *, weights: dict[str, float] | None = None,
-+                change_reason: str | None = None, removed_reason: str | None = None) -> dict[str, Any]:
-+    """Per lane: picks before → after, the top-20 movers (what the change removed first, then the biggest
-+    moves; one-place shifts counted, not listed), the seeds the change leaves out, and notes."""
-+    weights = weights or {}
-+    lanes = {}
-+    for b in cur:
-+        a = next((r for r in new if r.lane == b.lane), None)
-+        if a is None:
-+            continue
-+        name = {s.c.key: s.c.title for s in b.ranked + a.ranked + b.picks + a.picks}
-+        before_picks, after_picks = [s.c.key for s in b.picks], [s.c.key for s in a.picks]
-+        all_b = {s.c.key: s for s in b.ranked}
-+        all_a = {s.c.key: s for s in a.ranked}
-+        top_b = {s.c.key: s.rank for s in b.ranked[:TOP]}
-+        top_a = {s.c.key: s.rank for s in a.ranked[:TOP]}
-+        movers, shifted = [], 0
-+        for key in list(top_b) + [k for k in top_a if k not in top_b]:
-+            rb, ra = top_b.get(key), top_a.get(key)
-+            if rb == ra or key in before_picks or key in after_picks:
-+                continue
-+            sb, sa = all_b.get(key), all_a.get(key)
-+            if sa is None:                     # no longer scored: dropped in the proposed cycle
-+                c = next((c for c in a.all_candidates if c.key == key), None)
-+                why = f"dropped ({c.drop_reason.replace('_', ' ')})" if c is not None and c.drop_reason else "left the top 20"
-+            elif sb is None:
-+                why = "newly scored"
-+            else:
-+                why = _why_moved(sb, sa, weights)
-+            if why == "others moved" and rb is not None and ra is not None and abs(rb - ra) == 1:
-+                shifted += 1                   # only shifted because another title left or entered
-+                continue
-+            movers.append({"key": list(key), "title": name.get(key, "?"), "rank_before": rb, "rank_after": ra,
-+                           "why": why})
-+        movers.sort(key=lambda m: (m["rank_after"] is not None,     # what left the top 20 (or was dropped) first
-+                                   -abs((m["rank_before"] or TOP + 1) - (m["rank_after"] or TOP + 1)),
-+                                   m["rank_after"] or 99))
-+        notes = []
-+        if not a.profile.seeds and b.profile.seeds:
-+            notes.append(f"The change leaves the {LANE_WORDS.get(a.lane, a.lane)} taste profile empty: "
-+                         "no title shapes it any more.")
-+        left_out, more = [], 0
-+        if change_reason:                     # seeds the proposed rule leaves out
-+            left_out = [e["title"] for e in getattr(a.profile, "excluded", []) if e["excluded_by"] == change_reason]
-+            more = getattr(a.profile, "excluded_counts", {}).get(change_reason, 0) - len(left_out)
-+        elif removed_reason:                  # seeds that come back when the rule goes
-+            left_out = [e["title"] for e in getattr(b.profile, "excluded", []) if e["excluded_by"] == removed_reason]
-+            more = getattr(b.profile, "excluded_counts", {}).get(removed_reason, 0) - len(left_out)
-+        for p in a.pins:
-+            if p.get("rule_id") == PROPOSED_ID and p.get("effect", "").startswith("skipped:"):
-+                code = p["effect"].split(":", 1)[1]
-+                if code != "lane_not_configured":
-+                    notes.append(f"The pin would be skipped: {PIN_REFUSALS.get(code, code.replace('_', ' '))}.")
-+        lanes[b.lane] = {
-+            "library": LANE_WORDS.get(b.lane, b.lane),
-+            "before": [{"key": list(k), "title": name.get(k, "?")} for k in before_picks],
-+            "after": [{"key": list(k), "title": name.get(k, "?")} for k in after_picks],
-+            "changed": set(before_picks) != set(after_picks),   # a reorder of the same picks isn't a change
-+            "movers": movers[:MAX_MOVERS], "more_movers": max(0, len(movers) - MAX_MOVERS), "shifted": shifted,
-+            "seeds": {"titles": left_out, "more": max(0, more),
-+                      "verb": "comes back" if removed_reason and not change_reason else "left out"},
-+            "notes": notes,
-+        }
-+    return lanes
-+
-+
-+class _SkipSlowWrites:
-+    """The client's cache for one preview: once a cache write has to wait for the lock (the engine's Monday
-+    run), later writes are skipped, so a busy DB costs one wait, not one per fetched miss."""
-+
-+    def __init__(self, cache):
-+        self._cache, self.off = cache, False
-+
-+    def __getattr__(self, name):
-+        return getattr(self._cache, name)
-+
-+    def cache_put(self, key, value):
-+        if self.off:
-+            return
-+        t = time.monotonic()
-+        self._cache.cache_put(key, value)
-+        if time.monotonic() - t > 0.25:
-+            self.off = True
-+
-+
-+def _any_age(tmdb):
-+    """A copy of the caller's TMDB client that reads cached rows at any age, fetching only true misses,
-+    and stops writing to the cache once a write has waited for the lock."""
-+    t = copy.copy(tmdb)
-+    t.db = _SkipSlowWrites(tmdb.db)
-+    original = type(tmdb).cached
-+
-+    def cached(path, max_age_s=None, **params):
-+        hit = t.db.cache_get(t.cache_key(path, **params), None)
-+        return hit if hit is not None else original(t, path, max_age_s, **params)
-+    t.cached = cached
-+    return t
-+
-+
-+def preview(db: DB, cfg, tmdb, *, add: dict[str, Any] | None = None, remove_id: int | None = None,
-+            persist: bool = True) -> dict[str, Any]:
-+    """The before/after of one rule change on the next run's picks. `add` is a rule dict as `rules.validate`
-+    returns it; `remove_id` an existing rule's id. Returns {lanes, snapshot, llm_held_from, notes, run_id,
-+    seconds, change}. Persisting is best effort: a busy DB leaves `run_id` None and a note."""
-+    t0 = time.monotonic()
-+    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
-+    if row is None:
-+        raise LookupError("no snapshot yet: the preview needs the engine's collected data")
-+    snap_run = row["run_id"]
-+    snap = db.load_snapshot(snap_run)
-+    recommended = db.recommended_keys()
-+    llm, held_from = held_llm(db)
-+    excl = load_seed_exclusions(db.conn, snap)
-+    pick = load_pick_rules(db.conn)
-+    ex2, pick2 = with_change(excl, pick, add=add, remove_id=remove_id)
-+    today = dt.date.fromisoformat(snap["collected_at"][:10])
-+    common = dict(today=today, recommended=recommended, llm_suggestions=llm)
-+    t = _any_age(tmdb) if tmdb is not None else tmdb
-+    cur = run_cycle(cfg, snap, t, db, None, exclusions=excl, pick_rules=pick, **common)
-+    new = run_cycle(cfg, snap, t, db, None, exclusions=ex2, pick_rules=pick2, **common)
-+    change_reason = None
-+    if add and add["kind"] in ("seed_title", "seed_genre"):
-+        change_reason = next((w for w in list(ex2.titles.values()) + list(ex2.genres.values())
-+                              if w.startswith(PROPOSED)), None)
-+    removed_reason = None
-+    if remove_id is not None:
-+        tag = f"owner rule {remove_id} ("
-+        removed_reason = next((w for w in list(excl.titles.values()) + list(excl.genres.values())
-+                               if w.startswith(tag)), None)
-+    lanes = diff_cycles(cur, new, weights=cfg.scoring.weights, change_reason=change_reason,
-+                        removed_reason=removed_reason)
-+    notes = ([] if held_from else ["No live run has recorded LLM suggestions yet: the preview has none."]) + list(excl.notes)
-+    for p in (q for r in new for q in r.pins):
-+        if p.get("rule_id") == PROPOSED_ID and p.get("effect") == "skipped:lane_not_configured":
-+            notes.append(f"The pin would be skipped: the {LANE_WORDS.get(p.get('lane'), p.get('lane'))} lane isn't configured.")
-+    out = {"lanes": lanes, "snapshot": snap["collected_at"][:10], "llm_held_from": held_from, "run_id": None,
-+           "notes": notes, "seconds": round(time.monotonic() - t0, 2), "change": {"add": add, "remove_id": remove_id}}
-+    if persist:
-+        out["run_id"], err = _persist(db, cfg, new, snap_run, out)
-+        if err:
-+            out["notes"].append(err)
-+    out["seconds"] = round(time.monotonic() - t0, 2)
-+    log.info("preview: %s lane(s) changed in %.1f s", sum(v["changed"] for v in lanes.values()), out["seconds"])
++def _proposal(kind: str, media_type: str, tmdb_id: str, genre_id: str, lane: str, note: str) -> dict[str, Any]:
++    """Form fields as `rules.validate` takes them: empty fields are None, ids are ints (T28 review)."""
++    out: dict[str, Any] = {"kind": kind, "note": note or None}
++    if kind == "seed_genre":
++        out["genre_id"] = _int(genre_id) if _int(genre_id) is not None else genre_id or None
++    else:
++        out["media_type"] = media_type or None
++        out["tmdb_id"] = _int(tmdb_id) if _int(tmdb_id) is not None else tmdb_id or None
++        if kind == "pin":
++            out["lane"] = lane or None
 +    return out
 +
 +
-+def _persist(db: DB, cfg, results: list, snap_run: int, out: dict) -> tuple[int | None, str | None]:
-+    """The preview run row, its lineage and summary, each through `write_now` with a short busy wait. On any
-+    failure the row is removed (best effort) and the diff is still returned, unsaved."""
-+    store = FeedbackStore(db)
-+    run_id = None
-+    try:
-+        run_id = store.write_now(lambda c: c.execute(
-+            "INSERT INTO run (started_at, kind, status) VALUES (?, 'preview', 'running')", (time.time(),)).lastrowid,
-+            busy_ms=BUSY_MS)
-+        summary = json.dumps({"preview": {k: v for k, v in out.items() if k != "run_id"}})
-+        persist_cycle(db, run_id, results, cfg=cfg, snapshot_run_id=snap_run, trigger=None, busy_ms=BUSY_MS,
-+                      after=lambda c: c.execute("UPDATE run SET finished_at = ?, status = 'ok', summary = ? WHERE id = ?",
-+                                                (time.time(), summary, run_id)))
-+        return run_id, None
-+    except Exception as e:  # noqa: BLE001 - the diff is still worth showing
-+        busy = is_busy(e)
-+        if busy:
-+            log.warning("preview not saved: the database was busy")
-+        else:
-+            log.exception("preview not saved")   # a bug, not contention: keep the traceback
-+        if run_id is not None:
-+            try:
-+                store.write_now(lambda c: c.execute("DELETE FROM run WHERE id = ? AND status = 'running'", (run_id,)),
-+                                busy_ms=BUSY_MS)
-+            except Exception:  # noqa: BLE001 - a stale 'running' row is the worst case; logged above
-+                pass
-+        return None, ("Preview not saved (the database was busy): the before/after above is still right." if busy else
-+                      "Preview couldn't be saved (see the console log): the before/after above is still right.")
++def register(app, templates, db: DB, cfg) -> None:
++    lock = threading.Lock()
 +
++    def store(request: Request) -> FeedbackStore:
++        return getattr(request.app.state, "store", None) or FeedbackStore(db)
 +
-+def prune_previews(db: DB, older_than_days: float = PREVIEW_KEEP_DAYS, now: float | None = None) -> int:
-+    """After `older_than_days`, drop a preview's lineage and recorded inputs (candidates, seeds, profiles,
-+    run_input); its summary (the diff) stays, and its lineage gaps say why. Returns candidate rows removed."""
-+    cutoff = (now if now is not None else time.time()) - older_than_days * 86400
++    def tmdb(request: Request):
++        return getattr(request.app.state, "tmdb", None)
 +
-+    def write(c) -> int:
-+        ids = [r[0] for r in c.execute("SELECT id FROM run WHERE kind = 'preview' AND started_at < ?"
-+                                       " AND IFNULL(lineage_gaps, '') NOT LIKE '%pruned%'", (cutoff,))]
-+        n = 0
-+        for rid in ids:
-+            n += c.execute("DELETE FROM candidate WHERE run_id = ?", (rid,)).rowcount
-+            for table in ("candidate_seed", "seed_user", "seed", "profile", "run_input"):
-+                c.execute(f"DELETE FROM {table} WHERE run_id = ?", (rid,))
-+            c.execute("UPDATE run SET lineage_gaps = ? WHERE id = ?",
-+                      (json.dumps([f"preview details pruned after {int(older_than_days)} days"]), rid))
-+        return n
++    def details(request: Request, new: dict) -> dict | None:
++        """TMDB details for a title rule whose shape is already valid; nothing is fetched for a malformed or
++        tampered form (rules.validate then refuses it with the reason)."""
++        if tmdb(request) is None:
++            return None
++        try:
++            r = normalise(new)
++        except RuleRefused:
++            return None
++        if r["tmdb_id"] is None:
++            return None
++        try:
++            return tmdb(request).details(r["media_type"], r["tmdb_id"])
++        except ApiError as e:
++            log.warning("rules: TMDB details failed: status %s", e.status)
++            raise
 +
-+    return FeedbackStore(db).write_now(write)
-diff --git a/tests/test_preview.py b/tests/test_preview.py
++    def page(request: Request, ctx: dict, done: str | None = None):
++        ctx["done"] = DONE.get(done) if done else None
++        return templates.TemplateResponse(request, "rules.html", ctx)
++
++    @app.get("/rules")
++    def rules_page(request: Request, q: str = "", media_type: str = "movie", kind: str = "block", done: str = "") -> Any:
++        q, results, err = q.strip()[:100], [], None
++        media_type = media_type if media_type in ("movie", "tv") else "movie"
++        kind = kind if kind in KIND_WORDS else "block"
++        if q and kind != "seed_genre":
++            client = tmdb(request)
++            if client is None:
++                err = "TMDB search isn't available in this console."
++            else:
++                try:                          # a sync route: runs in a worker thread
++                    found = client.search(media_type, q, max_age_s=SEARCH_MAX_AGE_S)
++                    results = [{"tmdb_id": r["id"], "title": r.get("title") or r.get("name") or "?",
++                                "year": (r.get("release_date") or r.get("first_air_date") or "")[:4]}
++                               for r in found[:12] if isinstance(r.get("id"), int)]
++                except ApiError as e:
++                    log.warning("rules: TMDB search failed: status %s", e.status)
++                    err = "TMDB is unreachable right now; try again."
++        return page(request, rules_context(db, q=q, media_type=media_type, kind=kind, results=results,
++                                           search_error=err), done)
++
++    @app.post("/rules/preview")
++    def rules_preview(request: Request, kind: str = Form(...), media_type: str = Form(""), tmdb_id: str = Form(""),
++                      genre_id: str = Form(""), lane: str = Form(""), note: str = Form("")) -> Any:
++        from ..preview import preview
++        new = _proposal(kind, media_type, tmdb_id, genre_id, lane, note)
++        ctx: dict[str, Any] = {"form": {"kind": kind, "media_type": media_type, "tmdb_id": tmdb_id,
++                                        "genre_id": genre_id, "lane": lane, "note": note},
++                               "error": None, "rule": None, "pv": None}
++        try:
++            d = details(request, new)
++            r = validate(new, active_rules(db.conn), context_from(db, cfg), d)
++        except ApiError:
++            ctx["error"] = "TMDB is unreachable right now, so the title can't be checked; try again."
++            return templates.TemplateResponse(request, "rules_preview.html", ctx)
++        except RuleRefused as e:
++            ctx["error"] = f"This rule can't be saved: {e}."
++            return templates.TemplateResponse(request, "rules_preview.html", ctx)
++        ctx["rule"] = {"kind": KIND_WORDS[r["kind"]], "target": r.get("title") or GENRE_NAMES.get(r.get("genre_id"), ""),
++                       "lane": LANE_WORDS.get(r.get("lane"), "") if r.get("lane") else ""}
++        ctx["form"]["lane"] = r.get("lane") or ""
++        if tmdb(request) is None:
++            ctx["error_soft"] = "No preview: TMDB isn't available in this console. The rule is valid and can still be saved."
++            return templates.TemplateResponse(request, "rules_preview.html", ctx)
++        if not lock.acquire(timeout=PREVIEW_WAIT_S):
++            ctx["error_soft"] = "Another preview is running; the rule is valid, but the before/after isn't shown. Try again."
++            return templates.TemplateResponse(request, "rules_preview.html", ctx)
++        try:
++            ctx["pv"] = preview(db, cfg, tmdb(request), add=r)
++        except LookupError as e:
++            ctx["error_soft"] = f"No preview: {e}."
++        except ApiError:
++            ctx["error_soft"] = "No preview: TMDB is unreachable right now. The rule is valid and can still be saved."
++        finally:
++            lock.release()
++        return templates.TemplateResponse(request, "rules_preview.html", ctx)
++
++    @app.post("/rules/save")
++    def rules_save(request: Request, kind: str = Form(...), media_type: str = Form(""), tmdb_id: str = Form(""),
++                   genre_id: str = Form(""), lane: str = Form(""), note: str = Form("")) -> Any:
++        import time
++        new = _proposal(kind, media_type, tmdb_id, genre_id, lane, note)
++        try:
++            d = details(request, new)
++            ctx = context_from(db, cfg)
++            rid = store(request).write_now(lambda c: add_rule(c, new, ctx, time.time(), d), busy_ms=BUSY_MS)
++            log.info("rules: owner saved rule %s (%s)", rid, new.get("kind"))   # audit trail: id and kind only
++        except ApiError:
++            return templates.TemplateResponse(request, "rules_preview.html", {
++                "form": {}, "rule": None, "pv": None,
++                "error": "TMDB is unreachable right now, so the title can't be checked; nothing was saved. Try again."})
++        except RuleRefused as e:                  # something changed since the preview (another rule saved)
++            return templates.TemplateResponse(request, "rules_preview.html", {
++                "form": {}, "rule": None, "pv": None, "error": f"This rule can't be saved: {e}."})
++        except sqlite3.OperationalError as e:
++            if not is_busy(e):
++                raise
++            return RedirectResponse("/rules?done=busy", status_code=303)
++        return RedirectResponse("/rules?done=saved", status_code=303)
++
++    @app.post("/rules/{rule_id}/remove")
++    def rules_remove(request: Request, rule_id: int = Path(ge=1, le=MAX_ID)) -> Any:
++        import time
++        try:
++            ok = store(request).write_now(lambda c: remove_rule(c, rule_id, time.time()), busy_ms=BUSY_MS)
++            if ok:
++                log.info("rules: owner removed rule %s", rule_id)
++        except sqlite3.OperationalError as e:
++            if not is_busy(e):
++                raise
++            return RedirectResponse("/rules?done=busy", status_code=303)
++        return RedirectResponse(f"/rules?done={'removed' if ok else 'not_found'}", status_code=303)
+diff --git a/tests/test_web_rules.py b/tests/test_web_rules.py
 new file mode 100644
-index 0000000..9fc2afb
+index 0000000..8f98541
 --- /dev/null
-+++ b/tests/test_preview.py
-@@ -0,0 +1,583 @@
-+"""T32: the before/after preview (M3.3, G2). Synthetic titles (cycle fixture) only."""
++++ b/tests/test_web_rules.py
+@@ -0,0 +1,640 @@
++"""T33: the owner-rules pages (M3.3–M3.6, M1.10). Synthetic titles (cycle fixture) only."""
 +
 +import json
-+import time
++import re
 +
 +import pytest
-+from cycle_fixture import fixture_transport
++from cycle_fixture import fixture_transport, recommended
++from fastapi.testclient import TestClient
 +from test_replay import cfg as rcfg, recorded_run
++from test_web import BASE, HOST, _secrets
 +
-+from recommender.clients.tmdb import Tmdb
-+from recommender.preview import PROPOSED_ID, held_llm, preview, prune_previews
-+
-+
-+def setup(tmp_path):
-+    d, run, live = recorded_run(tmp_path)                       # a live run with LLM suggestions recorded
-+    calls = []
-+    return d, run, live, Tmdb("secret-key", d, transport=fixture_transport(calls), retries=0), calls
++from recommender.clients.base import ApiError
++from recommender.clients.tmdb import ConsoleCacheView, Tmdb
++from recommender.console.main import build
++from recommender.rules import active_rules, all_rules
 +
 +
-+def lane_of(res, name="movie"):
-+    return next(r for r in res if r.lane == name)
-+
-+
-+def test_diff_picks_and_movers(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    top = lane_of(live).picks[0].c.key
-+    out = preview(d, rcfg(), tmdb, add={"kind": "block", "media_type": top[0], "tmdb_id": top[1]})
-+    m = out["lanes"]["movie"]
-+    assert m["changed"] and list(top) in [p["key"] for p in m["before"]] and list(top) not in [p["key"] for p in m["after"]]
-+    assert len(m["after"]) == len(m["before"])
-+    assert all(not v["changed"] for k, v in out["lanes"].items() if k != "movie")   # a movie block moves only Movies
-+    for mv in m["movers"]:
-+        assert mv["why"] and (mv["rank_before"] != mv["rank_after"])
-+
-+
-+def test_llm_held_constant(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    sugg, when = held_llm(d)
-+    assert when and sugg == {r.lane: r.suggestions for r in live}
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18})
-+    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (out["run_id"],)).fetchone()[0])
-+    assert {lane: v["suggestions"] for lane, v in inputs["llm"].items()} == sugg
-+    assert out["llm_held_from"] == when
-+
-+
-+def test_no_llm_calls(tmp_path, monkeypatch):
-+    from recommender import llm as llm_mod
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    monkeypatch.setattr(llm_mod.LlmSource, "suggestions", lambda *a, **k: (_ for _ in ()).throw(AssertionError("LLM called")))
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18})
-+    stats = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (out["run_id"],)).fetchone()[0])["llm"]
-+    assert all(v["stats"]["source"] == "given" for v in stats.values())
-+
-+
-+def test_under_10s_fixture_with_a_cold_tmdb_miss(tmp_path):
-+    d, run, live, tmdb, calls = setup(tmp_path)
-+    d.conn.execute("DELETE FROM http_cache WHERE key = (SELECT key FROM http_cache WHERE key LIKE '%recommendations%' LIMIT 1)")
++@pytest.fixture
++def env(tmp_path):
++    d, run, live = recorded_run(tmp_path)                       # a snapshot and a live run with LLM suggestions
++    c = rcfg()
++    c.data_dir = tmp_path
++    c.console.allowed_hosts = [HOST, "localhost"]
++    app = build(c, _secrets(), d)[0]
++    app.state.tmdb = Tmdb("secret-key", ConsoleCacheView(d), transport=fixture_transport([]), retries=0)
++    d.conn.execute("UPDATE run SET summary = '{}' WHERE id = ?", (run,))
 +    d.conn.commit()
-+    t = time.monotonic()
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18})
-+    assert time.monotonic() - t < 10 and out["seconds"] < 10
-+    assert calls                                                 # the miss was fetched (cache-first, fetch on a miss)
-+
-+
-+def test_preview_persisted_kind_preview_and_pruned_30d(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18})
-+    r = d.conn.execute("SELECT kind, status, summary FROM run WHERE id = ?", (out["run_id"],)).fetchone()
-+    assert (r["kind"], r["status"]) == ("preview", "ok") and json.loads(r["summary"])["preview"]["lanes"]
-+    assert d.conn.execute("SELECT COUNT(*) FROM candidate WHERE run_id = ?", (out["run_id"],)).fetchone()[0] > 0
-+    assert prune_previews(d, now=time.time()) == 0               # a fresh preview keeps its rows
-+    n = prune_previews(d, now=time.time() + 31 * 86400)
-+    assert n > 0 and d.conn.execute("SELECT COUNT(*) FROM candidate WHERE run_id = ?", (out["run_id"],)).fetchone()[0] == 0
-+    assert json.loads(d.conn.execute("SELECT summary FROM run WHERE id = ?", (out["run_id"],)).fetchone()[0])["preview"]
-+    assert d.conn.execute("SELECT COUNT(*) FROM candidate WHERE run_id = ?", (run,)).fetchone()[0] > 0   # live runs untouched
-+
-+
-+def test_preview_adds_nothing_and_uses_up_no_pin(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    before = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
-+    runner = next(s.c.key for s in lane_of(live).ranked if s.c.key not in {p.c.key for p in lane_of(live).picks})
-+    out = preview(d, rcfg(), tmdb, add={"kind": "pin", "media_type": runner[0], "tmdb_id": runner[1], "lane": "movie"})
-+    assert d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0] == before
-+    m = out["lanes"]["movie"]
-+    assert list(runner) in [p["key"] for p in m["after"]] or any("pin would be skipped" in n for n in m["notes"])
-+
-+
-+def test_genre_exclusion_that_empties_a_lane_says_so(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 16}, persist=False)   # Animation
-+    notes = [n for v in out["lanes"].values() for n in v["notes"]]
-+    assert any("taste profile empty" in n for n in notes) and out["run_id"] is None
-+
-+
-+def test_preview_of_removing_a_rule(tmp_path):
-+    from test_rules import CAPS, auto, block
-+
-+    from recommender.rules import Context, add_rule
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    top = lane_of(live).picks[0].c.key
-+    rid = add_rule(d.conn, block(top[1], mt=top[0]), Context(caps=dict(CAPS)), 1.0,
-+                   {"id": top[1], "title": "T", "genres": []})
-+    d.conn.commit()
-+    out = preview(d, rcfg(), tmdb, remove_id=rid, persist=False)
-+    m = out["lanes"]["movie"]
-+    assert list(top) in [p["key"] for p in m["after"]] and list(top) not in [p["key"] for p in m["before"]]
-+
-+
-+def test_no_snapshot_is_a_clear_error(tmp_path):
-+    from recommender.db import DB
-+    d = DB(tmp_path / "e.db")
-+    with pytest.raises(LookupError, match="no snapshot yet"):
-+        preview(d, rcfg(), None, add={"kind": "seed_genre", "genre_id": 18})
-+
-+
-+# ---- first-pass additions (tester): probes beyond the builder's tests -----------------------------
-+
-+import httpx
-+
-+from recommender.clients.tmdb import CONSOLE_PREFIX, ConsoleCacheView
-+from recommender.console.views_picks import picks_context, run_context, why_context
-+from recommender.explain import explain
-+from recommender.lineage import persist_cycle
-+from recommender.preview import diff_cycles, with_change
++    return d, run, live, app, TestClient(app, base_url=BASE)
 +
 +
 +def kids_known(d, keys=()):
-+    """The snapshot as a collect after T29 stores it: kids labels read (pins need that or fail closed)."""
-+    row = d.conn.execute("SELECT run_id, body FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
-+    body = json.loads(row["body"])
-+    body["kids"] = {"keys": [list(k) for k in keys], "unresolved": 0}
-+    d.conn.execute("UPDATE snapshot SET body = ? WHERE run_id = ?", (json.dumps(body), row["run_id"]))
++    """The latest snapshot read the Plex labels (pins fail closed without them)."""
++    rid = d.conn.execute("SELECT MAX(run_id) FROM snapshot").fetchone()[0]
++    snap = d.load_snapshot(rid)
++    snap["kids"] = {"keys": [list(k) for k in keys], "unresolved": 0}
++    d.conn.execute("UPDATE snapshot SET body = ? WHERE run_id = ?", (json.dumps(snap), rid))
 +    d.conn.commit()
 +
 +
-+def runner_up(live, lane="movie", n=0):
-+    r = lane_of(live, lane)
-+    picked = {p.c.key for p in r.picks}
-+    return [s.c.key for s in r.ranked if s.c.key not in picked][n]
++def post(app, client, path, **data):
++    return client.post(path, headers={"Origin": BASE}, data={"csrf_token": app.state.csrf.issue(), **data},
++                       follow_redirects=False)
 +
 +
-+def picks_of(out, lane="movie", side="after"):
-+    return [tuple(p["key"]) for p in out["lanes"][lane][side]]
++def runner_up(live):
++    movie = next(r for r in live if r.lane == "movie")
++    picked = {p.c.key for p in movie.picks}
++    return next(s.c for s in movie.ranked if s.c.key not in picked)
 +
 +
-+def tables(d, *names):
-+    return {n: [tuple(r) for r in d.conn.execute(f"SELECT * FROM {n} ORDER BY 1, 2")] for n in names}
++def test_title_search_then_preview_then_save(env):
++    d, run, live, app, client = env
++    t = runner_up(live)
++    page = client.get(f"/rules?kind=block&media_type=movie&q={t.title}").text
++    assert t.title in page and f'value="{t.tmdb_id}"' in page        # chosen from TMDB results, never typed
++    pv = post(app, client, "/rules/preview", kind="block", media_type="movie", tmdb_id=str(t.tmdb_id), note="not for us")
++    assert pv.status_code == 200 and "Rule preview" in pv.text and "With the rule" in pv.text
++    assert "the next run would pick on the latest data" in pv.text and "Save the rule" in pv.text
++    assert d.conn.execute("SELECT COUNT(*) FROM run WHERE kind = 'preview'").fetchone()[0] == 1
++    r = post(app, client, "/rules/save", kind="block", media_type="movie", tmdb_id=str(t.tmdb_id), genre_id="",
++             lane="", note="not for us")
++    assert r.status_code == 303 and "done=saved" in r.headers["location"]
++    (rule,) = active_rules(d.conn)
++    assert (rule.kind, rule.tmdb_id, rule.title, rule.note) == ("block", t.tmdb_id, t.title, "not for us")
++    assert "Block: " + t.title in client.get("/rules").text
 +
 +
-+def test_no_live_run_with_llm_suggestions_notes_it_and_does_not_crash(tmp_path, monkeypatch):
-+    from recommender import llm as llm_mod
-+    d, run, live = recorded_run(tmp_path, kind="dry-run")          # only a dry run exists: no live run at all
-+    tmdb = Tmdb("secret-key", d, transport=fixture_transport([]), retries=0)
-+    monkeypatch.setattr(llm_mod.LlmSource, "suggestions", lambda *a, **k: (_ for _ in ()).throw(AssertionError("LLM called")))
-+    assert held_llm(d) == ({}, None)
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18})
-+    assert out["llm_held_from"] is None
-+    assert any("No live run has recorded LLM suggestions" in n for n in out["notes"])
-+    assert set(out["lanes"]) == {"movie", "tv", "anime_movie", "anime_tv"}
-+    assert out["run_id"] is not None
++def test_genre_rule_preview_and_save(env):
++    d, run, live, app, client = env
++    assert "Choose a genre" in client.get("/rules?kind=seed_genre").text
++    pv = post(app, client, "/rules/preview", kind="seed_genre", genre_id="27")
++    assert "Genre exclusion: Horror" in pv.text
++    assert "done=saved" in post(app, client, "/rules/save", kind="seed_genre", genre_id="27", media_type="",
++                                tmdb_id="", lane="", note="").headers["location"]
++    assert active_rules(d.conn)[0].genre_id == 27
 +
 +
-+def test_failed_or_dry_runs_never_supply_the_held_llm(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    want, when = held_llm(d)
-+    bad = d.start_run("run")                                       # a later live run that failed
-+    d.conn.execute("INSERT INTO run_input (run_id, config, inputs, config_hash) VALUES (?, '{}', ?, 'x')",
-+                   (bad, json.dumps({"llm": {"movie": {"suggestions": [{"title": "X"}]}}})))
-+    d.finish_run(bad, "failed")
-+    dry = d.start_run("dry-run")
-+    d.conn.execute("INSERT INTO run_input (run_id, config, inputs, config_hash) VALUES (?, '{}', ?, 'x')",
-+                   (dry, json.dumps({"llm": {"movie": {"suggestions": [{"title": "Y"}]}}})))
-+    d.finish_run(dry, "ok")
-+    assert held_llm(d) == (want, when)
++@pytest.mark.parametrize("fields, words", [
++    ({"kind": "pin", "media_type": "movie", "tmdb_id": "PICK"}, "already recommended before"),
++    ({"kind": "block", "media_type": "movie", "tmdb_id": "abc"}, "choose the title from the search results"),
++    ({"kind": "seed_genre", "genre_id": "x"}, "unknown genre"),
++    ({"kind": "block", "media_type": "movie", "tmdb_id": "99999999"}, "TMDB doesn&#39;t know this title"),
++    ({"kind": "mute"}, "unknown rule type"),
++])
++def test_validation_errors_shown(env, fields, words):
++    d, run, live, app, client = env
++    if fields.get("tmdb_id") == "PICK":                        # a title picked in an earlier live run
++        kids_known(d)
++        t = runner_up(live)
++        d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                       " added_at, status) VALUES (?, 'movie', 'movie', ?, 'x', 0.5, '[]', '{}', 0, 'added')", (run, t.tmdb_id))
++        d.conn.commit()
++        fields = {**fields, "tmdb_id": str(t.tmdb_id)}
++    r = post(app, client, "/rules/preview", **fields)
++    assert r.status_code == 200 and words in r.text and "Save the rule" not in r.text
++    assert all_rules(d.conn) == []
 +
 +
-+@pytest.mark.parametrize("inputs", ["not json {", "null", "[]", "42", '{"llm": []}', '{"llm": "x"}',
-+                                    '{"llm": {"movie": 5}}', '{"llm": {"movie": null}}'])
-+def test_malformed_latest_live_inputs_means_no_llm_not_a_crash(tmp_path, inputs):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (inputs, run))
++def test_tmdb_unreachable_is_a_message_not_a_500(env):
++    d, run, live, app, client = env
++
++    class Down:
++        def details(self, *a):
++            raise ApiError("GET https://api.themoviedb.org/3/movie/1?api_key=SECRET failed", status=503)
++
++        def search(self, *a, **k):
++            raise ApiError("GET https://api.themoviedb.org/3/search?api_key=SECRET failed", status=503)
++    app.state.tmdb = Down()
++    r = post(app, client, "/rules/preview", kind="block", media_type="movie", tmdb_id="1001")
++    assert r.status_code == 200 and "TMDB is unreachable" in r.text and "SECRET" not in r.text
++    page = client.get("/rules?kind=block&q=x").text
++    assert "TMDB is unreachable" in page and "SECRET" not in page
++
++
++def test_remove_one_action_history_kept(env):
++    d, run, live, app, client = env
++    post(app, client, "/rules/save", kind="seed_genre", genre_id="27", media_type="", tmdb_id="", lane="", note="")
++    rid = all_rules(d.conn)[0].id
++    r = post(app, client, f"/rules/{rid}/remove")
++    assert "done=removed" in r.headers["location"] and active_rules(d.conn) == []
++    page = client.get("/rules").text
++    assert "History" in page and "Genre exclusion: Horror" in page and "removed" in page
++    assert "done=not_found" in post(app, client, f"/rules/{rid}/remove").headers["location"]
++
++
++def test_kids_rule_not_deletable(env):
++    d, run, live, app, client = env
++    page = client.get("/rules").text
++    assert "Standing rule:" in page and "can't be removed" in page
++    assert "done=not_found" in post(app, client, "/rules/999/remove").headers["location"]
++
++
++def test_affected_run_shown(env):
++    d, run, live, app, client = env
++    post(app, client, "/rules/save", kind="seed_genre", genre_id="27", media_type="", tmdb_id="", lane="", note="")
++    rid = all_rules(d.conn)[0].id
++    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, ?, 'changed_outcome', '{}')", (run, rid))
 +    d.conn.commit()
-+    sugg, when = held_llm(d)
-+    assert sugg == {} or sugg == {"movie": []}                     # nothing usable: no suggestions, not an error
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
-+    assert set(out["lanes"]) == {"movie", "tv", "anime_movie", "anime_tv"}
++    page = client.get("/rules").text
++    assert "1 live run" in page and f'href="/runs/{run}"' in page
 +
 +
-+@pytest.mark.parametrize("sugg", ['"abc"', "[1, 2]", "[null]"])
-+def test_malformed_suggestion_entries_do_not_crash(tmp_path, sugg):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?",
-+                   (json.dumps({"llm": {"movie": {"suggestions": json.loads(sugg)}}}), run))
-+    d.conn.commit()
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
-+    assert "movie" in out["lanes"]
-+
-+
-+def test_a_run_without_an_llm_section_says_so_not_that_it_was_held(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    d.conn.execute("UPDATE run_input SET inputs = '{}' WHERE run_id = ?", (run,))
-+    d.conn.commit()
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
-+    # the owner must not be told LLM picks were held when the latest run recorded none
-+    assert out["llm_held_from"] is None or any("LLM" in n for n in out["notes"])
-+
-+
-+def rule_dict(kind, live):
-+    top = lane_of(live).picks[0].c.key
-+    run_up = runner_up(live)
-+    return {"block": {"kind": "block", "media_type": top[0], "tmdb_id": top[1]},
-+            "pin": {"kind": "pin", "media_type": run_up[0], "tmdb_id": run_up[1], "lane": "movie"},
-+            "seed_title": {"kind": "seed_title", "media_type": "movie",
-+                           "tmdb_id": lane_of(live).profile.seeds[0].tmdb_id},
-+            "seed_genre": {"kind": "seed_genre", "genre_id": 27}}[kind]
-+
-+
-+@pytest.mark.parametrize("kind", ["block", "pin", "seed_title", "seed_genre"])
-+def test_adding_and_removing_a_rule_are_mirror_images(tmp_path, kind):
-+    """Each rule kind changes this week's picks or runner-ups, and removing the saved rule reverses it exactly."""
-+    from test_rules import CAPS, auto
-+
-+    from recommender.rules import Context, add_rule
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    kids_known(d)
-+    new = rule_dict(kind, live)
-+    added = preview(d, rcfg(), tmdb, add=new, persist=False)
-+    m = added["lanes"]["movie"]
-+    assert m["changed"] or m["movers"], f"{kind}: the preview shows no effect at all"
-+    if kind == "block":
-+        assert new["tmdb_id"] in [k[1] for k in picks_of(added, side="before")]
-+        assert new["tmdb_id"] not in [k[1] for k in picks_of(added)]
-+    if kind == "pin":
-+        assert (new["media_type"], new["tmdb_id"]) in picks_of(added) and m["changed"]
-+    rid = add_rule(d.conn, new, Context(caps=dict(CAPS)), 1.0, auto(new) or {"id": 0, "title": "G", "genres": []})
-+    d.conn.commit()
-+    removed = preview(d, rcfg(), tmdb, remove_id=rid, persist=False)
-+    for lane in added["lanes"]:                                    # one rule only: the two previews mirror
-+        assert picks_of(removed, lane, "before") == picks_of(added, lane, "after"), (kind, lane)
-+        assert picks_of(removed, lane, "after") == picks_of(added, lane, "before"), (kind, lane)
-+    if len(m["movers"]) < 10 and len(removed["lanes"]["movie"]["movers"]) < 10:    # the list is capped at 10
-+        assert {(m_["rank_before"], m_["rank_after"]) for m_ in removed["lanes"]["movie"]["movers"]} == \
-+               {(m_["rank_after"], m_["rank_before"]) for m_ in m["movers"]}
-+
-+
-+def test_blocked_runner_up_is_listed_as_dropped_by_the_rule(tmp_path):
-+    """The title the owner just blocked is the first thing the preview must show: dropped, and why."""
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    victim = runner_up(live, n=2)                                  # a runner-up in the top 20, not a pick
-+    out = preview(d, rcfg(), tmdb, add={"kind": "block", "media_type": victim[0], "tmdb_id": victim[1]},
-+                  persist=False)
-+    mv = {tuple(m["key"]): m for m in out["lanes"]["movie"]["movers"]}
-+    assert victim in mv, "the blocked title is missing from the movers (list capped at 10 by rank_after, None sorts last)"
-+    assert mv[victim]["rank_after"] is None and mv[victim]["why"] == "dropped (owner block)"
-+    # the ones behind it only moved up a place: no feature of theirs changed
-+    assert any(m["why"] == "others moved" for k, m in mv.items() if k != victim)
-+
-+
-+def test_mover_why_names_a_feature_when_a_seed_rule_moved_it_and_never_says_dropped(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    seed = lane_of(live).profile.seeds[0].tmdb_id
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_title", "media_type": "movie", "tmdb_id": seed}, persist=False)
-+    whys = [m["why"] for m in out["lanes"]["movie"]["movers"] if m["rank_after"] is not None]
-+    assert whys and not any(w.startswith("dropped") for w in whys)
-+    assert any(w.split()[-1] in ("up", "down") for w in whys)       # e.g. "seed affinity down" (weighted)
-+
-+
-+def test_mover_left_the_top_20_without_a_drop_reason_says_so():
-+    from types import SimpleNamespace as NS
-+
-+    def sc(key, rank, **feat):
-+        return NS(c=NS(key=key, title=f"T{key[1]}", drop_reason=None), rank=rank, features=feat)
-+
-+    prof = NS(seeds=[1], excluded=[], excluded_counts={})
-+    b = NS(lane="movie", picks=[], ranked=[sc(("movie", 1), 1), sc(("movie", 2), 2)], profile=prof, pins=[],
-+           all_candidates=[])
-+    a = NS(lane="movie", picks=[], ranked=[sc(("movie", 2), 1)], profile=prof, pins=[],
-+           all_candidates=[NS(key=("movie", 1), drop_reason=None)])
-+    lane = diff_cycles([b], [a])["movie"]
-+    mv = {m["key"][1]: m for m in lane["movers"]}
-+    assert mv[1]["why"] == "left the top 20" and mv[1]["rank_after"] is None
-+    assert 2 not in mv and lane["shifted"] == 1                     # only moved up because 1 left: counted
-+
-+
-+def test_seeds_left_out_note_says_and_k_more(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    cfg = rcfg(history={"seeds_per_lane": {"movie": 2, "tv": 15, "anime_movie": 10, "anime_tv": 15}})
-+    out = preview(d, cfg, tmdb, add={"kind": "seed_genre", "genre_id": 27}, persist=False)
-+    # compute what the profile reports for the proposed cycle: shown (cap 2) vs every title left out
-+    snap = d.load_snapshot(d.conn.execute("SELECT MAX(run_id) FROM snapshot").fetchone()[0])
-+    from recommender.preview import with_change as wc
-+    from recommender.profile import build_profiles
-+    from recommender.rules import load_pick_rules, load_seed_exclusions
-+    ex2, _ = wc(load_seed_exclusions(d.conn, snap), load_pick_rules(d.conn), add={"kind": "seed_genre", "genre_id": 27})
-+    prof = build_profiles(snap, tmdb, half_life_days=cfg.history.half_life_days, user_cap=cfg.history.user_cap,
-+                          seeds_per_lane=cfg.history.seeds_per_lane, exclusions=ex2)["movie"]
-+    total = sum(prof.excluded_counts.values())
-+    assert len(prof.excluded) == 2 and total > 2, "fixture must exclude more than the cap"
-+    seeds = out["lanes"]["movie"]["seeds"]
-+    assert len(seeds["titles"]) == 2 and seeds["more"] == total - 2 and seeds["verb"] == "left out"
-+    # no note when everything left out is shown
-+    out2 = preview(d, rcfg(), tmdb, add={"kind": "seed_title", "media_type": "movie",
-+                                         "tmdb_id": lane_of(live).profile.seeds[0].tmdb_id}, persist=False)
-+    assert out2["lanes"]["movie"]["seeds"]["more"] == 0 and len(out2["lanes"]["movie"]["seeds"]["titles"]) == 1
-+
-+
-+def test_pin_the_preview_would_skip_is_noted_with_the_reason(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    # snapshot without kids labels (the state right after the T34 deploy): every pin is refused, failing closed
-+    out = preview(d, rcfg(), tmdb, add={"kind": "pin", "media_type": "movie", "tmdb_id": runner_up(live)[1],
-+                                        "lane": "movie"}, persist=False)
-+    m = out["lanes"]["movie"]
-+    assert any(n.startswith("The pin would be skipped: the kids labels are unknown") for n in m["notes"]) and not m["changed"]
-+    assert any("kids rule NOT applied" in n for n in out["notes"])
-+    # a kids-labelled title
-+    ru = runner_up(live)
-+    kids_known(d, keys=[ru])
-+    out = preview(d, rcfg(), tmdb, add={"kind": "pin", "media_type": ru[0], "tmdb_id": ru[1], "lane": "movie"},
-+                  persist=False)
-+    assert "The pin would be skipped: labelled maintainerr_keep_kids: kids titles are never picked." in out["lanes"]["movie"]["notes"]
-+    # a pin in the pool is not skipped, and one outside it (unknown to TMDB) is
-+    kids_known(d)
-+    out = preview(d, rcfg(), tmdb, add={"kind": "pin", "media_type": ru[0], "tmdb_id": ru[1], "lane": "movie"},
-+                  persist=False)
-+    assert ru in picks_of(out) and not any("skipped" in n for n in out["lanes"]["movie"]["notes"])
-+    out = preview(d, rcfg(), tmdb, add={"kind": "pin", "media_type": "movie", "tmdb_id": 999999, "lane": "movie"},
-+                  persist=False)
-+    assert "The pin would be skipped: TMDB doesn't know this title." in out["lanes"]["movie"]["notes"]
-+    assert not out["lanes"]["movie"]["changed"]
-+
-+
-+def test_an_existing_pin_that_is_skipped_is_not_blamed_on_the_proposed_change(tmp_path):
-+    from test_rules import CAPS, auto, pin as pin_rule
-+
-+    from recommender.rules import Context, add_rule
-+    d, run, live, tmdb, _ = setup(tmp_path)                        # kids unknown: the saved pin is skipped too
-+    add_rule(d.conn, pin_rule(runner_up(live)[1]), Context(caps=dict(CAPS)), 1.0, auto(pin_rule(runner_up(live)[1])))
-+    d.conn.commit()
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
-+    assert not any("pin would be skipped" in n for v in out["lanes"].values() for n in v["notes"])
-+
-+
-+def test_preview_run_is_not_live_and_its_why_page_works(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    top = lane_of(live).picks[0].c.key
-+    out = preview(d, rcfg(), tmdb, add={"kind": "block", "media_type": top[0], "tmdb_id": top[1]})
-+    pid = out["run_id"]
-+    new_pick = picks_of(out)[0]
-+    assert new_pick != top
-+    # not in the console's live picks list; in the not-live list as a preview, linked to the why page
-+    live_rows = picks_context(d, live=True, now=time.time())["rows"]
-+    assert all(r["run_id"] != pid for r in live_rows)
-+    nl = [r for r in picks_context(d, live=False, now=time.time())["rows"] if r["run_id"] == pid]
-+    assert nl and all(r["kind"] == "preview" and r["status"] == "not live" for r in nl)
-+    assert any(r["href"] == f"/runs/{pid}/why/{new_pick[0]}/{new_pick[1]}" for r in nl)
-+    # the why page for a previewed title
-+    ctxt = why_context(d, run_id=pid, media_type=new_pick[0], tmdb_id=new_pick[1])
-+    assert ctxt["not_live"] and ctxt["x"]["run_kind"] == "preview" and ctxt["x"]["outcome"] in ("picked", "pinned")
-+    assert ctxt["x"]["added"] != "not added (see the run report)" and ctxt["x"]["title"] != "unknown title"
-+    assert explain(d, run_id=pid, media_type=new_pick[0], tmdb_id=new_pick[1])["added"] == ctxt["x"]["added"]
-+    rc = run_context(d, pid)
-+    assert rc["not_live"] and rc["picks"] and all(p["added"] == "not live" for p in rc["picks"])
-+    # the blocked title is shown as dropped in the preview run's lineage, not picked
-+    blocked = explain(d, run_id=pid, media_type=top[0], tmdb_id=top[1])
-+    assert blocked["outcome"] != "picked"
-+
-+
-+def test_preview_never_writes_live_state_or_uses_up_a_pin(tmp_path):
-+    from test_rules import CAPS, auto, pin as pin_rule
-+
-+    from recommender.rules import Context, add_rule, all_rules
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    kids_known(d)
-+    ru = runner_up(live)
-+    rid = add_rule(d.conn, pin_rule(ru[1]), Context(caps=dict(CAPS)), 1.0, auto(pin_rule(ru[1])))
-+    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, ?, 'applied_no_change', NULL)",
-+                   (run, rid))
-+    d.conn.commit()
-+    guarded = ("recommendation", "owner_rule", "run_rule")
-+    before = tables(d, *guarded)
-+    top = lane_of(live).picks[0].c.key
-+    for kw in ({"add": {"kind": "block", "media_type": top[0], "tmdb_id": top[1]}}, {"remove_id": rid},
-+               {"add": {"kind": "seed_genre", "genre_id": 27}}):
-+        for persist in (True, False):
-+            preview(d, rcfg(), tmdb, persist=persist, **kw)
-+    assert tables(d, *guarded) == before
-+    assert d.conn.execute("SELECT consumed_run_id FROM owner_rule WHERE id = ?", (rid,)).fetchone()[0] is None
-+    assert [r.id for r in all_rules(d.conn) if r.removed_at is None] == [rid]      # and nothing was removed
-+    # the run_rule rows of the preview runs: none (effects are for live runs)
-+    assert d.conn.execute("SELECT COUNT(*) FROM run_rule WHERE run_id IN (SELECT id FROM run WHERE kind='preview')"
-+                          ).fetchone()[0] == 0
-+
-+
-+def test_preview_runs_are_the_only_new_run_rows_and_are_closed(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    n = d.conn.execute("SELECT COUNT(*) FROM run").fetchone()[0]
-+    preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 27})
-+    kinds = [r[0] for r in d.conn.execute("SELECT kind FROM run ORDER BY id")]
-+    assert len(kinds) == n + 1 and kinds[-1] == "preview"
-+    assert d.conn.execute("SELECT status FROM run WHERE kind = 'preview'").fetchone()[0] == "ok"
-+    assert d.recommended_keys() == set()                          # nothing the preview picked counts as recommended
-+
-+
-+def test_prune_leaves_dry_and_live_runs_and_keeps_summaries(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    snap_run = d.conn.execute("SELECT MAX(run_id) FROM snapshot").fetchone()[0]
-+    dry = d.start_run("dry-run")
-+    persist_cycle(d, dry, live, cfg=rcfg(), snapshot_run_id=snap_run, trigger=None)
-+    d.finish_run(dry, "ok")
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 27})
-+    out2 = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18})
-+    d.conn.execute("UPDATE run SET started_at = ? WHERE id = ?", (time.time() - 40 * 86400, out["run_id"]))
-+    d.conn.commit()                                               # one old preview, one fresh
-+    count = lambda t, r: d.conn.execute(f"SELECT COUNT(*) FROM {t} WHERE run_id = ?", (r,)).fetchone()[0]
-+    seeds_old, seeds_new = count("candidate_seed", out["run_id"]), count("candidate_seed", out2["run_id"])
-+    keep = {r: (count("candidate", r), count("candidate_seed", r)) for r in (run, dry, out2["run_id"])}
-+    assert seeds_old > 0
-+    far = time.time() + 365 * 86400
-+    assert prune_previews(d, now=time.time()) > 0                 # only the 40-day-old preview goes at 30 days
-+    assert count("candidate", out["run_id"]) == 0 and count("candidate_seed", out["run_id"]) == 0
-+    assert {r: (count("candidate", r), count("candidate_seed", r)) for r in keep} == keep
-+    prune_previews(d, now=far)                                    # a year on: every preview, still no dry/live run
-+    assert count("candidate", out2["run_id"]) == 0 and count("candidate_seed", out2["run_id"]) == 0
-+    assert (count("candidate", run), count("candidate_seed", run)) == keep[run]
-+    assert (count("candidate", dry), count("candidate_seed", dry)) == keep[dry]
-+    assert prune_previews(d, now=far) == 0                        # idempotent
-+    for r in (out["run_id"], out2["run_id"]):                     # the summary (the diff) stays, and so does the run
-+        row = d.conn.execute("SELECT kind, summary FROM run WHERE id = ?", (r,)).fetchone()
-+        assert row["kind"] == "preview" and json.loads(row["summary"])["preview"]["lanes"]
-+    assert count("run_input", out["run_id"]) == 0 and count("seed", out["run_id"]) == 0   # inputs and lineage pruned too
-+    assert count("run_input", run) == 1 and count("run_input", dry) == 1                  # live and dry runs untouched
-+    assert "pruned after 30 days" in d.conn.execute("SELECT lineage_gaps FROM run WHERE id = ?", (out["run_id"],)).fetchone()[0]
-+
-+
-+def engine_cache(d):
-+    return {r["key"]: (r["body"], r["fetched_at"]) for r in d.conn.execute("SELECT key, body, fetched_at FROM http_cache")}
-+
-+
-+@pytest.mark.parametrize("rule", ["block", "seed_genre"])
-+def test_console_tmdb_never_writes_engine_cache_keys_for_a_preview(tmp_path, rule):
-+    d, run, live, _, _ = setup(tmp_path)
-+    d.conn.execute("DELETE FROM http_cache WHERE key IN (SELECT key FROM http_cache WHERE key LIKE '%recommendations%'"
-+                   " LIMIT 3)")                                   # engine rows missing: live fetches on a miss
-+    d.conn.commit()
-+    engine_before, ids_before = engine_cache(d), [tuple(r) for r in d.conn.execute("SELECT * FROM id_map")]
-+    calls = []
-+    tmdb = Tmdb("secret-key", ConsoleCacheView(d), transport=fixture_transport(calls), retries=0)
-+    new = rule_dict(rule, live)
-+    preview(d, rcfg(), tmdb, add=new)
-+    after = engine_cache(d)
-+    assert calls                                                  # misses were fetched (cache-first, fetch on a miss)
-+    assert {k: v for k, v in after.items() if not k.startswith(CONSOLE_PREFIX)} == engine_before   # no engine key written
-+    assert sum(k.startswith(CONSOLE_PREFIX) for k in after) >= 1  # what was fetched is kept under the console prefix
-+    assert [tuple(r) for r in d.conn.execute("SELECT * FROM id_map")] == ids_before
-+
-+
-+def test_before_side_is_this_weeks_actual_picks(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    out = preview(d, rcfg(), tmdb, add={"kind": "block", "media_type": "movie", "tmdb_id": 999999}, persist=False)
-+    for r in live:
-+        assert picks_of(out, r.lane, "before") == [p.c.key for p in r.picks]
-+        assert picks_of(out, r.lane, "after") == [p.c.key for p in r.picks]
-+        assert not out["lanes"][r.lane]["changed"] and not out["lanes"][r.lane]["movers"]
-+
-+
-+# --- T32 review fixes --------------------------------------------------------------------------------
-+def test_busy_db_still_returns_the_diff_unsaved(tmp_path):
++def test_writes_need_csrf_and_busy_is_a_notice(env, monkeypatch):
 +    import sqlite3
-+    from recommender.clients.tmdb import ConsoleCacheView
-+    d, run, live, _, _ = setup(tmp_path)
-+    tmdb = Tmdb("secret-key", ConsoleCacheView(d), transport=fixture_transport([]), retries=0)   # the console's client
-+    holder = sqlite3.connect(tmp_path / "engine.db", timeout=0)
-+    holder.execute("BEGIN IMMEDIATE")                              # the engine holds the write lock
-+    try:
-+        t = time.monotonic()
-+        out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18})
-+        assert time.monotonic() - t < 10
-+    finally:
-+        holder.rollback()
-+        holder.close()
-+    assert out["run_id"] is None and out["lanes"] and any("Preview not saved" in n for n in out["notes"])
-+    assert d.conn.execute("SELECT COUNT(*) FROM run WHERE kind = 'preview'").fetchone()[0] == 0   # no 'running' row left
-+    assert not d.conn.in_transaction
++    d, run, live, app, client = env
++    assert client.post("/rules/save", headers={"Origin": BASE}, data={"kind": "seed_genre", "genre_id": "27"}).status_code == 403
++    monkeypatch.setattr(app.state.store, "write_now", lambda fn, busy_ms=None: (_ for _ in ()).throw(
++        sqlite3.OperationalError("database is locked")))
++    r = post(app, client, "/rules/save", kind="seed_genre", genre_id="27", media_type="", tmdb_id="", lane="", note="")
++    assert "done=busy" in r.headers["location"] and all_rules(d.conn) == []
 +
 +
-+def test_before_is_the_next_run_with_this_weeks_picks_already_recommended(tmp_path):
-+    """The prod shape: the latest live run's picks are in `recommendation`, so a preview shows the next run."""
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    for r in live:
-+        for p in r.picks:
-+            d.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                           " added_at, status) VALUES (?, ?, ?, ?, ?, 0.5, '[]', '{}', 0, 'added')",
-+                           (run, r.lane, p.c.media_type, p.c.tmdb_id, p.c.title))
++def test_previews_stay_off_the_home_page_and_explain_says_preview(env):
++    from recommender.explain import explain
++    d, run, live, app, client = env
++    post(app, client, "/rules/preview", kind="seed_genre", genre_id="18")
++    pid = d.conn.execute("SELECT id FROM run WHERE kind = 'preview'").fetchone()[0]
++    assert f'href="/runs/{pid}"' not in client.get("/").text
++    c = d.conn.execute("SELECT media_type, tmdb_id FROM candidate WHERE run_id = ? LIMIT 1", (pid,)).fetchone()
++    assert explain(d, run_id=pid, media_type=c[0], tmdb_id=c[1])["run_trigger"] == "none (preview)"
++
++
++def test_pin_lane_derived_and_shown(env):
++    d, run, live, app, client = env
++    kids_known(d)
++    t = runner_up(live)
++    pv = post(app, client, "/rules/preview", kind="pin", media_type="movie", tmdb_id=str(t.tmdb_id))
++    assert "Pin: " in pv.text and "(Movies)" in pv.text and 'name="lane" value="movie"' in pv.text
++
++
++
++def test_pin_refused_while_kids_labels_are_unknown(env):
++    d, run, live, app, client = env
++    pv = post(app, client, "/rules/preview", kind="pin", media_type="movie", tmdb_id=str(runner_up(live).tmdb_id))
++    assert "kids labels are unknown" in pv.text and "Save the rule" not in pv.text
++
++
++# --- T33 tester pass ------------------------------------------------------------------------------------
++
++def lane_runner_up(live, lane):
++    res = next(r for r in live if r.lane == lane)
++    picked = {p.c.key for p in res.picks}
++    return next(s.c for s in res.ranked if s.c.key not in picked)
++
++
++@pytest.mark.parametrize("kind", ["block", "seed_title"])
++def test_tv_title_search_preview_save(env, kind):
++    d, run, live, app, client = env
++    t = lane_runner_up(live, "tv")
++    page = client.get(f"/rules?kind={kind}&media_type=tv&q={t.title}").text
++    assert t.title in page and f'value="{t.tmdb_id}"' in page and 'value="tv"' in page
++    pv = post(app, client, "/rules/preview", kind=kind, media_type="tv", tmdb_id=str(t.tmdb_id))
++    assert pv.status_code == 200 and "Save the rule" in pv.text
++    r = post(app, client, "/rules/save", kind=kind, media_type="tv", tmdb_id=str(t.tmdb_id), genre_id="", lane="", note="")
++    assert "done=saved" in r.headers["location"]
++    (rule,) = active_rules(d.conn)
++    assert (rule.kind, rule.media_type, rule.tmdb_id) == (kind, "tv", t.tmdb_id)
++    assert "(show)" in client.get("/rules").text
++
++
++def test_seed_title_movie_save(env):
++    d, run, live, app, client = env
++    t = runner_up(live)
++    r = post(app, client, "/rules/save", kind="seed_title", media_type="movie", tmdb_id=str(t.tmdb_id))
++    assert "done=saved" in r.headers["location"] and active_rules(d.conn)[0].kind == "seed_title"
++
++
++def test_pin_tv_lane_derived_then_saved(env):
++    d, run, live, app, client = env
++    kids_known(d)
++    t = lane_runner_up(live, "tv")
++    pv = post(app, client, "/rules/preview", kind="pin", media_type="tv", tmdb_id=str(t.tmdb_id))
++    assert pv.status_code == 200
++    if "Save the rule" not in pv.text:                   # a refusal is shown as a message, not a 500
++        assert "can't be saved" in pv.text
++        pytest.skip("synthetic show not pinnable: " + pv.text[pv.text.find("can't be saved"):][:120])
++    assert 'name="lane" value="tv"' in pv.text or 'name="lane" value="anime_tv"' in pv.text
++    lane = "anime_tv" if 'name="lane" value="anime_tv"' in pv.text else "tv"
++    r = post(app, client, "/rules/save", kind="pin", media_type="tv", tmdb_id=str(t.tmdb_id), lane=lane)
++    assert "done=saved" in r.headers["location"] and active_rules(d.conn)[0].lane == lane
++
++
++def test_pin_save_lane_derived_when_form_lane_empty(env):
++    d, run, live, app, client = env
++    kids_known(d)
++    t = runner_up(live)
++    r = post(app, client, "/rules/save", kind="pin", media_type="movie", tmdb_id=str(t.tmdb_id), lane="")
++    assert "done=saved" in r.headers["location"] and active_rules(d.conn)[0].lane == "movie"
++
++
++def test_pin_wrong_lane_refused_as_message(env):
++    d, run, live, app, client = env
++    kids_known(d)
++    t = runner_up(live)
++    r = post(app, client, "/rules/save", kind="pin", media_type="movie", tmdb_id=str(t.tmdb_id), lane="anime_movie")
++    assert r.status_code == 200 and "belongs in" in r.text and all_rules(d.conn) == []
++
++
++def test_save_revalidates_after_another_save(env):
++    """Preview passes, someone else saves the same rule, then save is a message (not a 500, not a duplicate)."""
++    d, run, live, app, client = env
++    t = runner_up(live)
++    fields = dict(kind="block", media_type="movie", tmdb_id=str(t.tmdb_id))
++    assert "Save the rule" in post(app, client, "/rules/preview", **fields).text
++    assert "done=saved" in post(app, client, "/rules/save", **fields).headers["location"]       # the other tab
++    r = post(app, client, "/rules/save", **fields)
++    assert r.status_code == 200 and "already saved" in r.text and len(all_rules(d.conn)) == 1
++
++
++def test_save_revalidates_contradiction(env):
++    d, run, live, app, client = env
++    kids_known(d)
++    t = runner_up(live)
++    f = dict(media_type="movie", tmdb_id=str(t.tmdb_id))
++    assert "Save the rule" in post(app, client, "/rules/preview", kind="pin", **f).text
++    post(app, client, "/rules/save", kind="block", **f)
++    r = post(app, client, "/rules/save", kind="pin", **f)
++    assert r.status_code == 200 and "contradicts" in r.text and [x.kind for x in all_rules(d.conn)] == ["block"]
++
++
++def test_save_refusals_are_messages(env):
++    d, run, live, app, client = env
++    for f in ({"kind": "block", "media_type": "movie", "tmdb_id": "99999999"}, {"kind": "block", "media_type": "movie"},
++              {"kind": "seed_genre", "genre_id": "999999"}, {"kind": "nope"}):
++        r = post(app, client, "/rules/save", **f)
++        assert r.status_code == 200 and "can&#39;t be saved" in r.text.replace("can't", "can&#39;t"), f
++    assert all_rules(d.conn) == []
++
++
++@pytest.mark.parametrize("fields", [
++    {"kind": "block"}, {"kind": "block", "media_type": "", "tmdb_id": ""},
++    {"kind": "block", "media_type": "movie", "tmdb_id": "  "}, {"kind": "block", "media_type": "movie", "tmdb_id": "-5"},
++    {"kind": "block", "media_type": "movie", "tmdb_id": "1.5"}, {"kind": "block", "media_type": "movie", "tmdb_id": "1" * 400},
++    {"kind": "block", "media_type": "radio", "tmdb_id": "1001"}, {"kind": "seed_genre"},
++    {"kind": "seed_genre", "genre_id": ""}, {"kind": "seed_genre", "genre_id": "-1"},
++    {"kind": "seed_genre", "genre_id": "9" * 400}, {"kind": "seed_genre", "genre_id": "２７"},
++    {"kind": "pin", "media_type": "movie", "tmdb_id": "1001", "lane": "zzz"},
++    {"kind": "block", "media_type": "movie", "tmdb_id": "1001", "note": "x" * 5000},
++    {"kind": "block", "media_type": "movie", "tmdb_id": "1001", "note": "\x00\x07 bell"},
++])
++def test_junk_form_fields_never_500(env, fields):
++    d, run, live, app, client = env
++    for path in ("/rules/preview", "/rules/save"):
++        r = post(app, client, path, **fields)
++        assert r.status_code in (200, 303), (path, fields, r.status_code)
++
++
++def test_missing_kind_is_422_not_500(env):
++    d, run, live, app, client = env
++    r = client.post("/rules/preview", headers={"Origin": BASE}, data={"csrf_token": app.state.csrf.issue()})
++    assert r.status_code == 422
++
++
++def test_search_edge_cases(env):
++    d, run, live, app, client = env
++    assert "Nothing on TMDB matches that" in client.get("/rules?kind=block&q=zzzz-nothing").text
++    for q in ("%00", "%27%3B--", "%F0%9F%98%80", "a" * 5000, "%", "  ", "<b>"):
++        assert client.get(f"/rules?kind=block&q={q}").status_code == 200, q
++    for mt in ("radio", "", "TV", "movie%00"):
++        assert client.get(f"/rules?kind=block&media_type={mt}&q=Film").status_code == 200, mt
++    assert client.get("/rules?kind=bogus&media_type=tv").status_code == 200
++    assert client.get("/rules?done=<script>alert(1)</script>").status_code == 200
++    assert "<script>alert(1)" not in client.get("/rules?done=<script>alert(1)</script>").text
++
++
++def test_long_query_is_cut_before_tmdb(env):
++    d, run, live, app, client = env
++    seen = []
++
++    class Spy:
++        def search(self, mt, q, **kw):
++            seen.append((mt, q))
++            return []
++    app.state.tmdb = Spy()
++    client.get("/rules?kind=block&media_type=radio&q=" + "a" * 5000)
++    assert seen == [("movie", "a" * 100)]
++
++
++def test_search_skips_malformed_results(env):
++    d, run, live, app, client = env
++
++    class Odd:
++        def search(self, mt, q, **kw):
++            return [{"id": "x", "title": "Bad"}, {"id": True}, {"id": 5}, {"id": 6, "name": "Named", "first_air_date": "2019-01-01"}]
++    app.state.tmdb = Odd()
++    page = client.get("/rules?kind=block&media_type=tv&q=q").text
++    assert "Named (2019)" in page and 'value="6"' in page and 'value="5"' in page and "Bad" not in page
++
++
++def test_no_tmdb_client_is_a_message(env):
++    d, run, live, app, client = env
++    app.state.tmdb = None
++    assert "isn't available" in client.get("/rules?kind=block&q=x").text.replace("&#39;", "'")
++    r = post(app, client, "/rules/preview", kind="block", media_type="movie", tmdb_id="1001")
++    assert r.status_code == 200 and "Save the rule" not in r.text
++
++
++def test_genre_preview_without_a_tmdb_client_is_not_a_500(env):
++    d, run, live, app, client = env
++    app.state.tmdb = None
++    r = post(app, client, "/rules/preview", kind="seed_genre", genre_id="27")
++    assert r.status_code == 200
++
++
++def test_save_tmdb_down_saves_nothing(env):
++    d, run, live, app, client = env
++
++    class Down:
++        def details(self, *a):
++            raise ApiError("GET https://x/?api_key=SECRET failed", status=500)
++    app.state.tmdb = Down()
++    r = post(app, client, "/rules/save", kind="block", media_type="movie", tmdb_id="1001")
++    assert r.status_code == 200 and "nothing was saved" in r.text and "SECRET" not in r.text and all_rules(d.conn) == []
++
++
++def test_preview_lock_second_preview_gets_message(env, monkeypatch):
++    import threading
++    import recommender.console.views_rules as vr
++    import recommender.preview as pvm
++    d, run, live, app, client = env
++    started, release = threading.Event(), threading.Event()
++    real = pvm.preview
++
++    def slow(*a, **k):
++        started.set()
++        release.wait(10)
++        return real(*a, **k)
++    monkeypatch.setattr(pvm, "preview", slow)
++    monkeypatch.setattr(vr, "PREVIEW_WAIT_S", 0.05)
++    out = {}
++    th = threading.Thread(target=lambda: out.update(r=post(app, client, "/rules/preview", kind="seed_genre", genre_id="18")))
++    th.start()
++    assert started.wait(10)
++    second = post(app, client, "/rules/preview", kind="seed_genre", genre_id="27")
++    release.set()
++    th.join(20)
++    assert second.status_code == 200 and "Another preview is running" in second.text and "Save the rule" in second.text
++    assert out["r"].status_code == 200 and "With the rule" in out["r"].text
++    # the lock is released: a later preview works
++    monkeypatch.setattr(pvm, "preview", real)
++    assert "With the rule" in post(app, client, "/rules/preview", kind="seed_genre", genre_id="27").text
++
++
++def test_preview_failures_release_lock_and_show_message(env, monkeypatch):
++    import recommender.preview as pvm
++    d, run, live, app, client = env
++
++    def lookup(*a, **k):
++        raise LookupError("no snapshot yet")
++
++    def api(*a, **k):
++        raise ApiError("GET https://x/?api_key=SECRET", status=503)
++    monkeypatch.setattr(pvm, "preview", lookup)
++    r = post(app, client, "/rules/preview", kind="seed_genre", genre_id="27")
++    assert r.status_code == 200 and "No preview: no snapshot yet" in r.text and "Save the rule" in r.text
++    monkeypatch.setattr(pvm, "preview", api)
++    r = post(app, client, "/rules/preview", kind="seed_genre", genre_id="27")
++    assert "TMDB is unreachable" in r.text and "SECRET" not in r.text and "Save the rule" in r.text
++    monkeypatch.undo()
++    assert "With the rule" in post(app, client, "/rules/preview", kind="seed_genre", genre_id="27").text
++
++
++def test_history_shows_removed_and_used_up(env):
++    d, run, live, app, client = env
++    for g in ("27", "18"):
++        post(app, client, "/rules/save", kind="seed_genre", genre_id=g)
++    by = {r.genre_id: r.id for r in all_rules(d.conn)}
++    a, b = by[27], by[18]
++    post(app, client, f"/rules/{a}/remove")
++    d.conn.execute("UPDATE owner_rule SET kind='pin', media_type='movie', tmdb_id=1, genre_id=NULL, lane='movie',"
++                   " title='Used Pin', consumed_run_id = ? WHERE id = ?", (run, b))
 +    d.conn.commit()
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
-+    this_week = {tuple(p.c.key) for r in live for p in r.picks}
-+    before = {tuple(p["key"]) for v in out["lanes"].values() for p in v["before"]}
-+    assert not (before & this_week)                                # already recommended: not picked again
-+    assert out["snapshot"] == d.load_snapshot(1)["collected_at"][:10]
++    page = client.get("/rules").text
++    hist = page[page.index("<h2>History"):]
++    assert "Genre exclusion: Horror" in hist and "removed " in hist
++    assert "Pin: Used Pin" in hist and f"used up by run {run}" in hist
++    assert "Used Pin" not in page[:page.index("<h2>History")]
++    assert "done=not_found" in post(app, client, f"/rules/{b}/remove").headers["location"]   # used-up: can't remove
++    assert "done=not_found" in post(app, client, f"/rules/{a}/remove").headers["location"]
 +
 +
-+def test_kids_exclusions_dont_show_as_the_changes_seeds(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    kids_known(d, keys=[tuple((s.media_type, s.tmdb_id)) for s in lane_of(live).profile.seeds[:3]])
-+    out = preview(d, rcfg(), tmdb, add={"kind": "block", "media_type": "tv", "tmdb_id": 2001}, persist=False)
-+    assert all(v["seeds"] == {"titles": [], "more": 0, "verb": "left out"} for v in out["lanes"].values())
++def test_remove_bounds_and_busy(env, monkeypatch):
++    import sqlite3
++    d, run, live, app, client = env
++    for bad in ("0", "-1", "abc", str(2**63)):
++        assert post(app, client, f"/rules/{bad}/remove").status_code == 422, bad
++    post(app, client, "/rules/save", kind="seed_genre", genre_id="27")
++    rid = all_rules(d.conn)[0].id
++    monkeypatch.setattr(app.state.store, "write_now", lambda fn, busy_ms=None: (_ for _ in ()).throw(
++        sqlite3.OperationalError("database is locked")))
++    assert "done=busy" in post(app, client, f"/rules/{rid}/remove").headers["location"]
++    assert len(active_rules(d.conn)) == 1
++    monkeypatch.setattr(app.state.store, "write_now", lambda fn, busy_ms=None: (_ for _ in ()).throw(
++        sqlite3.OperationalError("disk I/O error")))
++    with pytest.raises(sqlite3.OperationalError):             # not a busy error: not hidden as a notice
++        post(app, client, f"/rules/{rid}/remove")
 +
 +
-+def test_dropped_title_survives_the_cap_and_shifts_are_counted():
-+    from types import SimpleNamespace as NS
-+
-+    def sc(key, rank, **feat):
-+        return NS(c=NS(key=key, title=f"T{key[1]}", drop_reason=None), rank=rank, features=feat or {"taste": 0.5})
-+
-+    prof = NS(seeds=[1], excluded=[], excluded_counts={})
-+    b_ranked = [sc(("movie", i), i) for i in range(1, 21)]
-+    a_ranked = [sc(("movie", i), i - 1) for i in range(2, 21)] + [sc(("movie", 99), 20)]
-+    b = NS(lane="movie", picks=[], ranked=b_ranked, profile=prof, pins=[], all_candidates=[])
-+    a = NS(lane="movie", picks=[], ranked=a_ranked, profile=prof, pins=[],
-+           all_candidates=[NS(key=("movie", 1), drop_reason="owner_block")])
-+    lane = diff_cycles([b], [a], weights={"taste": 1.0})["movie"]
-+    assert lane["movers"][0]["key"] == ["movie", 1] and lane["movers"][0]["why"] == "dropped (owner block)"
-+    assert lane["shifted"] == 19 and len(lane["movers"]) == 2      # the blocked title + the newcomer at 20
++def test_busy_notice_text_shown(env):
++    d, run, live, app, client = env
++    assert "database is busy" in client.get("/rules?done=busy").text
++    assert "Saved." in client.get("/rules?done=saved").text
++    assert client.get("/rules?done=unknown").status_code == 200
 +
 +
-+def test_why_is_weighted():
-+    from types import SimpleNamespace as NS
++def test_kids_rule_has_no_remove_form(env):
++    d, run, live, app, client = env
++    page = client.get("/rules").text
++    assert page.count("/remove") == 0                           # no owner rules yet: no remove form anywhere
++    post(app, client, "/rules/save", kind="seed_genre", genre_id="27")
++    page = client.get("/rules").text
++    assert page.count('/remove"') == 1 and "Standing rule:" in page
 +
-+    from recommender.preview import _why_moved
-+    before = NS(features={"taste": 0.2, "discovery": 0.1})
-+    after = NS(features={"taste": 0.3, "discovery": 0.9})
-+    assert _why_moved(before, after, {"taste": 3.0, "discovery": 0.1}) == "taste up"     # 0.3 vs 0.08 weighted
 +
-+
-+def test_any_age_cache_used_without_refetching(tmp_path):
-+    d, run, live, tmdb, calls = setup(tmp_path)
-+    preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
-+    calls.clear()
-+    preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
-+    warm = len(calls)                                              # true misses: uncached 404s and the like
-+    d.conn.execute("UPDATE http_cache SET fetched_at = 0")        # every cached row is now ancient
++def test_affected_runs_live_only(env):
++    d, run, live, app, client = env
++    post(app, client, "/rules/save", kind="seed_genre", genre_id="27")
++    rid = all_rules(d.conn)[0].id
++    dry = d.conn.execute("INSERT INTO run (kind, status, started_at) VALUES ('dry-run', 'ok', 1000)").lastrowid
++    pre = d.conn.execute("INSERT INTO run (kind, status, started_at) VALUES ('preview', 'ok', 2000)").lastrowid
++    for r in (dry, pre):
++        d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, ?, 'changed_outcome', '{}')", (r, rid))
++    d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, ?, 'applied_no_change', '{}')", (run, rid))
 +    d.conn.commit()
-+    calls.clear()
-+    preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18}, persist=False)
-+    assert len(calls) == warm                                      # aged rows are read, not fetched again
-+
-+
-+def test_proposed_rule_wording_and_failed_rules_stay_unapplied(tmp_path):
-+    from recommender.preview import with_change
-+    from recommender.rules import SeedExclusions
-+    ex = SeedExclusions(kids=None, rules=None)
-+    ex2, _ = with_change(ex, None, add={"kind": "seed_genre", "genre_id": 27})
-+    assert ex2.genres[27] == "the proposed rule (genre exclusion: Horror)" and ex2.rules is None
-+
-+
-+def test_builder_movers_not_vacuous(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    seed = lane_of(live).profile.seeds[0].tmdb_id
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_title", "media_type": "movie", "tmdb_id": seed}, persist=False)
-+    m = out["lanes"]["movie"]
-+    assert m["movers"] or m["shifted"] or m["changed"]
-+
-+
-+
-+def test_a_non_busy_save_error_says_so_and_logs_the_traceback(tmp_path, monkeypatch, caplog):
-+    import recommender.preview as pmod
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    monkeypatch.setattr(pmod, "persist_cycle", lambda *a, **k: 1 / 0)
-+    out = preview(d, rcfg(), tmdb, add={"kind": "seed_genre", "genre_id": 18})
-+    assert out["run_id"] is None and any("couldn't be saved (see the console log)" in n for n in out["notes"])
-+    assert any(r.exc_info for r in caplog.records if "preview not saved" in r.getMessage())
-+    assert d.conn.execute("SELECT COUNT(*) FROM run WHERE kind = 'preview'").fetchone()[0] == 0
-+
-+
-+def test_a_run_with_only_empty_llm_lists_holds_nothing(tmp_path):
-+    d, run, live, tmdb, _ = setup(tmp_path)
-+    row = d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0]
-+    inputs = json.loads(row)
-+    for v in inputs["llm"].values():
-+        v["suggestions"] = []
-+    d.conn.execute("UPDATE run_input SET inputs = ? WHERE run_id = ?", (json.dumps(inputs), run))
++    page = client.get("/rules").text
++    assert "not yet" in page and not re.search(r"\d+ live run", page) and f'href="/runs/{dry}"' not in page
++    d.conn.execute("UPDATE run_rule SET effect = 'changed_outcome' WHERE run_id = ?", (run,))
 +    d.conn.commit()
-+    assert held_llm(d) == ({}, None)
++    page = client.get("/rules").text
++    assert "1 live run" in page and "1 live runs" not in page and f'href="/runs/{run}"' in page
++    assert f'href="/runs/{dry}"' not in page and f'href="/runs/{pre}"' not in page
++
++
++def test_affected_runs_cap_and_plural(env):
++    d, run, live, app, client = env
++    post(app, client, "/rules/save", kind="seed_genre", genre_id="27")
++    rid = all_rules(d.conn)[0].id
++    ids = [d.conn.execute("INSERT INTO run (kind, status, started_at) VALUES ('run', 'ok', ?)", (3000 + i,)).lastrowid
++           for i in range(7)]
++    for r in ids:
++        d.conn.execute("INSERT INTO run_rule (run_id, rule_id, effect, detail) VALUES (?, ?, 'changed_outcome', '{}')", (r, rid))
++    d.conn.commit()
++    page = client.get("/rules").text
++    assert "7 live runs" in page and page.count('href="/runs/') >= 5 and f'href="/runs/{ids[0]}"' not in page
++
++
++ALL_POSTS = ["/rules/preview", "/rules/save", "/rules/1/remove"]
++
++
++@pytest.mark.parametrize("path", ALL_POSTS)
++def test_every_post_needs_csrf_and_same_origin(env, path):
++    d, run, live, app, client = env
++    body = {"kind": "seed_genre", "genre_id": "27"}
++    tok = app.state.csrf.issue()
++    assert client.post(path, headers={"Origin": BASE}, data=body).status_code == 403            # no token
++    assert client.post(path, headers={"Origin": BASE}, data={**body, "csrf_token": "bad"}).status_code == 403
++    assert client.post(path, headers={"Origin": "http://evil.example"}, data={**body, "csrf_token": tok}).status_code == 403
++    assert client.post(path, data={**body, "csrf_token": tok}).status_code == 403              # no Origin/Referer
++    assert all_rules(d.conn) == []
++
++
++def test_get_on_post_routes_is_405(env):
++    d, run, live, app, client = env
++    for p in ALL_POSTS:
++        assert client.get(p).status_code == 405
++
++
++def test_forms_carry_csrf_tokens(env):
++    d, run, live, app, client = env
++    post(app, client, "/rules/save", kind="seed_genre", genre_id="27")
++    page = client.get("/rules").text
++    assert page.count('name="csrf_token"') == page.count('method="post"') >= 1
++    pv = post(app, client, "/rules/preview", kind="seed_genre", genre_id="18").text
++    assert 'action="/rules/save"' in pv and 'name="csrf_token"' in pv
++    assert "<form method=\"post\" action=\"/rules/preview\"" in client.get("/rules?kind=seed_genre").text
++
++
++XSS = "<script>alert(1)</script>"
++
++
++def test_xss_title_and_note_escaped(env):
++    d, run, live, app, client = env
++    t = runner_up(live)
++
++    class Evil(Tmdb):
++        def search(self, mt, q, **kw):
++            return [{"id": t.tmdb_id, "title": XSS, "release_date": '"><img src=x>'}]
++
++        def details(self, mt, tid, *a, **k):
++            return {**super().details(mt, tid, *a, **k), "title": XSS}
++    real = app.state.tmdb
++    app.state.tmdb = Evil("k", real.db, transport=fixture_transport([]), retries=0)
++    page = client.get("/rules?kind=block&q=x").text
++    assert XSS not in page and "&lt;script&gt;" in page and "<img src=x>" not in page
++    note = "<script>note()</script>"
++    pv = post(app, client, "/rules/preview", kind="block", media_type="movie", tmdb_id=str(t.tmdb_id), note=note).text
++    assert XSS not in pv and note not in pv and "&lt;script&gt;" in pv
++    post(app, client, "/rules/save", kind="block", media_type="movie", tmdb_id=str(t.tmdb_id), note=note)
++    page = client.get("/rules").text
++    assert XSS not in page and note not in page and "&lt;script&gt;" in page
++    d.conn.execute("UPDATE owner_rule SET title = ?, note = ?", (XSS, note))
++    d.conn.commit()
++    page = client.get("/rules").text
++    assert XSS not in page and note not in page
++
++
++def test_preview_prune_loop_registered(env):
++    d, run, live, app, client = env
++    from recommender.console.main import build
++    sup = build(env_cfg(d), _secrets(), d)[1]
++    st = sup.states()
++    assert "preview_prune" in st and st["preview_prune"].every == 86400
++
++
++def env_cfg(d):
++    c = rcfg()
++    c.console.allowed_hosts = [HOST, "localhost"]
++    return c
++
++
++def test_preview_prune_loop_runs_prune(env, monkeypatch):
++    import asyncio
++    import recommender.preview as pvm
++    from recommender.console.main import build
++    d, run, live, app, client = env
++    calls = []
++    monkeypatch.setattr(pvm, "prune_previews", lambda db: calls.append(db) or 0)
++    sup = build(env_cfg(d), _secrets(), d)[1]
++    assert asyncio.run(sup.run_pass("preview_prune")) is True and calls == [d]
++
++
++def test_previews_hidden_from_home_but_runs_remain(env):
++    d, run, live, app, client = env
++    pre = [d.conn.execute("INSERT INTO run (kind, status, started_at) VALUES ('preview', 'ok', ?)", (9e9 + i,)).lastrowid
++           for i in range(8)]
++    d.conn.commit()
++    home = client.get("/").text
++    assert all(f'href="/runs/{p}"' not in home for p in pre) and f'href="/runs/{run}"' in home
++    assert client.get(f"/runs/{pre[0]}").status_code == 200       # still reachable by id (linked from /rules)
++
++
++def test_nav_links_rules(env):
++    d, run, live, app, client = env
++    assert 'href="/rules"' in client.get("/").text
++
++
++
++# --- T33 review fixes --------------------------------------------------------------------------------
++@pytest.mark.parametrize("bad", ["\u00b2", "9" * 5000, "\uff12\uff17"])
++def test_odd_digits_never_500(env, bad):
++    d, run, live, app, client = env
++    for path in ("/rules/preview", "/rules/save"):
++        r = post(app, client, path, kind="block", media_type="movie", tmdb_id=bad, genre_id=bad, lane="", note="")
++        assert r.status_code in (200, 303) and all_rules(d.conn) == []
++
++
++def test_tampered_media_type_makes_no_tmdb_request(env):
++    d, run, live, app, client = env
++    calls = []
++
++    class Spy:
++        def details(self, *a):
++            calls.append(a)
++            return {}
++    app.state.tmdb = Spy()
++    for path in ("/rules/preview", "/rules/save"):
++        r = post(app, client, path, kind="block", media_type="movie/550/credits", tmdb_id="550", genre_id="", lane="", note="")
++        assert r.status_code == 200 and "search results" in r.text
++    post(app, client, "/rules/preview", kind="mute", media_type="movie", tmdb_id="550")
++    assert calls == []
++
++
++def test_build_gives_the_rules_pages_a_fail_fast_tmdb_client(tmp_path):
++    from recommender.db import DB
++    from test_web import _cfg
++    app = build(_cfg(tmp_path), _secrets(), DB(tmp_path / "e.db"))[0]
++    assert app.state.tmdb.retries == 0 and app.state.tmdb.http.timeout.connect == 5
++
++
++def test_tmdb_failure_on_preview_is_logged_by_status(env, caplog):
++    d, run, live, app, client = env
++
++    class Down:
++        def details(self, *a):
++            raise ApiError("GET https://api.themoviedb.org/3/movie/1?api_key=SECRET failed", status=401)
++    app.state.tmdb = Down()
++    post(app, client, "/rules/preview", kind="block", media_type="movie", tmdb_id="1001")
++    assert any("status 401" in r.getMessage() for r in caplog.records)
++    assert not any("SECRET" in r.getMessage() for r in caplog.records)
++
++
++def test_saves_and_removes_leave_an_audit_line(env, caplog):
++    import logging
++    caplog.set_level(logging.INFO)
++    d, run, live, app, client = env
++    post(app, client, "/rules/save", kind="seed_genre", genre_id="27", media_type="", tmdb_id="", lane="", note="")
++    rid = all_rules(d.conn)[0].id
++    post(app, client, f"/rules/{rid}/remove")
++    msgs = [r.getMessage() for r in caplog.records]
++    assert f"rules: owner saved rule {rid} (seed_genre)" in msgs and f"rules: owner removed rule {rid}" in msgs

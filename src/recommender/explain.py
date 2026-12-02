@@ -218,7 +218,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
     nr = "not recorded for this run"
     out: dict[str, Any] = {
         "run_id": run_id, "run_kind": run["kind"],
-        "run_trigger": run["run_trigger"] or ("none (dry run)" if run["kind"] == "dry-run" else nr),
+        "run_trigger": run["run_trigger"] or ({"dry-run": "none (dry run)", "preview": "none (preview)"}.get(run["kind"]) or nr),
         "run_started": _iso(run["started_at"]), "lineage": run["lineage"] or "none", "gaps": gaps,
         "media_type": media_type, "tmdb_id": tmdb_id, "rec_id": rec["id"] if rec else None,
         "title": "unknown title", "year": "year unknown", "lane": "unknown lane", "other_lanes": [],

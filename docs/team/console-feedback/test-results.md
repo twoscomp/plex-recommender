@@ -1,43 +1,41 @@
-Task: T32    Date: 2026-12-01    Result: FAIL
-Suite: 1247 passed, 1 failed, 4 xfailed (1252 collected)  (command: uv run pytest -q; was 1221 passed before this pass)
+Task: T33    Date: 2026-12-01    Result: PASS (one minor finding, strict xfail)
+Suite: 1325 passed, 1 xfailed  (command: uv run pytest -q; was 1277 passed before this pass; tests/test_web_rules.py alone: 63 passed, 1 xfailed)
 
-Real bug (FAIL): the title the owner just blocked can vanish from the movers list.
-- tests/test_preview.py::test_blocked_runner_up_is_listed_as_dropped_by_the_rule fails with `assert victim in mv`.
-- Cause: src/recommender/preview.py:129 sorts movers by `(rank_after or 99, rank_before or 99)` and keeps `[:10]`. A title dropped by the proposed rule has rank_after None, so it sorts last. Blocking a runner-up at rank 5 shifts every title behind it up one place (about 15 movers with the "others moved" reason), and the dropped title falls off the end. The owner sees ten "others moved" lines and not the one title the rule removed (M3.3, G2).
-- Suggested fix (for the main session): sort dropped titles first, or put them outside the cap. Consider whether pure one-place shifts ("others moved") should count as movers at all.
+New/changed tests (all in tests/test_web_rules.py; the builder's 12 are kept unchanged):
+- test_tv_title_search_preview_save[block|seed_title]: a TV title through search, preview and save, with media_type "tv" (M3.4).
+- test_seed_title_movie_save: the seed-title kind on a movie.
+- test_pin_tv_lane_derived_then_saved: a TV pin with the lane derived. It ran and passed (not skipped).
+- test_pin_save_lane_derived_when_form_lane_empty, test_pin_wrong_lane_refused_as_message: a pin saved with an empty lane gets the engine's lane. A wrong lane is a message.
+- test_save_revalidates_after_another_save, test_save_revalidates_contradiction: the rule is saved by someone else between preview and save. Save shows "already saved" or "contradicts", writes no duplicate and returns no 500.
+- test_save_refusals_are_messages, test_save_tmdb_down_saves_nothing: every refusal on save is a 200 message. A TMDB outage saves nothing and leaks no api_key.
+- test_junk_form_fields_never_500 (15 payloads): empty, whitespace, negative, decimal, 400-digit, full-width digit, bad media_type or lane, 5000-char note and control characters. Both /rules/preview and /rules/save return 200 or 303.
+- test_missing_kind_is_422_not_500.
+- test_search_edge_cases, test_long_query_is_cut_before_tmdb, test_search_skips_malformed_results: no results, junk q (NUL, SQL, emoji, 5000 chars), media_type not movie/tv, unknown kind, and `done=<script>` is not reflected. q is cut to 100 chars and media_type falls back to movie before TMDB is called. Results with non-int ids are skipped.
+- test_no_tmdb_client_is_a_message: no client gives a message on search and on a title preview.
+- test_preview_lock_second_preview_gets_message: preview is monkeypatched to block on an Event and PREVIEW_WAIT_S to 0.05. The second preview gets "Another preview is running" and still shows Save. The first finishes. The lock is free afterwards.
+- test_preview_failures_release_lock_and_show_message: LookupError and ApiError become "No preview: ..." messages with no secret, Save is still offered, and the lock is released.
+- test_history_shows_removed_and_used_up: removed and used-up rules are in History, not in force, and can't be removed again (not_found). Removing twice gives not_found.
+- test_remove_bounds_and_busy: ids 0, -1, abc and 2**63 give 422. A busy DB gives a notice with the rule untouched. A non-busy OperationalError is not hidden.
+- test_busy_notice_text_shown.
+- test_kids_rule_has_no_remove_form: the standing kids rule is shown. With no owner rules there is no remove form. With one rule there is exactly one.
+- test_affected_runs_live_only: dry-run and preview run_rule rows, and an applied_no_change row on a live run, don't count. Only a live changed_outcome row shows. test_affected_runs_cap_and_plural: "7 live runs", with a cap of 5 links.
+- test_every_post_needs_csrf_and_same_origin[preview|save|remove]: no token, a bad token, a foreign Origin and no Origin all give 403, and nothing is written. test_get_on_post_routes_is_405. test_forms_carry_csrf_tokens: each post form on /rules and on the preview page carries a token.
+- test_xss_title_and_note_escaped: a script tag in the TMDB title, release_date, note and stored rows is escaped on search, preview, save and /rules.
+- test_preview_prune_loop_registered: build() registers preview_prune every 86400 s. test_preview_prune_loop_runs_prune: running the pass calls prune_previews(db).
+- test_previews_hidden_from_home_but_runs_remain: 8 preview runs are absent from the home page's run list. The live run is present. /runs/<preview id> still works. test_nav_links_rules.
+- test_genre_preview_without_a_tmdb_client_is_not_a_500: strict xfail (minor finding below).
 
-Minor findings (strict xfail, so they flip to a failure when fixed):
-- tests/test_preview.py::test_malformed_suggestion_entries_do_not_crash["abc" | [1, 2] | [null]] (xfail): `held_llm` (preview.py:47) takes `list(v.get("suggestions"))` with no per-entry check. A recorded input with malformed entries reaches `run_cycle`, which raises TypeError, so the preview crashes. Only reachable through corrupt run_input rows (non-JSON, non-dict, or a non-dict lane value are handled), so low severity. Fix: keep only dict entries.
-- tests/test_preview.py::test_a_run_without_an_llm_section_says_so_not_that_it_was_held (xfail): if the latest live run's inputs have no `llm` key (for example `{}`), `held_llm` returns ({}, date). `llm_held_from` is then set and the "No live run has recorded LLM suggestions yet" note is skipped, though no suggestions were held (preview.py:156 tests the date, not the suggestions).
+Mutation check: in src/recommender/console/web.py the home query `WHERE kind != 'preview'` was changed to `'zzz'`. test_previews_stay_off_the_home_page_and_explain_says_preview and test_previews_hidden_from_home_but_runs_remain failed (2 failed, 61 passed). Restored. `git diff src` is byte-identical to before and `git diff --stat src` still reads 5 files changed, 10 insertions, 3 deletions.
 
-New/changed tests (all in tests/test_preview.py; 26 added, builder's 9 kept unchanged):
-- test_no_live_run_with_llm_suggestions_notes_it_and_does_not_crash: only a dry run exists. held_llm returns ({}, None), the note is present, the LLM is never called, all 4 lanes are returned, the preview is persisted.
-- test_failed_or_dry_runs_never_supply_the_held_llm: a later failed live run or a dry run is ignored for the held LLM.
-- test_malformed_latest_live_inputs_means_no_llm_not_a_crash (8 payloads): non-JSON, null, list, number, and bad `llm` shapes give no suggestions and a normal preview. A malformed latest row does not fall back to an older run (documented behaviour).
-- test_adding_and_removing_a_rule_are_mirror_images[block|pin|seed_title|seed_genre]: each kind has a visible effect. A block removes the pick. A pin in the pool (kids labels known) lands in the picks. Removing the saved rule gives exactly the reverse picks per lane, and the movers mirror when under the cap.
-- test_blocked_runner_up_is_listed_as_dropped_by_the_rule: FAILS (see above). It also asserts the "dropped (owner block)" reason.
-- test_mover_why_names_a_feature_when_a_seed_rule_moved_it_and_never_says_dropped: seed rules give a feature "why" ("seed affinity down 0.11"), never "dropped".
-- test_mover_left_the_top_20_without_a_drop_reason_says_so: unit test of diff_cycles with fakes, "left the top 20" and rank values.
-- test_seeds_left_out_note_says_and_k_more: seeds_per_lane movie=2 with genre 27 excluded gives "Seeds left out: 2 shown, and N more." with N computed independently from build_profiles. No note when all the left-out titles are shown.
-- test_pin_the_preview_would_skip_is_noted_with_the_reason: skipped reasons "kids unknown" (the snapshot predates kids labels), "kids", "tmdb missing". A pin in the pool is not skipped and is picked.
-- test_an_existing_pin_that_is_skipped_is_not_blamed_on_the_proposed_change: only the proposed pin (rule id 0) produces the note.
-- test_preview_run_is_not_live_and_its_why_page_works: the run is absent from the live picks list and present in the not-live list as kind preview with a why link. `why_context` works for a previewed title with `added` not "not added". `explain` agrees. `run_context` shows "not live". The blocked title is not picked in the lineage.
-- test_preview_never_writes_live_state_or_uses_up_a_pin: recommendation, owner_rule and run_rule are byte-identical after 6 previews (add or remove, persisted or not). The pin's consumed_run_id stays NULL, the rule stays active, and preview runs have no run_rule rows.
-- test_preview_runs_are_the_only_new_run_rows_and_are_closed: one new run row, kind preview, status ok, and recommended_keys is unchanged.
-- test_prune_leaves_dry_and_live_runs_and_keeps_summaries: candidate and candidate_seed rows are pruned only for previews older than 30 days. The live run and a dry run keep both tables. A year on, every preview is pruned but dry and live runs are untouched. A second prune returns 0. Preview run rows, summaries and run_input stay.
-- test_console_tmdb_never_writes_engine_cache_keys_for_a_preview[block|seed_genre]: Tmdb over ConsoleCacheView with engine cache rows missing. Misses are fetched. No engine http_cache key changes or is added, fetched bodies appear under `console:`, and id_map is unchanged.
-- test_before_side_is_this_weeks_actual_picks: with a no-op rule, before and after equal the live picks in all 4 lanes, with no movers.
-- Existing, kept: the builder's tests cover held LLM, no LLM calls, under 10 s with a cold miss, persistence and prune at 30 days, the empty-profile note, removal, and the no-snapshot error.
+Failures: none.
 
-Mutation check: removed `kind = 'preview' AND` from prune_previews' SELECT (preview.py:176). Two tests failed (test_preview_persisted_kind_preview_and_pruned_30d, test_prune_leaves_dry_and_live_runs_and_keeps_summaries). Restored the line. preview.py is untracked, so `git diff --stat src` shows nothing before or after (identical, empty). The file text was restored exactly.
+Minor finding (strict xfail, flips to a failure when fixed):
+- tests/test_web_rules.py::test_genre_preview_without_a_tmdb_client_is_not_a_500: with `app.state.tmdb` None, `POST /rules/preview` for a genre rule is a 500. views_rules.py:152 passes tmdb=None to `preview()`, and preview.py:220 passes it on to `run_cycle`, where profile.py:163 calls `.details` on None. console/main.py:55 and :66 always set the client, so only `create_app()` without `build()` reaches this. Fix: show the "TMDB isn't available" message in rules_preview when tmdb(request) is None, or catch it, as `rules_page` does.
 
 Untested criteria (and why):
-- Wall-clock under 10 s is the builder's test (fixture, one cold miss). A real TMDB round trip over the NUCs is not testable offline.
-- A busy DB while persisting (`write_now` contention) is not probed. persist_cycle's own tests cover the lock path.
-- The console route for the preview (T33) does not exist yet. Only the `preview()` function, `why_context`, `picks_context` and `run_context` were exercised.
-- prune_previews does not delete other per-run lineage tables for previews, only candidate and candidate_seed (as documented). Their size is not asserted.
-- Observation, not a failure: even a no-op block makes the preview fetch about 18 TMDB responses the live run's cache lacked in this fixture. Picks are identical (see test_before_side_is_this_weeks_actual_picks). On the real homelab this is the cache-first path, so not a correctness issue.
+- A preview's peak RSS in the 384 MB console (T32 carry). It needs a copy of the dev DB and a memory measurement, not a unit test. Do it before T34.
+- Real TMDB result shapes. The tests use the synthetic fixture transport and fakes only, never the network.
+- A real race between two concurrent saves (the write_now BEGIN IMMEDIATE check). The two-tab case is covered sequentially.
 
 ## Re-run after review fixes (main session)
-Result: PASS. Suite 1260/1260 (the tester's two strict xfails removed: held_llm skips malformed entries and returns no date without suggestions). Fixed per the tester and reviewer: movers list what left the top 20 (or was dropped) first, then the biggest moves, with weighted "why"; one-place shifts are counted (`shifted`); persistence through `write_now` with short busy waits, the diff returned unsaved with a note when busy, no stale 'running' row; per-lane `seeds` the change leaves out (or brings back) with K more, never the kids rule's; `changed` compares sets; refusal wording from `PIN_REFUSALS`; unconfigured-lane pin noted at the top level; prune also drops seeds/profiles/run_input and records why in lineage_gaps; Chicago dates; "the proposed rule" wording; rules None preserved; TMDB read at any age, fetching only true misses, and cache writes skipped after one slow write (a busy DB costs one wait). Tests adapted to the new shapes; new: busy DB, prod shape (this week's picks recommended), kids exclusions not shown as the change's seeds, the cap ordering unit test, weighted why, any-age cache, wording.
-Re-run after the reviewer's PASS minors (main session): PASS, 1262/1262.
+Result: PASS. Suite 1333/1333 (the tester's xfail removed: no TMDB client → a message). Fixed per the reviewer: the rules pages use their own fail-fast TMDB client (retries 0, 5 s); `_int` takes ASCII digits, at most 19; nothing is fetched from TMDB for a malformed or tampered form (normalise first); TMDB failures on preview and save logged by status; search answers cached a day at most (`Tmdb.search(max_age_s=)`); an audit log line per save and remove (id, kind); preview cycles log quietly; "Without the rule", equal columns, a scrollable rules table; the vacuous assertion dropped. T34 carries the preview RSS measurement.

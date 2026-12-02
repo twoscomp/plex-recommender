@@ -89,11 +89,11 @@ class Tmdb(BaseClient):
             self.db.cache_put(self.cache_key(f"/tv/{tmdb_id}"), {})
             return {}
 
-    def search(self, media_type: str, query: str, year: int | None = None) -> list[dict]:
+    def search(self, media_type: str, query: str, year: int | None = None, max_age_s: float = 30 * DAY) -> list[dict]:
         params = {"query": query}
         if year:
             params["year" if media_type == "movie" else "first_air_date_year"] = year
-        return self.cached(f"/search/{media_type}", 30 * DAY, **params).get("results", [])
+        return self.cached(f"/search/{media_type}", max_age_s, **params).get("results", [])
 
 
 CONSOLE_PREFIX = "console:"

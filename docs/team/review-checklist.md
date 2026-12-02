@@ -70,6 +70,8 @@ when a new class of bug gets past the first review.
 
 - [ ] A list cut to N for display sorts the most relevant first (what a change removed), and counts what it drops; a best-effort save in the console goes through `write_now` with short waits, returns the result unsaved on busy, and tells busy apart from a bug (`is_busy`, traceback logged). Lesson (T32).
 
+- [ ] An interactive route (someone waiting on the page) uses a client with no retries and a short timeout, never a background loop's retrying client; form input is shape-checked before any outbound request is made from it. Lesson (T33).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

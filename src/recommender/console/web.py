@@ -200,7 +200,8 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None = 
     @app.get("/")
     def home(request: Request) -> Any:
         rows = db.conn.execute(
-            "SELECT id, kind, status, started_at, finished_at FROM run ORDER BY id DESC LIMIT 5").fetchall()
+            "SELECT id, kind, status, started_at, finished_at FROM run WHERE kind != 'preview'"   # previews: /rules
+            " ORDER BY id DESC LIMIT 5").fetchall()
         runs = [{**dict(r), "started": time.strftime("%a %d %b %Y %H:%M", time.localtime(r["started_at"]))}
                 for r in rows]
         return templates.TemplateResponse(request, "home.html", {"runs": runs, "discord": health.discord_enabled})
@@ -215,6 +216,8 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None = 
     register_feedback(app, templates, db, cfg, time.time)
     from .views_identity import register as register_identity
     register_identity(app, templates, db, time.time)
+    from .views_rules import register as register_rules
+    register_rules(app, templates, db, cfg)
 
     # Starlette: the last middleware added runs first. Host check, then headers, then CSRF.
     app.add_middleware(CsrfMiddleware, tokens=tokens)

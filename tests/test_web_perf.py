@@ -123,7 +123,7 @@ def test_pages_under_2s_synthetic_year(tmp_path):
                  f"/picks/{rec_id}",
                  f"/runs/{run}", f"/runs/{run}/why/movie/{tid}", f"/api/graph?rec={rec_id}",
                  f"/api/graph?rec={rec_id}&widen=week", f"/api/graph?run={run}", f"/graph?rec={rec_id}",
-                 "/scoreboard", "/taste", "/identity", "/feedback"):
+                 "/scoreboard", "/taste", "/identity", "/feedback", "/rules"):
         t = time.perf_counter()
         r = client.get(path)
         took = time.perf_counter() - t

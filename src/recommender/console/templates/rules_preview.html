@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% from "_forms.html" import csrf_field %}
+{% block title %}Rule preview{% endblock %}
+{% block content %}
+<h1>Rule preview</h1>
+{% if error %}
+<p class="gap">{{ error }}</p>
+<p><a href="/rules">Back to the rules</a></p>
+{% else %}
+<p><strong>{{ rule.kind|capitalize }}: {{ rule.target }}</strong>{% if rule.lane %} ({{ rule.lane }}){% endif %}{% if form.note %}. Note: {{ form.note }}{% endif %}</p>
+{% if error_soft %}<p class="gap">{{ error_soft }}</p>{% endif %}
+{% if pv %}
+<p class="muted">What the next run would pick on the latest data (snapshot {{ pv.snapshot }}), with and without this rule. This week's picks are already added, so a rule changes what comes next.{% if pv.llm_held_from %} LLM suggestions held from {{ pv.llm_held_from }}.{% endif %} Details older than a month may be used, so treat it as close, not exact.</p>
+{% for n in pv.notes %}<p class="gap">{{ n }}</p>{% endfor %}
+{% for lane, v in pv.lanes.items() %}
+<h2>{{ v.library }}{% if not v.changed %} <span class="muted">· no change to the picks</span>{% endif %}</h2>
+<div class="cols two">
+  <div><h3>Without the rule</h3><ol>{% for p in v.before %}<li>{{ p.title }}</li>{% endfor %}</ol></div>
+  <div><h3>With the rule</h3><ol>{% for p in v.after %}<li>{% if p.key not in v.before|map(attribute="key")|list %}<strong>{{ p.title }}</strong>{% else %}{{ p.title }}{% endif %}</li>{% endfor %}</ol></div>
+</div>
+{% if v.movers %}
+<table><thead><tr><th>Runner-up</th><th>Rank now</th><th>With the rule</th><th>Why</th></tr></thead><tbody>
+{% for m in v.movers %}<tr><td>{{ m.title }}</td><td>{{ m.rank_before or "—" }}</td><td>{{ m.rank_after or "out of the top 20" }}</td><td>{{ m.why }}</td></tr>{% endfor %}
+</tbody></table>
+{% endif %}
+{% if v.shifted %}<p class="muted">{{ v.shifted }} other titles moved one place.</p>{% endif %}
+{% if v.more_movers %}<p class="muted">And {{ v.more_movers }} more moved.</p>{% endif %}
+{% if v.seeds.titles %}<p>Seeds {{ v.seeds.verb }}: {{ v.seeds.titles|join(", ") }}{% if v.seeds.more %}, and {{ v.seeds.more }} more{% endif %}.</p>{% endif %}
+{% for n in v.notes %}<p class="gap">{{ n }}</p>{% endfor %}
+{% endfor %}
+{% endif %}
+<form method="post" action="/rules/save" class="inline">{{ csrf_field() }}
+  {% for k in ("kind", "media_type", "tmdb_id", "genre_id", "lane", "note") %}<input type="hidden" name="{{ k }}" value="{{ form[k] }}">{% endfor %}
+  <button>Save the rule</button>
+</form>
+<a href="/rules">Cancel</a>
+{% endif %}
+{% endblock %}

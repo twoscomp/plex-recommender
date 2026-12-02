@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% from "_forms.html" import csrf_field %}
+{% block title %}Owner rules{% endblock %}
+{% block content %}
+<h1>Owner rules</h1>
+{% if done %}<p class="notice">{{ done }}</p>{% endif %}
+<p class="muted">Rules take effect at the next Monday run with no further review. Preview a rule before saving it; remove one in one click (it stays in the history).</p>
+
+<h2>In force</h2>
+<div class="scroll"><table>
+  <thead><tr><th>Rule</th><th>Lane</th><th>Saved</th><th>Note</th><th>Changed the picks</th><th></th></tr></thead>
+  <tbody>
+    <tr><td><strong>Standing rule:</strong> kids titles (labelled maintainerr_keep_kids) are left out of seeds</td><td>all</td><td>built in</td><td></td><td class="muted">see each run's report</td><td class="muted">can't be removed</td></tr>
+  {% for r in active %}
+    <tr><td>{{ r.kind|capitalize }}: {{ r.target }}</td><td>{{ r.lane or "all" }}</td><td>{{ r.saved }}</td><td>{{ r.note }}</td>
+      <td>{% if r.affected_n %}{{ r.affected_n }} live run{{ "s" if r.affected_n != 1 }}{% for a in r.affected %} · <a href="/runs/{{ a.run_id }}">{{ a.when }}</a>{% endfor %}{% else %}<span class="muted">not yet</span>{% endif %}</td>
+      <td><form method="post" action="/rules/{{ r.id }}/remove" class="inline">{{ csrf_field() }}<button>Remove</button></form></td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% if not active %}<p class="muted">No owner rules yet.</p>{% endif %}
+
+<h2>Add a rule</h2>
+<form method="get" action="/rules">
+  <label>Rule <select name="kind">
+    {% for k, w in kinds.items() %}<option value="{{ k }}" {% if k == kind %}selected{% endif %}>{{ w|capitalize }}</option>{% endfor %}
+  </select></label>
+  {% if kind != "seed_genre" %}
+  <label>Find <select name="media_type"><option value="movie" {% if media_type == "movie" %}selected{% endif %}>Movie</option><option value="tv" {% if media_type == "tv" %}selected{% endif %}>Show</option></select></label>
+  <input name="q" value="{{ q }}" placeholder="Title" maxlength="100">
+  {% endif %}
+  <button>{{ "Search TMDB" if kind != "seed_genre" else "Choose a genre" }}</button>
+</form>
+<p class="muted">Block: never picked in any lane. Pin: picked at the next live run (it takes a slot, never adds one). Seed exclusion: a title (or every title of a genre) stops shaping the taste profile; it can still be recommended.</p>
+{% if search_error %}<p class="gap">{{ search_error }}</p>{% endif %}
+
+{% if kind == "seed_genre" %}
+<form method="post" action="/rules/preview">{{ csrf_field() }}
+  <input type="hidden" name="kind" value="seed_genre">
+  <label>Genre <select name="genre_id">{% for gid, name in genres %}<option value="{{ gid }}">{{ name }}</option>{% endfor %}</select></label>
+  <label>Note <input name="note" maxlength="500"></label>
+  <button>Preview</button>
+</form>
+{% elif q %}
+  {% if not results and not search_error %}<p class="gap">Nothing on TMDB matches that.</p>{% endif %}
+  {% for t in results %}
+  <form method="post" action="/rules/preview" class="result">{{ csrf_field() }}
+    <input type="hidden" name="kind" value="{{ kind }}"><input type="hidden" name="media_type" value="{{ media_type }}">
+    <input type="hidden" name="tmdb_id" value="{{ t.tmdb_id }}">
+    {{ t.title }}{% if t.year %} ({{ t.year }}){% endif %}
+    <label>Note <input name="note" maxlength="500"></label>
+    <button>Preview {{ kinds[kind] }}</button>
+  </form>
+  {% endfor %}
+{% endif %}
+
+{% if history %}
+<h2>History</h2>
+<table>
+  <thead><tr><th>Rule</th><th>Saved</th><th>Ended</th><th>Changed the picks</th><th>Note</th></tr></thead>
+  <tbody>
+  {% for r in history %}
+    <tr><td>{{ r.kind|capitalize }}: {{ r.target }}{% if r.lane %} ({{ r.lane }}){% endif %}</td><td>{{ r.saved }}</td><td>{{ r.ended }}</td>
+      <td>{% if r.affected_n %}{{ r.affected_n }} live run{{ "s" if r.affected_n != 1 }}{% else %}<span class="muted">no</span>{% endif %}</td><td>{{ r.note }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

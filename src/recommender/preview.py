@@ -218,8 +218,10 @@ def preview(db: DB, cfg, tmdb, *, add: dict[str, Any] | None = None, remove_id: 
     today = dt.date.fromisoformat(snap["collected_at"][:10])
     common = dict(today=today, recommended=recommended, llm_suggestions=llm)
     t = _any_age(tmdb) if tmdb is not None else tmdb
-    cur = run_cycle(cfg, snap, t, db, None, exclusions=excl, pick_rules=pick, **common)
-    new = run_cycle(cfg, snap, t, db, None, exclusions=ex2, pick_rules=pick2, **common)
+    from .rules import _quiet_cycle_logs
+    with _quiet_cycle_logs():                 # a preview mustn't look like real cycles in the console log
+        cur = run_cycle(cfg, snap, t, db, None, exclusions=excl, pick_rules=pick, **common)
+        new = run_cycle(cfg, snap, t, db, None, exclusions=ex2, pick_rules=pick2, **common)
     change_reason = None
     if add and add["kind"] in ("seed_title", "seed_genre"):
         change_reason = next((w for w in list(ex2.titles.values()) + list(ex2.genres.values())

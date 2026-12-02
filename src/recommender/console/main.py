@@ -63,6 +63,11 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
     health = Health(db=db, supervisor=supervisor, store=store, discord_enabled=bool(token), bot=bot_state)
     app = create_app(cfg, db, health)
     app.state.store = store
+    # the rules pages' search, details and previews: someone is waiting, so fail fast (no retries, 5 s), unlike
+    # the poller's client; the same console: cache keys
+    app.state.tmdb = Tmdb(secrets.tmdb_api_key, ConsoleCacheView(db), retries=0, timeout=5)
+    from ..preview import prune_previews
+    supervisor.every("preview_prune", 86400, lambda: prune_previews(db), initial_delay=3600)
     holder = BotHolder(bot_state) if bot_state else None
     app.state.bot = holder
     if token and cfg.discord.guild_id:          # the identity page's member search (M4.2): REST, no gateway
