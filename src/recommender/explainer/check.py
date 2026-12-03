@@ -51,9 +51,10 @@ CODE_WORDS = {
     "about_engine": "the About part talked about the engine, the picks or the people here",
     "about_shape": "the About part was too long, empty or used placeholders",
     "about_year": "the About part gave a year that doesn't match the title (perhaps a different film)",
+    "about_person": "the About part named a director, creator, writer or actor (it names no real person)",
 }
 WHY_MAX_WORDS = 130
-ABOUT_MAX_WORDS = 70
+ABOUT_MAX_WORDS = 115
 CASELESS_MIN = 5          # name parts this long also match in any case ("marisol"); shorter ones (Will, May) only as written
 PART_MIN = 3              # each part of a multi-word name ("Marisol" of "Marisol Vega") counts as the name
 
@@ -96,9 +97,18 @@ _BULLET = re.compile(r"^\s*(#|[-*•]|\d+[.)])\s")
 _SEED_WORDS = re.compile(r"\b(seeds?|lineage)\b", re.I)
 _ABOUT_ENGINE = re.compile(r"\b(seeds?|pick(s|ed)?|server|recommend\w*|scores?|rank\w*|slots?|rules?|pin(s|ned)?|trending"
                            r"|engine|viewers?|people here|finished|household|friends|group|plex|llm)\b", re.I)
+# Who made it or is in it, never a character's job or an ordinary word ("a struggling writer", "under the stars")
+_ABOUT_PERSON = re.compile(r"\b(directed by|written by|created by|produced by|from (the )?(director|creator|writer|showrunner)s?"
+                           r"|director|screenwriter|showrunner|starring|stars \w+( \w+)? as|co-?stars?)\b", re.I)
 _YEAR = re.compile(r"\b(1[89]\d\d|20\d\d)\b")
 _SENTENCES = re.compile(r"[^.!?;]+")
 _SEED_TOKEN = re.compile(r"\{seed([1-9])(?:_(link|shared))?\}")
+# Tokens that render as a predicate about the pick ("is trending this week", "is recommended from X on TMDB",
+# "shares Drama with X"): each must follow "{pick} " or "it "/"It ", with no other title earlier in its sentence,
+# so they can never be said of another title ("{runner1} {sources}", "{seed2}, and it {sources}"; T15 review).
+_PREDICATE = re.compile(r"\{(sources|seed[1-9]_link|seed[1-9]_shared)\}")
+_AFTER_PICK = re.compile(r"(?:\{pick\}|\b[Ii]t)\s$")
+_OTHER_TITLE = re.compile(r"\{(seed[1-9]|runner[1-9]|higher_ranked)\}")
 PLACEHOLDER = "\x00"
 # No months or weekdays (T6 re-review): the model has no dates of its own; a rule's date comes from {ruleN}.
 
@@ -314,6 +324,7 @@ def findings_why(fields: Any, payload: dict[str, Any], names: set[str]) -> list[
             elif value is None:
                 add("token_absent", m.group(0))
         free = render.TOKEN.sub(PLACEHOLDER, text)
+        shown = render.plain(render.field_segments(text, payload)).rstrip()   # a title may end the sentence ("Your Name.")
         checks = [
             ("token_unknown", re.search(r"[{}]", free)),
             ("shape", re.search(r"[\n\r]", raw) or _BULLET.search(raw)),
@@ -326,7 +337,7 @@ def findings_why(fields: Any, payload: dict[str, Any], names: set[str]) -> list[
             ("raw_key", _SNAKE.search(free) or _RAW_WORDS.search(free)),
             ("gap", _GAP_WORDS.search(free)),
             ("claim", _ADDITIVE.search(free) or _TIME.search(_TRENDING_PHRASE.sub(" ", free))),
-            ("shape", None if re.search(r"[.!?][)\]’”]?$", text.rstrip()) else re.search(r".{0,12}$", text.rstrip())),
+            ("shape", None if re.search(r"[.!?][)\]’”]?$", shown) else re.search(r".{0,12}$", shown)),
         ]
         for code, m in checks:
             if m:
@@ -339,11 +350,19 @@ def findings_why(fields: Any, payload: dict[str, Any], names: set[str]) -> list[
             add("claim", c)
         if f == "main" and (lab := next((lab for lab in labels if lab != top and lab in free.lower()), None)):
             add("main_factor", lab)
+        for m in _PREDICATE.finditer(text):
+            sentence = re.split(r"[.!?]\s", text[:m.start()])[-1]
+            own = re.match(r"seed([1-9])_", m.group(1))   # "{pick} is close to {seed1}: it {seed1_shared}" is fine
+            others = [t for t in _OTHER_TITLE.findall(sentence) if not (own and t == f"seed{own.group(1)}")]
+            if not _AFTER_PICK.search(sentence) or others:
+                add("claim", text[max(0, m.start() - 30):m.end()].strip())
         if render.no_seed_sentence(payload) and (m := _SEED_WORDS.search(free)):
             add("no_seed", m.group(0))
         if f == "gaps" and not _has_gaps(payload):
             add("gap", "a gaps text when nothing is missing")
-    joined = " ".join(normalise(t) for _, t in render.used_fields(fields, payload))   # in render order
+    # in render order; a field that ends on a title with its own full stop ("Your Name.") still ends a sentence
+    joined = " ".join(t if re.search(r"[.!?][)\]’”]?$", t) else t + "."
+                      for t in (normalise(t).rstrip() for _, t in render.used_fields(fields, payload)))
     for code, found in (("similarity", _similarity_found(joined)), ("claim", _strength_found(joined)),
                         ("claim", _fragment_found(joined))):
         if found:
@@ -365,9 +384,12 @@ def check_why(fields: Any, payload: dict[str, Any], names: set[str]) -> list[str
     return sorted({code for code, _ in findings_why(fields, payload, names)})
 
 
-def check_about(answer: Any, *, year: int | None, names: set[str]) -> list[str]:
+def check_about(answer: Any, *, year: int | None, names: set[str], other_years: tuple[int, ...] = ()) -> list[str]:
     """The failure codes for the About part. `{"known": false}` passes (it renders the fixed sentence).
-    `names`: `known_names` plus the payload's names (T8)."""
+    `names`: `known_names` plus the payload's names (T8). `other_years`: the compared titles' years, which the
+    text may give for them (a year near none of them suggests a different film). The check can't tell which
+    title a year is given for, so "this 2019 film" passes when a compared title is from 2019 (the prompt asks
+    for no years at all)."""
     if not isinstance(answer, dict) or not isinstance(answer.get("known"), bool):
         return ["about_shape"]
     if not answer["known"]:
@@ -383,7 +405,10 @@ def check_about(answer: Any, *, year: int | None, names: set[str]) -> list[str]:
         codes.add("about_viewer")
     if _ABOUT_ENGINE.search(text):
         codes.add("about_engine")
-    if isinstance(year, int) and any(abs(int(y) - year) > 1 for y in _YEAR.findall(text)):
+    if _ABOUT_PERSON.search(text):
+        codes.add("about_person")
+    known_years = [y for y in (year, *other_years) if isinstance(y, int)]
+    if isinstance(year, int) and any(all(abs(int(y) - k) > 1 for k in known_years) for y in _YEAR.findall(text)):
         codes.add("about_year")
     return sorted(codes)
 

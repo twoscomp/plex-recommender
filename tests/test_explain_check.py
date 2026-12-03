@@ -439,7 +439,7 @@ def test_spaced_token_should_not_reach_the_page():
 
 def test_field_that_is_only_a_token():
     p = facts("lineage")
-    assert _codes("{pick}") == ["shape"]                            # no sentence end
+    assert _codes("{pick}") == ["claim", "shape"]                   # no sentence end (and, ended, a fragment)
     assert _codes("{pick}.") == ["claim"]                           # a title alone is a fragment
     assert render.plain(render.render_why({"main": "{pick}"}, p)).startswith("The Quiet Harbour Marisol")
     assert _codes("{seed1_finished}.") == ["token_unknown"]         # viewers are code's lines, not tokens
@@ -465,7 +465,7 @@ def test_title_that_is_a_common_word_over_withholds_in_free_text():
 def test_seed_title_containing_a_viewer_name():
     p = facts("lineage")
     p["seeds"][0]["title"] = "Marisol and Teodor"
-    assert _codes("{pick} came from {seed1}, so {seed1_link}.", p) == []        # the title in its token is fine
+    assert _codes("{pick} {seed1_link}, and it {seed1_shared}.", p) == []   # the title in its token is fine
     assert "viewer_free" in _codes("{pick} is for Marisol.", p)
     assert "title_free" in _codes("{pick} came from Marisol and Teodor.", p)
     p["seeds"][0]["title"] = "Bea"
@@ -553,7 +553,7 @@ def test_about_probes():
     assert check.check_about({"known": True, "about": "A drama set in the 1990s."}, year=2021, names=NAMES) == []   # no 4-digit year
     assert check.check_about({"known": True, "about": "A quiet drama."}, year=2021, names=NAMES) == []
     assert check.check_about({"known": True, "about": "A drama for {title}."}, year=2021, names=NAMES) == ["about_shape"]
-    assert check.check_about({"known": True, "about": "x " * 71}, year=2021, names=NAMES) == ["about_shape"]
+    assert check.check_about({"known": True, "about": "x " * (check.ABOUT_MAX_WORDS + 1)}, year=2021, names=NAMES) == ["about_shape"]
     assert check.check_about({"known": "yes", "about": "x"}, year=2021, names=NAMES) == ["about_shape"]
     assert check.check_about({"known": True, "about": "  "}, year=2021, names=NAMES) == ["about_shape"]
     assert check.check_about({"known": True, "about": "Linnea's favourite."}, year=2021, names=NAMES) == ["about_viewer"]

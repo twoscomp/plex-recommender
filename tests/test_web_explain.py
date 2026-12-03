@@ -186,14 +186,17 @@ def test_labels_model_date_basis(tmp_path):
     from recommender.feedback.schedule import TZ
     day = dt.datetime.now(TZ).strftime("%-d %b %Y")                   # the code's zone, not the host's
     assert f"Written by home-ai · the desktop model (Qwen 3.6) · {day} · from the recorded facts" in s
-    assert f"Written by home-ai · the desktop model (Qwen 3.6) · {day} · from the model&#39;s general knowledge" in s
+    assert f"Written by home-ai · the desktop model (Qwen 3.6) · {day} · from TMDB&#39;s overviews and the model&#39;s general knowledge" in s
 
 
 def test_about_label_text(tmp_path):
     d, run, live, app, c, model = make_app(tmp_path)
     r = write_now(app, d)
     s = section(c.get(f"/picks/{r['id']}").text)
-    assert "About the film: the model's own description, not checked against the records" in s
+    seeds = bool(json.loads(d.conn.execute("SELECT based_on FROM explanation WHERE id = (SELECT max(id) FROM explanation)")
+                            .fetchone()[0])["seeds"])
+    compare = " and comparison with the seed titles" if seeds else ""
+    assert f"About the film: the model's own description{compare}, not checked against the records" in s
     app.state.explainer.set_about(False)
     assert "About the film" not in section(c.get(f"/picks/{r['id']}").text)   # off: stored About parts hidden too
 

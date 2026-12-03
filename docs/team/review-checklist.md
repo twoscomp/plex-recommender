@@ -74,6 +74,8 @@ when a new class of bug gets past the first review.
 
 - [ ] A label shown beside a number names the measure and is true at any value (never a claim); per-item pages show only what concerns that item; a "none" message is derived from data recorded for every run kind (previews write no run_rule). Lesson (pick-explainer T2).
 
+- [ ] Model-written text built from code tokens (pick-explainer): a token whose text only reads right in one position ("is trending this week" after the pick) is checked for that position, not just documented; normalising the model's text (e.g. typed words taken back as tokens) is re-checked against every positional and sentence-level check (T15).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

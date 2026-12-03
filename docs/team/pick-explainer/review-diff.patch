@@ -1,589 +1,1763 @@
-diff --git a/config.example.yaml b/config.example.yaml
-index 9357bbe..6cada7e 100644
---- a/config.example.yaml
-+++ b/config.example.yaml
-@@ -29,6 +29,8 @@ console:
-     - media_plex-recommender-console   # heartbeat-pusher's /healthz probe on the overlay
-     - localhost
-     - 127.0.0.1
-+llm:
-+  model: home-ai             # LiteLLM's group: the desktop model, falling back to the cloud by itself
- discord:
-   guild_id: ""              # twosclub server; real IDs only in nuc8-2's config.yaml
-   digest_channel_id: ""     # Activity Feed channel (a private test channel while staging)
-diff --git a/src/recommender/backfill.py b/src/recommender/backfill.py
-index 8befc82..908e5ab 100644
---- a/src/recommender/backfill.py
-+++ b/src/recommender/backfill.py
-@@ -28,6 +28,7 @@ run's inputs, and that run fails with a clear message (nothing written).
+diff --git a/docs/team/pick-explainer/plan.md b/docs/team/pick-explainer/plan.md
+index ff1b823..5152fc0 100644
+--- a/docs/team/pick-explainer/plan.md
++++ b/docs/team/pick-explainer/plan.md
+@@ -353,6 +353,7 @@ The owner's words, relayed by the coordinator: "It's fine for the system to wake
+ | 3 | Launch backfill (E5.2) | **Right after the deploy** (it may wake the desktop) | §2.5, §5 step 8 |
+ | 4 | About the film | **On at launch** | `kv.explain_about` defaults to on |
+ | 5 | Model fallback (clarified: "The home-ai group already falls back onto a cloud model. So no need to fall back on your own.") | **Only `home-ai` in our code;** no second model, chain or cross-model retry. A failed call shows the facts and Try again (display fallback) | §0, §1, §2.4; T7, T8, T12 tests assert every request names `home-ai` |
++| 6 | Prose and comparisons (2026-12-03, after the backfill: "right now the explanations are very clinical and objective. I was hoping that they would be more qualitative and prose like. The explainer part is good, but drawing direct comparisons to the lineage would be useful as well") | **Widen the About part** (option chosen over a separate part, loosening the why part, or wording only): About becomes a short prose paragraph that describes the film and compares it with its two heaviest seed titles; the why part stays grounded | T15. About now gets the TMDB overview and genres of the pick and those seeds (a trial without them got directors, creators and 2026 titles wrong) and names no real person; About's label says it's the model's description and comparison, unchecked |
  
+ No decisions are open.
+ 
+diff --git a/docs/team/pick-explainer/review-diff.patch b/docs/team/pick-explainer/review-diff.patch
+index fda6ac4..e69de29 100644
+--- a/docs/team/pick-explainer/review-diff.patch
++++ b/docs/team/pick-explainer/review-diff.patch
+@@ -1,589 +0,0 @@
+-diff --git a/config.example.yaml b/config.example.yaml
+-index 9357bbe..6cada7e 100644
+---- a/config.example.yaml
+-+++ b/config.example.yaml
+-@@ -29,6 +29,8 @@ console:
+-     - media_plex-recommender-console   # heartbeat-pusher's /healthz probe on the overlay
+-     - localhost
+-     - 127.0.0.1
+-+llm:
+-+  model: home-ai             # LiteLLM's group: the desktop model, falling back to the cloud by itself
+- discord:
+-   guild_id: ""              # twosclub server; real IDs only in nuc8-2's config.yaml
+-   digest_channel_id: ""     # Activity Feed channel (a private test channel while staging)
+-diff --git a/src/recommender/backfill.py b/src/recommender/backfill.py
+-index 8befc82..908e5ab 100644
+---- a/src/recommender/backfill.py
+-+++ b/src/recommender/backfill.py
+-@@ -28,6 +28,7 @@ run's inputs, and that run fails with a clear message (nothing written).
+- 
+- from __future__ import annotations
+- 
+-+import hashlib
+- import json
+- import logging
+- import sqlite3
+-@@ -118,6 +119,9 @@ class _LlmMiss(Exception):
+-     pass
+- 
+- 
+-+LEGACY_LLM_MODELS = ("qwen3.6-35b-a3b",)          # llm.model before T12 (backups from runs made under it)
+-+
+-+
+- class CacheOnlyLlm(LlmSource):
+-     """LlmSource that never calls the model: cached answers only. A lane whose LLM call failed or was
+-     off in the recorded run (`lane_errors` from its summary) gets no suggestions, as it did then."""
+-@@ -133,6 +137,13 @@ class CacheOnlyLlm(LlmSource):
+-                         "error": err, "source": "as recorded"}
+-         return super().suggestions(lane, profile)
+- 
+-+    def cache_keys(self, prompt: str) -> list[str]:
+-+        """Today's model first, then the models older runs were made under (T12: the default moved to home-ai,
+-+        so a backup from before the switch holds its answers under the old name)."""
+-+        keys = super().cache_keys(prompt)
+-+        return keys + ["llm:" + hashlib.sha256((m + prompt).encode()).hexdigest()
+-+                       for m in LEGACY_LLM_MODELS if m != self.cfg.llm.model]
+-+
+-     def _chat(self, prompt: str) -> dict:
+-         raise _LlmMiss("an LLM answer the run used isn't in the backup")
+- 
+-diff --git a/src/recommender/config.py b/src/recommender/config.py
+-index 348c50f..49d31a6 100644
+---- a/src/recommender/config.py
+-+++ b/src/recommender/config.py
+-@@ -40,7 +40,7 @@ class Lane(BaseModel):
+- 
+- class Llm(BaseModel):
+-     enabled: bool = True
+--    model: str = "qwen3.6-35b-a3b"
+-+    model: str = "home-ai"        # LiteLLM's group (owner, 2026-12-01): it routes and falls back to the cloud itself
+-     suggestions: int = 30         # per lane
+-     timeout_s: float = 300
+-     retry_after_s: float = 180
+-diff --git a/src/recommender/llm.py b/src/recommender/llm.py
+-index d09524b..c8c35a5 100644
+---- a/src/recommender/llm.py
+-+++ b/src/recommender/llm.py
+-@@ -1,4 +1,9 @@
+--"""LLM candidate source: the local model nominates lesser-known titles; it never ranks (design §4.3).
+-+"""LLM candidate source: a model nominates lesser-known titles; it never ranks (design §4.3).
+-+
+-+Every request names `llm.model`, by default LiteLLM's `home-ai` group (owner decision 2026-12-01): LiteLLM routes
+-+it to the desktop model and falls back to the cloud by itself; there's no model chain or fallback here (both
+-+attempts of the retry name the same model). The lane's stats record which model answered (`model`, as LiteLLM
+-+reports it; "cached" when the week's cached answer was used), so the report and `run_input` say who nominated.
+- 
+- Responses are cached by prompt hash for 6 days, so a re-run in the same week (or a replay) sees the
+- same suggestions. Every suggestion must resolve on TMDB with a matching year (+-1) or it's dropped.
+-@@ -18,6 +23,7 @@ from .config import Config
+- from .db import DB
+- from .ids import norm_title
+- from .lanes import media_type_of
+-+from .model_labels import model_label
+- from .profile import TasteProfile
+- 
+- log = logging.getLogger(__name__)
+-@@ -59,9 +65,15 @@ Return: {{"suggestions": [{{"title": "...", "year": 2004, "why": "one short sent
+- class LlmSource:
+-     def __init__(self, cfg: Config, api_key: str, db: DB, tmdb: Tmdb, recorder=None):
+-         self.cfg, self.key, self.db, self.tmdb = cfg, api_key, db, tmdb
+-+        self.last_model: str | None = None      # who answered the last call (LiteLLM's `model` field)
+-+        self.last_provider: str | None = None   # ...in words, also from LiteLLM's api-base header (never stored raw)
+-         self.recorder = recorder      # archive.Recorder while a run's cycle is being recorded
+- 
+-     def _chat(self, prompt: str) -> dict:
+-+        """-> the parsed answer. The answering model (as LiteLLM reports it) goes to `self.last_model` and its
+-+        label to `self.last_provider` (from the `model` field, else LiteLLM's `x-litellm-model-api-base` header,
+-+        as the explainer does: LiteLLM may report the alias `home-ai` as the model, R4). The api base is a LAN
+-+        address, so only the label is kept. The return shape stays what overrides (backfill, tests) expect."""
+-         body = {
+-             "model": self.cfg.llm.model,
+-             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
+-@@ -73,7 +85,14 @@ class LlmSource:
+-         r = httpx.post(self.cfg.urls.litellm.rstrip("/") + "/chat/completions", json=body,
+-                        headers={"Authorization": f"Bearer {self.key}"}, timeout=self.cfg.llm.timeout_s)
+-         r.raise_for_status()
+--        return json.loads(r.json()["choices"][0]["message"]["content"])
+-+        resp = r.json()
+-+        self.last_model = resp.get("model") if isinstance(resp.get("model"), str) else None
+-+        self.last_provider = model_label(self.last_model, r.headers.get("x-litellm-model-api-base"))
+-+        return json.loads(resp["choices"][0]["message"]["content"])
+-+
+-+    def cache_keys(self, prompt: str) -> list[str]:
+-+        """The cache keys to look under, in order (the model is part of the key, so a model switch asks afresh)."""
+-+        return ["llm:" + hashlib.sha256((self.cfg.llm.model + prompt).encode()).hexdigest()]
+- 
+-     def suggestions(self, lane: str, profile: TasteProfile) -> tuple[list[dict], dict]:
+-         """-> (resolved suggestions [{result, why, title, year}], stats)"""
+-@@ -82,13 +101,22 @@ class LlmSource:
+-             stats["error"] = "disabled"
+-             return [], stats
+-         prompt = build_prompt(lane, profile, self.cfg.llm.suggestions)
+--        ck = "llm:" + hashlib.sha256((self.cfg.llm.model + prompt).encode()).hexdigest()
+--        answer = self.db.cache_get(ck, 6 * 86400)
+-+        keys = self.cache_keys(prompt)
+-+        ck, answer = keys[0], None
+-+        for k in keys:                          # the first is today's model; overrides may add older ones
+-+            answer = self.db.cache_get(k, 6 * 86400)
+-+            if answer is not None:
+-+                ck = k
+-+                break
+-+        stats["model"] = "cached" if answer is not None else None
+-         if answer is None:
+-             for attempt in (1, 2):
+-                 try:
+-                     t = time.time()
+-+                    self.last_model = self.last_provider = None
+-                     answer = self._chat(prompt)
+-+                    stats["model"] = self.last_model or "not reported"
+-+                    stats["provider"] = self.last_provider or model_label(self.last_model)
+-                     log.info("llm %s: answered in %.0fs", lane, time.time() - t)
+-                     break
+-                 except (httpx.HTTPError, ValueError, KeyError) as e:
+-diff --git a/src/recommender/model_labels.py b/src/recommender/model_labels.py
+-index e87e0fb..c8a7d69 100644
+---- a/src/recommender/model_labels.py
+-+++ b/src/recommender/model_labels.py
+-@@ -1,6 +1,6 @@
+--"""Which model answered, in words for the page (plan §2.4, E3.1). Labels only: nothing here is ever a request
+--target (every request names `explain.model`, `home-ai`; LiteLLM picks the provider). Kept out of client.py so
+--the client holds no model name but the configured one."""
+-+"""Which model answered, in words (plan §2.4, E3.1): for the why page (the explainer) and the engine's run
+-+report (T12). Labels only: nothing here is ever a request target (every request names `home-ai`; LiteLLM picks
+-+the provider). Kept out of the clients so they hold no model name but the configured one."""
+- 
+- from __future__ import annotations
+- 
+-diff --git a/src/recommender/report.py b/src/recommender/report.py
+-index 3ea66d6..543ce26 100644
+---- a/src/recommender/report.py
+-+++ b/src/recommender/report.py
+-@@ -3,6 +3,7 @@
+- from __future__ import annotations
+- 
+- from .config import Config
+-+from .model_labels import model_label
+- from .pipeline import LaneResult, quality_profile
+- 
+- LANE_TITLES = {"movie": "Movies", "tv": "TV", "anime_movie": "Anime Movies", "anime_tv": "Anime"}
+-@@ -10,6 +11,14 @@ SRC = {"seed_recs": "recs", "discover": "disc", "new_release": "new", "trending"
+-        "pin": "pin"}
+- 
+- 
+-+def _answered(model: str, provider: str | None = None) -> str:
+-+    """Who nominated, in words: the label recorded with the answer (model field or api-base host), else one from
+-+    the model name; "cached answer" when the week's cached answer was reused."""
+-+    if model == "cached":
+-+        return "cached answer"
+-+    return f"answered by {provider or model_label(model)}"
+-+
+-+
+- def render_cycle(cfg: Config, results: list[LaneResult], when: str, dry_run: bool, top_n: int = 20) -> str:
+-     out = [f"# twosclub picks: {when}{' (dry run: nothing added)' if dry_run else ''}", ""]
+-     out += ["| Library | Picks | Candidates | After filters | LLM asked / resolved / survived / picked |",
+-@@ -18,7 +27,8 @@ def render_cycle(cfg: Config, results: list[LaneResult], when: str, dry_run: boo
+-         l = r.llm
+-         llm = "off" if l.get("error") == "disabled" else (
+-             f"failed ({l['error']})" if l.get("error") else
+--            f"{l.get('asked')} / {l.get('resolved')} / {l.get('survived_filters')} / {l.get('picked')}")
+-+            f"{l.get('asked')} / {l.get('resolved')} / {l.get('survived_filters')} / {l.get('picked')}"
+-+            + (f" ({_answered(l['model'], l.get('provider'))})" if l.get("model") else ""))
+-         out.append(f"| {LANE_TITLES[r.lane]} | {len(r.picks)} | {r.candidates} | {len(r.ranked)} | {llm} |")
+-     for r in results:
+-         pick_ids = {p.c.key for p in r.picks}
+-diff --git a/src/recommender/explainer/labels.py b/src/recommender/explainer/labels.py
+-new file mode 100644
+-index 0000000..25afa1b
+---- /dev/null
+-+++ b/src/recommender/explainer/labels.py
+-@@ -0,0 +1,5 @@
+-+"""The explainer's model labels: the shared `recommender.model_labels` (the engine's report uses them too)."""
+-+
+-+from ..model_labels import DESKTOP, UNKNOWN, model_label
+-+
+-+__all__ = ["DESKTOP", "UNKNOWN", "model_label"]
+-diff --git a/tests/test_llm.py b/tests/test_llm.py
+-new file mode 100644
+-index 0000000..2dc1c15
+---- /dev/null
+-+++ b/tests/test_llm.py
+-@@ -0,0 +1,379 @@
+-+"""pick-explainer T12: the engine's LLM nominations go through LiteLLM's `home-ai` group. No network."""
+-+
+-+import json
+-+
+-+import httpx
+-+import pytest
+-+
+-+from recommender import llm as llmmod
+-+from recommender.clients.tmdb import Tmdb
+-+from recommender.config import Config, Llm
+-+from recommender.db import DB
+-+from recommender.llm import LlmSource
+-+from recommender.profile import Seed, TasteProfile
+-+
+-+
+-+def cfg():
+-+    c = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": "",
+-+                                        "litellm": "http://litellm.test/v1"}})
+-+    c.llm.retry_after_s = 0
+-+    return c
+-+
+-+
+-+def profile():
+-+    return TasteProfile("movie", "2026-11-29", 1, {"Drama": 1.0}, {"en": 1.0}, {}, 0.0, {}, [1.0],
+-+                        seeds=[Seed(1, "movie", "A", 2000, 1.0, 1, 1, 1.0, ["Drama"], "en")])
+-+
+-+
+-+def tmdb(d):
+-+    def answer(r):                                   # "B" (2001) resolves to id 77
+-+        if r.url.path.endswith("/search/movie"):
+-+            return httpx.Response(200, json={"results": [{"id": 77, "title": "B", "release_date": "2001-05-01"}]})
+-+        return httpx.Response(200, json={})
+-+    return Tmdb("k", d, transport=httpx.MockTransport(answer))
+-+
+-+
+-+ANSWER = {"suggestions": [{"title": "B", "year": 2001, "why": "a quiet drama"}]}
+-+
+-+
+-+class Post:
+-+    """Stands in for httpx.post: records each body and answers from a list."""
+-+
+-+    def __init__(self, *answers):
+-+        self.answers, self.bodies = list(answers), []
+-+
+-+    def __call__(self, url, json=None, headers=None, timeout=None):
+-+        self.bodies.append(json)
+-+        a = self.answers.pop(0)
+-+        if isinstance(a, Exception):
+-+            raise a
+-+        return httpx.Response(200, json=a, request=httpx.Request("POST", url))
+-+
+-+
+-+def chat(model):
+-+    return {"model": model, "choices": [{"message": {"content": json.dumps(ANSWER)}}]}
+-+
+-+
+-+def test_default_model_home_ai():
+-+    assert Llm().model == "home-ai"
+-+    import yaml
+-+    from pathlib import Path
+-+    ex = yaml.safe_load((Path(__file__).parent.parent / "config.example.yaml").read_text())
+-+    assert ex["llm"]["model"] == "home-ai"
+-+
+-+
+-+def test_every_engine_request_names_home_ai_only(tmp_path, monkeypatch):
+-+    """Both attempts of the existing retry name home-ai; no other model, no fallback chain in our code."""
+-+    d = DB(tmp_path / "e.db")
+-+    post = Post(httpx.ConnectError("down"), chat("qwen3.6-35b-a3b"))
+-+    monkeypatch.setattr(llmmod.httpx, "post", post)
+-+    out, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
+-+    assert [b["model"] for b in post.bodies] == ["home-ai", "home-ai"] and out
+-+    src = open(llmmod.__file__).read().lower()
+-+    assert not any(m in src for m in ("qwen", "haiku", "gemini", "gpt-", "claude"))
+-+
+-+
+-+def test_answering_model_recorded_in_stats(tmp_path, monkeypatch):
+-+    d = DB(tmp_path / "e.db")
+-+    monkeypatch.setattr(llmmod.httpx, "post", Post(chat("qwen3.6-35b-a3b")))
+-+    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
+-+    assert stats["model"] == "qwen3.6-35b-a3b"
+-+    monkeypatch.setattr(llmmod.httpx, "post", Post())                # a second ask the same week: the cache
+-+    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
+-+    assert stats["model"] == "cached"
+-+
+-+
+-+def test_model_not_reported(tmp_path, monkeypatch):
+-+    d = DB(tmp_path / "e.db")
+-+    monkeypatch.setattr(llmmod.httpx, "post", Post({"choices": [{"message": {"content": json.dumps(ANSWER)}}]}))
+-+    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
+-+    assert stats["model"] == "not reported"
+-+
+-+
+-+def test_home_ai_fallback_answer_used_like_local(tmp_path, monkeypatch):
+-+    """A cloud fallback (Haiku-labelled) answer resolves suggestions exactly like the desktop's."""
+-+    results = {}
+-+    for model in ("qwen3.6-35b-a3b", "claude-haiku-5-5"):
+-+        d = DB(tmp_path / f"{model}.db")
+-+        monkeypatch.setattr(llmmod.httpx, "post", Post(chat(model)))
+-+        out, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
+-+        results[model] = ([o["result"]["id"] for o in out], stats["resolved"])
+-+    assert results["qwen3.6-35b-a3b"] == results["claude-haiku-5-5"] == ([77], 1)
+-+
+-+
+-+def test_config_hash_changes_with_model():
+-+    """Documented: switching llm.model changes the config hash (a replay of an older run says so)."""
+-+    from recommender.lineage import config_hash
+-+    a, b = cfg(), cfg()
+-+    b.llm.model = "qwen3.6-35b-a3b"
+-+    assert config_hash(a) != config_hash(b)
+-+
+-+
+-+def test_report_says_who_answered(tmp_path):
+-+    from recommender.report import _answered
+-+    assert _answered("qwen3.6-35b-a3b") == "answered by the desktop model (Qwen 3.6)"
+-+    assert _answered("claude-haiku-5-5") == "answered by Claude Haiku 5.5 (cloud)"
+-+    assert _answered("cached") == "cached answer"
+-+    assert _answered("not reported") == "answered by provider chosen by LiteLLM"
+-+
+-+
+-+def test_unavailable_after_both_attempts(tmp_path, monkeypatch):
+-+    d = DB(tmp_path / "e.db")
+-+    post = Post(httpx.ConnectError("down"), httpx.ConnectError("still down"))
+-+    monkeypatch.setattr(llmmod.httpx, "post", post)
+-+    out, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
+-+    assert out == [] and stats["error"] == "unavailable" and len(post.bodies) == 2   # no third try, no other model
+-+
+-+
+-+@pytest.mark.parametrize("model", ["home-ai", "qwen3.6-35b-a3b"])
+-+def test_request_names_the_configured_model(tmp_path, monkeypatch, model):
+-+    """Each request body names llm.model (the cache-key behaviour is test_cached_answer_from_the_old_model_name_is_not_reused)."""
+-+    d = DB(tmp_path / "e.db")
+-+    c = cfg()
+-+    c.llm.model = model
+-+    post = Post(chat("x"))
+-+    monkeypatch.setattr(llmmod.httpx, "post", post)
+-+    LlmSource(c, "key", d, tmdb(d)).suggestions("movie", profile())
+-+    assert post.bodies[0]["model"] == model
+-+
+-+
+-+def test_chat_override_keeps_its_shape(tmp_path, monkeypatch):
+-+    """Overrides of `_chat` (backfill's cache-only source, tests) return the answer dict, as before T12: no
+-+    unpacking error, so no retry and no `retry_after_s` sleep."""
+-+    d = DB(tmp_path / "e.db")
+-+    c = cfg()
+-+    c.llm.retry_after_s = 999
+-+    monkeypatch.setattr(llmmod.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("retried")))
+-+    src = LlmSource(c, "key", d, tmdb(d))
+-+    src._chat = lambda prompt: ANSWER
+-+    out, stats = src.suggestions("movie", profile())
+-+    assert [o["result"]["id"] for o in out] == [77] and stats["model"] == "not reported"
+-+
+-+
+-+# ---- T12 first-pass additions: lineage, report, replay/backfill/preview, cache key, explain page, llm off ----
+-+
+-+def _world_cycle(tmp_path, monkeypatch, model_reported="qwen3.6-35b-a3b"):
+-+    """A real LlmSource (httpx.post patched) through run_cycle on the synthetic world, then persist_cycle."""
+-+    from cycle_fixture import TODAY, fixture_transport, recommended, snapshot
+-+    from test_backfill import _llm_answer
+-+    from recommender import lineage
+-+    from recommender.pipeline import run_cycle
+-+
+-+    c = cfg()
+-+    d = DB(tmp_path / "engine.db")
+-+    run = d.start_run("run")
+-+    t = Tmdb("k", d, transport=fixture_transport([]), retries=0)
+-+
+-+    def post(url, json=None, headers=None, timeout=None):
+-+        body = {"choices": [{"message": {"content": __import__("json").dumps(_llm_answer(json["messages"][1]["content"]))}}]}
+-+        if model_reported:
+-+            body["model"] = model_reported
+-+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+-+
+-+    monkeypatch.setattr(llmmod.httpx, "post", post)
+-+    res = run_cycle(c, snapshot(), t, d, LlmSource(c, "key", d, t), today=TODAY, recommended=recommended())
+-+    lineage.persist_cycle(d, run, res, cfg=c, snapshot_run_id=run, trigger="manual")
+-+    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
+-+    return c, d, run, res, inputs
+-+
+-+
+-+def test_run_input_records_model_per_lane(tmp_path, monkeypatch):
+-+    c, d, run, res, inputs = _world_cycle(tmp_path, monkeypatch)
+-+    assert {r.lane for r in res} == set(inputs["llm"]) and res
+-+    assert all(v["stats"]["model"] == "qwen3.6-35b-a3b" for v in inputs["llm"].values())
+-+    assert all(v["suggestions"] for v in inputs["llm"].values())               # non-vacuous: the answer was used
+-+    # a second run the same week uses the cache: every lane says so
+-+    monkeypatch.setattr(llmmod.httpx, "post", Post())
+-+    from cycle_fixture import TODAY, fixture_transport, recommended, snapshot
+-+    from recommender.pipeline import run_cycle
+-+    t = Tmdb("k", d, transport=fixture_transport([]), retries=0)
+-+    res2 = run_cycle(c, snapshot(), t, d, LlmSource(c, "key", d, t), today=TODAY, recommended=recommended())
+-+    assert all(r.llm["model"] == "cached" for r in res2)
+-+
+-+
+-+def test_run_input_not_reported_when_the_response_has_no_model(tmp_path, monkeypatch):
+-+    *_, inputs = _world_cycle(tmp_path, monkeypatch, model_reported=None)
+-+    assert all(v["stats"]["model"] == "not reported" for v in inputs["llm"].values())
+-+
+-+
+-+def test_non_string_model_field_is_not_reported(tmp_path, monkeypatch):
+-+    d = DB(tmp_path / "e.db")
+-+    monkeypatch.setattr(llmmod.httpx, "post", Post({"model": 7, "choices": [{"message": {"content": json.dumps(ANSWER)}}]}))
+-+    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
+-+    assert stats["model"] == "not reported"
+-+
+-+
+-+def test_failed_lane_has_no_stale_model(tmp_path, monkeypatch):
+-+    """A failed lane never reports a model (no 'answered by' next to 'failed'), and last_model from an
+-+    earlier answer doesn't leak into it."""
+-+    d = DB(tmp_path / "e.db")
+-+    src = LlmSource(cfg(), "key", d, tmdb(d))
+-+    monkeypatch.setattr(llmmod.httpx, "post", Post(chat("qwen3.6-35b-a3b")))
+-+    src.suggestions("movie", profile())
+-+    assert src.last_model == "qwen3.6-35b-a3b"
+-+    d2 = DB(tmp_path / "e2.db")
+-+    src.db = d2
+-+    monkeypatch.setattr(llmmod.httpx, "post", Post(httpx.ConnectError("x"), httpx.ConnectError("y")))
+-+    out, stats = src.suggestions("movie", profile())
+-+    assert stats["error"] == "unavailable" and stats["model"] is None and src.last_model is None
+-+
+-+
+-+def _report_row(llm_stats):
+-+    import dataclasses
+-+    from cycle_fixture import TODAY, FakeTmdb, recommended, snapshot
+-+    from recommender.pipeline import run_cycle
+-+    from recommender.report import LANE_TITLES, render_cycle
+-+    r = run_cycle(cfg(), snapshot(), FakeTmdb(), None, None, today=TODAY, recommended=recommended())[0]
+-+    text = render_cycle(cfg(), [dataclasses.replace(r, llm=llm_stats)], "2026-12-07", False)
+-+    return next(l for l in text.splitlines() if l.startswith(f"| {LANE_TITLES[r.lane]} |"))
+-+
+-+
+-+def test_report_cell_with_and_without_model():
+-+    base = {"asked": 30, "resolved": 20, "survived_filters": 9, "picked": 2, "error": None}
+-+    assert _report_row({**base, "model": "claude-haiku-5-5"}).endswith(
+-+        "30 / 20 / 9 / 2 (answered by Claude Haiku 5.5 (cloud)) |")
+-+    assert _report_row({**base, "model": "cached"}).endswith("30 / 20 / 9 / 2 (cached answer) |")
+-+    assert _report_row(base).endswith("| 30 / 20 / 9 / 2 |")                  # old run, "given" stats: unchanged
+-+    assert _report_row({**base, "model": None}).endswith("| 30 / 20 / 9 / 2 |")
+-+    assert _report_row({"error": "disabled"}).endswith("| off |")
+-+    assert "answered" not in _report_row({**base, "error": "unavailable", "model": None})
+-+    assert _report_row({**base, "error": "unavailable"}).endswith("| failed (unavailable) |")
+-+
+-+
+-+def test_llm_disabled_has_no_model_key_and_report_says_off(tmp_path):
+-+    from cycle_fixture import TODAY, FakeTmdb, recommended, snapshot
+-+    from recommender.pipeline import run_cycle
+-+    res = run_cycle(cfg(), snapshot(), FakeTmdb(), None, None, today=TODAY, recommended=recommended())
+-+    assert res and all("model" not in r.llm and r.llm["error"] == "disabled" for r in res)
+-+    from recommender.report import LANE_TITLES, render_cycle
+-+    text = render_cycle(cfg(), res, "2026-12-07", False)
+-+    rows = [l for l in text.splitlines() if any(l.startswith(f"| {LANE_TITLES[r.lane]} |") for r in res)]
+-+    assert len(rows) == len(res) and all(l.endswith("| off |") for l in rows)
+-+    assert "answered" not in text and "cached answer" not in text
+-+
+-+
+-+def test_replay_and_preview_make_no_llm_call(tmp_path, monkeypatch):
+-+    """Recorded suggestions are used as given: no httpx.post at all (home-ai or otherwise)."""
+-+    from test_replay import recorded_run
+-+    from cycle_fixture import fixture_transport
+-+    from recommender.explain import replay
+-+    from recommender.preview import preview
+-+
+-+    d, run, live = recorded_run(tmp_path)
+-+    boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError("httpx.post called"))
+-+    monkeypatch.setattr(llmmod.httpx, "post", boom)
+-+    monkeypatch.setattr(httpx, "post", boom)
+-+    assert replay(d, run).identical
+-+    t = Tmdb("k", d, transport=fixture_transport([]), retries=0)
+-+    out = preview(d, cfg(), t, add={"kind": "seed_genre", "genre_id": 18})
+-+    assert out["lanes"]
+-+
+-+
+-+def test_backfill_makes_no_llm_call_and_uses_the_cache(tmp_path, monkeypatch):
+-+    import test_backfill as tb
+-+    from recommender.backfill import SourceDB, backfill_run
+-+    target, b29, b7, picks, c = tb.world(tmp_path, llm=tb._llm_answer)
+-+    boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError("httpx.post called"))
+-+    monkeypatch.setattr(llmmod.httpx, "post", boom)
+-+    monkeypatch.setattr(httpx, "post", boom)
+-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c)
+-+    assert rep["matched_all"], rep
+-+    inputs = json.loads(target.conn.execute("SELECT inputs FROM run_input WHERE run_id = 1").fetchone()[0])
+-+    assert all(v["stats"]["model"] == "cached" for v in inputs["llm"].values())     # recorded as the cached answer
+-+
+-+
+-+def test_cached_answer_from_the_old_model_name_is_not_reused(tmp_path, monkeypatch):
+-+    """The cache key includes llm.model: after the switch to home-ai, last week's qwen-keyed answer is not
+-+    served; the engine asks home-ai afresh (and the new answer is then cached under the new key)."""
+-+    d = DB(tmp_path / "e.db")
+-+    old = cfg()
+-+    old.llm.model = "qwen3.6-35b-a3b"
+-+    p1 = Post(chat("qwen3.6-35b-a3b"))
+-+    monkeypatch.setattr(llmmod.httpx, "post", p1)
+-+    LlmSource(old, "key", d, tmdb(d)).suggestions("movie", profile())
+-+    assert [b["model"] for b in p1.bodies] == ["qwen3.6-35b-a3b"]
+-+    p2 = Post(chat("claude-haiku-5-5"))
+-+    monkeypatch.setattr(llmmod.httpx, "post", p2)
+-+    new = cfg()
+-+    new.llm.model = "home-ai"
+-+    _, stats = LlmSource(new, "key", d, tmdb(d)).suggestions("movie", profile())
+-+    assert [b["model"] for b in p2.bodies] == ["home-ai"] and stats["model"] == "claude-haiku-5-5"
+-+    p3 = Post()
+-+    monkeypatch.setattr(llmmod.httpx, "post", p3)
+-+    _, stats = LlmSource(new, "key", d, tmdb(d)).suggestions("movie", profile())
+-+    assert p3.bodies == [] and stats["model"] == "cached"
+-+
+-+
+-+def test_backfill_of_a_run_made_under_the_old_model_name(tmp_path, monkeypatch):
+-+    """A backup from before T12 holds its LLM answers under the old model name: the cache-only source finds them."""
+-+    import test_backfill as tb
+-+    from recommender.backfill import SourceDB, backfill_run
+-+    real = tb.cfg
+-+
+-+    def old_cfg(**over):
+-+        c = real(**over)
+-+        c.llm.model = "qwen3.6-35b-a3b"
+-+        return c
+-+    monkeypatch.setattr(tb, "cfg", old_cfg)
+-+    target, b29, b7, picks, c = tb.world(tmp_path, llm=tb._llm_answer)
+-+    now = real()
+-+    now.urls.litellm = c.urls.litellm
+-+    assert now.llm.model == "home-ai"
+-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", now)
+-+    assert rep["matched_all"], rep
+-+
+-+
+-+def test_why_page_llm_note_with_a_home_ai_era_run_input(tmp_path):
+-+    """facts._llm_note reads suggestions only: stats carrying `model` (or an older run without it) change nothing."""
+-+    from recommender.explainer.facts import _llm_note
+-+    d = DB(tmp_path / "e.db")
+-+    run = d.start_run("run")
+-+    for stats in ({"resolved": 1, "model": "claude-haiku-5-5"}, {"resolved": 1, "model": "cached"}, {"resolved": 1}):
+-+        d.conn.execute("DELETE FROM run_input")
+-+        d.conn.execute("INSERT INTO run_input (run_id, config_hash, config, inputs) VALUES (?, 'h', '{}', ?)",
+-+                       (run, json.dumps({"llm": {"movie": {"suggestions": [{"result": {"id": 77}, "why": "a quiet drama"}],
+-+                                                           "stats": stats}}})))
+-+        assert _llm_note(d, run, "movie", 77) == "a quiet drama"
+-+        assert _llm_note(d, run, "movie", 78) == "not recorded"
+-+
+-+
+-+
+-+# --- T12 review ----------------------------------------------------------------------------------------
+-+
+-+class PostWithHeader(Post):
+-+    def __init__(self, answer, header):
+-+        super().__init__(answer)
+-+        self.header = header
+-+
+-+    def __call__(self, url, json=None, headers=None, timeout=None):
+-+        self.bodies.append(json)
+-+        h = {"x-litellm-model-api-base": self.header} if self.header else {}
+-+        return httpx.Response(200, json=self.answers.pop(0), headers=h, request=httpx.Request("POST", url))
+-+
+-+
+-+@pytest.mark.parametrize("header,label", [
+-+    ("http://192.168.1.20:8080/v1", "the desktop model (Qwen 3.6)"),
+-+    ("https://api.anthropic.com", "Claude Haiku 5.5 (cloud)"),
+-+    (None, "provider chosen by LiteLLM")])
+-+def test_provider_label_from_the_api_base_header(tmp_path, monkeypatch, header, label):
+-+    """LiteLLM may report the alias home-ai as the model (R4): the label comes from the api base, as in the
+-+    explainer; only the label is kept, never the (LAN) address."""
+-+    d = DB(tmp_path / "e.db")
+-+    monkeypatch.setattr(llmmod.httpx, "post", PostWithHeader(chat("home-ai"), header))
+-+    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
+-+    assert stats["model"] == "home-ai" and stats["provider"] == label
+-+    assert "192.168" not in json.dumps(stats)
+-+    from recommender.report import _answered
+-+    assert _answered(stats["model"], stats["provider"]) == f"answered by {label}"
+-+
+-+
+-+def test_nomination_prompt_has_no_usernames_or_ids():
+-+    """The prompt may now reach a cloud model (spec §5 change): titles, years, genres and counts only."""
+-+    from recommender.profile import SeedViewer
+-+    seed = Seed(987654, "movie", "A", 2000, 1.0, 1, 1, 1.0, ["Drama"], "en")
+-+    seed.viewers = [SeedViewer(user_name="alice_private", plex_user_id=123456789, finished=True, engagement=1.0)]
+-+    assert seed.viewers[0].user_name == "alice_private"           # the name really is on the seed
+-+    p = TasteProfile("movie", "2026-11-29", 1, {"Drama": 1.0}, {"en": 1.0}, {}, 0.0, {}, [1.0], seeds=[seed])
+-+    text = llmmod.build_prompt("movie", p, 30) + llmmod.SYSTEM
+-+    for banned in ("alice_private", "123456789", "987654"):
+-+        assert banned not in text, banned
+diff --git a/docs/team/pick-explainer/tasks.md b/docs/team/pick-explainer/tasks.md
+index 952c580..4332b3c 100644
+--- a/docs/team/pick-explainer/tasks.md
++++ b/docs/team/pick-explainer/tasks.md
+@@ -33,3 +33,7 @@ Deploy rules (console-feedback plan, start-up style): one go-ahead per deploy (g
+ 
+ - [ ] T13: [OPS, owner go-ahead given 2026-12-01] Deploy: shared key, console explainer, engine model switch, backfill (files: smarthomeserver `media.yaml` (console env + comment), `.env.orig` (comment on `RECOMMENDER_LITELLM_API_KEY`), `ops-log.md`, `docs/services.md`, `docs/media.md`, `docs/recommendation-engine-design.md` (risk rows); local-ai `README.md` (the key's users); nuc8-2 `config.yaml` (`llm.model: home-ai`, `explain:`); AC: E5.2, E7.2, G1, G2; done when: plan §5 steps 1-8 are done in order: the owner widened key `plex-recommender` to `home-ai` with the larger budget **before** the config change (`/key/info` checked); backup taken; the console runs `<sha>` with `LITELLM_API_KEY` from `RECOMMENDER_LITELLM_API_KEY`; the engine was restarted on the same image outside Monday ~10:00 and reads `llm.model: home-ai`; `user_version` 6; smoke and the Hold check passed with their labels (R3-R6 results recorded in this file); "Write missing explanations now" wrote the ~39 existing live picks, or the reasons are listed; ops-log entry written. Step 9 (next Monday's report shows the answering model per lane and "N of N written") is checked afterwards and noted here) From the T12 review: step 9 confirms the Monday report's "answered by …" names a real provider (not "provider chosen by LiteLLM"); R4/R5 are checked in step 7. Kill switch: `llm: {model: qwen3.6-35b-a3b}` (removing the line no longer reverts). **Deployed 2026-12-03 (ba10f98):** steps 1-6, 8, 10 done (key has home-ai, $10/30d; backup engine-backup-20261203-pre-explainer.db; config llm.model home-ai + explain on; both services on ba10f98; v6; healthz 200; smoke 55 s by the desktop's Qwen; backfill: 32/32 with a row, 25 shown, 7 withheld (source_missing + digit after the retry), About 21 ok / 8 unknown film / 3 withheld). R4 confirmed: LiteLLM reports `home-ai` as the model; the api-base header gives the right label. **Open:** step 7 (fallback check with the desktop on Hold) and step 9 (Mon 7 Dec report names the answering model; N of N written).
+ - [ ] T14: Docs and handoff (files: `README.md` (explain config, the shared key, `home-ai` only), `docs/team/HANDOFF.md`, `CLAUDE.md` (current-state pointer if needed), console-feedback `plan.md` §2.2 (v6 numbering) and §2.9 (the console now holds the shared LiteLLM key), `docs/team/pick-explainer/spec.md` (plan §8 edits, if not done before T8); AC: none directly (support); done when: setup, the `explain:` keys, the kill switch, the "only `home-ai`, display fallback" rule and the 4-week X6 check-in date are documented; HANDOFF names what's next) From the T7 review: the README warns that the engine also validates `explain:` once T12's image ships (a bad value stops the engine loading), and uses the names `enabled`, `batch_window_h`, `daily_limit` (1..100). Owner decision 2026-12-02 (plan §8, option A): reword spec E2.2 and E2.9 for the separate viewer line.
++
++## Phase E: tuning after launch
++
++- [ ] T15: Prompt v2: placeholder words taken back, `{sources}`, and the prose About part (owner decision 6, plan §7) (files: `src/recommender/explainer/prompt.py` (`PROMPT_VERSION` 2, `adopt_tokens`, `{sources}` in the view and examples, `ABOUT_SYSTEM`, `about_facts(payload=...)`), `explainer/render.py` (`{sources}` token; no doubled full stop after a title ending in one), `explainer/check.py` (sentence end checked on the rendered field; `ABOUT_MAX_WORDS` 115; `check_about(other_years=...)`), `explainer/generate.py`, `explainer/service.py`, `console/templates/_explanation.html` (About label), `tests/test_explain_tuning.py`, existing explainer tests; done when: on the 32 live payloads (replayed in the console container on a copy of the DB, nothing written) the why part passes on the first answer far more often than in the backfill (0/32 first-pass: the model typed placeholder words every time) and About writes most picks with no real-person names. Measured 2026-12-03: why first pass 60/64 (the 4 misses half-typed `{higher_ranked}`, since covered by `adopt_tokens`); About 30/32 ok, 0 people named, 2 withheld (length, an engine word))
+diff --git a/docs/team/pick-explainer/test-results.md b/docs/team/pick-explainer/test-results.md
+index 665bf49..f53e25d 100644
+--- a/docs/team/pick-explainer/test-results.md
++++ b/docs/team/pick-explainer/test-results.md
+@@ -25,3 +25,26 @@ Untested criteria (and why):
+ - What LiteLLM actually reports in `model` on a fallback answer (R4): unverified by design; tests use invented model names.
+ Re-run after review fixes (main session): see count above in the commit; provider label from the api-base header (stats['provider'], label only); labels moved to recommender/model_labels.py; backfill's cache-only source also looks under the pre-T12 model name (the tester's strict xfail now passes, marker removed); privacy guard on the nomination prompt; misnamed test renamed; kill-switch wording fixed.
+ Final (main session, after PASS): 2013 passed + 1 xfail at the re-check; the privacy test made unconditional, a stale docstring and an unused import fixed.
++
++---
++
++Task: T15    Date: 2026-12-02    Result: PASS
++Suite: 2072 passed, 1 xfailed (2073 collected)  (command: uv run pytest -q, 4m08s)
++New/changed tests (all in tests/test_explain_tuning.py; tests only, no src change):
++- test_awkward_titles_round_trip_through_adopt[12 titles] — regex specials ("Re:ZERO -...-", "Fate/strange Fake", parentheses/brackets, "?", "+", "$", backslash, "|", ".*^", braces, accents, "%"): adopt never raises, typed pick/link words become {pick}/{seed1_link}, rendered page unchanged.
++- test_awkward_seed_title_inside_typed_link_words[12] — a seed title with specials inside typed link/shared words is adopted as {seed1_link}/{seed1_shared}.
++- test_title_equal_to_a_source_phrase, test_title_substring_of_another_placeholders_words, test_overlapping_values_longest_first_and_no_partial_word_hits, test_two_placeholders_with_the_same_words_first_wins — overlap: longest words win, whole words only, first placeholder wins a tie, rendered words unchanged.
++- test_adopt_is_idempotent_and_never_touches_existing_tokens, test_adopt_leaves_other_fields_and_non_strings_alone.
++- test_adopt_never_makes_viewer_tokens_or_changes_rendered_words[7 fact variants] and test_adopt_property_with_awkward_titles — seeded random fuzz (no hypothesis installed): no {seedN_finished/engaged} ever produced; render_why(adopt(f)) plain text == render_why(f) plain text for fields without stray braces.
++- test_write_why_adopts_on_the_retry_path, test_write_why_retry_near_copy_still_withheld — adopt applies to the retry answer (2 calls, stored as tokens); a near copy on the retry is still withheld.
++- test_about_facts_never_hold_viewers_ranks_or_scores, test_about_facts_without_payload_and_malformed_seed_fields — About facts keys fixed; no viewer names, ranks, weights, links or refs in the model's message; bad years/blank overviews/None genres handled.
++- test_service_passes_payload_to_about_facts — service-level: about_facts gets the facts payload; the About request carries compare_with of at most 2 heaviest seeds and no viewer/selection fields.
++Failures: none in the final run. Three of my first drafts failed because the tests were wrong, not the source: (a) wrong expected string for "Harbour Lights Returning" (whole-word hit on "Harbour Lights" is correct); (b) a title containing literal braces ("{Brace} Title"): the typed version's own braces are dropped as unknown tokens by render, so equivalence cannot hold for the unadopted side (adopted side renders the title whole, which is better); excluded from the property, asserted separately.
++Observation (not a bug): a title that contains braces typed by the model is adopted to {pick} and so renders correctly; stray braces in model text are out of the property's scope.
++Untested criteria (and why):
++- The "done when" live replay (60/64 first pass, About 30/32) is a live-container measurement; not reproducible without the live model.
++- About prose quality / "no real person" is prompt behaviour; only the prompt text and the check (existing tests) are covered.
++
++## T15 re-run after the review fixes (main session, 2026-12-03)
++
++`uv run pytest -q`: 2091 passed, 1 xfailed (4m13s). New: tests/test_explain_t15_review.py (predicate tokens only after {pick}/it with no other title in the sentence, fields ending on a title's full stop, no doubled full stop, the conditional {sources} rule, about_person, the About label).
+diff --git a/src/recommender/console/templates/_explanation.html b/src/recommender/console/templates/_explanation.html
+index d3c838f..9d5fed7 100644
+--- a/src/recommender/console/templates/_explanation.html
++++ b/src/recommender/console/templates/_explanation.html
+@@ -17,7 +17,7 @@
+   {%- elif e.write %} hx-post="{{ e.base }}/explanation/write" hx-trigger="load" hx-swap="outerHTML"{% endif %}>
+   {% if e.about %}
+   <h2>About the film</h2>
+-  <p class="muted small">About the film: the model's own description, not checked against the records · {{ e.about.label }}</p>
++  <p class="muted small">About the film: the model's own description{% if e.about.compares %} and comparison with the seed titles{% endif %}, not checked against the records · {{ e.about.label }}</p>
+   <p class="about">{{ e.about.text }}</p>
+   {{ flag("about", e.about) }}
+   {% endif %}
+@@ -26,7 +26,7 @@
+   {% if e.why %}
+   <p class="why">{{ segs(e.why.segments) }}</p>
+   {% if e.why.viewers %}<p class="viewers"><span class="muted">From the viewing records:</span> {{ segs(e.why.viewers) }}</p>{% endif %}
+-  <p class="muted small">{{ e.why.label }}{% if e.why.stale %} · <span class="gap">Written from an older version of the facts</span>{% endif %}</p>
++  <p class="muted small">{{ e.why.label }}{% if e.why.stale %} · <span class="gap">Written from an older version of the facts or the explainer</span>{% endif %}</p>
+   <details class="basis"><summary>Based on</summary><ul>{% for line in e.why.based_on %}<li>{{ line }}</li>{% endfor %}</ul></details>
+   {{ flag("why", e.why) }}
+   {% endif %}
+diff --git a/src/recommender/console/views_explain.py b/src/recommender/console/views_explain.py
+index 6243386..2e64f23 100644
+--- a/src/recommender/console/views_explain.py
++++ b/src/recommender/console/views_explain.py
+@@ -47,7 +47,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
+ from ..db import DB
+ from ..explain import explain
+ from ..explainer import render, store
+-from ..explainer.facts import based_on, build_facts
++from ..explainer.facts import UNTITLED, based_on, build_facts
+ from ..explainer.labels import UNKNOWN as UNKNOWN_LABEL
+ from ..explainer.service import OUR_SIDE
+ from ..feedback.schedule import TZ
+@@ -107,8 +107,14 @@ def _why_part(row: dict[str, Any], stale: bool) -> dict[str, Any] | None:
+ def _about_part(row: dict[str, Any], on: bool) -> dict[str, Any] | None:
+     if not on or row["about_status"] not in ("ok", "unknown_film") or not row["about_text"]:
+         return None
+-    return {"text": row["about_text"],
+-            "label": _label(row.get("about_label"), row["created_at"], "from the model's general knowledge")}
++    payload = _loads(row.get("based_on"))
++    seeds = isinstance(payload, dict) and any(isinstance(s, dict) and s.get("title") not in (None, "", UNTITLED)
++                                              for s in payload.get("seeds") or [])
++    # v1 About rows had no overviews and no comparison; the fixed "no description" sentence compares nothing
++    v2 = (row.get("prompt_version") or 0) >= 2 and row["about_status"] == "ok"
++    basis = ("from TMDB's overviews and the model's general knowledge" if v2 else "from the model's general knowledge")
++    return {"text": row["about_text"], "compares": v2 and seeds,
++            "label": _label(row.get("about_label"), row["created_at"], basis)}
+ 
+ 
+ def explanation_context(db: DB, svc: Any, x: dict[str, Any], *, base: str, now: float, t0: float | None = None,
+diff --git a/src/recommender/explainer/check.py b/src/recommender/explainer/check.py
+index 7f35b04..43217ec 100644
+--- a/src/recommender/explainer/check.py
++++ b/src/recommender/explainer/check.py
+@@ -51,9 +51,10 @@ CODE_WORDS = {
+     "about_engine": "the About part talked about the engine, the picks or the people here",
+     "about_shape": "the About part was too long, empty or used placeholders",
+     "about_year": "the About part gave a year that doesn't match the title (perhaps a different film)",
++    "about_person": "the About part named a director, creator, writer or actor (it names no real person)",
+ }
+ WHY_MAX_WORDS = 130
+-ABOUT_MAX_WORDS = 70
++ABOUT_MAX_WORDS = 115
+ CASELESS_MIN = 5          # name parts this long also match in any case ("marisol"); shorter ones (Will, May) only as written
+ PART_MIN = 3              # each part of a multi-word name ("Marisol" of "Marisol Vega") counts as the name
+ 
+@@ -96,9 +97,18 @@ _BULLET = re.compile(r"^\s*(#|[-*•]|\d+[.)])\s")
+ _SEED_WORDS = re.compile(r"\b(seeds?|lineage)\b", re.I)
+ _ABOUT_ENGINE = re.compile(r"\b(seeds?|pick(s|ed)?|server|recommend\w*|scores?|rank\w*|slots?|rules?|pin(s|ned)?|trending"
+                            r"|engine|viewers?|people here|finished|household|friends|group|plex|llm)\b", re.I)
++# Who made it or is in it, never a character's job or an ordinary word ("a struggling writer", "under the stars")
++_ABOUT_PERSON = re.compile(r"\b(directed by|written by|created by|produced by|from (the )?(director|creator|writer|showrunner)s?"
++                           r"|director|screenwriter|showrunner|starring|stars \w+( \w+)? as|co-?stars?)\b", re.I)
+ _YEAR = re.compile(r"\b(1[89]\d\d|20\d\d)\b")
+ _SENTENCES = re.compile(r"[^.!?;]+")
+ _SEED_TOKEN = re.compile(r"\{seed([1-9])(?:_(link|shared))?\}")
++# Tokens that render as a predicate about the pick ("is trending this week", "is recommended from X on TMDB",
++# "shares Drama with X"): each must follow "{pick} " or "it "/"It ", with no other title earlier in its sentence,
++# so they can never be said of another title ("{runner1} {sources}", "{seed2}, and it {sources}"; T15 review).
++_PREDICATE = re.compile(r"\{(sources|seed[1-9]_link|seed[1-9]_shared)\}")
++_AFTER_PICK = re.compile(r"(?:\{pick\}|\b[Ii]t)\s$")
++_OTHER_TITLE = re.compile(r"\{(seed[1-9]|runner[1-9]|higher_ranked)\}")
+ PLACEHOLDER = "\x00"
+ # No months or weekdays (T6 re-review): the model has no dates of its own; a rule's date comes from {ruleN}.
+ 
+@@ -314,6 +324,7 @@ def findings_why(fields: Any, payload: dict[str, Any], names: set[str]) -> list[
+             elif value is None:
+                 add("token_absent", m.group(0))
+         free = render.TOKEN.sub(PLACEHOLDER, text)
++        shown = render.plain(render.field_segments(text, payload)).rstrip()   # a title may end the sentence ("Your Name.")
+         checks = [
+             ("token_unknown", re.search(r"[{}]", free)),
+             ("shape", re.search(r"[\n\r]", raw) or _BULLET.search(raw)),
+@@ -326,7 +337,7 @@ def findings_why(fields: Any, payload: dict[str, Any], names: set[str]) -> list[
+             ("raw_key", _SNAKE.search(free) or _RAW_WORDS.search(free)),
+             ("gap", _GAP_WORDS.search(free)),
+             ("claim", _ADDITIVE.search(free) or _TIME.search(_TRENDING_PHRASE.sub(" ", free))),
+-            ("shape", None if re.search(r"[.!?][)\]’”]?$", text.rstrip()) else re.search(r".{0,12}$", text.rstrip())),
++            ("shape", None if re.search(r"[.!?][)\]’”]?$", shown) else re.search(r".{0,12}$", shown)),
+         ]
+         for code, m in checks:
+             if m:
+@@ -339,11 +350,19 @@ def findings_why(fields: Any, payload: dict[str, Any], names: set[str]) -> list[
+             add("claim", c)
+         if f == "main" and (lab := next((lab for lab in labels if lab != top and lab in free.lower()), None)):
+             add("main_factor", lab)
++        for m in _PREDICATE.finditer(text):
++            sentence = re.split(r"[.!?]\s", text[:m.start()])[-1]
++            own = re.match(r"seed([1-9])_", m.group(1))   # "{pick} is close to {seed1}: it {seed1_shared}" is fine
++            others = [t for t in _OTHER_TITLE.findall(sentence) if not (own and t == f"seed{own.group(1)}")]
++            if not _AFTER_PICK.search(sentence) or others:
++                add("claim", text[max(0, m.start() - 30):m.end()].strip())
+         if render.no_seed_sentence(payload) and (m := _SEED_WORDS.search(free)):
+             add("no_seed", m.group(0))
+         if f == "gaps" and not _has_gaps(payload):
+             add("gap", "a gaps text when nothing is missing")
+-    joined = " ".join(normalise(t) for _, t in render.used_fields(fields, payload))   # in render order
++    # in render order; a field that ends on a title with its own full stop ("Your Name.") still ends a sentence
++    joined = " ".join(t if re.search(r"[.!?][)\]’”]?$", t) else t + "."
++                      for t in (normalise(t).rstrip() for _, t in render.used_fields(fields, payload)))
+     for code, found in (("similarity", _similarity_found(joined)), ("claim", _strength_found(joined)),
+                         ("claim", _fragment_found(joined))):
+         if found:
+@@ -365,9 +384,12 @@ def check_why(fields: Any, payload: dict[str, Any], names: set[str]) -> list[str
+     return sorted({code for code, _ in findings_why(fields, payload, names)})
+ 
+ 
+-def check_about(answer: Any, *, year: int | None, names: set[str]) -> list[str]:
++def check_about(answer: Any, *, year: int | None, names: set[str], other_years: tuple[int, ...] = ()) -> list[str]:
+     """The failure codes for the About part. `{"known": false}` passes (it renders the fixed sentence).
+-    `names`: `known_names` plus the payload's names (T8)."""
++    `names`: `known_names` plus the payload's names (T8). `other_years`: the compared titles' years, which the
++    text may give for them (a year near none of them suggests a different film). The check can't tell which
++    title a year is given for, so "this 2019 film" passes when a compared title is from 2019 (the prompt asks
++    for no years at all)."""
+     if not isinstance(answer, dict) or not isinstance(answer.get("known"), bool):
+         return ["about_shape"]
+     if not answer["known"]:
+@@ -383,7 +405,10 @@ def check_about(answer: Any, *, year: int | None, names: set[str]) -> list[str]:
+         codes.add("about_viewer")
+     if _ABOUT_ENGINE.search(text):
+         codes.add("about_engine")
+-    if isinstance(year, int) and any(abs(int(y) - year) > 1 for y in _YEAR.findall(text)):
++    if _ABOUT_PERSON.search(text):
++        codes.add("about_person")
++    known_years = [y for y in (year, *other_years) if isinstance(y, int)]
++    if isinstance(year, int) and any(all(abs(int(y) - k) > 1 for k in known_years) for y in _YEAR.findall(text)):
+         codes.add("about_year")
+     return sorted(codes)
+ 
+diff --git a/src/recommender/explainer/generate.py b/src/recommender/explainer/generate.py
+index c589385..8e1d768 100644
+--- a/src/recommender/explainer/generate.py
++++ b/src/recommender/explainer/generate.py
+@@ -1,7 +1,7 @@
+ """One unit's model work (plan §2.4): the About call, the why call and at most one corrective retry, all to
+ `home-ai`, each checked. No storage here: the service (T8) claims the unit before and writes the result after.
+ 
+-- `write_why`: the why call; if the checks withhold it, one retry with the reasons and offending words; if that
++- `write_why`: the why call (the model's exact copies of placeholder words taken back as placeholders first); if the checks withhold it, one retry with the reasons and offending words; if that
+   is withheld too, the why part is withheld with both sets of codes. No answer (timeout, error, budget...) on
+   the first call means no text at all; on the retry, the first answer's codes stand (withheld).
+ - `write_about`: one call; `{"known": false}` renders the fixed sentence; a failing check withholds the part.
+@@ -48,8 +48,9 @@ def _t(timeout_s: Timeout) -> float:
+     return max(0.0, timeout_s() if callable(timeout_s) else timeout_s)
+ 
+ 
+-def _fields(a: Answer) -> dict[str, Any]:
+-    return a.data if isinstance(a.data, dict) else {}
++def _fields(a: Answer, payload: dict[str, Any]) -> dict[str, Any]:
++    """The answer's fields with exact copies of placeholder words taken back as placeholders (`prompt.adopt_tokens`)."""
++    return prompt.adopt_tokens(a.data, payload) if isinstance(a.data, dict) else {}
+ 
+ 
+ def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout_s: Timeout) -> WhyResult:
+@@ -57,9 +58,10 @@ def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout
+     first = llm.ask(msgs, timeout_s=_t(timeout_s))
+     if not first.ok:
+         return WhyResult("no_answer", kind=first.kind, calls=1)
+-    found = check.findings_why(_fields(first), payload, names)
++    f1 = _fields(first, payload)
++    found = check.findings_why(f1, payload, names)
+     if not found:
+-        return WhyResult("ok", fields=_fields(first), segments=render.render_why(_fields(first), payload),
++        return WhyResult("ok", fields=f1, segments=render.render_why(f1, payload),
+                          model=first.model, label=first.label, calls=1)
+     codes = sorted({c for c, _ in found})
+     if callable(timeout_s) and _t(timeout_s) < MIN_RETRY_S:   # a unit's deadline with no time left for a retry
+@@ -67,10 +69,11 @@ def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout
+     second = llm.ask(prompt.retry_messages(msgs, first.raw, check.describe_findings(found)), timeout_s=_t(timeout_s))
+     if not second.ok:
+         return WhyResult("withheld", codes=codes, kind=second.kind, model=first.model, label=first.label, calls=2)
+-    again = check.check_why(_fields(second), payload, names)
++    f2 = _fields(second, payload)
++    again = check.check_why(f2, payload, names)
+     if again:
+         return WhyResult("withheld", codes=codes, retry_codes=again, model=second.model, label=second.label, calls=2)
+-    return WhyResult("ok", fields=_fields(second), segments=render.render_why(_fields(second), payload),
++    return WhyResult("ok", fields=f2, segments=render.render_why(f2, payload),
+                      codes=codes, model=second.model, label=second.label, calls=2)
+ 
+ 
+@@ -78,7 +81,8 @@ def write_about(llm: LiteLlm, facts: dict[str, Any], names: set[str], *, timeout
+     a = llm.ask(prompt.about_messages(facts), timeout_s=_t(timeout_s))
+     if not a.ok:
+         return AboutResult("no_answer", kind=a.kind)
+-    codes = check.check_about(a.data, year=facts.get("year"), names=names)
++    others = tuple(c["year"] for c in facts.get("compare_with") or [] if isinstance(c.get("year"), int))
++    codes = check.check_about(a.data, year=facts.get("year"), names=names, other_years=others)
+     if codes:
+         return AboutResult("withheld", codes=codes, model=a.model, label=a.label)
+     if not a.data.get("known"):
+diff --git a/src/recommender/explainer/prompt.py b/src/recommender/explainer/prompt.py
+index f3431da..9deec57 100644
+--- a/src/recommender/explainer/prompt.py
++++ b/src/recommender/explainer/prompt.py
+@@ -9,8 +9,12 @@ Left out on purpose: the template reason ("Because Sam and 4 others finished X":
+ withhold; the page shows it anyway), viewer names (code writes the viewer sentences), overviews, years, dates
+ and ids. The rules in the system prompt are the ones `check.py` enforces.
+ 
+-**About** (`about_messages`): title, original title, year and kind only: no facts, no names, no overview, so
+-the model describes the film from its general knowledge, or says it doesn't know it.
++**About** (`about_messages`): title, original title, year and kind, plus the titles and years of at most two
++seed titles (`compare_with`), each with its TMDB overview and genres: no viewer names, scores or reasons. The
++model writes a short prose paragraph describing the film and comparing it with those titles (owner decision
++2026-12-03: the why part stays grounded; qualitative comparison lives here, labelled as the model's own). Story
++details come from the overviews and tone from the model's knowledge; it names no real person (a 2026-12-03
++trial without overviews got directors, creators and recent titles wrong).
+ 
+ **Retry** (`retry_messages`): the first answer plus what was withheld and why, in plain words with the
+ offending words (`check.describe_findings`). One retry, to `home-ai` again.
+@@ -19,13 +23,15 @@ offending words (`check.describe_findings`). One retry, to `home-ai` again.
  from __future__ import annotations
  
-+import hashlib
  import json
- import logging
- import sqlite3
-@@ -118,6 +119,9 @@ class _LlmMiss(Exception):
-     pass
++import re
+ from typing import Any
+ 
+ from ..clients.tmdb import cached_details
+ from ..explain import SLOT_WORDS, SOURCE_WORDS
+ from . import render
++from .facts import UNTITLED
+ 
+-PROMPT_VERSION = 1                                  # stored with every explanation (explanation.prompt_version INT)
++PROMPT_VERSION = 2                                  # stored with every explanation (explanation.prompt_version INT)
+ MAX_RULES = 3
+ 
+ # Every word in NEVER_USE is withheld by check.py (a test keeps the two in step); the two source phrases that
+@@ -37,19 +43,20 @@ NEVER_USE = ("people, viewers, audience, household, family, friends, everyone, a
+              "today; too, also, again, both, same, plus, as well, either; missing, not recorded; similar, like, alike, "
+              "echoes; directed, starring, cast, stars, award, classic, cult, critics")
+ 
+-EXAMPLE_SEEDS = ('{"main": "{pick} was picked mainly for {top_factor}.", "lineage": "{pick} {seed1_link}, and it '
+-                 '{seed1_shared}.", "selection": "It was {rank} and became {order}, in {slot}.", "gaps": null}')
+-EXAMPLE_NO_SEEDS = ('{"main": "{pick} is trending this week.", "lineage": null, "selection": "It was {rank} and became '
+-                    '{order}, in {slot}.", "gaps": null}')
+-EXAMPLE_GAPS = '{"main": "{pick} was {rank}.", "lineage": null, "selection": null, "gaps": "The records say: {gaps}."}'
++EXAMPLE_SEEDS = ('{"main": "{pick} {sources}, and it was picked mainly for {top_factor}.", "lineage": "{pick} '
++                 '{seed1_link}, and it {seed1_shared}.", "selection": "It was {rank} and became {order}, in {slot}.", '
++                 '"gaps": null}')
++EXAMPLE_NO_SEEDS = ('{"main": "{pick} {sources}.", "lineage": null, "selection": "It was {rank} and became {order}, in '
++                    '{slot}.", "gaps": null}')
++EXAMPLE_GAPS = ('{"main": "{pick} {sources}.", "lineage": null, "selection": "It was {rank}.", "gaps": "The records say: '
++                '{gaps}."}')
+ 
+ WHY_SYSTEM = f"""You explain, in a few plain sentences, why one film or series was picked for a shared Plex library. You work only from the recorded facts you are given.
+ 
+ Return one JSON object: {{"main": "...", "lineage": "..." or null, "selection": "..." or null, "gaps": "..." or null}}
+ 
+ How to write:
+-- Your own words only connect placeholders. Every title, rank, order, slot, link, shared genre, rule and missing record comes from a placeholder in the "placeholders" list. Copy placeholders exactly, with their braces, e.g. {{pick}}. Use only the placeholders listed; each is shown with the words it becomes, so write sentences that read well with those words.
+-- Name every source in "sources" with its exact words, e.g. "It is trending this week." or "It is highly rated in a favourite genre."; don't reword them.
++- Your own words only connect placeholders. Every title, source, rank, order, slot, link, shared genre, rule and missing record comes from a placeholder in the "placeholders" list. Write the placeholder itself, with its braces, e.g. {{pick}}, never the words it stands for. Use only the placeholders listed; each is shown with the words it becomes, so write sentences that read well with those words.
+ - Never type a title, a name, a number, a date or a capitalised word other than a genre, a language, a library name, TMDB or LLM.
+ - Never write about people. The page adds who finished the seed titles itself.
+ - No outside knowledge: nothing about directors, actors, plot or reputation.
+@@ -57,7 +64,8 @@ How to write:
+ - Never use these words: {NEVER_USE}.
+ 
+ The fields:
+-- main: one sentence with the main reason. If {{top_factor}} is listed you may name it; name no other scoring factor.
++- main: one sentence. If {{sources}} is listed, it starts "{{pick}} {{sources}}" (that names every source); otherwise it says what the records show, e.g. "{{pick}} was {{rank}}.". If {{top_factor}} is listed you may add it, as in the examples; name no other scoring factor.
++- {{sources}}, {{seedN_link}} and {{seedN_shared}} always describe the pick: write them right after "{{pick}} " or a sentence-opening "It ", never after another title.
+ - lineage: how the seed titles connect to the pick, as "{{pick}} {{seed1_link}}." and "It {{seed1_shared}}.". If there are no {{seedN}} placeholders, lineage is null and you never write "seed" or "lineage" or say what didn't lead to it (the page adds that sentence).
+ - selection: where it ranked and how it was chosen, using {{rank}}, {{order}}, "in {{slot}}", {{higher_ranked}}. null if none are listed.
+ - gaps: only when {{gaps}} is listed, exactly "The records say: {{gaps}}." Otherwise null. Never say anywhere else what is missing or not recorded.
+@@ -69,11 +77,15 @@ Examples (the placeholders differ for each pick):
+ {EXAMPLE_NO_SEEDS}
+ {EXAMPLE_GAPS}"""
+ 
+-ABOUT_SYSTEM = """You describe one film or series in two or three plain sentences, from your general knowledge: what it is, what kind of story it tells, its tone, and its director or creator if you are sure.
++ABOUT_SYSTEM = """You write a short, warm paragraph of prose about one film or series for someone deciding whether to watch it: what kind of story it tells, its tone, and what it feels like to watch.
+ 
+-Return one JSON object: {"known": true, "about": "..."} or, if you don't recognise this exact title and year, {"known": false, "about": null}. Never guess: a different film with the same title is worse than no description.
++Then, if "compare_with" lists titles, compare it with each of them: what it shares with that title and how it differs, in story, themes, tone or style ("Where X is ..., this one ...").
+ 
+-At most 60 words, one paragraph, no placeholders, braces, lists or headings. Mention no year except its release year. Avoid these words even in their everyday sense: recommend, pick, picked, score, rank, rule, pinned, finished, trending, server, slot, seed, household, friends, group, viewers, Plex, LLM, engine."""
++Work from what you are given: each title comes with its TMDB overview and genres. Take every story detail from the overviews. Add tone, style and feel from your own knowledge only for a title you clearly recognise from its title and year; otherwise stay with what the overview says. Never invent a plot detail or a likeness. Name no real person: no directors, creators, writers, actors or studios. Say nothing about why it was chosen.
++
++Return one JSON object: {"known": true, "about": "..."}. Only if there is no overview and you don't recognise this exact title and year, return {"known": false, "about": null}: a different film with the same title is worse than no description.
++
++At most 100 words, one paragraph, flowing sentences, no placeholders, braces, lists or headings. Mention no years. Avoid these words even in their everyday sense: recommend, pick, picked, score, rank, rule, pinned, finished, trending, server, slot, seed, household, friends, group, viewers, Plex, LLM, engine."""
+ 
+ RETRY_USER = """That answer was withheld, because:
+ {reasons}
+@@ -81,7 +93,7 @@ Write it again from the same facts, following every rule. Return only the JSON o
  
  
-+LEGACY_LLM_MODELS = ("qwen3.6-35b-a3b",)          # llm.model before T12 (backups from runs made under it)
+ def _candidate_tokens(payload: dict[str, Any]) -> list[str]:
+-    names = ["pick"]
++    names = ["pick", "sources"]
+     for i in range(1, len(payload["seeds"]) + 1):
+         names += [f"seed{i}", f"seed{i}_link", f"seed{i}_shared"]
+     names += [f"runner{i}" for i in range(1, len(payload["runners_up"]) + 1)]
+@@ -101,6 +113,47 @@ def placeholders(payload: dict[str, Any]) -> dict[str, str]:
+     return out
+ 
+ 
++ADOPT_MIN_CHARS = 4      # shorter placeholder words ("It", "Up") are too likely to be ordinary words
++_TITLE_TOKENS = re.compile(r"\{(pick|seed[1-9]|runner[1-9])\}")
 +
 +
- class CacheOnlyLlm(LlmSource):
-     """LlmSource that never calls the model: cached answers only. A lane whose LLM call failed or was
-     off in the recorded run (`lane_errors` from its summary) gets no suggestions, as it did then."""
-@@ -133,6 +137,13 @@ class CacheOnlyLlm(LlmSource):
-                         "error": err, "source": "as recorded"}
-         return super().suggestions(lane, profile)
- 
-+    def cache_keys(self, prompt: str) -> list[str]:
-+        """Today's model first, then the models older runs were made under (T12: the default moved to home-ai,
-+        so a backup from before the switch holds its answers under the old name)."""
-+        keys = super().cache_keys(prompt)
-+        return keys + ["llm:" + hashlib.sha256((m + prompt).encode()).hexdigest()
-+                       for m in LEGACY_LLM_MODELS if m != self.cfg.llm.model]
-+
-     def _chat(self, prompt: str) -> dict:
-         raise _LlmMiss("an LLM answer the run used isn't in the backup")
- 
-diff --git a/src/recommender/config.py b/src/recommender/config.py
-index 348c50f..49d31a6 100644
---- a/src/recommender/config.py
-+++ b/src/recommender/config.py
-@@ -40,7 +40,7 @@ class Lane(BaseModel):
- 
- class Llm(BaseModel):
-     enabled: bool = True
--    model: str = "qwen3.6-35b-a3b"
-+    model: str = "home-ai"        # LiteLLM's group (owner, 2026-12-01): it routes and falls back to the cloud itself
-     suggestions: int = 30         # per lane
-     timeout_s: float = 300
-     retry_after_s: float = 180
-diff --git a/src/recommender/llm.py b/src/recommender/llm.py
-index d09524b..c8c35a5 100644
---- a/src/recommender/llm.py
-+++ b/src/recommender/llm.py
-@@ -1,4 +1,9 @@
--"""LLM candidate source: the local model nominates lesser-known titles; it never ranks (design §4.3).
-+"""LLM candidate source: a model nominates lesser-known titles; it never ranks (design §4.3).
-+
-+Every request names `llm.model`, by default LiteLLM's `home-ai` group (owner decision 2026-12-01): LiteLLM routes
-+it to the desktop model and falls back to the cloud by itself; there's no model chain or fallback here (both
-+attempts of the retry name the same model). The lane's stats record which model answered (`model`, as LiteLLM
-+reports it; "cached" when the week's cached answer was used), so the report and `run_input` say who nominated.
- 
- Responses are cached by prompt hash for 6 days, so a re-run in the same week (or a replay) sees the
- same suggestions. Every suggestion must resolve on TMDB with a matching year (+-1) or it's dropped.
-@@ -18,6 +23,7 @@ from .config import Config
- from .db import DB
- from .ids import norm_title
- from .lanes import media_type_of
-+from .model_labels import model_label
- from .profile import TasteProfile
- 
- log = logging.getLogger(__name__)
-@@ -59,9 +65,15 @@ Return: {{"suggestions": [{{"title": "...", "year": 2004, "why": "one short sent
- class LlmSource:
-     def __init__(self, cfg: Config, api_key: str, db: DB, tmdb: Tmdb, recorder=None):
-         self.cfg, self.key, self.db, self.tmdb = cfg, api_key, db, tmdb
-+        self.last_model: str | None = None      # who answered the last call (LiteLLM's `model` field)
-+        self.last_provider: str | None = None   # ...in words, also from LiteLLM's api-base header (never stored raw)
-         self.recorder = recorder      # archive.Recorder while a run's cycle is being recorded
- 
-     def _chat(self, prompt: str) -> dict:
-+        """-> the parsed answer. The answering model (as LiteLLM reports it) goes to `self.last_model` and its
-+        label to `self.last_provider` (from the `model` field, else LiteLLM's `x-litellm-model-api-base` header,
-+        as the explainer does: LiteLLM may report the alias `home-ai` as the model, R4). The api base is a LAN
-+        address, so only the label is kept. The return shape stays what overrides (backfill, tests) expect."""
-         body = {
-             "model": self.cfg.llm.model,
-             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
-@@ -73,7 +85,14 @@ class LlmSource:
-         r = httpx.post(self.cfg.urls.litellm.rstrip("/") + "/chat/completions", json=body,
-                        headers={"Authorization": f"Bearer {self.key}"}, timeout=self.cfg.llm.timeout_s)
-         r.raise_for_status()
--        return json.loads(r.json()["choices"][0]["message"]["content"])
-+        resp = r.json()
-+        self.last_model = resp.get("model") if isinstance(resp.get("model"), str) else None
-+        self.last_provider = model_label(self.last_model, r.headers.get("x-litellm-model-api-base"))
-+        return json.loads(resp["choices"][0]["message"]["content"])
-+
-+    def cache_keys(self, prompt: str) -> list[str]:
-+        """The cache keys to look under, in order (the model is part of the key, so a model switch asks afresh)."""
-+        return ["llm:" + hashlib.sha256((self.cfg.llm.model + prompt).encode()).hexdigest()]
- 
-     def suggestions(self, lane: str, profile: TasteProfile) -> tuple[list[dict], dict]:
-         """-> (resolved suggestions [{result, why, title, year}], stats)"""
-@@ -82,13 +101,22 @@ class LlmSource:
-             stats["error"] = "disabled"
-             return [], stats
-         prompt = build_prompt(lane, profile, self.cfg.llm.suggestions)
--        ck = "llm:" + hashlib.sha256((self.cfg.llm.model + prompt).encode()).hexdigest()
--        answer = self.db.cache_get(ck, 6 * 86400)
-+        keys = self.cache_keys(prompt)
-+        ck, answer = keys[0], None
-+        for k in keys:                          # the first is today's model; overrides may add older ones
-+            answer = self.db.cache_get(k, 6 * 86400)
-+            if answer is not None:
-+                ck = k
-+                break
-+        stats["model"] = "cached" if answer is not None else None
-         if answer is None:
-             for attempt in (1, 2):
-                 try:
-                     t = time.time()
-+                    self.last_model = self.last_provider = None
-                     answer = self._chat(prompt)
-+                    stats["model"] = self.last_model or "not reported"
-+                    stats["provider"] = self.last_provider or model_label(self.last_model)
-                     log.info("llm %s: answered in %.0fs", lane, time.time() - t)
-                     break
-                 except (httpx.HTTPError, ValueError, KeyError) as e:
-diff --git a/src/recommender/model_labels.py b/src/recommender/model_labels.py
-index e87e0fb..c8a7d69 100644
---- a/src/recommender/model_labels.py
-+++ b/src/recommender/model_labels.py
-@@ -1,6 +1,6 @@
--"""Which model answered, in words for the page (plan §2.4, E3.1). Labels only: nothing here is ever a request
--target (every request names `explain.model`, `home-ai`; LiteLLM picks the provider). Kept out of client.py so
--the client holds no model name but the configured one."""
-+"""Which model answered, in words (plan §2.4, E3.1): for the why page (the explainer) and the engine's run
-+report (T12). Labels only: nothing here is ever a request target (every request names `home-ai`; LiteLLM picks
-+the provider). Kept out of the clients so they hold no model name but the configured one."""
- 
- from __future__ import annotations
- 
-diff --git a/src/recommender/report.py b/src/recommender/report.py
-index 3ea66d6..543ce26 100644
---- a/src/recommender/report.py
-+++ b/src/recommender/report.py
-@@ -3,6 +3,7 @@
- from __future__ import annotations
- 
- from .config import Config
-+from .model_labels import model_label
- from .pipeline import LaneResult, quality_profile
- 
- LANE_TITLES = {"movie": "Movies", "tv": "TV", "anime_movie": "Anime Movies", "anime_tv": "Anime"}
-@@ -10,6 +11,14 @@ SRC = {"seed_recs": "recs", "discover": "disc", "new_release": "new", "trending"
-        "pin": "pin"}
- 
- 
-+def _answered(model: str, provider: str | None = None) -> str:
-+    """Who nominated, in words: the label recorded with the answer (model field or api-base host), else one from
-+    the model name; "cached answer" when the week's cached answer was reused."""
-+    if model == "cached":
-+        return "cached answer"
-+    return f"answered by {provider or model_label(model)}"
++def _adoptable(payload: dict[str, Any]) -> dict[str, str]:
++    """Words the model may have typed for a placeholder -> that placeholder: its words, and its words with each
++    title written as the title's own placeholder ("ahead of 5 higher-ranked titles, such as {runner1}")."""
++    shown = placeholders(payload)
++    title_tok: dict[str, str] = {}
++    for tok, value in shown.items():
++        if _TITLE_TOKENS.fullmatch(tok):
++            title_tok.setdefault(value, tok)
++    out: dict[str, str] = {}
++    for tok, value in shown.items():
++        segs = render.token(tok[1:-1], payload)
++        mixed = "".join(title_tok.get(t, t) if k == "title" and not _TITLE_TOKENS.fullmatch(tok) else t for k, t in segs)
++        for words in (render.normalise(value), render.normalise(mixed)):
++            if len(words) >= ADOPT_MIN_CHARS and words != tok:
++                out.setdefault(words, tok)                       # the first (most specific) placeholder wins a tie
++    return out
 +
 +
- def render_cycle(cfg: Config, results: list[LaneResult], when: str, dry_run: bool, top_n: int = 20) -> str:
-     out = [f"# twosclub picks: {when}{' (dry run: nothing added)' if dry_run else ''}", ""]
-     out += ["| Library | Picks | Candidates | After filters | LLM asked / resolved / survived / picked |",
-@@ -18,7 +27,8 @@ def render_cycle(cfg: Config, results: list[LaneResult], when: str, dry_run: boo
-         l = r.llm
-         llm = "off" if l.get("error") == "disabled" else (
-             f"failed ({l['error']})" if l.get("error") else
--            f"{l.get('asked')} / {l.get('resolved')} / {l.get('survived_filters')} / {l.get('picked')}")
-+            f"{l.get('asked')} / {l.get('resolved')} / {l.get('survived_filters')} / {l.get('picked')}"
-+            + (f" ({_answered(l['model'], l.get('provider'))})" if l.get("model") else ""))
-         out.append(f"| {LANE_TITLES[r.lane]} | {len(r.picks)} | {r.candidates} | {len(r.ranked)} | {llm} |")
-     for r in results:
-         pick_ids = {p.c.key for p in r.picks}
-diff --git a/src/recommender/explainer/labels.py b/src/recommender/explainer/labels.py
++def adopt_tokens(fields: Any, payload: dict[str, Any]) -> Any:
++    """The model's fields with every exact copy of a placeholder's words put back as that placeholder.
++
++    The model sees each placeholder with the words it becomes, and often types the words instead of the
++    placeholder ("Kakegurui was ranked 48th of 197 in Anime"): every first answer in the 2026-12-03 backfill did.
++    Those words are code's own text, so taking them back as tokens renders the same page while the checks see
++    code's words where code's words are (a near-copy, "ranked 48th out of 197", still fails them). Matching is
++    on the normalised text, case-sensitive, whole words, longest first, never inside a placeholder's braces."""
++    if not isinstance(fields, dict):
++        return fields
++    words = _adoptable(payload)
++    if not words:
++        return fields
++    pattern = re.compile("|".join(r"(?<![\w{])" + re.escape(w) + r"(?![\w}])"
++                                  for w in sorted(words, key=len, reverse=True)))
++    return {k: pattern.sub(lambda m: words[m.group(0)], render.normalise(v)) if k in render.FIELDS and isinstance(v, str)
++            else v for k, v in fields.items()}
++
++
+ def why_view(payload: dict[str, Any]) -> dict[str, Any]:
+     """What the model sees for the why part (see the module docstring for what's left out and why)."""
+     sel = payload["selection"]
+@@ -124,12 +177,28 @@ def why_messages(payload: dict[str, Any]) -> list[dict[str, str]]:
+             {"role": "user", "content": json.dumps(why_view(payload), ensure_ascii=False, indent=1)}]
+ 
+ 
+-def about_facts(db: Any, media_type: str, tmdb_id: int, title: str, year: int | None) -> dict[str, Any]:
+-    """Title, original title, year and kind only (the original title from the TMDB cache, never a fetch)."""
++ABOUT_COMPARE_MAX = 2   # the heaviest seed titles the About part may compare the pick with (owner, 2026-12-03)
++
++
++def _text(v: Any) -> str | None:
++    return v.strip() if isinstance(v, str) and v.strip() and v.strip() != "not recorded" else None
++
++
++def about_facts(db: Any, media_type: str, tmdb_id: int, title: str, year: int | None,
++                payload: dict[str, Any] | None = None) -> dict[str, Any]:
++    """Title, original title (from the TMDB cache, never a fetch), year, kind, TMDB overview and genres, plus the
++    same for at most two seed titles to compare with (heaviest first, as the facts list them). The overviews
++    ground the story; no viewer names, scores, ranks or anything about why it was picked."""
+     d = cached_details(db, media_type, tmdb_id) or {}
+     original = d.get("original_title") or d.get("original_name") if isinstance(d, dict) else None
++    pick = (payload or {}).get("pick") or {}
++    compare = [{"title": s["title"], "year": s["year"] if isinstance(s.get("year"), int) else None,
++                "overview": _text(s.get("overview")), "genres": s.get("genres") or []}
++               for s in (payload or {}).get("seeds") or []
++               if isinstance(s.get("title"), str) and s["title"] != UNTITLED][:ABOUT_COMPARE_MAX]
+     return {"title": title, "original_title": original if original and original != title else None,
+-            "year": year, "kind": "film" if media_type == "movie" else "series"}
++            "year": year, "kind": "film" if media_type == "movie" else "series",
++            "overview": _text(pick.get("overview")), "genres": pick.get("genres") or [], "compare_with": compare}
+ 
+ 
+ def about_messages(facts: dict[str, Any]) -> list[dict[str, str]]:
+diff --git a/src/recommender/explainer/render.py b/src/recommender/explainer/render.py
+index 2c72cfb..1377615 100644
+--- a/src/recommender/explainer/render.py
++++ b/src/recommender/explainer/render.py
+@@ -110,6 +110,9 @@ def token(name: str, payload: dict[str, Any]) -> list[Segment] | None | object:
+     library = payload["pick"]["library"]
+     if name == "pick":
+         return [("title", payload["pick"]["title"])]
++    if name == "sources":                           # reads after "{pick} ": every source, in the records' words
++        words = [s["source"] for s in payload["sources"]]
++        return [("code", "is " + join_words(words))] if words else None
+     if m := _SEED.fullmatch(name):
+         i, part = int(m.group(1)), m.group(2)
+         if part in ("finished", "engaged"):
+@@ -171,7 +174,8 @@ def viewer_lines(payload: dict[str, Any]) -> list[Segment]:
+     for s in payload["seeds"]:
+         for names, verb in ((s["finished_by"], " finished "), (s["engaged_by"], " started or requested ")):
+             if names:
+-                out += [("code", " "), ("viewers", names_text(names) + verb), ("title", s["title"]), ("code", ".")]
++                out += [("code", " "), ("viewers", names_text(names) + verb), ("title", s["title"])]
++                out += [] if s["title"].endswith((".", "!", "?")) else [("code", ".")]   # "Your Name." has its own
+     return out
+ 
+ 
+@@ -179,15 +183,20 @@ def field_segments(text: str, payload: dict[str, Any]) -> list[Segment]:
+     text = normalise(text)
+     out: list[Segment] = []
+     pos = 0
++    def free(t: str) -> None:                       # "…with Your Name." + "." would show two full stops
++        if out and out[-1][0] == "title" and out[-1][1].endswith((".", "!", "?")) and t.startswith("."):
++            t = t[1:]
++        if t:
++            out.append(("free", t))
+     for m in TOKEN.finditer(text):
+         if m.start() > pos:
+-            out.append(("free", text[pos:m.start()]))
++            free(text[pos:m.start()])
+         value = token(m.group(1), payload)
+         if isinstance(value, list):
+             out += value
+         pos = m.end()
+     if pos < len(text):
+-        out.append(("free", text[pos:]))
++        free(text[pos:])
+     return out
+ 
+ 
+diff --git a/src/recommender/explainer/service.py b/src/recommender/explainer/service.py
+index 95e6f5e..87299c6 100644
+--- a/src/recommender/explainer/service.py
++++ b/src/recommender/explainer/service.py
+@@ -249,7 +249,8 @@ class ExplainService:
+         if self.about_on() and remaining() < generate.MIN_RETRY_S:   # too little time left: don't wake anything
+             about = generate.AboutResult("no_answer", kind="no_time")
+         elif self.about_on():
+-            af = prompt.about_facts(self.db, mt, tid, x["title"], x["year"] if isinstance(x["year"], int) else None)
++            af = prompt.about_facts(self.db, mt, tid, x["title"], x["year"] if isinstance(x["year"], int) else None,
++                                    payload=facts["payload"])
+             about = generate.write_about(self.llm, af, names, timeout_s=remaining)
+         calls = why.calls + (1 if about is not None and about.kind != "no_time" else 0)
+         row = {"run_id": run_id, "media_type": mt, "tmdb_id": tid, "facts_hash": facts["facts_hash"],
+diff --git a/tests/fixtures/explainer/outputs/about.json b/tests/fixtures/explainer/outputs/about.json
+index 085f9fa..5a97e2d 100644
+--- a/tests/fixtures/explainer/outputs/about.json
++++ b/tests/fixtures/explainer/outputs/about.json
+@@ -13,7 +13,7 @@
+    "year": 2021,
+    "answer": {
+     "known": true,
+-    "about": "Directed by Rian Johnson and released in 2021, a slow mystery set in a harbour town."
++    "about": "Released in 2021, a slow mystery set in a harbour town, quieter and stranger than most."
+    }
+   },
+   {
+@@ -60,7 +60,7 @@
+    "year": 2021,
+    "answer": {
+     "known": true,
+-    "about": "A harbour mystery and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more "
++    "about": "A harbour mystery and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more  A harbour mystery and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more "
+    },
+    "expect": [
+     "about_shape"
+@@ -108,6 +108,17 @@
+    "expect": [
+     "about_year"
+    ]
++  },
++  {
++   "name": "about_person",
++   "year": 2021,
++   "answer": {
++    "known": true,
++    "about": "Directed by a famous name, a slow harbour mystery."
++   },
++   "expect": [
++    "about_person"
++   ]
+   }
+  ]
+ }
+\ No newline at end of file
+diff --git a/tests/fixtures/explainer/outputs/why.json b/tests/fixtures/explainer/outputs/why.json
+index 0a41c85..b5d563b 100644
+--- a/tests/fixtures/explainer/outputs/why.json
++++ b/tests/fixtures/explainer/outputs/why.json
+@@ -575,6 +575,7 @@
+     "main": "{pick} is similar to {seed2}, and it {seed1_shared}."
+    },
+    "expect": [
++    "claim",
+     "similarity"
+    ]
+   },
+@@ -780,6 +781,7 @@
+     "main": "{pick} is like {runner1}, as it {seed1_shared}."
+    },
+    "expect": [
++    "claim",
+     "similarity"
+    ]
+   },
+diff --git a/tests/test_explain_check.py b/tests/test_explain_check.py
+index 8c63509..d3778aa 100644
+--- a/tests/test_explain_check.py
++++ b/tests/test_explain_check.py
+@@ -439,7 +439,7 @@ def test_spaced_token_should_not_reach_the_page():
+ 
+ def test_field_that_is_only_a_token():
+     p = facts("lineage")
+-    assert _codes("{pick}") == ["shape"]                            # no sentence end
++    assert _codes("{pick}") == ["claim", "shape"]                   # no sentence end (and, ended, a fragment)
+     assert _codes("{pick}.") == ["claim"]                           # a title alone is a fragment
+     assert render.plain(render.render_why({"main": "{pick}"}, p)).startswith("The Quiet Harbour Marisol")
+     assert _codes("{seed1_finished}.") == ["token_unknown"]         # viewers are code's lines, not tokens
+@@ -465,7 +465,7 @@ def test_title_that_is_a_common_word_over_withholds_in_free_text():
+ def test_seed_title_containing_a_viewer_name():
+     p = facts("lineage")
+     p["seeds"][0]["title"] = "Marisol and Teodor"
+-    assert _codes("{pick} came from {seed1}, so {seed1_link}.", p) == []        # the title in its token is fine
++    assert _codes("{pick} {seed1_link}, and it {seed1_shared}.", p) == []   # the title in its token is fine
+     assert "viewer_free" in _codes("{pick} is for Marisol.", p)
+     assert "title_free" in _codes("{pick} came from Marisol and Teodor.", p)
+     p["seeds"][0]["title"] = "Bea"
+@@ -553,7 +553,7 @@ def test_about_probes():
+     assert check.check_about({"known": True, "about": "A drama set in the 1990s."}, year=2021, names=NAMES) == []   # no 4-digit year
+     assert check.check_about({"known": True, "about": "A quiet drama."}, year=2021, names=NAMES) == []
+     assert check.check_about({"known": True, "about": "A drama for {title}."}, year=2021, names=NAMES) == ["about_shape"]
+-    assert check.check_about({"known": True, "about": "x " * 71}, year=2021, names=NAMES) == ["about_shape"]
++    assert check.check_about({"known": True, "about": "x " * (check.ABOUT_MAX_WORDS + 1)}, year=2021, names=NAMES) == ["about_shape"]
+     assert check.check_about({"known": "yes", "about": "x"}, year=2021, names=NAMES) == ["about_shape"]
+     assert check.check_about({"known": True, "about": "  "}, year=2021, names=NAMES) == ["about_shape"]
+     assert check.check_about({"known": True, "about": "Linnea's favourite."}, year=2021, names=NAMES) == ["about_viewer"]
+diff --git a/tests/test_explain_client.py b/tests/test_explain_client.py
+index 0d33f05..eec927e 100644
+--- a/tests/test_explain_client.py
++++ b/tests/test_explain_client.py
+@@ -95,7 +95,8 @@ def test_about_prompt_has_no_overview_facts_or_names(tmp_path):
+                     json.dumps({"original_title": "Le Port Tranquille", "overview": "SECRET OVERVIEW"})))
+     f = prompt.about_facts(d, c.media_type, c.tmdb_id, "The Quiet Harbour", 2021)
+     assert f == {"title": "The Quiet Harbour", "original_title": "Le Port Tranquille", "year": 2021,
+-                 "kind": "film" if c.media_type == "movie" else "series"}
++                 "kind": "film" if c.media_type == "movie" else "series", "overview": None, "genres": [],
++                 "compare_with": []}
+     blob = prompt.about_messages(f)[1]["content"]                    # the facts (the rules list words to avoid)
+     for banned in ("SECRET OVERVIEW", "Marisol", "seed", "rank", "score", "trending"):
+         assert banned not in blob, banned
+@@ -103,7 +104,7 @@ def test_about_prompt_has_no_overview_facts_or_names(tmp_path):
+ 
+ def test_why_prompt_asks_for_tokens_not_knowledge():
+     sys_prompt = prompt.why_messages(facts("lineage"))[0]["content"]
+-    for must in ("placeholders", "Copy placeholders exactly", "No outside knowledge", "Never write about people",
++    for must in ("placeholders", "Write the placeholder itself", "No outside knowledge", "Never write about people",
+                  "Never type a title", '"main"', '"lineage"', '"selection"', '"gaps"', "full stop"):
+         assert must in sys_prompt, must
+     view = prompt.why_view(facts("lineage"))
+@@ -434,7 +435,7 @@ def test_about_facts_series_uses_original_name(tmp_path):
+     d.conn.execute("INSERT INTO http_cache (key, body, fetched_at) VALUES (?, ?, 1)",
+                    (Tmdb.details_key("tv", 5), json.dumps({"original_name": "Orig", "overview": "SECRET"})))
+     f = prompt.about_facts(d, "tv", 5, "Title", 2020)
+-    assert f == {"title": "Title", "original_title": "Orig", "year": 2020, "kind": "series"}
++    assert f == {"title": "Title", "original_title": "Orig", "year": 2020, "kind": "series", "overview": None, "genres": [], "compare_with": []}
+ 
+ 
+ def test_litellm_key_whitespace(monkeypatch):
+diff --git a/tests/test_explain_service.py b/tests/test_explain_service.py
+index df95c64..cf7975b 100644
+--- a/tests/test_explain_service.py
++++ b/tests/test_explain_service.py
+@@ -118,7 +118,7 @@ def test_about_and_why_one_row(env):
+     assert svc.work_pass() == 1
+     [r] = rows(d)
+     assert r["why_status"] == "ok" and r["why_text"] and r["about_status"] == "ok" and r["about_text"]
+-    assert r["origin"] == "on_demand" and r["prompt_version"] == 1 and r["facts_hash"] == fh(d, run, mt, tid)
++    assert r["origin"] == "on_demand" and r["prompt_version"] == service_mod.prompt.PROMPT_VERSION and r["facts_hash"] == fh(d, run, mt, tid)
+     assert [b["model"] for b in model.requests] == ["home-ai", "home-ai"]
+     a = d.conn.execute("SELECT outcome, calls FROM explanation_attempt").fetchone()
+     assert tuple(a) == ("ok", 2) and svc.job(run, mt, tid).state == "done"
+@@ -651,10 +651,10 @@ def test_shown_stale_with_changed_prompt_version(env, monkeypatch):
+     assert not svc.shown(run, mt, tid, h)["stale"]
+     monkeypatch.setattr(service_mod.prompt, "PROMPT_VERSION", service_mod.prompt.PROMPT_VERSION + 1)
+     s = svc.open_pick(run, mt, tid, h)
+-    assert s["stale"] and s["row"]["prompt_version"] == 1 and s["job"].state == "queued"
++    assert s["stale"] and s["row"]["prompt_version"] == service_mod.prompt.PROMPT_VERSION - 1 and s["job"].state == "queued"
+     svc.work_pass()
+     s = svc.shown(run, mt, tid, h)
+-    assert not s["stale"] and s["row"]["prompt_version"] == 2 and len(rows(d)) == 2
++    assert not s["stale"] and s["row"]["prompt_version"] == service_mod.prompt.PROMPT_VERSION and len(rows(d)) == 2
+ 
+ 
+ def test_about_switch_persists_across_a_new_service(env):
+diff --git a/tests/test_explain_t15_review.py b/tests/test_explain_t15_review.py
 new file mode 100644
-index 0000000..25afa1b
+index 0000000..4cd36bd
 --- /dev/null
-+++ b/src/recommender/explainer/labels.py
-@@ -0,0 +1,5 @@
-+"""The explainer's model labels: the shared `recommender.model_labels` (the engine's report uses them too)."""
++++ b/tests/test_explain_t15_review.py
+@@ -0,0 +1,103 @@
++"""pick-explainer T15 review fixes: pick-only predicate tokens, fields that end on a title's own full stop,
++the conditional {sources} rule, the About label and the About person rule. No network."""
 +
-+from ..model_labels import DESKTOP, UNKNOWN, model_label
++import pytest
++from test_explain_check import NAMES, facts
++from test_explain_client import Recorder, chat, llm
 +
-+__all__ = ["DESKTOP", "UNKNOWN", "model_label"]
-diff --git a/tests/test_llm.py b/tests/test_llm.py
++from recommender.explainer import check, generate, prompt, render
++from recommender.console import views_explain
++
++
++@pytest.mark.parametrize("fields", [
++    {"main": "{seed1} {sources}."},
++    {"main": "{runner1} {sources}."},
++    {"main": "{pick} {sources}.", "lineage": "{seed2} {seed1_link}."},
++    {"main": "{pick} {sources}.", "lineage": "{pick} {seed1_link}, while {seed2} {seed1_shared}."},
++    {"main": "{pick} {sources}, and {runner1} {sources}."},
++])
++def test_predicate_tokens_only_describe_the_pick(fields):
++    assert "claim" in check.check_why(fields, facts("lineage"), NAMES)
++
++
++@pytest.mark.parametrize("fields", [
++    {"main": "{pick} {sources}.", "lineage": "{pick} {seed1_link}, and it {seed1_shared}."},
++    {"main": "It {sources}.", "lineage": "It {seed1_link}. It {seed1_shared}."},
++    {"main": "{pick} {sources}, and it was picked mainly for {top_factor}.", "lineage": "{pick} {seed1_link}."},
++])
++def test_predicate_tokens_after_pick_or_it_pass(fields):
++    assert check.check_why(fields, facts("lineage"), NAMES) == []
++
++
++def test_typed_source_for_a_runner_is_withheld_through_write_why():
++    p = facts("trending")
++    typed = {"main": "Salt and Ember is trending this week.", "lineage": None, "selection": None, "gaps": None}
++    assert prompt.adopt_tokens(typed, p)["main"] == "{runner1} {sources}."
++    w = generate.write_why(llm(Recorder((200, chat(typed)), (200, chat(typed)))), p, NAMES, timeout_s=5)
++    assert w.status == "withheld" and "claim" in w.codes and "claim" in w.retry_codes
++
++
++def test_a_field_ending_on_a_titles_full_stop_still_ends_its_sentence():
++    p = facts("lineage")
++    p["seeds"][0]["title"] = "Your Name."
++    frag = {"main": "{pick} {sources}.", "lineage": "{pick} {seed1_link}, and it {seed1_shared}", "selection": "{seed2}."}
++    assert "claim" in check.check_why(frag, p, NAMES)              # "{seed2}." is a fragment again
++    sim = {"main": "{pick} {sources}.", "lineage": "{pick} {seed1_link}, and it {seed1_shared}",
++           "selection": "It is like {seed2}."}
++    assert "similarity" in check.check_why(sim, p, NAMES)          # seed 1's shared genres don't vouch for seed 2
++
++
++def test_no_doubled_full_stop_after_a_title_in_a_model_field():
++    p = facts("lineage")
++    p["seeds"][0]["title"] = "Your Name."
++    shown = render.plain(render.render_why({"main": "{pick} {sources}.", "lineage": "It {seed1_shared}."}, p))
++    assert "Your Name.." not in shown and "with Your Name. " in shown
++    p["seeds"][0]["title"] = "Airplane!"
++    assert render.plain(render.field_segments("It {seed1_shared}.", p)).endswith("with Airplane!")
++    p["seeds"][0]["title"] = "Paper Lanterns"
++    assert render.plain(render.field_segments("It {seed1_shared}.", p)).endswith("with Paper Lanterns.")
++
++
++def test_sources_rule_is_conditional_and_no_sources_still_passes():
++    assert 'If {sources} is listed' in prompt.WHY_SYSTEM
++    p = facts("lineage")
++    p["sources"] = []
++    assert "{sources}" not in prompt.why_view(p)["placeholders"]
++    fields = {"main": "{pick} was {rank}.", "lineage": "{pick} {seed1_link}.", "selection": None, "gaps": None}
++    assert "token_absent" not in check.check_why(fields, p, NAMES)
++
++
++@pytest.mark.parametrize("text", ["Directed by Someone Else, it is calm.", "From the creator of a hit show.",
++                                  "It is starring an ensemble.", "Written by a novelist, it drifts.",
++                                  "The director keeps it quiet."])
++def test_about_naming_a_person_is_withheld(text):
++    assert "about_person" in check.check_about({"known": True, "about": text}, year=2021, names=NAMES)
++
++
++def test_about_label_promises_a_comparison_only_with_seeds_on_v2():
++    base = {"about_status": "ok", "about_text": "A calm film.", "about_label": "the desktop model (Qwen 3.6)",
++            "created_at": 1_764_000_000.0}
++    with_seeds = '{"seeds": [{"title": "Paper Lanterns"}]}'
++    a = views_explain._about_part({**base, "prompt_version": 2, "based_on": with_seeds}, True)
++    assert a["compares"] and "TMDB's overviews" in a["label"]
++    assert not views_explain._about_part({**base, "prompt_version": 2, "based_on": '{"seeds": []}'}, True)["compares"]
++    v1 = views_explain._about_part({**base, "prompt_version": 1, "based_on": with_seeds}, True)
++    assert not v1["compares"] and "TMDB's overviews" not in v1["label"]
++    assert not views_explain._about_part({**base, "prompt_version": 2, "based_on": "not json"}, True)["compares"]
++
++
++@pytest.mark.parametrize("text", ["A struggling writer drifts through a harbour town.", "They sleep under the stars.",
++                                  "An ageing actor returns home.", "A filmmaker loses her nerve."])
++def test_about_character_jobs_and_ordinary_words_pass(text):
++    assert check.check_about({"known": True, "about": text.replace("They", "Two drifters")}, year=2021, names=NAMES) == []
++
++
++def test_about_label_untitled_seeds_and_unknown_film():
++    from recommender.explainer.facts import UNTITLED
++    base = {"about_status": "ok", "about_text": "A calm film.", "about_label": "x", "created_at": 1_764_000_000.0,
++            "prompt_version": 2}
++    untitled = '{"seeds": [{"title": "%s"}]}' % UNTITLED
++    assert not views_explain._about_part({**base, "based_on": untitled}, True)["compares"]
++    unknown = views_explain._about_part({**base, "about_status": "unknown_film",
++                                         "based_on": '{"seeds": [{"title": "Paper Lanterns"}]}'}, True)
++    assert not unknown["compares"] and "TMDB's overviews" not in unknown["label"]
+diff --git a/tests/test_explain_tuning.py b/tests/test_explain_tuning.py
 new file mode 100644
-index 0000000..2dc1c15
+index 0000000..ebb1be7
 --- /dev/null
-+++ b/tests/test_llm.py
-@@ -0,0 +1,379 @@
-+"""pick-explainer T12: the engine's LLM nominations go through LiteLLM's `home-ai` group. No network."""
++++ b/tests/test_explain_tuning.py
+@@ -0,0 +1,368 @@
++"""pick-explainer tuning (prompt v2): the `{sources}` placeholder and taking typed placeholder words back as
++placeholders (`prompt.adopt_tokens`). Every first answer in the 2026-12-03 backfill typed the words a
++placeholder stands for; these tests pin the code-side fix. No network: a mock transport."""
 +
++import copy
 +import json
 +
-+import httpx
++from test_explain_check import NAMES, facts
++from test_explain_client import Recorder, chat, llm
++
++from recommender.explain import SOURCE_WORDS
++from recommender.explainer import check, generate, prompt, render
++from recommender.explainer.facts import UNTITLED
++
++# What the desktop model actually wrote for a pick (the backfill's pattern), on the test facts.
++TYPED = {"main": "The Quiet Harbour is recommended from a seed title, and it was picked mainly for TMDB recommendation "
++                 "links from seed titles.",
++         "lineage": "The Quiet Harbour is recommended from Paper Lanterns on TMDB, and it shares Drama and Mystery "
++                    "with Paper Lanterns.",
++         "selection": "It was ranked 9th of 41 in Movies and became the 2nd Movies pick, in the regular slot.",
++         "gaps": None}
++
++
++def test_prompt_version_bumped_and_sources_placeholder_offered():
++    assert prompt.PROMPT_VERSION == 2
++    view = prompt.why_view(facts("multi_source"))
++    assert view["placeholders"]["{sources}"] == "is recommended from a seed title, trending this week and suggested by the LLM"
++    sys_prompt = prompt.why_messages(facts("lineage"))[0]["content"]
++    assert "never the words it stands for" in sys_prompt and '"{pick} {sources}"' in sys_prompt
++    for example in (prompt.EXAMPLE_SEEDS, prompt.EXAMPLE_NO_SEEDS, prompt.EXAMPLE_GAPS):
++        assert "{pick} {sources}" in example
++
++
++def test_sources_token_renders_every_source_and_satisfies_the_check():
++    p = facts("multi_source")
++    segs = render.token("sources", p)
++    assert segs == [("code", "is recommended from a seed title, trending this week and suggested by the LLM")]
++    fields = {"main": "{pick} {sources}.", "lineage": "{pick} {seed1_link}.", "selection": None, "gaps": None}
++    assert "source_missing" not in check.check_why(fields, p, NAMES)
++    q = copy.deepcopy(p)
++    q["sources"] = []
++    assert render.token("sources", q) is None                      # no sources recorded: the token is absent
++    assert "token_absent" in check.check_why({"main": "{pick} {sources}."}, q, NAMES)
++
++
++def test_typed_placeholder_words_are_taken_back():
++    p = facts("lineage")
++    adopted = prompt.adopt_tokens(TYPED, p)
++    assert adopted == {"main": "{pick} {sources}, and it was picked mainly for {top_factor}.",
++                       "lineage": "{pick} {seed1_link}, and it {seed1_shared}.",
++                       "selection": "It was {rank} and became {order}, in {slot}.", "gaps": None}
++    assert check.check_why(TYPED, p, NAMES)                        # as typed, the checks withhold it
++    assert check.check_why(adopted, p, NAMES) == []                # taken back, it passes
++    assert render.plain(render.render_why(adopted, p)) == render.plain(render.render_why(TYPED, p)).replace(
++        render.plain(render.viewer_lines(p)), "") + render.plain(render.viewer_lines(p))   # same words on the page
++
++
++def test_titles_written_as_placeholders_inside_typed_words():
++    p = facts("diversity")                                         # one higher-ranked title, Salt and Ember
++    f = {"main": "{pick} {sources}.", "selection": "It was {rank}, ahead of a higher-ranked title, {runner1}.",
++         "lineage": "{pick} is recommended from {seed1} on TMDB, and it shares Drama and Mystery with {seed1}."}
++    a = prompt.adopt_tokens(f, p)
++    assert a["selection"] == "It was {rank}, {higher_ranked}."
++    assert a["lineage"] == "{pick} {seed1_link}, and it {seed1_shared}."
++
++
++def test_near_copies_are_not_taken_back_and_still_fail():
++    p = facts("lineage")
++    f = {"main": "{pick} {sources}.", "lineage": None, "gaps": None,
++         "selection": "It was ranked 9th out of 41 in Movies, in the regular slot."}
++    a = prompt.adopt_tokens(f, p)
++    assert a["selection"] == "It was ranked 9th out of 41 in Movies, in {slot}."
++    assert "digit" in check.check_why(a, p, NAMES)
++
++
++def test_never_inside_braces_and_case_sensitive():
++    p = facts("lineage")
++    p["runners_up"][0]["title"] = "Order"                          # a title that is also a placeholder's name
++    p["pick"]["title"] = "Harbour Lights"
++    f = {"main": "{pick} {sources}.", "selection": "It became {order}; harbour lights and order.", "lineage": None}
++    a = prompt.adopt_tokens(f, p)
++    assert a["selection"] == "It became {order}; harbour lights and order."   # lower case: ordinary words
++    assert prompt.adopt_tokens({"main": "Order {order}."}, p)["main"] == "{runner1} {order}."
++
++
++def test_short_words_and_non_fields_left_alone():
++    p = facts("title_it")                                          # the pick is titled "It"
++    f = {"main": "It is recommended from a seed title.", "extra": "The Quiet Harbour", "gaps": None}
++    a = prompt.adopt_tokens(f, p)
++    assert a["main"] == "It {sources}."                            # "It" (2 letters) is never taken as {pick}
++    assert a["extra"] == "The Quiet Harbour" and a["gaps"] is None
++    assert prompt.adopt_tokens("not a dict", p) == "not a dict"
++    assert prompt.adopt_tokens({"main": 5}, p) == {"main": 5}
++
++
++def test_adoption_never_creates_a_viewer_token():
++    p = facts("lineage")
++    words = prompt._adoptable(p)
++    assert not any("finished" in t or "engaged" in t for t in words.values())
++    assert not any(n in w for w in words for n in NAMES)
++
++
++def test_write_why_passes_typed_words_in_one_call():
++    rec = Recorder((200, chat(TYPED)))
++    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
++    assert w.status == "ok" and w.calls == 1 and not w.codes
++    assert w.fields["main"] == "{pick} {sources}, and it was picked mainly for {top_factor}."   # stored as tokens
++
++
++def test_title_ending_in_a_full_stop():
++    p = facts("lineage")
++    p["seeds"][0]["title"] = "Your Name."
++    f = prompt.adopt_tokens({"main": "{pick} {sources}.", "lineage": "{pick} {seed1_link}, and it shares Drama and "
++                                                                      "Mystery with Your Name.", "selection": None}, p)
++    assert f["lineage"].endswith("{seed1_shared}")
++    assert "shape" not in check.check_why(f, p, NAMES)             # the title's own full stop ends the sentence
++    assert "Your Name.." not in render.plain(render.viewer_lines(p))
++    assert "finished Your Name. Linnea started or requested Your Name. Ferdinand" in render.plain(render.viewer_lines(p))
++    assert "shape" in check.check_why({"main": "{pick} {sources}", "lineage": None}, facts("lineage"), NAMES)
++
++
++def test_every_source_word_reads_after_is():
++    p = facts("lineage")
++    for words in SOURCE_WORDS.values():
++        p["sources"] = [{"source": words}]
++        assert render.plain(render.token("sources", p)) == f"is {words}"
++
++
++# --- the About part: prose, grounded in TMDB overviews, compared with the seed titles (owner, 2026-12-03) ---
++
++def test_about_facts_compare_with_two_seeds_grounded_in_overviews(monkeypatch):
++    p = facts("lineage")
++    p["seeds"].append({**copy.deepcopy(p["seeds"][1]), "ref": "S3", "title": "Third One"})
++    monkeypatch.setattr(prompt, "cached_details", lambda db, mt, tid: {})
++    af = prompt.about_facts(None, "movie", 1, "The Quiet Harbour", 2021, payload=p)
++    assert af["overview"] == "o" and af["genres"] == ["Drama", "Mystery"]
++    assert [c["title"] for c in af["compare_with"]] == ["Paper Lanterns", "Midnight Orchard"]   # heaviest two
++    assert af["compare_with"][0] == {"title": "Paper Lanterns", "year": 2019, "overview": "x", "genres": ["Drama", "Mystery"]}
++    blob = prompt.about_messages(af)[1]["content"]
++    for banned in NAMES | {"9 of 41", "weight", "finished", "recommended from", "reason"}:
++        assert banned not in blob, banned
++
++
++def test_about_prompt_grounds_story_and_names_no_one():
++    sys_prompt = prompt.ABOUT_SYSTEM
++    for must in ("compare_with", "overview", "Name no real person", "Never invent", "why it was chosen", "100 words"):
++        assert must in sys_prompt, must
++
++
++def test_about_year_of_a_compared_title_is_allowed():
++    text = {"known": True, "about": "Where the 2019 one is quiet, this one is loud."}
++    assert check.check_about(text, year=2021, names=NAMES) == ["about_year"]
++    assert check.check_about(text, year=2021, names=NAMES, other_years=(2019,)) == []
++
++
++def test_write_about_passes_the_compared_years():
++    af = {"title": "T", "year": 2021, "kind": "film", "overview": None, "genres": [],
++          "compare_with": [{"title": "Paper Lanterns", "year": 2019, "overview": None, "genres": []}]}
++    rec = Recorder((200, chat({"known": True, "about": "Unlike the 2019 Paper Lanterns, it is brisk."})))
++    a = generate.write_about(llm(rec), af, NAMES, timeout_s=5)
++    assert a.status == "ok"
++
++
++def test_about_untitled_and_not_recorded_overviews_left_out(monkeypatch):
++    p = facts("lineage")
++    p["seeds"][0]["title"], p["pick"]["overview"] = UNTITLED, "not recorded"
++    monkeypatch.setattr(prompt, "cached_details", lambda db, mt, tid: {})
++    af = prompt.about_facts(None, "movie", 1, "T", 2021, payload=p)
++    assert af["overview"] is None and [c["title"] for c in af["compare_with"]] == ["Midnight Orchard"]
++
++
++
++# --- T15 edge cases (tester) ---
++
++import random
++import re
++
 +import pytest
-+
-+from recommender import llm as llmmod
-+from recommender.clients.tmdb import Tmdb
-+from recommender.config import Config, Llm
-+from recommender.db import DB
-+from recommender.llm import LlmSource
-+from recommender.profile import Seed, TasteProfile
-+
-+
-+def cfg():
-+    c = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": "",
-+                                        "litellm": "http://litellm.test/v1"}})
-+    c.llm.retry_after_s = 0
-+    return c
-+
-+
-+def profile():
-+    return TasteProfile("movie", "2026-11-29", 1, {"Drama": 1.0}, {"en": 1.0}, {}, 0.0, {}, [1.0],
-+                        seeds=[Seed(1, "movie", "A", 2000, 1.0, 1, 1, 1.0, ["Drama"], "en")])
-+
-+
-+def tmdb(d):
-+    def answer(r):                                   # "B" (2001) resolves to id 77
-+        if r.url.path.endswith("/search/movie"):
-+            return httpx.Response(200, json={"results": [{"id": 77, "title": "B", "release_date": "2001-05-01"}]})
-+        return httpx.Response(200, json={})
-+    return Tmdb("k", d, transport=httpx.MockTransport(answer))
-+
-+
-+ANSWER = {"suggestions": [{"title": "B", "year": 2001, "why": "a quiet drama"}]}
-+
-+
-+class Post:
-+    """Stands in for httpx.post: records each body and answers from a list."""
-+
-+    def __init__(self, *answers):
-+        self.answers, self.bodies = list(answers), []
-+
-+    def __call__(self, url, json=None, headers=None, timeout=None):
-+        self.bodies.append(json)
-+        a = self.answers.pop(0)
-+        if isinstance(a, Exception):
-+            raise a
-+        return httpx.Response(200, json=a, request=httpx.Request("POST", url))
-+
-+
-+def chat(model):
-+    return {"model": model, "choices": [{"message": {"content": json.dumps(ANSWER)}}]}
-+
-+
-+def test_default_model_home_ai():
-+    assert Llm().model == "home-ai"
-+    import yaml
-+    from pathlib import Path
-+    ex = yaml.safe_load((Path(__file__).parent.parent / "config.example.yaml").read_text())
-+    assert ex["llm"]["model"] == "home-ai"
-+
-+
-+def test_every_engine_request_names_home_ai_only(tmp_path, monkeypatch):
-+    """Both attempts of the existing retry name home-ai; no other model, no fallback chain in our code."""
-+    d = DB(tmp_path / "e.db")
-+    post = Post(httpx.ConnectError("down"), chat("qwen3.6-35b-a3b"))
-+    monkeypatch.setattr(llmmod.httpx, "post", post)
-+    out, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
-+    assert [b["model"] for b in post.bodies] == ["home-ai", "home-ai"] and out
-+    src = open(llmmod.__file__).read().lower()
-+    assert not any(m in src for m in ("qwen", "haiku", "gemini", "gpt-", "claude"))
-+
-+
-+def test_answering_model_recorded_in_stats(tmp_path, monkeypatch):
-+    d = DB(tmp_path / "e.db")
-+    monkeypatch.setattr(llmmod.httpx, "post", Post(chat("qwen3.6-35b-a3b")))
-+    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
-+    assert stats["model"] == "qwen3.6-35b-a3b"
-+    monkeypatch.setattr(llmmod.httpx, "post", Post())                # a second ask the same week: the cache
-+    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
-+    assert stats["model"] == "cached"
-+
-+
-+def test_model_not_reported(tmp_path, monkeypatch):
-+    d = DB(tmp_path / "e.db")
-+    monkeypatch.setattr(llmmod.httpx, "post", Post({"choices": [{"message": {"content": json.dumps(ANSWER)}}]}))
-+    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
-+    assert stats["model"] == "not reported"
-+
-+
-+def test_home_ai_fallback_answer_used_like_local(tmp_path, monkeypatch):
-+    """A cloud fallback (Haiku-labelled) answer resolves suggestions exactly like the desktop's."""
-+    results = {}
-+    for model in ("qwen3.6-35b-a3b", "claude-haiku-5-5"):
-+        d = DB(tmp_path / f"{model}.db")
-+        monkeypatch.setattr(llmmod.httpx, "post", Post(chat(model)))
-+        out, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
-+        results[model] = ([o["result"]["id"] for o in out], stats["resolved"])
-+    assert results["qwen3.6-35b-a3b"] == results["claude-haiku-5-5"] == ([77], 1)
-+
-+
-+def test_config_hash_changes_with_model():
-+    """Documented: switching llm.model changes the config hash (a replay of an older run says so)."""
-+    from recommender.lineage import config_hash
-+    a, b = cfg(), cfg()
-+    b.llm.model = "qwen3.6-35b-a3b"
-+    assert config_hash(a) != config_hash(b)
-+
-+
-+def test_report_says_who_answered(tmp_path):
-+    from recommender.report import _answered
-+    assert _answered("qwen3.6-35b-a3b") == "answered by the desktop model (Qwen 3.6)"
-+    assert _answered("claude-haiku-5-5") == "answered by Claude Haiku 5.5 (cloud)"
-+    assert _answered("cached") == "cached answer"
-+    assert _answered("not reported") == "answered by provider chosen by LiteLLM"
-+
-+
-+def test_unavailable_after_both_attempts(tmp_path, monkeypatch):
-+    d = DB(tmp_path / "e.db")
-+    post = Post(httpx.ConnectError("down"), httpx.ConnectError("still down"))
-+    monkeypatch.setattr(llmmod.httpx, "post", post)
-+    out, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
-+    assert out == [] and stats["error"] == "unavailable" and len(post.bodies) == 2   # no third try, no other model
-+
-+
-+@pytest.mark.parametrize("model", ["home-ai", "qwen3.6-35b-a3b"])
-+def test_request_names_the_configured_model(tmp_path, monkeypatch, model):
-+    """Each request body names llm.model (the cache-key behaviour is test_cached_answer_from_the_old_model_name_is_not_reused)."""
-+    d = DB(tmp_path / "e.db")
-+    c = cfg()
-+    c.llm.model = model
-+    post = Post(chat("x"))
-+    monkeypatch.setattr(llmmod.httpx, "post", post)
-+    LlmSource(c, "key", d, tmdb(d)).suggestions("movie", profile())
-+    assert post.bodies[0]["model"] == model
-+
-+
-+def test_chat_override_keeps_its_shape(tmp_path, monkeypatch):
-+    """Overrides of `_chat` (backfill's cache-only source, tests) return the answer dict, as before T12: no
-+    unpacking error, so no retry and no `retry_after_s` sleep."""
-+    d = DB(tmp_path / "e.db")
-+    c = cfg()
-+    c.llm.retry_after_s = 999
-+    monkeypatch.setattr(llmmod.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("retried")))
-+    src = LlmSource(c, "key", d, tmdb(d))
-+    src._chat = lambda prompt: ANSWER
-+    out, stats = src.suggestions("movie", profile())
-+    assert [o["result"]["id"] for o in out] == [77] and stats["model"] == "not reported"
-+
-+
-+# ---- T12 first-pass additions: lineage, report, replay/backfill/preview, cache key, explain page, llm off ----
-+
-+def _world_cycle(tmp_path, monkeypatch, model_reported="qwen3.6-35b-a3b"):
-+    """A real LlmSource (httpx.post patched) through run_cycle on the synthetic world, then persist_cycle."""
-+    from cycle_fixture import TODAY, fixture_transport, recommended, snapshot
-+    from test_backfill import _llm_answer
-+    from recommender import lineage
-+    from recommender.pipeline import run_cycle
-+
-+    c = cfg()
-+    d = DB(tmp_path / "engine.db")
-+    run = d.start_run("run")
-+    t = Tmdb("k", d, transport=fixture_transport([]), retries=0)
-+
-+    def post(url, json=None, headers=None, timeout=None):
-+        body = {"choices": [{"message": {"content": __import__("json").dumps(_llm_answer(json["messages"][1]["content"]))}}]}
-+        if model_reported:
-+            body["model"] = model_reported
-+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
-+
-+    monkeypatch.setattr(llmmod.httpx, "post", post)
-+    res = run_cycle(c, snapshot(), t, d, LlmSource(c, "key", d, t), today=TODAY, recommended=recommended())
-+    lineage.persist_cycle(d, run, res, cfg=c, snapshot_run_id=run, trigger="manual")
-+    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
-+    return c, d, run, res, inputs
-+
-+
-+def test_run_input_records_model_per_lane(tmp_path, monkeypatch):
-+    c, d, run, res, inputs = _world_cycle(tmp_path, monkeypatch)
-+    assert {r.lane for r in res} == set(inputs["llm"]) and res
-+    assert all(v["stats"]["model"] == "qwen3.6-35b-a3b" for v in inputs["llm"].values())
-+    assert all(v["suggestions"] for v in inputs["llm"].values())               # non-vacuous: the answer was used
-+    # a second run the same week uses the cache: every lane says so
-+    monkeypatch.setattr(llmmod.httpx, "post", Post())
-+    from cycle_fixture import TODAY, fixture_transport, recommended, snapshot
-+    from recommender.pipeline import run_cycle
-+    t = Tmdb("k", d, transport=fixture_transport([]), retries=0)
-+    res2 = run_cycle(c, snapshot(), t, d, LlmSource(c, "key", d, t), today=TODAY, recommended=recommended())
-+    assert all(r.llm["model"] == "cached" for r in res2)
-+
-+
-+def test_run_input_not_reported_when_the_response_has_no_model(tmp_path, monkeypatch):
-+    *_, inputs = _world_cycle(tmp_path, monkeypatch, model_reported=None)
-+    assert all(v["stats"]["model"] == "not reported" for v in inputs["llm"].values())
-+
-+
-+def test_non_string_model_field_is_not_reported(tmp_path, monkeypatch):
-+    d = DB(tmp_path / "e.db")
-+    monkeypatch.setattr(llmmod.httpx, "post", Post({"model": 7, "choices": [{"message": {"content": json.dumps(ANSWER)}}]}))
-+    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
-+    assert stats["model"] == "not reported"
-+
-+
-+def test_failed_lane_has_no_stale_model(tmp_path, monkeypatch):
-+    """A failed lane never reports a model (no 'answered by' next to 'failed'), and last_model from an
-+    earlier answer doesn't leak into it."""
-+    d = DB(tmp_path / "e.db")
-+    src = LlmSource(cfg(), "key", d, tmdb(d))
-+    monkeypatch.setattr(llmmod.httpx, "post", Post(chat("qwen3.6-35b-a3b")))
-+    src.suggestions("movie", profile())
-+    assert src.last_model == "qwen3.6-35b-a3b"
-+    d2 = DB(tmp_path / "e2.db")
-+    src.db = d2
-+    monkeypatch.setattr(llmmod.httpx, "post", Post(httpx.ConnectError("x"), httpx.ConnectError("y")))
-+    out, stats = src.suggestions("movie", profile())
-+    assert stats["error"] == "unavailable" and stats["model"] is None and src.last_model is None
-+
-+
-+def _report_row(llm_stats):
-+    import dataclasses
-+    from cycle_fixture import TODAY, FakeTmdb, recommended, snapshot
-+    from recommender.pipeline import run_cycle
-+    from recommender.report import LANE_TITLES, render_cycle
-+    r = run_cycle(cfg(), snapshot(), FakeTmdb(), None, None, today=TODAY, recommended=recommended())[0]
-+    text = render_cycle(cfg(), [dataclasses.replace(r, llm=llm_stats)], "2026-12-07", False)
-+    return next(l for l in text.splitlines() if l.startswith(f"| {LANE_TITLES[r.lane]} |"))
-+
-+
-+def test_report_cell_with_and_without_model():
-+    base = {"asked": 30, "resolved": 20, "survived_filters": 9, "picked": 2, "error": None}
-+    assert _report_row({**base, "model": "claude-haiku-5-5"}).endswith(
-+        "30 / 20 / 9 / 2 (answered by Claude Haiku 5.5 (cloud)) |")
-+    assert _report_row({**base, "model": "cached"}).endswith("30 / 20 / 9 / 2 (cached answer) |")
-+    assert _report_row(base).endswith("| 30 / 20 / 9 / 2 |")                  # old run, "given" stats: unchanged
-+    assert _report_row({**base, "model": None}).endswith("| 30 / 20 / 9 / 2 |")
-+    assert _report_row({"error": "disabled"}).endswith("| off |")
-+    assert "answered" not in _report_row({**base, "error": "unavailable", "model": None})
-+    assert _report_row({**base, "error": "unavailable"}).endswith("| failed (unavailable) |")
-+
-+
-+def test_llm_disabled_has_no_model_key_and_report_says_off(tmp_path):
-+    from cycle_fixture import TODAY, FakeTmdb, recommended, snapshot
-+    from recommender.pipeline import run_cycle
-+    res = run_cycle(cfg(), snapshot(), FakeTmdb(), None, None, today=TODAY, recommended=recommended())
-+    assert res and all("model" not in r.llm and r.llm["error"] == "disabled" for r in res)
-+    from recommender.report import LANE_TITLES, render_cycle
-+    text = render_cycle(cfg(), res, "2026-12-07", False)
-+    rows = [l for l in text.splitlines() if any(l.startswith(f"| {LANE_TITLES[r.lane]} |") for r in res)]
-+    assert len(rows) == len(res) and all(l.endswith("| off |") for l in rows)
-+    assert "answered" not in text and "cached answer" not in text
-+
-+
-+def test_replay_and_preview_make_no_llm_call(tmp_path, monkeypatch):
-+    """Recorded suggestions are used as given: no httpx.post at all (home-ai or otherwise)."""
-+    from test_replay import recorded_run
-+    from cycle_fixture import fixture_transport
-+    from recommender.explain import replay
-+    from recommender.preview import preview
-+
-+    d, run, live = recorded_run(tmp_path)
-+    boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError("httpx.post called"))
-+    monkeypatch.setattr(llmmod.httpx, "post", boom)
-+    monkeypatch.setattr(httpx, "post", boom)
-+    assert replay(d, run).identical
-+    t = Tmdb("k", d, transport=fixture_transport([]), retries=0)
-+    out = preview(d, cfg(), t, add={"kind": "seed_genre", "genre_id": 18})
-+    assert out["lanes"]
-+
-+
-+def test_backfill_makes_no_llm_call_and_uses_the_cache(tmp_path, monkeypatch):
-+    import test_backfill as tb
-+    from recommender.backfill import SourceDB, backfill_run
-+    target, b29, b7, picks, c = tb.world(tmp_path, llm=tb._llm_answer)
-+    boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError("httpx.post called"))
-+    monkeypatch.setattr(llmmod.httpx, "post", boom)
-+    monkeypatch.setattr(httpx, "post", boom)
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", c)
-+    assert rep["matched_all"], rep
-+    inputs = json.loads(target.conn.execute("SELECT inputs FROM run_input WHERE run_id = 1").fetchone()[0])
-+    assert all(v["stats"]["model"] == "cached" for v in inputs["llm"].values())     # recorded as the cached answer
-+
-+
-+def test_cached_answer_from_the_old_model_name_is_not_reused(tmp_path, monkeypatch):
-+    """The cache key includes llm.model: after the switch to home-ai, last week's qwen-keyed answer is not
-+    served; the engine asks home-ai afresh (and the new answer is then cached under the new key)."""
-+    d = DB(tmp_path / "e.db")
-+    old = cfg()
-+    old.llm.model = "qwen3.6-35b-a3b"
-+    p1 = Post(chat("qwen3.6-35b-a3b"))
-+    monkeypatch.setattr(llmmod.httpx, "post", p1)
-+    LlmSource(old, "key", d, tmdb(d)).suggestions("movie", profile())
-+    assert [b["model"] for b in p1.bodies] == ["qwen3.6-35b-a3b"]
-+    p2 = Post(chat("claude-haiku-5-5"))
-+    monkeypatch.setattr(llmmod.httpx, "post", p2)
-+    new = cfg()
-+    new.llm.model = "home-ai"
-+    _, stats = LlmSource(new, "key", d, tmdb(d)).suggestions("movie", profile())
-+    assert [b["model"] for b in p2.bodies] == ["home-ai"] and stats["model"] == "claude-haiku-5-5"
-+    p3 = Post()
-+    monkeypatch.setattr(llmmod.httpx, "post", p3)
-+    _, stats = LlmSource(new, "key", d, tmdb(d)).suggestions("movie", profile())
-+    assert p3.bodies == [] and stats["model"] == "cached"
-+
-+
-+def test_backfill_of_a_run_made_under_the_old_model_name(tmp_path, monkeypatch):
-+    """A backup from before T12 holds its LLM answers under the old model name: the cache-only source finds them."""
-+    import test_backfill as tb
-+    from recommender.backfill import SourceDB, backfill_run
-+    real = tb.cfg
-+
-+    def old_cfg(**over):
-+        c = real(**over)
-+        c.llm.model = "qwen3.6-35b-a3b"
-+        return c
-+    monkeypatch.setattr(tb, "cfg", old_cfg)
-+    target, b29, b7, picks, c = tb.world(tmp_path, llm=tb._llm_answer)
-+    now = real()
-+    now.urls.litellm = c.urls.litellm
-+    assert now.llm.model == "home-ai"
-+    rep = backfill_run(SourceDB(b29), target, 1, "manual", now)
-+    assert rep["matched_all"], rep
-+
-+
-+def test_why_page_llm_note_with_a_home_ai_era_run_input(tmp_path):
-+    """facts._llm_note reads suggestions only: stats carrying `model` (or an older run without it) change nothing."""
-+    from recommender.explainer.facts import _llm_note
-+    d = DB(tmp_path / "e.db")
-+    run = d.start_run("run")
-+    for stats in ({"resolved": 1, "model": "claude-haiku-5-5"}, {"resolved": 1, "model": "cached"}, {"resolved": 1}):
-+        d.conn.execute("DELETE FROM run_input")
-+        d.conn.execute("INSERT INTO run_input (run_id, config_hash, config, inputs) VALUES (?, 'h', '{}', ?)",
-+                       (run, json.dumps({"llm": {"movie": {"suggestions": [{"result": {"id": 77}, "why": "a quiet drama"}],
-+                                                           "stats": stats}}})))
-+        assert _llm_note(d, run, "movie", 77) == "a quiet drama"
-+        assert _llm_note(d, run, "movie", 78) == "not recorded"
-+
-+
-+
-+# --- T12 review ----------------------------------------------------------------------------------------
-+
-+class PostWithHeader(Post):
-+    def __init__(self, answer, header):
-+        super().__init__(answer)
-+        self.header = header
-+
-+    def __call__(self, url, json=None, headers=None, timeout=None):
-+        self.bodies.append(json)
-+        h = {"x-litellm-model-api-base": self.header} if self.header else {}
-+        return httpx.Response(200, json=self.answers.pop(0), headers=h, request=httpx.Request("POST", url))
-+
-+
-+@pytest.mark.parametrize("header,label", [
-+    ("http://192.168.1.20:8080/v1", "the desktop model (Qwen 3.6)"),
-+    ("https://api.anthropic.com", "Claude Haiku 5.5 (cloud)"),
-+    (None, "provider chosen by LiteLLM")])
-+def test_provider_label_from_the_api_base_header(tmp_path, monkeypatch, header, label):
-+    """LiteLLM may report the alias home-ai as the model (R4): the label comes from the api base, as in the
-+    explainer; only the label is kept, never the (LAN) address."""
-+    d = DB(tmp_path / "e.db")
-+    monkeypatch.setattr(llmmod.httpx, "post", PostWithHeader(chat("home-ai"), header))
-+    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
-+    assert stats["model"] == "home-ai" and stats["provider"] == label
-+    assert "192.168" not in json.dumps(stats)
-+    from recommender.report import _answered
-+    assert _answered(stats["model"], stats["provider"]) == f"answered by {label}"
-+
-+
-+def test_nomination_prompt_has_no_usernames_or_ids():
-+    """The prompt may now reach a cloud model (spec §5 change): titles, years, genres and counts only."""
-+    from recommender.profile import SeedViewer
-+    seed = Seed(987654, "movie", "A", 2000, 1.0, 1, 1, 1.0, ["Drama"], "en")
-+    seed.viewers = [SeedViewer(user_name="alice_private", plex_user_id=123456789, finished=True, engagement=1.0)]
-+    assert seed.viewers[0].user_name == "alice_private"           # the name really is on the seed
-+    p = TasteProfile("movie", "2026-11-29", 1, {"Drama": 1.0}, {"en": 1.0}, {}, 0.0, {}, [1.0], seeds=[seed])
-+    text = llmmod.build_prompt("movie", p, 30) + llmmod.SYSTEM
-+    for banned in ("alice_private", "123456789", "987654"):
-+        assert banned not in text, banned
++from test_explain_service import env, make, picks  # noqa: F401  (env is a fixture)
++
++from recommender.explainer import service as service_mod
++
++AWKWARD = ["Re:ZERO -Starting Life in Another World- Memory Snow", "Fate/strange Fake", "Cats (2019) [Remastered]",
++           "Who? What? Where?", "C++ Primer", "Cost $5 Million", "Back\\Slash", "A|B Group", "Dot.Star.*Plus^Caret",
++           "{Brace} Title", "Caf\u00e9 Noir", "100% Wolf"]
++
++
++def _with_titles(pick, seed, runner):
++    p = facts("diversity")                                        # has seed1 and runner1 / higher_ranked
++    p["pick"]["title"], p["seeds"][0]["title"], p["runners_up"][0]["title"] = pick, seed, runner
++    return p
++
++
++def _fields_for(p):
++    return {"main": "{pick} {sources}, and it was picked mainly for {top_factor}.",
++            "lineage": "{pick} {seed1_link}, and it {seed1_shared}.", "selection": None, "gaps": None}
++
++
++@pytest.mark.parametrize("title", AWKWARD)
++def test_awkward_titles_round_trip_through_adopt(title):
++    p = _with_titles(title, "Paper Lanterns", "Salt and Ember")
++    typed = {k: v for k, v in _fields_for(p).items()}
++    typed["main"] = f"{title} " + render.plain(render.token("sources", p)) + "."
++    typed["lineage"] = f"{title} " + render.plain(render.token("seed1_link", p)) + "."
++    a = prompt.adopt_tokens(typed, p)                              # must not raise on regex specials
++    assert a["main"] == "{pick} {sources}." and a["lineage"] == "{pick} {seed1_link}."
++    if "{" not in title:                                           # a typed brace is itself a (dropped) token
++        assert render.plain(render.render_why(a, p)) == render.plain(render.render_why(typed, p))
++    else:                                                          # adopted, the title shows whole
++        assert render.plain(render.render_why(a, p)).startswith(title + " is recommended from a seed title.")
++
++
++@pytest.mark.parametrize("title", AWKWARD)
++def test_awkward_seed_title_inside_typed_link_words(title):
++    p = _with_titles("The Quiet Harbour", title, "Salt and Ember")
++    typed = {"main": "{pick} {sources}.",
++             "lineage": f"{{pick}} is recommended from {title} on TMDB, and it shares Drama and Mystery with {title}."}
++    a = prompt.adopt_tokens(typed, p)
++    assert a["lineage"] == "{pick} {seed1_link}, and it {seed1_shared}."
++
++
++def test_title_equal_to_a_source_phrase():
++    p = facts("lineage")
++    p["runners_up"][0]["title"] = "trending this week"
++    words = prompt._adoptable(p)
++    f = {"main": "{pick} is recommended from a seed title and trending this week.", "lineage": None}
++    a = prompt.adopt_tokens(f, p)
++    # the whole `{sources}` words win (longest first); the title never splits them
++    assert a["main"] == "{pick} {sources}." or "{runner1}" in a["main"]
++    assert render.plain(render.render_why(a, p)) == render.plain(render.render_why(f, p))
++    assert all(v.startswith("{") and v.endswith("}") for v in words.values())
++
++
++def test_title_substring_of_another_placeholders_words():
++    # runner1 is "Harbour"; the rank words "ranked 9th of 41 in Movies" and link words contain other titles
++    p = facts("lineage")
++    p["runners_up"][0]["title"] = "Movies"                         # inside the `{rank}` words
++    p["seeds"][0]["title"] = "Paper"                               # inside nothing, but a prefix of nothing either
++    f = {"main": "{pick} {sources}.", "selection": "It was ranked 9th of 41 in Movies and became the 2nd Movies pick."}
++    a = prompt.adopt_tokens(f, p)
++    assert a["selection"] == "It was {rank} and became {order}."   # the longer placeholder words win over "Movies"
++    assert render.plain(render.render_why(a, p)) == render.plain(render.render_why(f, p))
++
++
++def test_overlapping_values_longest_first_and_no_partial_word_hits():
++    p = _with_titles("Harbour Lights", "Harbour Lights Returns", "Salt and Ember")
++    f = {"main": "Harbour Lights Returns and Harbour Lights and Harbour Lights Returning.", "lineage": None}
++    a = prompt.adopt_tokens(f, p)
++    # whole words only: "Returning" is not "Returns", but "Harbour Lights" followed by a space is a whole-word hit
++    assert a["main"] == "{seed1} and {pick} and {pick} Returning."
++
++
++def test_two_placeholders_with_the_same_words_first_wins():
++    p = _with_titles("Same Title", "Same Title", "Salt and Ember")
++    a = prompt.adopt_tokens({"main": "Same Title"}, p)
++    assert a["main"] == "{pick}"
++
++
++def test_adopt_is_idempotent_and_never_touches_existing_tokens():
++    p = facts("lineage")
++    once = prompt.adopt_tokens(TYPED, p)
++    assert prompt.adopt_tokens(once, p) == once
++    keep = {"main": "{pick} {sources}.", "selection": "It was {rank}, in {slot}."}
++    assert prompt.adopt_tokens(keep, p) == keep
++
++
++@pytest.mark.parametrize("variant", ["lineage", "diversity", "multi_source", "llm", "pin", "new_release_ahead", "title_it"])
++def test_adopt_never_makes_viewer_tokens_or_changes_rendered_words(variant):
++    p = facts(variant)
++    shown = prompt.placeholders(p)
++    rng = random.Random(variant)
++    pieces = list(shown.values()) + list(shown) + ["and", "with", "It was", ".", "Drama", "{", "}", "{x", "ahead"]
++    for _ in range(150):
++        text = " ".join(rng.choice(pieces) for _ in range(rng.randint(1, 8)))
++        f = {"main": text, "lineage": None, "selection": None, "gaps": None}
++        a = prompt.adopt_tokens(f, p)
++        assert not re.search(r"\{seed\d_(finished|engaged)\}", a["main"])
++        if text.count("{") == text.count("}") == 0 or all(t not in text for t in ("{", "}")):
++            assert render.plain(render.render_why(a, p)) == render.plain(render.render_why(f, p)), text
++
++
++def test_adopt_property_with_awkward_titles():
++    rng = random.Random(7)
++    plain_titles = [t for t in AWKWARD if "{" not in t]            # stray braces are out of scope for the property
++    for title in plain_titles:
++        p = _with_titles(title, rng.choice(plain_titles), rng.choice(plain_titles))
++        shown = prompt.placeholders(p)
++        pieces = list(shown.values()) + ["and", "in", "the", "Movies"]
++        for _ in range(40):
++            text = " ".join(rng.choice(pieces) for _ in range(rng.randint(1, 6)))
++            f = {"main": text, "lineage": None, "selection": None, "gaps": None}
++            a = prompt.adopt_tokens(f, p)
++            assert render.plain(render.render_why(a, p)) == render.plain(render.render_why(f, p)), (title, text)
++
++
++def test_adopt_leaves_other_fields_and_non_strings_alone():
++    p = facts("lineage")
++    f = {"main": "{pick} {sources}.", "lineage": None, "selection": 7, "gaps": ["x"], "known": True}
++    assert prompt.adopt_tokens(f, p) == f
++
++
++def test_write_why_adopts_on_the_retry_path():
++    first = {"main": "Nonsense about Marisol.", "lineage": None, "selection": None, "gaps": None}   # withheld
++    rec = Recorder((200, chat(first)), (200, chat(TYPED)))
++    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
++    assert w.status == "ok" and w.calls == 2 and w.codes
++    assert w.fields["main"] == "{pick} {sources}, and it was picked mainly for {top_factor}."
++    assert w.fields["selection"] == "It was {rank} and became {order}, in {slot}."
++
++
++def test_write_why_retry_near_copy_still_withheld():
++    first = {"main": "Nonsense about Marisol.", "lineage": None, "selection": None, "gaps": None}
++    near = {"main": "{pick} {sources}.", "lineage": None, "gaps": None,
++            "selection": "It was ranked 9th out of 41 in Movies."}
++    rec = Recorder((200, chat(first)), (200, chat(near)))
++    w = generate.write_why(llm(rec), facts("lineage"), NAMES, timeout_s=5)
++    assert w.status == "withheld" and w.retry_codes
++
++
++def test_about_facts_never_hold_viewers_ranks_or_scores(monkeypatch):
++    p = facts("lineage")
++    p["seeds"][0]["overview"] = "A lighthouse keeper."
++    monkeypatch.setattr(prompt, "cached_details", lambda db, mt, tid: {"original_title": "Orig"})
++    af = prompt.about_facts(None, "movie", 1, "The Quiet Harbour", 2021, payload=p)
++    assert set(af) == {"title", "original_title", "year", "kind", "overview", "genres", "compare_with"}
++    for c in af["compare_with"]:
++        assert set(c) == {"title", "year", "overview", "genres"}
++    blob = prompt.about_messages(af)[1]["content"]
++    for banned in NAMES | {"finished_by", "engaged_by", "weight", "score", "rank", "shared_genres", "link", "ref"}:
++        assert banned not in blob, banned
++    assert "9 of 41" not in blob
++
++
++def test_about_facts_without_payload_and_malformed_seed_fields(monkeypatch):
++    monkeypatch.setattr(prompt, "cached_details", lambda db, mt, tid: None)
++    af = prompt.about_facts(None, "tv", 1, "T", None)
++    assert af["compare_with"] == [] and af["overview"] is None and af["kind"] == "series" and af["genres"] == []
++    p = facts("lineage")
++    p["seeds"][0].update(year="2019", overview=" ", genres=None)
++    af = prompt.about_facts(None, "movie", 1, "T", 2021, payload=p)
++    assert af["compare_with"][0]["year"] is None and af["compare_with"][0]["overview"] is None
++    assert af["compare_with"][0]["genres"] == []
++
++
++def test_service_passes_payload_to_about_facts(env, monkeypatch):  # noqa: F811
++    d, run, live = env
++    seen = []
++    real = service_mod.prompt.about_facts
++
++    def spy(db, mt, tid, title, year, payload=None):
++        seen.append(payload)
++        return real(db, mt, tid, title, year, payload=payload)
++
++    monkeypatch.setattr(service_mod.prompt, "about_facts", spy)
++    svc, model = make(d)
++    mt, tid = picks(live, 1)[0]
++    svc.request(run, mt, tid)
++    assert svc.work_pass() == 1
++    [payload] = seen
++    assert isinstance(payload, dict) and "seeds" in payload and payload["pick"]["title"]
++    about_bodies = [b for b in model.requests if '"known"' in b["messages"][0]["content"]]
++    assert len(about_bodies) == 1
++    sent = json.loads(about_bodies[0]["messages"][1]["content"])
++    assert "compare_with" in sent and len(sent["compare_with"]) <= prompt.ABOUT_COMPARE_MAX
++    assert [c["title"] for c in sent["compare_with"]] == [
++        s["title"] for s in payload["seeds"] if s["title"] != UNTITLED][:2]
++    for banned in ("finished_by", "engaged_by", "chosen_over", "diversity"):
++        assert banned not in about_bodies[0]["messages"][1]["content"]
+diff --git a/tests/test_web_explain.py b/tests/test_web_explain.py
+index e244d34..fb9baab 100644
+--- a/tests/test_web_explain.py
++++ b/tests/test_web_explain.py
+@@ -186,14 +186,17 @@ def test_labels_model_date_basis(tmp_path):
+     from recommender.feedback.schedule import TZ
+     day = dt.datetime.now(TZ).strftime("%-d %b %Y")                   # the code's zone, not the host's
+     assert f"Written by home-ai · the desktop model (Qwen 3.6) · {day} · from the recorded facts" in s
+-    assert f"Written by home-ai · the desktop model (Qwen 3.6) · {day} · from the model&#39;s general knowledge" in s
++    assert f"Written by home-ai · the desktop model (Qwen 3.6) · {day} · from TMDB&#39;s overviews and the model&#39;s general knowledge" in s
+ 
+ 
+ def test_about_label_text(tmp_path):
+     d, run, live, app, c, model = make_app(tmp_path)
+     r = write_now(app, d)
+     s = section(c.get(f"/picks/{r['id']}").text)
+-    assert "About the film: the model's own description, not checked against the records" in s
++    seeds = bool(json.loads(d.conn.execute("SELECT based_on FROM explanation WHERE id = (SELECT max(id) FROM explanation)")
++                            .fetchone()[0])["seeds"])
++    compare = " and comparison with the seed titles" if seeds else ""
++    assert f"About the film: the model's own description{compare}, not checked against the records" in s
+     app.state.explainer.set_about(False)
+     assert "About the film" not in section(c.get(f"/picks/{r['id']}").text)   # off: stored About parts hidden too
+ 

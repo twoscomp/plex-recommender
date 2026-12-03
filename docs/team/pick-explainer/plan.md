@@ -353,6 +353,7 @@ The owner's words, relayed by the coordinator: "It's fine for the system to wake
 | 3 | Launch backfill (E5.2) | **Right after the deploy** (it may wake the desktop) | §2.5, §5 step 8 |
 | 4 | About the film | **On at launch** | `kv.explain_about` defaults to on |
 | 5 | Model fallback (clarified: "The home-ai group already falls back onto a cloud model. So no need to fall back on your own.") | **Only `home-ai` in our code;** no second model, chain or cross-model retry. A failed call shows the facts and Try again (display fallback) | §0, §1, §2.4; T7, T8, T12 tests assert every request names `home-ai` |
+| 6 | Prose and comparisons (2026-12-03, after the backfill: "right now the explanations are very clinical and objective. I was hoping that they would be more qualitative and prose like. The explainer part is good, but drawing direct comparisons to the lineage would be useful as well") | **Widen the About part** (option chosen over a separate part, loosening the why part, or wording only): About becomes a short prose paragraph that describes the film and compares it with its two heaviest seed titles; the why part stays grounded | T15. About now gets the TMDB overview and genres of the pick and those seeds (a trial without them got directors, creators and 2026 titles wrong) and names no real person; About's label says it's the model's description and comparison, unchecked |
 
 No decisions are open.
 

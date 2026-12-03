@@ -95,7 +95,8 @@ def test_about_prompt_has_no_overview_facts_or_names(tmp_path):
                     json.dumps({"original_title": "Le Port Tranquille", "overview": "SECRET OVERVIEW"})))
     f = prompt.about_facts(d, c.media_type, c.tmdb_id, "The Quiet Harbour", 2021)
     assert f == {"title": "The Quiet Harbour", "original_title": "Le Port Tranquille", "year": 2021,
-                 "kind": "film" if c.media_type == "movie" else "series"}
+                 "kind": "film" if c.media_type == "movie" else "series", "overview": None, "genres": [],
+                 "compare_with": []}
     blob = prompt.about_messages(f)[1]["content"]                    # the facts (the rules list words to avoid)
     for banned in ("SECRET OVERVIEW", "Marisol", "seed", "rank", "score", "trending"):
         assert banned not in blob, banned
@@ -103,7 +104,7 @@ def test_about_prompt_has_no_overview_facts_or_names(tmp_path):
 
 def test_why_prompt_asks_for_tokens_not_knowledge():
     sys_prompt = prompt.why_messages(facts("lineage"))[0]["content"]
-    for must in ("placeholders", "Copy placeholders exactly", "No outside knowledge", "Never write about people",
+    for must in ("placeholders", "Write the placeholder itself", "No outside knowledge", "Never write about people",
                  "Never type a title", '"main"', '"lineage"', '"selection"', '"gaps"', "full stop"):
         assert must in sys_prompt, must
     view = prompt.why_view(facts("lineage"))
@@ -434,7 +435,7 @@ def test_about_facts_series_uses_original_name(tmp_path):
     d.conn.execute("INSERT INTO http_cache (key, body, fetched_at) VALUES (?, ?, 1)",
                    (Tmdb.details_key("tv", 5), json.dumps({"original_name": "Orig", "overview": "SECRET"})))
     f = prompt.about_facts(d, "tv", 5, "Title", 2020)
-    assert f == {"title": "Title", "original_title": "Orig", "year": 2020, "kind": "series"}
+    assert f == {"title": "Title", "original_title": "Orig", "year": 2020, "kind": "series", "overview": None, "genres": [], "compare_with": []}
 
 
 def test_litellm_key_whitespace(monkeypatch):

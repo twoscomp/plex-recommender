@@ -47,7 +47,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from ..db import DB
 from ..explain import explain
 from ..explainer import render, store
-from ..explainer.facts import based_on, build_facts
+from ..explainer.facts import UNTITLED, based_on, build_facts
 from ..explainer.labels import UNKNOWN as UNKNOWN_LABEL
 from ..explainer.service import OUR_SIDE
 from ..feedback.schedule import TZ
@@ -107,8 +107,14 @@ def _why_part(row: dict[str, Any], stale: bool) -> dict[str, Any] | None:
 def _about_part(row: dict[str, Any], on: bool) -> dict[str, Any] | None:
     if not on or row["about_status"] not in ("ok", "unknown_film") or not row["about_text"]:
         return None
-    return {"text": row["about_text"],
-            "label": _label(row.get("about_label"), row["created_at"], "from the model's general knowledge")}
+    payload = _loads(row.get("based_on"))
+    seeds = isinstance(payload, dict) and any(isinstance(s, dict) and s.get("title") not in (None, "", UNTITLED)
+                                              for s in payload.get("seeds") or [])
+    # v1 About rows had no overviews and no comparison; the fixed "no description" sentence compares nothing
+    v2 = (row.get("prompt_version") or 0) >= 2 and row["about_status"] == "ok"
+    basis = ("from TMDB's overviews and the model's general knowledge" if v2 else "from the model's general knowledge")
+    return {"text": row["about_text"], "compares": v2 and seeds,
+            "label": _label(row.get("about_label"), row["created_at"], basis)}
 
 
 def explanation_context(db: DB, svc: Any, x: dict[str, Any], *, base: str, now: float, t0: float | None = None,

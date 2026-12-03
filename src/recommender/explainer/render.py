@@ -110,6 +110,9 @@ def token(name: str, payload: dict[str, Any]) -> list[Segment] | None | object:
     library = payload["pick"]["library"]
     if name == "pick":
         return [("title", payload["pick"]["title"])]
+    if name == "sources":                           # reads after "{pick} ": every source, in the records' words
+        words = [s["source"] for s in payload["sources"]]
+        return [("code", "is " + join_words(words))] if words else None
     if m := _SEED.fullmatch(name):
         i, part = int(m.group(1)), m.group(2)
         if part in ("finished", "engaged"):
@@ -171,7 +174,8 @@ def viewer_lines(payload: dict[str, Any]) -> list[Segment]:
     for s in payload["seeds"]:
         for names, verb in ((s["finished_by"], " finished "), (s["engaged_by"], " started or requested ")):
             if names:
-                out += [("code", " "), ("viewers", names_text(names) + verb), ("title", s["title"]), ("code", ".")]
+                out += [("code", " "), ("viewers", names_text(names) + verb), ("title", s["title"])]
+                out += [] if s["title"].endswith((".", "!", "?")) else [("code", ".")]   # "Your Name." has its own
     return out
 
 
@@ -179,15 +183,20 @@ def field_segments(text: str, payload: dict[str, Any]) -> list[Segment]:
     text = normalise(text)
     out: list[Segment] = []
     pos = 0
+    def free(t: str) -> None:                       # "…with Your Name." + "." would show two full stops
+        if out and out[-1][0] == "title" and out[-1][1].endswith((".", "!", "?")) and t.startswith("."):
+            t = t[1:]
+        if t:
+            out.append(("free", t))
     for m in TOKEN.finditer(text):
         if m.start() > pos:
-            out.append(("free", text[pos:m.start()]))
+            free(text[pos:m.start()])
         value = token(m.group(1), payload)
         if isinstance(value, list):
             out += value
         pos = m.end()
     if pos < len(text):
-        out.append(("free", text[pos:]))
+        free(text[pos:])
     return out
 
 

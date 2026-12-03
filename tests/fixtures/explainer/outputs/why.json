@@ -575,6 +575,7 @@
     "main": "{pick} is similar to {seed2}, and it {seed1_shared}."
    },
    "expect": [
+    "claim",
     "similarity"
    ]
   },
@@ -780,6 +781,7 @@
     "main": "{pick} is like {runner1}, as it {seed1_shared}."
    },
    "expect": [
+    "claim",
     "similarity"
    ]
   },

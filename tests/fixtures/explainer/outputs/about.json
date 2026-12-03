@@ -13,7 +13,7 @@
    "year": 2021,
    "answer": {
     "known": true,
-    "about": "Directed by Rian Johnson and released in 2021, a slow mystery set in a harbour town."
+    "about": "Released in 2021, a slow mystery set in a harbour town, quieter and stranger than most."
    }
   },
   {
@@ -60,7 +60,7 @@
    "year": 2021,
    "answer": {
     "known": true,
-    "about": "A harbour mystery and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more "
+    "about": "A harbour mystery and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more  A harbour mystery and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more and more "
    },
    "expect": [
     "about_shape"
@@ -107,6 +107,17 @@
    },
    "expect": [
     "about_year"
+   ]
+  },
+  {
+   "name": "about_person",
+   "year": 2021,
+   "answer": {
+    "known": true,
+    "about": "Directed by a famous name, a slow harbour mystery."
+   },
+   "expect": [
+    "about_person"
    ]
   }
  ]

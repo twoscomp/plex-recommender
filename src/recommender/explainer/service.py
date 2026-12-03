@@ -249,7 +249,8 @@ class ExplainService:
         if self.about_on() and remaining() < generate.MIN_RETRY_S:   # too little time left: don't wake anything
             about = generate.AboutResult("no_answer", kind="no_time")
         elif self.about_on():
-            af = prompt.about_facts(self.db, mt, tid, x["title"], x["year"] if isinstance(x["year"], int) else None)
+            af = prompt.about_facts(self.db, mt, tid, x["title"], x["year"] if isinstance(x["year"], int) else None,
+                                    payload=facts["payload"])
             about = generate.write_about(self.llm, af, names, timeout_s=remaining)
         calls = why.calls + (1 if about is not None and about.kind != "no_time" else 0)
         row = {"run_id": run_id, "media_type": mt, "tmdb_id": tid, "facts_hash": facts["facts_hash"],

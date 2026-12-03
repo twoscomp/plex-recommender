@@ -25,3 +25,28 @@ Untested criteria (and why):
 - What LiteLLM actually reports in `model` on a fallback answer (R4): unverified by design; tests use invented model names.
 Re-run after review fixes (main session): see count above in the commit; provider label from the api-base header (stats['provider'], label only); labels moved to recommender/model_labels.py; backfill's cache-only source also looks under the pre-T12 model name (the tester's strict xfail now passes, marker removed); privacy guard on the nomination prompt; misnamed test renamed; kill-switch wording fixed.
 Final (main session, after PASS): 2013 passed + 1 xfail at the re-check; the privacy test made unconditional, a stale docstring and an unused import fixed.
+
+---
+
+Task: T15    Date: 2026-12-02    Result: PASS
+Suite: 2072 passed, 1 xfailed (2073 collected)  (command: uv run pytest -q, 4m08s)
+New/changed tests (all in tests/test_explain_tuning.py; tests only, no src change):
+- test_awkward_titles_round_trip_through_adopt[12 titles] — regex specials ("Re:ZERO -...-", "Fate/strange Fake", parentheses/brackets, "?", "+", "$", backslash, "|", ".*^", braces, accents, "%"): adopt never raises, typed pick/link words become {pick}/{seed1_link}, rendered page unchanged.
+- test_awkward_seed_title_inside_typed_link_words[12] — a seed title with specials inside typed link/shared words is adopted as {seed1_link}/{seed1_shared}.
+- test_title_equal_to_a_source_phrase, test_title_substring_of_another_placeholders_words, test_overlapping_values_longest_first_and_no_partial_word_hits, test_two_placeholders_with_the_same_words_first_wins — overlap: longest words win, whole words only, first placeholder wins a tie, rendered words unchanged.
+- test_adopt_is_idempotent_and_never_touches_existing_tokens, test_adopt_leaves_other_fields_and_non_strings_alone.
+- test_adopt_never_makes_viewer_tokens_or_changes_rendered_words[7 fact variants] and test_adopt_property_with_awkward_titles — seeded random fuzz (no hypothesis installed): no {seedN_finished/engaged} ever produced; render_why(adopt(f)) plain text == render_why(f) plain text for fields without stray braces.
+- test_write_why_adopts_on_the_retry_path, test_write_why_retry_near_copy_still_withheld — adopt applies to the retry answer (2 calls, stored as tokens); a near copy on the retry is still withheld.
+- test_about_facts_never_hold_viewers_ranks_or_scores, test_about_facts_without_payload_and_malformed_seed_fields — About facts keys fixed; no viewer names, ranks, weights, links or refs in the model's message; bad years/blank overviews/None genres handled.
+- test_service_passes_payload_to_about_facts — service-level: about_facts gets the facts payload; the About request carries compare_with of at most 2 heaviest seeds and no viewer/selection fields.
+Failures: none in the final run. Three of my first drafts failed because the tests were wrong, not the source: (a) wrong expected string for "Harbour Lights Returning" (whole-word hit on "Harbour Lights" is correct); (b) a title containing literal braces ("{Brace} Title"): the typed version's own braces are dropped as unknown tokens by render, so equivalence cannot hold for the unadopted side (adopted side renders the title whole, which is better); excluded from the property, asserted separately.
+Observation (not a bug): a title that contains braces typed by the model is adopted to {pick} and so renders correctly; stray braces in model text are out of the property's scope.
+Untested criteria (and why):
+- The "done when" live replay (60/64 first pass, About 30/32) is a live-container measurement; not reproducible without the live model.
+- About prose quality / "no real person" is prompt behaviour; only the prompt text and the check (existing tests) are covered.
+
+## T15 re-run after the review fixes (main session, 2026-12-03)
+
+`uv run pytest -q`: 2091 passed, 1 xfailed (4m13s). New: tests/test_explain_t15_review.py (predicate tokens only after {pick}/it with no other title in the sentence, fields ending on a title's full stop, no doubled full stop, the conditional {sources} rule, about_person, the About label).
+
+After the reviewer's minors (main session): `uv run pytest -q`: 2096 passed, 1 xfailed (4m09s).

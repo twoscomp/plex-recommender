@@ -118,7 +118,7 @@ def test_about_and_why_one_row(env):
     assert svc.work_pass() == 1
     [r] = rows(d)
     assert r["why_status"] == "ok" and r["why_text"] and r["about_status"] == "ok" and r["about_text"]
-    assert r["origin"] == "on_demand" and r["prompt_version"] == 1 and r["facts_hash"] == fh(d, run, mt, tid)
+    assert r["origin"] == "on_demand" and r["prompt_version"] == service_mod.prompt.PROMPT_VERSION and r["facts_hash"] == fh(d, run, mt, tid)
     assert [b["model"] for b in model.requests] == ["home-ai", "home-ai"]
     a = d.conn.execute("SELECT outcome, calls FROM explanation_attempt").fetchone()
     assert tuple(a) == ("ok", 2) and svc.job(run, mt, tid).state == "done"
@@ -651,10 +651,10 @@ def test_shown_stale_with_changed_prompt_version(env, monkeypatch):
     assert not svc.shown(run, mt, tid, h)["stale"]
     monkeypatch.setattr(service_mod.prompt, "PROMPT_VERSION", service_mod.prompt.PROMPT_VERSION + 1)
     s = svc.open_pick(run, mt, tid, h)
-    assert s["stale"] and s["row"]["prompt_version"] == 1 and s["job"].state == "queued"
+    assert s["stale"] and s["row"]["prompt_version"] == service_mod.prompt.PROMPT_VERSION - 1 and s["job"].state == "queued"
     svc.work_pass()
     s = svc.shown(run, mt, tid, h)
-    assert not s["stale"] and s["row"]["prompt_version"] == 2 and len(rows(d)) == 2
+    assert not s["stale"] and s["row"]["prompt_version"] == service_mod.prompt.PROMPT_VERSION and len(rows(d)) == 2
 
 
 def test_about_switch_persists_across_a_new_service(env):

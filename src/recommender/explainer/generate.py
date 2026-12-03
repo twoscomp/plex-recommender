@@ -1,7 +1,7 @@
 """One unit's model work (plan §2.4): the About call, the why call and at most one corrective retry, all to
 `home-ai`, each checked. No storage here: the service (T8) claims the unit before and writes the result after.
 
-- `write_why`: the why call; if the checks withhold it, one retry with the reasons and offending words; if that
+- `write_why`: the why call (the model's exact copies of placeholder words taken back as placeholders first); if the checks withhold it, one retry with the reasons and offending words; if that
   is withheld too, the why part is withheld with both sets of codes. No answer (timeout, error, budget...) on
   the first call means no text at all; on the retry, the first answer's codes stand (withheld).
 - `write_about`: one call; `{"known": false}` renders the fixed sentence; a failing check withholds the part.
@@ -48,8 +48,9 @@ def _t(timeout_s: Timeout) -> float:
     return max(0.0, timeout_s() if callable(timeout_s) else timeout_s)
 
 
-def _fields(a: Answer) -> dict[str, Any]:
-    return a.data if isinstance(a.data, dict) else {}
+def _fields(a: Answer, payload: dict[str, Any]) -> dict[str, Any]:
+    """The answer's fields with exact copies of placeholder words taken back as placeholders (`prompt.adopt_tokens`)."""
+    return prompt.adopt_tokens(a.data, payload) if isinstance(a.data, dict) else {}
 
 
 def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout_s: Timeout) -> WhyResult:
@@ -57,9 +58,10 @@ def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout
     first = llm.ask(msgs, timeout_s=_t(timeout_s))
     if not first.ok:
         return WhyResult("no_answer", kind=first.kind, calls=1)
-    found = check.findings_why(_fields(first), payload, names)
+    f1 = _fields(first, payload)
+    found = check.findings_why(f1, payload, names)
     if not found:
-        return WhyResult("ok", fields=_fields(first), segments=render.render_why(_fields(first), payload),
+        return WhyResult("ok", fields=f1, segments=render.render_why(f1, payload),
                          model=first.model, label=first.label, calls=1)
     codes = sorted({c for c, _ in found})
     if callable(timeout_s) and _t(timeout_s) < MIN_RETRY_S:   # a unit's deadline with no time left for a retry
@@ -67,10 +69,11 @@ def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout
     second = llm.ask(prompt.retry_messages(msgs, first.raw, check.describe_findings(found)), timeout_s=_t(timeout_s))
     if not second.ok:
         return WhyResult("withheld", codes=codes, kind=second.kind, model=first.model, label=first.label, calls=2)
-    again = check.check_why(_fields(second), payload, names)
+    f2 = _fields(second, payload)
+    again = check.check_why(f2, payload, names)
     if again:
         return WhyResult("withheld", codes=codes, retry_codes=again, model=second.model, label=second.label, calls=2)
-    return WhyResult("ok", fields=_fields(second), segments=render.render_why(_fields(second), payload),
+    return WhyResult("ok", fields=f2, segments=render.render_why(f2, payload),
                      codes=codes, model=second.model, label=second.label, calls=2)
 
 
@@ -78,7 +81,8 @@ def write_about(llm: LiteLlm, facts: dict[str, Any], names: set[str], *, timeout
     a = llm.ask(prompt.about_messages(facts), timeout_s=_t(timeout_s))
     if not a.ok:
         return AboutResult("no_answer", kind=a.kind)
-    codes = check.check_about(a.data, year=facts.get("year"), names=names)
+    others = tuple(c["year"] for c in facts.get("compare_with") or [] if isinstance(c.get("year"), int))
+    codes = check.check_about(a.data, year=facts.get("year"), names=names, other_years=others)
     if codes:
         return AboutResult("withheld", codes=codes, model=a.model, label=a.label)
     if not a.data.get("known"):

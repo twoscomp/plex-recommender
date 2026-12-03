@@ -17,7 +17,7 @@
   {%- elif e.write %} hx-post="{{ e.base }}/explanation/write" hx-trigger="load" hx-swap="outerHTML"{% endif %}>
   {% if e.about %}
   <h2>About the film</h2>
-  <p class="muted small">About the film: the model's own description, not checked against the records · {{ e.about.label }}</p>
+  <p class="muted small">About the film: the model's own description{% if e.about.compares %} and comparison with the seed titles{% endif %}, not checked against the records · {{ e.about.label }}</p>
   <p class="about">{{ e.about.text }}</p>
   {{ flag("about", e.about) }}
   {% endif %}
@@ -26,7 +26,7 @@
   {% if e.why %}
   <p class="why">{{ segs(e.why.segments) }}</p>
   {% if e.why.viewers %}<p class="viewers"><span class="muted">From the viewing records:</span> {{ segs(e.why.viewers) }}</p>{% endif %}
-  <p class="muted small">{{ e.why.label }}{% if e.why.stale %} · <span class="gap">Written from an older version of the facts</span>{% endif %}</p>
+  <p class="muted small">{{ e.why.label }}{% if e.why.stale %} · <span class="gap">Written from an older version of the facts or the explainer</span>{% endif %}</p>
   <details class="basis"><summary>Based on</summary><ul>{% for line in e.why.based_on %}<li>{{ line }}</li>{% endfor %}</ul></details>
   {{ flag("why", e.why) }}
   {% endif %}
