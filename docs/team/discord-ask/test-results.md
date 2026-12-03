@@ -103,3 +103,30 @@ Fixes: the fake TMDB search is now fuzzy like TMDB's (near misses come back and 
 `uv run pytest -q`: **2236 passed, 1 xfailed** (244 s).
 
 T3 second re-check fixes (duplicate test name, `_latin` keeps Latin letters like Æ): `tests/test_ask_resolve.py` 56 passed.
+
+## T4: Seerr client for ask, statuses (tester first pass)
+
+Task: T4    Date: 2026-12-03    Result: PASS
+Suite: 2360 passed, 1 xfailed  (command: uv run pytest -q, 244 s). T4 files: 122 passed.
+
+Existing tests cover the task's named list. Tests added (tests/test_seerr_ask.py, tests/test_ask_status.py):
+- test_transport_errors_classified_and_never_retried[6]: ConnectTimeout/ConnectError -> failed unreachable; ReadTimeout/ReadError/RemoteProtocolError/WriteTimeout -> unknown; one POST each (A6.3).
+- test_requested_by_id_must_be_exactly_the_int[7], test_201_list_body_is_wrong_user_not_a_crash, test_201_pending_without_int_id_still_filed (A6.6 wrong user check).
+- test_other_statuses_fail_without_retry[301/404/422/429], test_403_with_non_json_or_odd_body_is_refused_generic, test_403_quota_wins_over_permission_wording, test_outcome_never_carries_seerr_text.
+- test_reads_send_the_key_and_requests_read_acts_as_the_user, test_user_requests_tolerates_odd_bodies[6], test_user_requests_refuses_bad_id_before_sending[5], test_user_requests_row_without_tmdb_or_seasons_dropped_or_reduced (A6.12).
+- test_media_non_json_and_list_bodies, test_quota_403_raises_status_only, test_error_messages_hide_transport_detail_and_cause (K3: status-only, `from None`).
+- Status: test_air_date_boundaries_and_bad_dates (today aired, tomorrow not, datetime strings, junk), test_season_in_any_status_but_unknown_or_deleted_is_not_requested[5], test_season_status_unknown_is_requestable, test_approved_request_seasons_and_4k_and_failed_requests, test_partial_show_with_aired_seasons_seerr_lacks_is_requestable (the deliberate T4 rule), test_partial_show_with_nothing_left_to_request_has_no_seasons, test_partial_show_with_pending_request_on_the_rest_has_no_seasons, test_approved_beats_pending_and_available_beats_requests, test_junk_pages_do_not_crash[5], test_unknown_media_status_is_not_requestable, test_movie_page_has_no_seasons, test_season_range_when_aired_count_is_stale, test_watch_link_only_for_available_and_partial.
+- Quota: test_quota_missing_remaining_with_a_limit_fails_safe, test_quota_remaining_above_limit_is_capped_and_zero_limit_unlimited, test_quota_empty_body_is_unlimited_as_seerr_says, test_quota_fits_boundaries_and_over_by_unlimited_side.
+
+Failures: none. Source bugs: none.
+Notes for the reviewer (design, not bugs):
+- Fail-open spots in `Quota.from_seerr`: a limit that isn't a positive int (e.g. the string "7") or an empty/odd body is read as unlimited. Seerr's real shape (int/null) is fine, but a changed API shape would silently lift the cap on the confirm. Plan treats null/0 as unlimited; consider treating a non-int, non-null limit, or a body with neither movie nor tv dict, as "can't read quota" (A6.7 says no controls then). Pinned today by test_quota_empty_body_is_unlimited_as_seerr_says and the `junk` case in test_quota_unlimited_and_limited; update those if the rule changes.
+- `user_requests` accepts `requestedBy.id == True` for uid 1 (bool is an int); harmless, not tested.
+- `title_status` returns "partial" even when `seasons` is empty; callers must check `seasons` (or `REQUESTABLE` plus non-empty) before offering a request.
+Untested criteria: none for T4 (answer-building and the confirm flow are later tasks).
+
+### T4 re-check (main session, after review and tester notes)
+
+Fixes: `TitleStatus.requestable` is the one rule (a show needs aired seasons left; a movie must be not here); requests Seerr counts as existing include failed ones (new status `requested` for a movie with only such a request); `SeerrAsk` never follows redirects (a 3xx on the POST is `failed`/`rejected`, on a read an error); 504 → `unknown`; every `httpx.HTTPError` is caught (POST → `unknown`, reads → status-only error); `media()` raises on a non-object 200 and returns a reduced page with no people; malformed `user_requests` rows are skipped; a 201 that can't be read is `unknown`/`unreadable`; the wrong-user request id is guarded; `season_range` never blank; **quota parsing fails closed** (tester's note): only null/0 limits are unlimited, a limit without `remaining` is nothing left, any other shape raises. Tester tests that pinned the old behaviour were updated. Tests added: requestable rule (unaired, no seasons, all there, rest pending), failed requests, redirects on POST and reads, 504, transport error classes, reduced media page, malformed rows, wrong-user id guard, quota odd bodies.
+
+`uv run pytest -q`: **2382 passed, 1 xfailed** (244 s).

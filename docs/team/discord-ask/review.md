@@ -40,3 +40,17 @@ Carried forward:
 **Re-check: PASS** with two minors (a duplicate test name; `_latin` rejected undecomposed Latin letters such as Æ). Both fixed; **second re-check: PASS.**
 
 Carried forward (tasks.md): T8 bounds resolution by the question's deadline (an untyped year question can make 6 GETs at 5 s each); `cached_details` reads are T5's and T8's.
+
+## T4: Seerr client for ask, statuses, seasons and quota
+
+**First pass: CHANGES REQUESTED** (reviewer, Opus)
+- [major] requestability was `status in (not_here, partial)` only: an unaired show, a fully aired partial show or one whose rest was already requested could be offered at "0 seasons", ending in a `filing` row and a ValueError at Confirm. Fixed: `TitleStatus.requestable` is the one rule.
+- [minor] requests counted as existing were pending/approved only; Seerr also counts failed ones (§H3). Fixed; a movie with only such a request is `requested`, not offered.
+- [minor] the inherited `follow_redirects=True` would re-POST on 307/308 and send the admin key to another host. Fixed: never followed; a 3xx is `failed`/`rejected`.
+- [minor] 504 → `unknown` (it may have been filed); `httpx.HTTPError` catch-all; `media()` reduced (no emails) and a non-object 200 raises instead of reading as "not here"; malformed `user_requests` rows skipped; an unreadable 201 is `unknown`/`unreadable`; the wrong-user id guarded. All fixed.
+- Tester: `Quota.from_seerr` failed open (odd shapes read as unlimited). Fixed: fails closed.
+- Missing tests: all added.
+
+**Re-check: PASS.** No findings.
+
+Carried forward (tasks.md): catch `Quota.from_seerr`'s ValueError like a quota read failure (no controls); the renderer maps `requested` ("Requested in Seerr") with a safe fallback; build `TitleStatus` only through `title_status`; T11/T12 wording for `wrong_user` and the 401 sticky.

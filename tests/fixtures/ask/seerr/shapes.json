@@ -1,0 +1,22 @@
+{
+  "_note": "Synthetic Seerr v3.5.1-shaped bodies for discord-ask tests: invented ids, names and emails.",
+  "created_approved": {"id": 501, "status": 2, "is4k": false, "media": {"tmdbId": 9001, "mediaType": "movie", "status": 3},
+                       "requestedBy": {"id": 12, "email": "viewer12@example.invalid", "displayName": "Viewer Twelve"},
+                       "seasons": []},
+  "created_pending": {"id": 502, "status": 1, "is4k": false, "media": {"tmdbId": 8001, "mediaType": "tv", "status": 2},
+                      "requestedBy": {"id": 12, "email": "viewer12@example.invalid", "displayName": "Viewer Twelve"},
+                      "seasons": [{"seasonNumber": 1, "status": 1}, {"seasonNumber": 2, "status": 1}]},
+  "quota_limited": {"movie": {"limit": 7, "days": 7, "used": 2, "remaining": 5, "restricted": false},
+                    "tv": {"limit": 7, "days": 7, "used": 4, "remaining": 3, "restricted": false}},
+  "quota_unlimited": {"movie": {"limit": 0, "days": 7, "used": 9, "restricted": false},
+                      "tv": {"limit": null, "days": 7, "used": 30, "restricted": false}},
+  "tv_page": {"id": 8001, "name": "Salt and Ember",
+              "seasons": [{"seasonNumber": 0, "episodeCount": 3, "airDate": "2020-01-01"},
+                          {"seasonNumber": 1, "episodeCount": 8, "airDate": "2021-03-05"},
+                          {"seasonNumber": 2, "episodeCount": 8, "airDate": "2022-03-05"},
+                          {"seasonNumber": 3, "episodeCount": 8, "airDate": "2023-03-05"},
+                          {"seasonNumber": 4, "episodeCount": 0, "airDate": "2026-01-01"},
+                          {"seasonNumber": 5, "episodeCount": 8, "airDate": "2027-03-05"},
+                          {"seasonNumber": 6, "episodeCount": 8, "airDate": null}],
+              "mediaInfo": null}
+}
