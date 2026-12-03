@@ -364,6 +364,82 @@ SCHEMA = [
     );
     CREATE INDEX explanation_attempt_at ON explanation_attempt (at);
     """,
+    # v7: discord-ask (console; additive). v6 is frozen from the pick-explainer deploys (ba10f98/65b652f).
+    """
+    CREATE TABLE ask (                          -- one row per question; text and dropped names cleared at 30 days
+        id              INTEGER PRIMARY KEY,
+        at              REAL NOT NULL,
+        discord_user_id TEXT NOT NULL,          -- rate limits, "only the asker" (never logged, never on a page)
+        discord_name    TEXT,                   -- username at ask time, for the owner's page
+        plex_user_id    INT,                    -- linked viewer at ask time; NULL = unlinked
+        via             TEXT NOT NULL,          -- dm | slash
+        question        TEXT,                   -- NULL after ask.question_days
+        kind            TEXT,                   -- help | off_topic | other_person | recommend | list | status | request | my_requests | pointer
+        outcome         TEXT NOT NULL,          -- started | answered | no_answer | limited | capped | off | not_allowed | not_member | failed
+        retry_of        INT,                    -- Try again: the question it repeats
+        reserved_calls  INT  NOT NULL DEFAULT 0,  -- model calls held against the daily cap until finished
+        model_calls     INT  NOT NULL DEFAULT 0,
+        model_ms        INT,
+        answer_ms       INT,                    -- receipt to answer shown
+        model_label     TEXT,                   -- who answered (LiteLLM's model or api-base)
+        target_type     TEXT,
+        target_tmdb     INT,
+        resolved        INT,
+        dropped         INT,
+        dropped_names   TEXT,                   -- JSON; NULL after 30 days with the question
+        link_hint       INT  NOT NULL DEFAULT 0,  -- the link line was shown (once per Chicago day per person)
+        channel_id      TEXT,                   -- the DM answer (edited in place); NULL for /ask
+        message_id      TEXT,
+        expires_at      REAL,                   -- controls stop working
+        wrong_at        REAL,                   -- "Wrong?"
+        error           TEXT                    -- short code only
+    );
+    CREATE INDEX ask_user_at ON ask (discord_user_id, at);
+    CREATE INDEX ask_at ON ask (at);
+    CREATE TABLE ask_title (                    -- an answer's resolved set: the only titles a confirm can take
+        ask_id          INT  NOT NULL,
+        media_type      TEXT NOT NULL,
+        tmdb_id         INT  NOT NULL,
+        pos             INT  NOT NULL,
+        title           TEXT NOT NULL,
+        year            INT,
+        source          TEXT NOT NULL,          -- target | collection | history | model | lookup
+        note            TEXT,                   -- the model's sanitised note
+        status          TEXT NOT NULL,          -- available | partial | pending | approved | not_here | blocked | unknown
+        seasons         TEXT,                   -- JSON list a request would ask for (tv)
+        shown           INT  NOT NULL,          -- among the titles shown
+        requestable     INT  NOT NULL,          -- offered in the select
+        PRIMARY KEY (ask_id, media_type, tmdb_id)
+    );
+    CREATE TABLE ask_confirm (                  -- a selection waiting for Confirm
+        id              INTEGER PRIMARY KEY,
+        ask_id          INT  NOT NULL,
+        at              REAL NOT NULL,
+        titles          TEXT NOT NULL,          -- JSON [[media_type, tmdb_id], ...], all from ask_title
+        state           TEXT NOT NULL           -- open | confirmed | cancelled
+    );
+    CREATE INDEX ask_confirm_ask ON ask_confirm (ask_id);
+    CREATE TABLE ask_request (                  -- one row per request attempt, kept indefinitely
+        id              INTEGER PRIMARY KEY,
+        ask_id          INT  NOT NULL,
+        confirm_id      INT  NOT NULL,
+        at              REAL NOT NULL,
+        discord_user_id TEXT NOT NULL,
+        plex_user_id    INT  NOT NULL,
+        seerr_user_id   INT  NOT NULL,
+        media_type      TEXT NOT NULL,
+        tmdb_id         INT  NOT NULL,
+        title           TEXT NOT NULL,
+        year            INT,
+        seasons         TEXT,                   -- JSON list sent (tv); NULL for movies
+        source          TEXT NOT NULL,          -- as ask_title.source
+        outcome         TEXT NOT NULL,          -- filing | filed_pending | filed_approved | refused | skipped | failed | unknown
+        reason          TEXT,                   -- Seerr's reason mapped to fixed words, or the skip reason
+        seerr_request_id INT
+    );
+    CREATE UNIQUE INDEX ask_request_once ON ask_request (confirm_id, media_type, tmdb_id);
+    CREATE INDEX ask_request_at ON ask_request (at);
+    """,
 ]
 
 

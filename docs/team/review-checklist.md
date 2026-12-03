@@ -95,3 +95,4 @@ when a new class of bug gets past the first review.
 - [ ] Each named test in `tasks.md` exists and would fail if its criterion broke.
 - [ ] Property/simulation tests assert they exercised something (non-vacuous).
 - [ ] Fixtures synthetic: invented names, IDs, tokens.
+- [ ] Spending caps count what may have been spent: work that times out or is swept after a crash keeps counting its reserved calls (a cancelled wait doesn't cancel a worker thread's billed call). Lesson (discord-ask T1).

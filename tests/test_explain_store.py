@@ -41,7 +41,7 @@ def test_v5_to_v6_on_fixture_db(tmp_path):
     p = tmp_path / "e.db"
     _v5_db(p)
     d = DB(p)
-    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 6 == len(SCHEMA)
+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) >= 6
     tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert {"explanation", "explanation_flag", "explanation_attempt"} <= tables
     assert d.conn.execute("SELECT COUNT(*) FROM owner_rule").fetchone()[0] == 1       # v5 data kept
@@ -66,7 +66,7 @@ def test_old_engine_v4_code_runs_on_v6(tmp_path, monkeypatch):
     DB(p).conn.close()
     monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:4])
     old = DB(p)                                                  # the 3418a24 engine (rollback image)
-    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
     rid = old.start_run("run")
     assert old.conn.execute("SELECT COUNT(*) FROM run WHERE id = ?", (rid,)).fetchone()[0] == 1
 
@@ -167,7 +167,7 @@ def test_v4_db_migrates_straight_to_v6_with_one_premigration_copy(tmp_path):
     c.commit()
     c.close()
     d = DB(p)
-    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
     assert d.conn.execute("SELECT COUNT(*) FROM run").fetchone()[0] == 1
     assert {"explanation", "explanation_flag", "explanation_attempt", "owner_rule"} <= {
         r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -534,7 +534,10 @@ def test_prune_flags_previews_and_the_400_day_boundary(tmp_path):
 def test_v6_is_purely_additive(tmp_path):
     a, b = tmp_path / "a.db", tmp_path / "b.db"
     _v5_db(a, data=False)
-    DB(b).conn.close()
+    c = sqlite3.connect(b)
+    for script in SCHEMA[:6]:                                    # v6 as deployed, whatever comes after it
+        c.executescript(script)
+    c.close()
     q = "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'"
     v5 = dict(sqlite3.connect(a).execute(q).fetchall())
     v6 = dict(sqlite3.connect(b).execute(q).fetchall())
@@ -549,5 +552,5 @@ def test_console_rollback_code_v5_runs_on_v6(tmp_path, monkeypatch):
     DB(p).conn.close()
     monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:5])
     old = DB(p)                                                  # the 796daa1 console (rollback image)
-    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
     assert old.conn.execute("SELECT COUNT(*) FROM owner_rule").fetchone()[0] == 1

@@ -57,7 +57,7 @@ tasks: tasks.md (15 tasks, T1-T15; numbers are local to this feature: say "DA-T3
 | Module | Role |
 |---|---|
 | `ask/__init__.py` (new) | Package docstring: the rules in §0 |
-| `ask/store.py` (new) | SQL helpers taking a `conn`, run inside `FeedbackStore.write_now`: `claim_question` (rate limits + model-call reservation in one `BEGIN IMMEDIATE`), `finish_question` (compare-and-set `started → answered/no_answer`, A7.5), `save_titles`, `link_hint_due`, `flag_wrong`, `open_confirm`, `take_confirm` (CAS `open → confirmed`), `start_request`/`finish_request`, `prune`, rates for the console |
+| `ask/store.py` (new) | SQL helpers taking a `conn`, run inside `FeedbackStore.write_now`: `claim_question` (rate limits + model-call reservation in one `BEGIN IMMEDIATE`), `finish_question` (compare-and-set `started → answered/no_answer`, A7.5), `save_titles`, `link_hint_due`, `flag_wrong`, `open_confirm`, `take_confirm` (CAS `open → confirmed`), `start_request`/`finish_request`, `prune` (the console's rates come with T13) |
 | `ask/router.py` (new) | Deterministic parsing: length (500), `help`, "my requests", `request <title> [(year)]`, `is <title> on plex/here/available`, "do we have <title>", pronoun requests ("request those/these/them/all", A2.3), Discord mentions or "for <someone>" with a known viewer name (A10.3). Returns a `Routed` or `None` (needs the model) |
 | `ask/people.py` (new) | `Asker`: Discord id → identity row → link state (`linked`, `flagged`, `no_seerr`, `ambiguous_seerr`, `unlinked`), Plex user id, Seerr user (`id`, `displayName`) found by `plexId` in Seerr's user list (cached 10 min, re-read at Confirm), owner flag (`ask.owner_plex_ids`), membership for DMs (REST `fetch_member`, cached 10 min positive, 1 min negative) |
 | `ask/resolve.py` (new) | TMDB resolution (§2.5): `resolve(title, year, type)`, `exact_matches(query)` (direct lookups), `target_facts`, `collection_for(target)`, `collection_by_name(franchise)`; in-memory `TtlCache` (2,000 entries, 12 h); never writes `http_cache` |
@@ -310,7 +310,7 @@ It's active only when `ask.enabled`, a bot token and `discord.guild_id` are pres
 | A1.2 request needs link + Seerr user from the map | T6, T11 | `test_ask_people.py::test_seerr_user_from_identity_plex_id_only`, `::test_two_seerr_users_no_requests`; `test_ask_requests.py::test_typed_user_never_used` |
 | A1.3 flagged links | T6, T11 | `test_ask_people.py::test_any_flag_counts_unlinked[not_me, held, seerr_conflict]`; `test_ask_requests.py::test_flag_set_after_answer_refused_at_confirm` |
 | A1.4 unlinked lines once a day | T6, T8 | `test_ask_answer.py::test_link_hint_once_per_chicago_day`, `::test_no_seerr_user_line` |
-| A1.5 owner like anyone | T6, T11 | `test_ask_store.py::test_owner_daily_limit`; `test_ask_requests.py::test_owner_only_seerr_quota` |
+| A1.5 owner like anyone | T6, T11 | `test_ask_store.py::test_daily_limit_and_owner_daily_limit`; `test_ask_requests.py::test_owner_only_seerr_quota` |
 | A1.6 DM settings don't apply | T10 | `test_ask_bot.py::test_replies_ignore_optout_quiet_hours_cap` |
 | A2.1/A2.2 DM and `/ask`, 500 chars, ephemeral | T6, T10 | `test_ask_router.py::test_too_long_500`; `test_ask_bot.py::test_slash_every_reply_ephemeral` |
 | A2.3 standalone | T6 | `test_ask_router.py::test_pronoun_request_points_to_buttons`, `test_ask_model.py::test_no_previous_exchange_in_prompt` |
