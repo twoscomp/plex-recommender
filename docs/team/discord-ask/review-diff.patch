@@ -1,301 +1,879 @@
-diff --git a/config.example.yaml b/config.example.yaml
-index 6cada7e..d70be25 100644
---- a/config.example.yaml
-+++ b/config.example.yaml
-@@ -50,3 +50,19 @@ explain:                    # console only: written explanations on the why page
-   batch_timeout_s: 180      # one call, after the Monday run and for the backfill (at most 190)
-   batch_window_h: 2         # how long after a run its picks are written
-   daily_limit: 100          # explanations (units) per Chicago day, 1 to 100
-+ask:                        # console only: questions to the bot by DM and /ask, Seerr requests as the asker (discord-ask)
-+  enabled: false            # the master switch; also needs DISCORD_BOT_TOKEN and discord.guild_id
-+  requests_enabled: false   # off: answers only, no request buttons; checked again at every click
-+  allow_discord_ids: []     # the brake: Discord user ids allowed to ask; empty = everyone in the server
-+  per_10min: 5              # questions per person per 10 minutes
-+  per_day: 20               # questions per person per Chicago day
-+  owner_plex_ids: []        # Plex user ids that get owner_per_day instead
-+  owner_per_day: 50
-+  model_calls_per_day: 200  # server-wide model calls (shared LITELLM_API_KEY); past it, lists and recommendations pause
-+  model: home-ai            # the only model name ever sent; needs LITELLM_API_KEY and urls.litellm, else no-model kinds only
-+  timeout_s: 175            # per question, both model calls together (at most 180)
-+  concurrency: 2            # questions waiting on the model at once
-+  answer_minutes: 30        # select/Confirm buttons stop working after this
-+  max_titles: 10            # titles shown per answer (at most 10)
-+  new_title_days: 365       # warn that the model may know little about a film this new
-+  question_days: 30         # question text kept for the owner's /ask page (at most 30)
-diff --git a/src/recommender/config.py b/src/recommender/config.py
-index 49d31a6..1b8abbd 100644
---- a/src/recommender/config.py
-+++ b/src/recommender/config.py
-@@ -121,14 +121,16 @@ class Secrets(BaseModel):
- 
- 
- class ConsoleSecrets(BaseModel):
--    """The console's secrets. No Radarr or Sonarr keys, so the console can't add titles. The LiteLLM key is the
--    engine's shared `home-ai` key (owner decision 2026-12-01), optional: absent, the explainer stays off."""
-+    """The console's secrets. No Radarr or Sonarr keys. The Seerr key is the admin key: since discord-ask it also
-+    files Seerr requests, only as the asking user (`X-Api-User`) and only after their Confirm. The LiteLLM key is
-+    the engine's shared `home-ai` key (owner decisions 2026-12-01 and 2026-12-03: the explainer and ask share it),
-+    optional: absent, the explainer and ask's model questions stay off."""
-     tmdb_api_key: str = Field(repr=False)          # repr=False: a logged or printed object never shows a key
-     tautulli_api_key: str = Field(repr=False)
-     plex_token: str = Field(repr=False)
-     seerr_api_key: str = Field(repr=False)
-     discord_bot_token: str = Field("", repr=False)   # absent: the bot stays off, the console still runs
--    litellm_api_key: str = Field("", repr=False)     # absent: the explainer stays off, the console still runs
-+    litellm_api_key: str = Field("", repr=False)     # absent: the explainer and ask's model questions stay off
- 
-     @classmethod
-     def from_env(cls) -> "ConsoleSecrets":
-@@ -212,6 +214,56 @@ class Explain(BaseModel):
-     # Note: once an engine image with this class ships (T12), a bad value here stops the engine loading too.
- 
- 
-+class Ask(BaseModel):
-+    """discord-ask: questions to the bot by DM and `/ask`, and Seerr requests as the asker. Console only: the engine
-+    ignores this section. Every request to the model names `model` (`home-ai`), with no fallback model.
-+    `requests_enabled` turns off requests and leaves answers; `enabled` turns off the whole feature. A console
-+    restart applies a change; the switches are read again at every click."""
-+    enabled: bool = False                                    # master switch (A9.4); prod turns it on at deploy
-+    requests_enabled: bool = False                           # requests switch (A9.4); prod: on (owner: day one)
-+    allow_discord_ids: list[str] = Field(default_factory=list)  # the brake (A9.3); empty = everyone in the guild
-+    per_10min: int = Field(5, ge=1, le=100)                  # questions per person per 10 minutes (A8.1)
-+    per_day: int = Field(20, ge=1, le=1000)                  # questions per person per Chicago day
-+    owner_plex_ids: list[int] = Field(default_factory=list)  # Plex user ids that get owner_per_day
-+    owner_per_day: int = Field(50, ge=1, le=1000)
-+    model_calls_per_day: int = Field(200, ge=2, le=2000)     # server-wide (A8.2), separate from explain.daily_limit
-+    model: str = Field("home-ai", min_length=1)
-+    timeout_s: float = Field(175, gt=0, le=180)              # per question, both calls together (A7.3)
-+    concurrency: int = Field(2, ge=1, le=4)                  # questions in the model stage at once
-+    answer_minutes: int = Field(30, ge=1, le=120)            # controls stop working after this (A6.10)
-+    max_titles: int = Field(10, ge=1, le=10)                 # titles shown per answer (A4.1)
-+    new_title_days: int = Field(365, ge=0, le=3650)          # "new or not out yet" warning (A3.6)
-+    question_days: int = Field(30, ge=1, le=30)              # question text kept (A9.2)
-+    # The stale sweep (ask.store.STALE_S, 600 s) counts from the claim. A question's deadline is timeout_s from receipt,
-+    # including the wait for a concurrency slot, so claim to finish stays under 600 s as long as the DB waits around
-+    # it (at most 30 s each) do: timeout_s is capped at 180 s for that margin.
-+    # Note: once an engine image with this class ships, a bad value here stops the engine loading too.
-+
-+    @field_validator("allow_discord_ids", mode="before")
-+    @classmethod
-+    def _snowflakes(cls, v: list) -> list[str]:
-+        """Ids written as YAML numbers are taken as text (an int is exact up to 2^63, which covers Discord ids)."""
-+        if not isinstance(v, list) or not all(isinstance(x, (str, int)) and not isinstance(x, bool) for x in v):
-+            raise ValueError("allow_discord_ids must be a list of Discord user ids")
-+        v = [str(x).strip() for x in v]
-+        if not all(re.fullmatch(r"\d{15,21}", x) for x in v):
-+            raise ValueError("allow_discord_ids must be Discord user ids (digits)")
-+        return v
-+
-+
-+def ask_wired(cfg: "Config", secrets: ConsoleSecrets) -> bool:
-+    """The ask handlers (DMs, `/ask`, buttons) exist: there's a bot token and a guild. `ask.enabled` is NOT part of
-+    this: `/ask` stays registered in Discord whatever the config says, so the handlers must exist to answer "The
-+    ask feature is off right now" (A9.4). `enabled` and `requests_enabled` are checked per question and per click."""
-+    return bool(secrets.discord_bot_token and cfg.discord.guild_id)
-+
-+
-+def ask_model_on(cfg: "Config", secrets: ConsoleSecrets) -> bool:
-+    """Model questions can be answered: wired, with the LiteLLM key and URL. Without them the no-model kinds still
-+    work and model questions get "No answer from the model right now"."""
-+    return bool(ask_wired(cfg, secrets) and secrets.litellm_api_key and cfg.urls.litellm)
-+
-+
- class Feedback(BaseModel):
-     min_responses: int = 8
-     clamp: list[float] = Field(default_factory=lambda: [0.7, 1.3])
-@@ -238,6 +290,7 @@ class Config(BaseModel):
-     summaries: Summaries = Summaries()
-     feedback: Feedback = Feedback()
-     explain: Explain = Explain()
-+    ask: Ask = Ask()
- 
-     @property
-     def db_path(self) -> Path:
-diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
-index 96c49fa..bb4f1ed 100644
---- a/src/recommender/lineage.py
-+++ b/src/recommender/lineage.py
-@@ -39,11 +39,11 @@ def config_json(cfg: Config) -> str:
- 
- 
- # The config sections that decide picks. The hash covers only these, so console-only or deployment
--# settings (discord, console, summaries, feedback, explain, data_dir, dry_run, urls) don't look like a change.
-+# settings (discord, console, summaries, feedback, explain, ask, data_dir, dry_run, urls) don't look like a change.
- ENGINE_SECTIONS = ("plex_sections", "history", "llm", "discover", "filters", "scoring", "output", "lifecycle")
- # Everything else in Config, deliberately left out of the hash (a new top-level field must be put in one list).
- NON_ENGINE_SECTIONS = ("dry_run", "data_dir", "urls", "schedule", "console", "discord", "summaries", "feedback",
--                       "explain")
-+                       "explain", "ask")
- 
- 
- def config_hash(cfg: Config) -> str:
-diff --git a/tests/test_ask_config.py b/tests/test_ask_config.py
+diff --git a/src/recommender/ask/resolve.py b/src/recommender/ask/resolve.py
 new file mode 100644
-index 0000000..609dbd4
+index 0000000..acb5e35
 --- /dev/null
-+++ b/tests/test_ask_config.py
-@@ -0,0 +1,164 @@
-+"""discord-ask T2: the `ask:` config section and the console's secrets. No network."""
++++ b/src/recommender/ask/resolve.py
+@@ -0,0 +1,270 @@
++"""Title resolution for discord-ask (plan §2.5, spec A3): every title shown is exactly one real TMDB entry.
 +
++- `resolve(title, year, media_type)`: a candidate matches when its normalised title or original title equals the
++  normalised name. Then an exact year wins if it's unique, else a year one off if that's unique (each checked with
++  TMDB's year-filtered search, so the check is complete for that year); with no year, only a unique exact-title
++  match on the first page of TMDB's search (20 results, the most popular first: a rarer namesake further down
++  isn't seen, but whatever is chosen is still a real entry with that exact title). Anything else (none, or more than one) is dropped. There's no fuzzy matching and no
++  "closest" result: an invented title is never corrected into a real, similar one (A3.1). Adult entries are
++  dropped (A3.7).
++- `exact_matches(query)`: a typed title looked up with no model (status and "request X" questions): the exact
++  normalised matches across movies and shows, at most 5, in release order.
++- `target_facts`, `collection`, `collection_by_name`, `catch_up_parts`, `franchise_parts`: the target title's TMDB
++  facts and its collection (A3.3, A3.6).
++
++Everything is read through `Tmdb.fetch` (no DB cache) and kept in a bounded in-memory TTL cache, so nothing is
++written to `engine.db`. TMDB unreachable or refusing us (a transport error, 401/403, 429, 5xx, or a body that isn't
++JSON) raises `Unavailable` (A7.6), status-only. A 400/404/422 about one title drops that title only.
++"""
++
++from __future__ import annotations
++
++import datetime as dt
++import threading
++import time
++import unicodedata
++from collections import OrderedDict
++from concurrent.futures import ThreadPoolExecutor
++from dataclasses import dataclass
++from typing import Any, Callable, Iterable
++
++from ..clients.base import ApiError
++from ..ids import norm_title
++
++MAX_LOOKUP = 5
++PARALLEL = 6
++OVERVIEW_CHARS = 600
++
++
++class Unavailable(RuntimeError):
++    """TMDB couldn't be reached; the message is status-only."""
++
++
++class TtlCache:
++    """A bounded, thread-safe LRU cache whose entries expire after `ttl_s`."""
++
++    def __init__(self, max_entries: int = 2000, ttl_s: float = 12 * 3600, clock: Callable[[], float] = time.monotonic):
++        self.max_entries, self.ttl_s, self.clock = max_entries, ttl_s, clock
++        self._data: OrderedDict[Any, tuple[float, Any]] = OrderedDict()
++        self._lock = threading.Lock()
++
++    def get(self, key: Any) -> Any | None:
++        with self._lock:
++            hit = self._data.get(key)
++            if hit is None:
++                return None
++            if self.clock() - hit[0] > self.ttl_s:
++                del self._data[key]
++                return None
++            self._data.move_to_end(key)
++            return hit[1]
++
++    def put(self, key: Any, value: Any) -> None:
++        with self._lock:
++            self._data[key] = (self.clock(), value)
++            self._data.move_to_end(key)
++            while len(self._data) > self.max_entries:
++                self._data.popitem(last=False)
++
++    def __len__(self) -> int:
++        return len(self._data)
++
++
++def norm(title: str) -> str:
++    """`ids.norm_title` after folding accents, so "Amélie" and "Amelie" are the same title."""
++    folded = "".join(c for c in unicodedata.normalize("NFKD", title or "") if not unicodedata.combining(c))
++    return norm_title(folded)
++
++
++def _collection_norm(name: str) -> str:
++    """A collection name without a leading "the" or a trailing "collection": "The Avengers Collection" and
++    "Avengers" are the same franchise; "Aveng" is not."""
++    n = norm(name)
++    n = n[: -len(" collection")] if n.endswith(" collection") else n
++    return n[len("the "):] if n.startswith("the ") else n
++
++
++@dataclass(frozen=True)
++class Title:
++    media_type: str                   # movie | tv
++    tmdb_id: int
++    title: str                        # TMDB's title, not the asker's or the model's spelling
++    year: int | None
++    release_date: str | None          # YYYY-MM-DD (first air date for shows)
++
++
++@dataclass(frozen=True)
++class Target:
++    title: Title
++    status: str | None                # TMDB's status: Released, Post Production, ...
++    overview: str
++    collection_id: int | None
++    collection_name: str | None
++    new: bool                         # out within new_title_days, or not out yet (A3.6 warning)
++
++
++def _date(item: dict) -> str | None:
++    d = item.get("release_date") or item.get("first_air_date") or ""
++    return d if len(d) >= 10 else None
++
++
++def _title(item: dict, media_type: str) -> Title:
++    d = _date(item)
++    return Title(media_type, int(item["id"]), item.get("title") or item.get("name") or "",
++                 int(d[:4]) if d else None, d)
++
++
++def _latin(name: str) -> bool:
++    """True unless the name has letters that `norm` would throw away (CJK, Cyrillic, ...): such a name would
++    shrink to a fragment ("ドラゴンボールZ" to "z") and match titles it isn't."""
++    folded = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c))
++    return not any(c.isalpha() and not c.isascii() and "LATIN" not in unicodedata.name(c, "") for c in folded)
++
++
++def _names(item: dict) -> set[str]:
++    return {norm(n) for k in ("title", "name", "original_title", "original_name")
++            if (n := item.get(k)) and isinstance(n, str) and _latin(n)} - {""}
++
++
++def _release_key(t: Title) -> tuple:
++    return (t.release_date is None, t.release_date or "", t.tmdb_id)
++
++
++class Resolver:
++    def __init__(self, tmdb: Any, cache: TtlCache | None = None, *, new_title_days: int = 365,
++                 today: Callable[[], dt.date] = dt.date.today):
++        self.tmdb = tmdb
++        self.cache = cache if cache is not None else TtlCache()
++        self.new_title_days = new_title_days
++        self.today = today
++
++    # --- reads -----------------------------------------------------------------------------------------
++    def _get(self, path: str, **params) -> Any | None:
++        """A TMDB body (a dict) from the memory cache or one uncached GET. None when TMDB says this one request is
++        wrong (400, 404, 422): the title is dropped, the answer goes on."""
++        key = (path, tuple(sorted(params.items())))
++        hit = self.cache.get(key)
++        if hit is not None:
++            return hit
++        try:
++            body = self.tmdb.fetch(path, **params)
++        except ApiError as e:
++            if e.status in (400, 404, 422):
++                return None
++            raise Unavailable(f"tmdb: {e.status or 'unreachable'}") from None
++        except ValueError:                                # a 200 that isn't JSON (a proxy page, a cut-off body)
++            raise Unavailable("tmdb: bad response") from None
++        if not isinstance(body, dict):
++            raise Unavailable("tmdb: bad response")
++        self.cache.put(key, body)
++        return body
++
++    def _search(self, media_type: str, query: str, year: int | None) -> list[dict]:
++        params: dict[str, Any] = {"query": query, "include_adult": "false"}
++        if year:
++            params["year" if media_type == "movie" else "first_air_date_year"] = year
++        body = self._get(f"/search/{media_type}", **params) or {}
++        return [r for r in body.get("results") or [] if isinstance(r, dict) and r.get("id") and not r.get("adult")]
++
++    # --- resolution ------------------------------------------------------------------------------------
++    def resolve(self, title: str, year: int | None = None, media_type: str | None = None) -> Title | None:
++        name = norm(title)
++        if not name:
++            return None
++        types = [media_type] if media_type in ("movie", "tv") else ["movie", "tv"]
++
++        def exact(year_param: int | None) -> list[Title]:
++            out: dict[tuple[str, int], Title] = {}
++            for mt in types:
++                for r in self._search(mt, title, year_param):
++                    if name in _names(r):
++                        t = _title(r, mt)
++                        out[(mt, t.tmdb_id)] = t
++            return list(out.values())
++
++        if year is None:
++            found = exact(None)
++            return found[0] if len(found) == 1 else None
++        same = [t for t in exact(year) if t.year == year]
++        if len(same) == 1:
++            return same[0]
++        if same:
++            return None                                   # two exact matches in the same year: ambiguous
++        near = [t for y in (year - 1, year + 1) for t in exact(y) if t.year == y]
++        return near[0] if len(near) == 1 else None
++
++    def resolve_many(self, items: Iterable[tuple[str, int | None, str | None]]) -> list[Title | None]:
++        """`resolve` for several names at once, up to PARALLEL in worker threads; results in input order."""
++        items = list(items)
++        if not items:
++            return []
++        with ThreadPoolExecutor(max_workers=min(PARALLEL, len(items))) as pool:
++            return list(pool.map(lambda i: self.resolve(*i), items))
++
++    def exact_matches(self, query: str, media_type: str | None = None) -> tuple[list[Title], int]:
++        """(the first MAX_LOOKUP exact matches in release order, how many there were in all), so an answer can say
++        how many it left out."""
++        name = norm(query)
++        if not name:
++            return [], 0
++        out: dict[tuple[str, int], Title] = {}
++        for mt in ([media_type] if media_type in ("movie", "tv") else ["movie", "tv"]):
++            for r in self._search(mt, query, None):
++                if name in _names(r):
++                    t = _title(r, mt)
++                    out[(mt, t.tmdb_id)] = t
++        found = sorted(out.values(), key=_release_key)
++        return found[:MAX_LOOKUP], len(found)
++
++    # --- targets and collections ------------------------------------------------------------------------
++    def target_facts(self, t: Title) -> Target | None:
++        d = self._get(f"/{t.media_type}/{t.tmdb_id}")
++        if not d or d.get("adult"):
++            return None
++        title = _title(d, t.media_type)
++        coll = d.get("belongs_to_collection") or {}
++        return Target(title=title, status=d.get("status"), overview=(d.get("overview") or "")[:OVERVIEW_CHARS],
++                      collection_id=int(coll["id"]) if coll.get("id") else None, collection_name=coll.get("name"),
++                      new=self._is_new(title.release_date))
++
++    def _is_new(self, release_date: str | None) -> bool:
++        if release_date is None:
++            return True                                   # no date yet: not out
++        try:
++            d = dt.date.fromisoformat(release_date[:10])
++        except ValueError:
++            return True
++        return d > self.today() - dt.timedelta(days=self.new_title_days)
++
++    def collection(self, collection_id: int) -> tuple[str, list[Title]] | None:
++        """(name, parts in release order); adult parts dropped. None if TMDB doesn't know it."""
++        body = self._get(f"/collection/{int(collection_id)}")
++        if not body:
++            return None
++        parts = [_title(p, "movie") for p in body.get("parts") or []
++                 if isinstance(p, dict) and p.get("id") and not p.get("adult") and p.get("media_type", "movie") == "movie"]
++        return body.get("name") or "", sorted(parts, key=_release_key)
++
++    def collection_by_name(self, franchise: str) -> int | None:
++        """A collection whose name is exactly the franchise (a leading "The" and a trailing "Collection" ignored on
++        both sides); a partial name doesn't match, and two exact matches are ambiguous."""
++        want = _collection_norm(franchise)
++        if not want:
++            return None
++        body = self._get("/search/collection", query=franchise) or {}
++        hits = [r for r in body.get("results") or []
++                if isinstance(r, dict) and r.get("id") and not r.get("adult") and _collection_norm(r.get("name") or "") == want]
++        return int(hits[0]["id"]) if len(hits) == 1 else None
++
++
++def catch_up_parts(parts: list[Title], target: Title) -> list[Title]:
++    """What comes before the target: parts released before its release date, the target itself left out.
++    Without a target date, every dated part counts as before it."""
++    cut = target.release_date
++    return [p for p in parts if (p.media_type, p.tmdb_id) != (target.media_type, target.tmdb_id)
++            and p.release_date is not None and (cut is None or p.release_date < cut)]
++
++
++def franchise_parts(parts: list[Title]) -> list[Title]:
++    """A franchise list: every part, unreleased ones included (they show their date)."""
++    return list(parts)
+diff --git a/src/recommender/clients/tmdb.py b/src/recommender/clients/tmdb.py
+index be78559..0840793 100644
+--- a/src/recommender/clients/tmdb.py
++++ b/src/recommender/clients/tmdb.py
+@@ -106,6 +106,24 @@ class Tmdb(BaseClient):
+             params["year" if media_type == "movie" else "first_air_date_year"] = year
+         return self.cached(f"/search/{media_type}", max_age_s, **params).get("results", [])
+ 
++    # --- uncached reads (discord-ask: cached in memory by ask/resolve.py, never in engine.db) -------------
++    def fetch(self, path: str, **params) -> Any:
++        """One GET with no DB cache and no archive: an interactive caller keeps its own memory cache."""
++        return self.get(path, **params)
++
++    def collection(self, collection_id: int) -> dict:
++        """A TMDB collection (name, parts with release dates and the adult flag); uncached."""
++        return self.fetch(f"/collection/{int(collection_id)}")
++
++    def search_collection(self, query: str) -> list[dict]:
++        return self.fetch("/search/collection", query=query).get("results", [])
++
++
++def interactive_tmdb(api_key: str, db: Any, **kw) -> Tmdb:
++    """The client for questions someone is waiting on: no retries (a retry loop would outlast the answer's
++    deadline) and a 5 s timeout (review checklist: interactive clients)."""
++    return Tmdb(api_key, db, retries=0, timeout=5, **kw)
++
+ 
+ CONSOLE_PREFIX = "console:"
+ 
+diff --git a/tests/ask_tmdb_fake.py b/tests/ask_tmdb_fake.py
+new file mode 100644
+index 0000000..44e43ae
+--- /dev/null
++++ b/tests/ask_tmdb_fake.py
+@@ -0,0 +1,73 @@
++"""A fake TMDB v3 over httpx.MockTransport, from tests/fixtures/ask/tmdb/catalog.json (synthetic titles).
++Shared by the discord-ask tests. No network."""
++
++from __future__ import annotations
++
++import json
++import re
 +from pathlib import Path
 +
++import httpx
++
++from recommender.ask.resolve import norm
++from recommender.clients.tmdb import interactive_tmdb
++
++CATALOG = json.loads((Path(__file__).parent / "fixtures/ask/tmdb/catalog.json").read_text())
++
++
++class FakeTmdb:
++    """Serves search, details and collections. Search is fuzzy like TMDB's: an entry comes back when any query
++    word of 3+ letters starts one of its title words, so near misses ("Paper Lantern" for "Paper Lanterns") are in
++    the results and the resolver's exact check is what rejects them. `calls` records every request path; `down`
++    makes every request fail like an outage (`"connect"` or an HTTP status); `ignore_adult` returns adult entries
++    even with `include_adult=false` (TMDB has done this)."""
++
++    def __init__(self, catalog: dict | None = None):
++        self.catalog = catalog or CATALOG
++        self.calls: list[str] = []
++        self.down: str | int | None = None
++        self.ignore_adult = False
++        self.searches: list[tuple[str, list[int]]] = []   # (query, ids returned)
++
++    def _by_id(self, kind: str, i: int) -> dict | None:
++        return next((x for x in self.catalog[kind] if x["id"] == i), None)
++
++    def handler(self, request: httpx.Request) -> httpx.Response:
++        self.calls.append(request.url.path)
++        if self.down == "connect":
++            raise httpx.ConnectError("down", request=request)
++        if isinstance(self.down, int):
++            return httpx.Response(self.down, json={"status_message": "x"})
++        p, q = request.url.path.removeprefix("/3"), request.url.params
++        if m := re.fullmatch(r"/search/(movie|tv)", p):
++            kind, words = m.group(1), norm(q.get("query", "")).split()
++            year = q.get("year") or q.get("first_air_date_year")
++            out = []
++            for x in self.catalog[kind]:
++                if q.get("include_adult") == "false" and x.get("adult") and not self.ignore_adult:
++                    continue
++                names = " ".join(norm(x.get(k) or "") for k in ("title", "name", "original_title", "original_name")).split()
++                date = x.get("release_date") or x.get("first_air_date") or ""
++                fuzzy = any(n.startswith(w[:-1] if len(w) > 3 else w) for w in words if len(w) >= 3 for n in names)
++                if (fuzzy or (words and all(w in names for w in words))) and (not year or date[:4] == year):
++                    out.append(x)
++            self.searches.append((q.get("query", ""), [x["id"] for x in out]))
++            return httpx.Response(200, json={"page": 1, "results": out, "total_results": len(out)})
++        if p == "/search/collection":
++            words = norm(q.get("query", "")).split()
++            out = [{"id": c["id"], "name": c["name"], "adult": c.get("adult", False)} for c in self.catalog["collection"]
++                   if all(w in norm(c["name"]).split() for w in words)]
++            return httpx.Response(200, json={"results": out})
++        if m := re.fullmatch(r"/(movie|tv)/(\d+)", p):
++            x = self._by_id(m.group(1), int(m.group(2)))
++            return httpx.Response(200, json=x) if x else httpx.Response(404, json={"status_code": 34})
++        if m := re.fullmatch(r"/collection/(\d+)", p):
++            c = self._by_id("collection", int(m.group(1)))
++            if not c:
++                return httpx.Response(404, json={"status_code": 34})
++            parts = [p if isinstance(p, dict) else self._by_id("movie", p) for p in c["parts"]]
++            return httpx.Response(200, json={"id": c["id"], "name": c["name"], "parts": parts})
++        return httpx.Response(404, json={})
++
++    def client(self, db=None):
++        return interactive_tmdb("test-key", db, transport=httpx.MockTransport(self.handler))
+diff --git a/tests/fixtures/ask/tmdb/catalog.json b/tests/fixtures/ask/tmdb/catalog.json
+new file mode 100644
+index 0000000..5a4ba05
+--- /dev/null
++++ b/tests/fixtures/ask/tmdb/catalog.json
+@@ -0,0 +1,28 @@
++{
++  "_note": "Synthetic TMDB catalogue for discord-ask tests: invented titles and ids, shaped like TMDB v3.",
++  "movie": [
++    {"id": 9001, "title": "Paper Lanterns", "original_title": "Paper Lanterns", "release_date": "2019-04-12", "adult": false, "status": "Released", "overview": "Two sisters run a lantern shop.", "belongs_to_collection": null},
++    {"id": 9002, "title": "Harbour Lights", "original_title": "Feux du port", "release_date": "2020-09-01", "adult": false, "status": "Released", "overview": "A ferry captain's last season."},
++    {"id": 9003, "title": "Harbour Lights", "original_title": "Harbour Lights", "release_date": "1987-03-03", "adult": false, "status": "Released", "overview": "A noir in the docks."},
++    {"id": 9010, "title": "Skyfall Guardians", "original_title": "Skyfall Guardians", "release_date": "2012-05-04", "adult": false, "status": "Released", "overview": "Heroes assemble.", "belongs_to_collection": {"id": 700, "name": "The Skyfall Guardians Collection"}},
++    {"id": 9011, "title": "Skyfall Guardians: Second Dawn", "original_title": "Skyfall Guardians: Second Dawn", "release_date": "2015-04-22", "adult": false, "status": "Released", "overview": "They return.", "belongs_to_collection": {"id": 700, "name": "The Skyfall Guardians Collection"}},
++    {"id": 9012, "title": "Skyfall Guardians: Endtide", "original_title": "Skyfall Guardians: Endtide", "release_date": "2019-04-24", "adult": false, "status": "Released", "overview": "The end.", "belongs_to_collection": {"id": 700, "name": "The Skyfall Guardians Collection"}},
++    {"id": 9013, "title": "Skyfall Guardians: Reckoning", "original_title": "Skyfall Guardians: Reckoning", "release_date": "2026-12-16", "adult": false, "status": "Post Production", "overview": "A new threat.", "belongs_to_collection": {"id": 700, "name": "The Skyfall Guardians Collection"}},
++    {"id": 9014, "title": "Skyfall Guardians: Last Light", "original_title": "Skyfall Guardians: Last Light", "release_date": "2027-12-17", "adult": false, "status": "Announced", "overview": "", "belongs_to_collection": {"id": 700, "name": "The Skyfall Guardians Collection"}},
++    {"id": 9020, "title": "Amélie's Garden", "original_title": "Le jardin d'Amélie", "release_date": "2003-06-01", "adult": false, "status": "Released", "overview": "A gardener."},
++    {"id": 9030, "title": "Night Tide", "original_title": "Night Tide", "release_date": "2010-01-01", "adult": true, "status": "Released", "overview": "x"},
++    {"id": 9040, "title": "Echo Valley", "original_title": "Echo Valley", "release_date": "2021-02-02", "adult": false, "status": "Released", "overview": "A valley."},
++    {"id": 9041, "title": "Echo Valley", "original_title": "Echo Valley", "release_date": "2021-10-10", "adult": false, "status": "Released", "overview": "Another valley."},
++    {"id": 9050, "title": "Quiet Orbit", "original_title": "Quiet Orbit", "release_date": "2017-07-07", "adult": false, "status": "Released", "overview": "Space."},
++    {"id": 9060, "title": "Salt and Ember", "original_title": "Salt and Ember", "release_date": "2014-02-02", "adult": false, "status": "Released", "overview": "The film."}
++  ],
++  "tv": [
++    {"id": 8001, "name": "Salt and Ember", "original_name": "Salt and Ember", "first_air_date": "2021-03-05", "adult": false, "status": "Returning Series", "overview": "A fishing village."},
++    {"id": 8002, "name": "Lantern Street", "original_name": "Lantern Street", "first_air_date": "2018-01-09", "adult": false, "status": "Ended", "overview": "A street."}
++  ],
++  "collection": [
++    {"id": 700, "name": "The Skyfall Guardians Collection", "adult": false,
++     "parts": [9013, 9011, 9010, 9014, 9012, {"id": 9099, "title": "Skyfall Guardians: After Dark", "release_date": "2016-01-01", "adult": true}]},
++    {"id": 701, "name": "Skyfall Guardians Animated Collection", "adult": false, "parts": []}
++  ]
++}
+diff --git a/tests/test_ask_resolve.py b/tests/test_ask_resolve.py
+new file mode 100644
+index 0000000..e22d471
+--- /dev/null
++++ b/tests/test_ask_resolve.py
+@@ -0,0 +1,455 @@
++"""discord-ask T3: TMDB resolution and collections (plan §2.5, spec A3). No network."""
++
++import datetime as dt
++
 +import pytest
-+import yaml
-+from pydantic import ValidationError
++from ask_tmdb_fake import FakeTmdb
 +
-+from recommender.config import Ask, Config, ConsoleSecrets, ask_model_on, ask_wired, load_config
++from recommender.ask.resolve import Resolver, Title, TtlCache, Unavailable, catch_up_parts, franchise_parts
++from recommender.db import DB
 +
-+ROOT = Path(__file__).parent.parent
-+SECRETS = dict(tmdb_api_key="t", tautulli_api_key="a", plex_token="p", seerr_api_key="s")
-+
-+
-+def _example() -> dict:
-+    return yaml.safe_load((ROOT / "config.example.yaml").read_text())
++TODAY = dt.date(2026, 12, 9)
 +
 +
-+def test_ask_defaults_off():
-+    a = Ask()
-+    assert not a.enabled and not a.requests_enabled
-+    assert (a.per_10min, a.per_day, a.owner_per_day, a.model_calls_per_day) == (5, 20, 50, 200)
-+    assert (a.model, a.timeout_s, a.max_titles, a.question_days, a.answer_minutes) == ("home-ai", 175, 10, 30, 30)
-+    assert a.allow_discord_ids == [] and a.owner_plex_ids == []
++@pytest.fixture
++def fake():
++    return FakeTmdb()
 +
 +
-+def test_example_config_shows_every_ask_key_and_loads():
-+    ex = _example()
-+    assert set(ex["ask"]) == set(Ask.model_fields)
-+    cfg = Config.model_validate(ex)
-+    assert cfg.ask == Ask()                                  # the example documents the defaults
++@pytest.fixture
++def r(fake):
++    return Resolver(fake.client(), today=lambda: TODAY)
 +
 +
-+@pytest.mark.parametrize("field,value", [("max_titles", 11), ("question_days", 31), ("timeout_s", 181),
-+                                         ("timeout_s", 0), ("per_10min", 0), ("per_day", 0), ("owner_per_day", 0),
-+                                         ("model_calls_per_day", 1), ("concurrency", 0), ("answer_minutes", 0)])
-+def test_limits_validated(field, value):
-+    with pytest.raises(ValidationError):
-+        Ask(**{field: value})
++def ids(ts):
++    return [(t.media_type, t.tmdb_id) for t in ts]
 +
 +
-+def test_allow_list_takes_discord_ids_only():
-+    assert Ask(allow_discord_ids=[100000000000000001]).allow_discord_ids == ["100000000000000001"]
-+    for bad in (["someone"], ["12"], ["<@100000000000000001>"]):
-+        with pytest.raises(ValidationError):
-+            Ask(allow_discord_ids=bad)
++def test_exact_title_year_type(r):
++    t = r.resolve("Paper Lanterns", 2019, "movie")
++    assert (t.media_type, t.tmdb_id, t.title, t.year, t.release_date) == ("movie", 9001, "Paper Lanterns", 2019, "2019-04-12")
++    assert r.resolve("paper   LANTERNS!", 2019, "movie").tmdb_id == 9001      # normalised
++    assert r.resolve("Paper Lanterns", 2019, "tv") is None                     # wrong type
 +
 +
-+def test_engine_loads_config_with_ask_section(tmp_path):
-+    ex = _example()
-+    ex["data_dir"] = str(tmp_path / "data")
-+    ex["ask"] = {"enabled": True, "requests_enabled": True, "owner_plex_ids": [1]}
-+    p = tmp_path / "config.yaml"
-+    p.write_text(yaml.safe_dump(ex))
-+    cfg = load_config(p)
-+    assert cfg.ask.enabled and cfg.ask.requests_enabled and cfg.ask.owner_plex_ids == [1]
-+    ex.pop("ask")
-+    p.write_text(yaml.safe_dump(ex))
-+    assert load_config(p).ask == Ask()                       # a config without the section still loads
++def test_original_title_match(r):
++    assert r.resolve("Feux du port", 2020, "movie").tmdb_id == 9002
++    assert r.resolve("Le jardin d'Amelie", 2003, "movie").tmdb_id == 9020      # accents folded
++    assert r.resolve("Amelie's Garden", None, "movie").tmdb_id == 9020
 +
 +
-+def test_secrets_repr_hides_keys():
-+    s = ConsoleSecrets(**SECRETS, discord_bot_token="bot-secret", litellm_api_key="llm-secret")
-+    shown = repr(s) + str(s)
-+    assert "bot-secret" not in shown and "llm-secret" not in shown and "seerr_api_key" not in shown
-+    assert "X-Api-User" in ConsoleSecrets.__doc__ and "asking user" in ConsoleSecrets.__doc__
++def test_ambiguous_dropped(r):
++    assert r.resolve("Echo Valley", 2021, "movie") is None                     # two in the same year
++    assert r.resolve("Harbour Lights", None, "movie") is None                  # two, no year to tell them apart
++    assert r.resolve("Harbour Lights", 1987, "movie").tmdb_id == 9003
 +
 +
-+def _cfg(enabled=True, guild="200000000000000001", litellm="http://litellm:4000"):
-+    ex = _example()
-+    ex["ask"] = {"enabled": enabled}
-+    ex["discord"]["guild_id"] = guild
-+    ex["urls"]["litellm"] = litellm
-+    return Config.model_validate(ex)
++def test_no_fuzzy_correction(r, fake):
++    assert r.resolve("Paper Lantern", 2019, "movie") is None                   # a near miss is dropped, never mapped
++    assert any(9001 in got for q, got in fake.searches if q == "Paper Lantern")   # though TMDB returned it
++    assert r.resolve("Paper Lanterns 2", 2019, "movie") is None
++    assert r.resolve("Skyfall Guardians: Second Dusk", 2015, "movie") is None
++    assert r.resolve("", 2019, "movie") is None
 +
 +
-+def test_ask_wired_needs_token_and_guild_not_enabled():
-+    full = ConsoleSecrets(**SECRETS, discord_bot_token="b", litellm_api_key="k")
-+    assert ask_wired(_cfg(), full) and ask_model_on(_cfg(), full)
-+    assert ask_wired(_cfg(enabled=False), full)        # switched off: the handlers still exist to say so (A9.4)
-+    assert not ask_wired(_cfg(guild=""), full)
-+    assert not ask_wired(_cfg(), ConsoleSecrets(**SECRETS, litellm_api_key="k"))         # no bot token
-+    no_key = ConsoleSecrets(**SECRETS, discord_bot_token="b")
-+    assert ask_wired(_cfg(), no_key) and not ask_model_on(_cfg(), no_key)                # no-model kinds only
-+    assert ask_wired(_cfg(litellm=""), full) and not ask_model_on(_cfg(litellm=""), full)
++def test_plus_minus_one_only_if_unique(r):
++    assert r.resolve("Paper Lanterns", 2018, "movie").tmdb_id == 9001
++    assert r.resolve("Paper Lanterns", 2020, "movie").tmdb_id == 9001
++    assert r.resolve("Paper Lanterns", 2017, "movie") is None                  # two years off
++    assert r.resolve("Echo Valley", 2022, "movie") is None                     # both one off: ambiguous
 +
 +
-+def test_timeout_bound_stays_under_the_stale_sweep():
-+    from recommender.ask.store import STALE_S
-+    import annotated_types
-+    le = next(m.le for m in Ask.model_fields["timeout_s"].metadata if isinstance(m, annotated_types.Le))
-+    assert le + 2 * 30 < STALE_S                       # plus a 30 s DB wait on each side
++def test_no_year_unique_only(r):
++    assert r.resolve("Quiet Orbit", None, "movie").tmdb_id == 9050
++    assert r.resolve("Echo Valley", None, "movie") is None
 +
 +
-+def test_limit_bounds_are_accepted_at_the_edge():
-+    a = Ask(max_titles=10, question_days=30, timeout_s=180, model_calls_per_day=2, per_10min=1)
-+    assert (a.max_titles, a.question_days, a.timeout_s, a.model_calls_per_day) == (10, 30, 180, 2)
++def test_type_missing_searches_both_ambiguous_dropped(r):
++    assert r.resolve("Lantern Street", None, None) == Title("tv", 8002, "Lantern Street", 2018, "2018-01-09")
++    assert r.resolve("Salt and Ember", None, None) is None                     # a film and a show
++    assert r.resolve("Salt and Ember", 2021, None).media_type == "tv"         # the year tells them apart
++    assert r.resolve("Salt and Ember", 2014, None).media_type == "movie"
 +
 +
-+def test_requests_switch_is_independent_of_the_master_switch():
-+    a = Ask(requests_enabled=True)
-+    assert a.requests_enabled and not a.enabled
++def test_adult_dropped_search_and_collection(r, fake):
++    assert r.resolve("Night Tide", 2010, "movie") is None
++    assert r.exact_matches("Night Tide") == ([], 0)
++    name, parts = r.collection(700)
++    assert 9099 not in [p.tmdb_id for p in parts]
++    fake.catalog = {**fake.catalog, "movie": [{**m, "adult": True} if m["id"] == 9013 else m for m in fake.catalog["movie"]]}
++    assert Resolver(fake.client(), today=lambda: TODAY).target_facts(Title("movie", 9013, "x", None, None)) is None
 +
 +
-+@pytest.mark.parametrize("bad", ["100000000000000001", 100000000000000001, True, None, [True], [None], [1.5],
-+                                 ["100000000000000001 x"], [""]])
-+def test_allow_list_rejects_non_lists_and_odd_entries(bad):
-+    with pytest.raises(ValidationError):
-+        Ask(allow_discord_ids=bad)
++def test_collection_release_order_before_target(r):
++    name, parts = r.collection(700)
++    assert name == "The Skyfall Guardians Collection"
++    assert [p.tmdb_id for p in parts] == [9010, 9011, 9012, 9013, 9014]        # release order
++    target = r.resolve("Skyfall Guardians: Reckoning", 2026, "movie")
++    before = catch_up_parts(parts, target)
++    assert [p.tmdb_id for p in before] == [9010, 9011, 9012]                   # target and later parts left out
++    assert [p.tmdb_id for p in franchise_parts(parts)] == [9010, 9011, 9012, 9013, 9014]
++    assert r.collection(999) is None
 +
 +
-+def test_allow_list_strips_spaces_and_accepts_text_ids():
-+    assert Ask(allow_discord_ids=[" 100000000000000001 "]).allow_discord_ids == ["100000000000000001"]
-+    assert Ask(allow_discord_ids=[]).allow_discord_ids == []
++def test_franchise_collection_exact_name(r):
++    assert r.collection_by_name("Skyfall Guardians") == 700                    # leading "The" ignored
++    assert r.collection_by_name("The Skyfall Guardians Collection") == 700
++    assert r.collection_by_name("The Skyfall Guardians") == 700
++    assert r.collection_by_name("Skyfall") is None                             # a partial name doesn't match
++    assert r.collection_by_name("Skyfall Guardians Animated") == 701
++    assert r.collection_by_name("") is None
 +
 +
-+def test_owner_plex_ids_must_be_ints():
-+    with pytest.raises(ValidationError):
-+        Ask(owner_plex_ids=["abc"])
++def test_target_facts_new_or_unreleased(r):
++    t = r.target_facts(r.resolve("Skyfall Guardians: Reckoning", 2026, "movie"))
++    assert (t.status, t.collection_id, t.collection_name, t.new) == ("Post Production", 700,
++                                                                     "The Skyfall Guardians Collection", True)
++    assert t.title.release_date == "2026-12-16" and t.overview == "A new threat."
++    old = r.target_facts(r.resolve("Skyfall Guardians", 2012, "movie"))
++    assert not old.new
++    recent = Resolver(r.tmdb, today=lambda: dt.date(2020, 3, 1)).target_facts(r.resolve("Skyfall Guardians: Endtide", 2019, "movie"))
++    assert recent.new                                                          # within 365 days
++    assert r.target_facts(Title("movie", 123456, "Gone", None, None)) is None
 +
 +
-+def test_ask_model_on_is_capability_only_enabled_checked_per_question():
-+    full = ConsoleSecrets(**SECRETS, discord_bot_token="b", litellm_api_key="k")
-+    assert ask_model_on(_cfg(enabled=False), full)     # `enabled` is the handler's check, not the wiring's
++def test_exact_matches_lookup_max_5_release_order(r, fake):
++    assert ids(r.exact_matches("Harbour Lights")[0]) == [("movie", 9003), ("movie", 9002)]
++    assert ids(r.exact_matches("Salt and Ember")[0]) == [("movie", 9060), ("tv", 8001)]
++    assert r.exact_matches("Paper Lantern") == ([], 0)
++    assert any(9001 in got for q, got in fake.searches if q == "Paper Lantern")   # returned by TMDB, rejected
++    many = {**fake.catalog, "movie": fake.catalog["movie"] + [
++        {"id": 9500 + i, "title": "Twin", "release_date": f"{2000 + i}-01-01", "adult": False} for i in range(7)]}
++    fake.catalog = many
++    got, total = Resolver(fake.client(), today=lambda: TODAY).exact_matches("Twin")
++    assert total == 7
++    assert [t.year for t in got] == [2000, 2001, 2002, 2003, 2004]
 +
 +
-+def test_console_secrets_from_env_litellm_and_bot_optional(monkeypatch):
-+    for k, v in dict(TMDB_API_KEY="t", TAUTULLI_API_KEY="a", PLEX_TOKEN="p", SEERR_API_KEY="s").items():
-+        monkeypatch.setenv(k, v)
-+    monkeypatch.delenv("LITELLM_API_KEY", raising=False)
-+    monkeypatch.delenv("DISCORD_BOT_TOKEN", raising=False)
-+    s = ConsoleSecrets.from_env()
-+    assert s.litellm_api_key == "" and s.discord_bot_token == ""
-+    monkeypatch.setenv("LITELLM_API_KEY", "shared")
-+    assert ConsoleSecrets.from_env().litellm_api_key == "shared"
-+    assert "shared" not in repr(ConsoleSecrets.from_env())
++def test_no_http_cache_writes(tmp_path, fake):
++    db = DB(tmp_path / "e.db")
++    q = "SELECT name FROM sqlite_master WHERE type = 'table'"
++    tables = [n for (n,) in db.conn.execute(q)]
++
++    def snapshot():
++        return {t: db.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
++    before = snapshot()
++    r = Resolver(fake.client(db), today=lambda: TODAY)
++    r.resolve("Paper Lanterns", 2019, "movie")
++    r.exact_matches("Harbour Lights")
++    r.target_facts(Title("movie", 9013, "x", None, None))
++    r.collection(700)
++    r.collection_by_name("Skyfall Guardians")
++    assert snapshot() == before
 +
 +
-+def test_no_new_secret_for_ask():
-+    assert set(ConsoleSecrets.model_fields) == {"tmdb_api_key", "tautulli_api_key", "plex_token", "seerr_api_key",
-+                                                "discord_bot_token", "litellm_api_key"}   # decision 1 = B
++def test_memory_cache_ttl_and_bound(fake):
++    now = [0.0]
++    cache = TtlCache(max_entries=3, ttl_s=100, clock=lambda: now[0])
++    r = Resolver(fake.client(), cache, today=lambda: TODAY)
++    r.target_facts(Title("movie", 9001, "x", None, None))
++    n = len(fake.calls)
++    fake.down = "connect"                                    # a hit must not call the transport
++    assert r.target_facts(Title("movie", 9001, "x", None, None)).title.tmdb_id == 9001
++    assert len(fake.calls) == n
++    now[0] = 101
++    with pytest.raises(Unavailable):                         # expired: fetched again
++        r.target_facts(Title("movie", 9001, "x", None, None))
++    fake.down = None
++    for i in (9001, 9002, 9003, 9010):
++        r.target_facts(Title("movie", i, "x", None, None))
++    assert len(cache) == 3                                   # bounded
 +
 +
-+@pytest.mark.parametrize("field,value", [("per_10min", 101), ("per_day", 1001), ("owner_per_day", 1001),
-+                                         ("model_calls_per_day", 2001), ("concurrency", 5), ("answer_minutes", 121),
-+                                         ("new_title_days", 3651), ("new_title_days", -1), ("model", "")])
-+def test_upper_bounds_and_empty_model_refused(field, value):
-+    with pytest.raises(ValidationError):
-+        Ask(**{field: value})
++@pytest.mark.parametrize("down", ["connect", 500, 503, 429, 401])
++def test_tmdb_down_unavailable(fake, down):
++    fake.down = down
++    r = Resolver(fake.client(), today=lambda: TODAY)
++    with pytest.raises(Unavailable) as e:
++        r.resolve("Paper Lanterns", 2019, "movie")
++    assert "test-key" not in str(e.value)
 +
 +
-+@pytest.mark.parametrize("bad", [None, [True], [None], "100000000000000001"])
-+def test_allow_list_odd_yaml_refused(bad):
-+    with pytest.raises(ValidationError):
-+        Ask(allow_discord_ids=bad)
++def test_interactive_client_no_retries(fake):
++    fake.down = 503
++    c = fake.client()
++    assert c.retries == 0 and c.http.timeout.read == 5
++    with pytest.raises(Unavailable):
++        Resolver(c, today=lambda: TODAY).resolve("Paper Lanterns", 2019, "movie")
++    assert len(fake.calls) == 1                              # one request, no retry
 +
 +
-+def test_allow_list_strips_and_numbers_from_a_file(tmp_path):
-+    assert Ask(allow_discord_ids=[" 100000000000000001 "]).allow_discord_ids == ["100000000000000001"]
-+    ex = _example()
-+    ex["data_dir"] = str(tmp_path / "data")
-+    p = tmp_path / "config.yaml"
-+    p.write_text(yaml.safe_dump(ex).replace("allow_discord_ids: []", "allow_discord_ids: [100000000000000001]"))
-+    assert load_config(p).ask.allow_discord_ids == ["100000000000000001"]
++def test_resolve_many_in_order(r):
++    got = r.resolve_many([("Quiet Orbit", 2017, "movie"), ("Nope", None, None), ("Lantern Street", 2018, "tv")])
++    assert [t.tmdb_id if t else None for t in got] == [9050, None, 8002]
++    assert r.resolve_many([]) == []
++
++
++# --- tester additions (T3 first pass) ---------------------------------------------------------------------
++
++def _with(fake, **extra):
++    fake.catalog = {**fake.catalog, **{k: fake.catalog[k] + v for k, v in extra.items()}}
++    return Resolver(fake.client(), today=lambda: TODAY)
++
++
++def test_k1_shown_title_is_tmdbs_spelling_not_the_askers(r):
++    assert r.resolve("amelie's garden", 2003, "movie").title == "Amélie's Garden"
++    assert [t.title for t in r.exact_matches("harbour lights")[0]] == ["Harbour Lights", "Harbour Lights"]
++
++
++def test_collection_by_name_two_exact_matches_ambiguous(fake):
++    rr = _with(fake, collection=[{"id": 702, "name": "Skyfall Guardians Collection", "adult": False, "parts": []}])
++    assert rr.collection_by_name("Skyfall Guardians") is None        # 700 ("The ...") and 702 both match exactly
++    assert rr.collection_by_name("Skyfall Guardians Animated") == 701  # a distinct name is still unique
++
++
++def test_collection_by_name_adult_dropped(fake):
++    rr = _with(fake, collection=[{"id": 703, "name": "Velvet Hours Collection", "adult": True, "parts": []}])
++    assert rr.collection_by_name("Velvet Hours") is None
++
++
++@pytest.mark.parametrize("q", ["Collection", "The", "The Collection", "   ", "!!!"])
++def test_collection_by_name_degenerate_queries_match_nothing(r, q):
++    assert r.collection_by_name(q) is None
++
++
++def test_collection_parts_tv_and_undated_handled(fake):
++    parts = [{"id": 9101, "title": "Undated Part", "release_date": "", "adult": False},
++             {"id": 9102, "name": "A Show", "first_air_date": "2001-01-01", "media_type": "tv", "adult": False},
++             {"id": 9103, "title": "Early Part", "release_date": "2001-01-01", "adult": False}]
++    rr = _with(fake, collection=[{"id": 704, "name": "Mixed Collection", "adult": False, "parts": parts}])
++    _, got = rr.collection(704)
++    assert [p.tmdb_id for p in got] == [9103, 9101]                  # tv part dropped; undated sorts last
++    target = Title("movie", 9999, "T", 2005, "2005-01-01")
++    assert [p.tmdb_id for p in catch_up_parts(got, target)] == [9103]  # undated part is not "before" the target
++    assert [p.tmdb_id for p in franchise_parts(got)] == [9103, 9101]
++
++
++def test_catch_up_target_without_date_keeps_dated_parts_only(r):
++    _, parts = r.collection(700)
++    target = Title("movie", 9013, "x", None, None)
++    assert [p.tmdb_id for p in catch_up_parts(parts, target)] == [9010, 9011, 9012, 9014]  # target itself still out
++
++
++def test_target_new_boundary_and_no_date(fake):
++    rr = _with(fake, movie=[
++        {"id": 9201, "title": "Edge", "release_date": "2025-12-09", "adult": False, "status": "Released"},
++        {"id": 9202, "title": "Edge Plus", "release_date": "2025-12-10", "adult": False, "status": "Released"},
++        {"id": 9203, "title": "Tba", "release_date": "", "adult": False, "status": "Planned"}])
++    f = lambda i: rr.target_facts(Title("movie", i, "x", None, None))
++    assert not f(9201).new          # exactly 365 days before TODAY: no longer new
++    assert f(9202).new              # 364 days
++    assert f(9203).new and f(9203).title.release_date is None   # no date: not out yet
++
++
++def test_search_requests_exclude_adult_and_use_the_right_year_param():
++    from recommender.clients.tmdb import interactive_tmdb
++    import httpx
++    seen = []
++
++    def handler(req):
++        seen.append((req.url.path.removeprefix("/3"), dict(req.url.params)))
++        return httpx.Response(200, json={"results": []})
++    rr = Resolver(interactive_tmdb("k", None, transport=httpx.MockTransport(handler)), today=lambda: TODAY)
++    rr.resolve("X", 2018, "tv")
++    rr.resolve("X", 2018, "movie")
++    assert seen[0][0] == "/search/tv" and seen[0][1]["first_air_date_year"] == "2018" and "year" not in seen[0][1]
++    assert any(p == "/search/movie" and q.get("year") == "2018" and "first_air_date_year" not in q for p, q in seen)
++    assert all(q["include_adult"] == "false" for p, q in seen if p.startswith("/search/"))
++
++
++def test_year_search_is_authoritative_no_plain_fallback():
++    """Each year is checked with TMDB's year-filtered search (complete for that year); a plain search's first
++    page isn't consulted for a year question (T3 review)."""
++    from recommender.clients.tmdb import interactive_tmdb
++    import httpx
++    hit = {"id": 5, "title": "Late Bloom", "release_date": "2010-05-05", "adult": False}
++
++    def handler(req):
++        q = req.url.params
++        return httpx.Response(200, json={"results": [] if "year" in q else [hit]})
++    rr = Resolver(interactive_tmdb("k", None, transport=httpx.MockTransport(handler)), today=lambda: TODAY)
++    assert rr.resolve("Late Bloom", 2010, "movie") is None
++
++
++def test_movie_and_show_same_name_same_year_untyped_ambiguous(fake):
++    rr = _with(fake, movie=[{"id": 9301, "title": "Twin Peak", "release_date": "2020-01-01", "adult": False}],
++               tv=[{"id": 8301, "name": "Twin Peak", "first_air_date": "2020-06-01", "adult": False}])
++    assert rr.resolve("Twin Peak", 2020, None) is None
++    assert rr.resolve("Twin Peak", 2020, "tv").tmdb_id == 8301
++
++
++def test_cache_is_lru_and_hit_does_not_refetch(fake):
++    now = [0.0]
++    cache = TtlCache(max_entries=2, ttl_s=100, clock=lambda: now[0])
++    cache.put("a", 1)
++    cache.put("b", 2)
++    assert cache.get("a") == 1          # a is now most recent
++    cache.put("c", 3)                   # evicts b, not a
++    assert cache.get("a") == 1 and cache.get("b") is None and cache.get("c") == 3
++
++
++def test_repeat_resolve_served_from_memory(fake):
++    rr = Resolver(fake.client(), today=lambda: TODAY)
++    rr.resolve("Paper Lanterns", 2019, "movie")
++    n = len(fake.calls)
++    fake.down = "connect"
++    assert rr.resolve("Paper Lanterns", 2019, "movie").tmdb_id == 9001
++    assert len(fake.calls) == n
++
++
++def test_outage_in_collection_calls_is_unavailable_not_none(fake):
++    rr = Resolver(fake.client(), today=lambda: TODAY)
++    fake.down = 503
++    with pytest.raises(Unavailable):
++        rr.collection(700)
++    with pytest.raises(Unavailable):
++        rr.collection_by_name("Skyfall Guardians")
++    with pytest.raises(Unavailable):
++        rr.exact_matches("Paper Lanterns")
++
++
++def test_resolve_many_propagates_unavailable(fake):
++    fake.down = 500
++    with pytest.raises(Unavailable):
++        Resolver(fake.client(), today=lambda: TODAY).resolve_many([("Paper Lanterns", 2019, "movie")])
++
++
++def test_tmdb_fetch_and_collection_methods_write_nothing(tmp_path, fake):
++    db = DB(tmp_path / "e.db")
++    c = fake.client(db)
++    c.fetch("/movie/9001")
++    c.collection(700)
++    c.search_collection("Skyfall")
++    assert db.conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == 0
++
++
++# --- T3 review fixes --------------------------------------------------------------------------------------
++
++
++def test_near_misses_come_back_from_search_and_are_rejected(r, fake):
++    for name, year, real in [("Paper Lanterns 2", 2019, 9001), ("Skyfall Guardians: Second Dusk", 2015, 9011),
++                             ("Harbour Light", 1987, 9003), ("Quiet Orbits", None, 9050)]:
++        fake.searches.clear()
++        assert r.resolve(name, year, "movie") is None
++        assert any(real in got for _, got in fake.searches), name
++
++
++def test_client_side_adult_filter_when_tmdb_ignores_the_param(r, fake):
++    fake.ignore_adult = True
++    assert r.resolve("Night Tide", 2010, "movie") is None
++    assert r.exact_matches("Night Tide") == ([], 0)
++    adult_coll = {**fake.catalog, "collection": fake.catalog["collection"] + [
++        {"id": 702, "name": "Night Tide Collection", "adult": True, "parts": []}]}
++    fake.catalog = adult_coll
++    assert Resolver(fake.client(), today=lambda: TODAY).collection_by_name("Night Tide") is None
++
++
++def test_plus_minus_one_uses_year_searches_not_the_first_page(fake):
++    """Two namesakes one year either side: ambiguous, even if a plain search's first page held only one."""
++    import httpx
++    from recommender.clients.tmdb import interactive_tmdb
++    a = {"id": 1, "title": "Hamlet", "release_date": "1996-12-25", "adult": False}
++    b = {"id": 2, "title": "Hamlet", "release_date": "1998-05-05", "adult": False}
++
++    def handler(req):
++        y = req.url.params.get("year")
++        res = {"1996": [a], "1998": [b]}.get(y, [] if y else [a])    # the plain search only "shows" 1996
++        return httpx.Response(200, json={"results": res})
++    rr = Resolver(interactive_tmdb("k", None, transport=httpx.MockTransport(handler)), today=lambda: TODAY)
++    assert rr.resolve("Hamlet", 1997, "movie") is None
++    assert rr.resolve("Hamlet", 1995, "movie").tmdb_id == 1
++
++
++@pytest.mark.parametrize("status", [400, 422])
++def test_bad_request_for_one_title_drops_it_only(status):
++    import httpx
++    from recommender.clients.tmdb import interactive_tmdb
++
++    def handler(req):
++        if "Weird" in req.url.params.get("query", ""):
++            return httpx.Response(status, json={"status_message": "x"})
++        return httpx.Response(200, json={"results": [{"id": 7, "title": "Fine", "release_date": "2001-01-01"}]})
++    rr = Resolver(interactive_tmdb("k", None, transport=httpx.MockTransport(handler)), today=lambda: TODAY)
++    got = rr.resolve_many([("Weird ~~", 2001, "movie"), ("Fine", 2001, "movie")])
++    assert got[0] is None and got[1].tmdb_id == 7
++
++
++@pytest.mark.parametrize("status", [401, 403])
++def test_credentials_refused_is_unavailable(status, fake):
++    fake.down = status
++    with pytest.raises(Unavailable):
++        Resolver(fake.client(), today=lambda: TODAY).resolve("Paper Lanterns", 2019, "movie")
++
++
++@pytest.mark.parametrize("body", [b"<html>captive portal</html>", b'[1, 2]'])
++def test_non_json_or_wrong_shape_is_unavailable_status_only(body):
++    import httpx
++    from recommender.clients.tmdb import interactive_tmdb
++    rr = Resolver(interactive_tmdb("secret-key", None, transport=httpx.MockTransport(
++        lambda req: httpx.Response(200, content=body))), today=lambda: TODAY)
++    with pytest.raises(Unavailable) as e:
++        rr.resolve("Paper Lanterns", 2019, "movie")
++    assert "secret-key" not in str(e.value) and e.value.__cause__ is None
++    assert e.value.__suppress_context__ or e.value.__context__ is None
++
++
++def test_null_results_and_parts_tolerated():
++    import httpx
++    from recommender.clients.tmdb import interactive_tmdb
++
++    def handler(req):
++        if "/collection/" in req.url.path:
++            return httpx.Response(200, json={"id": 1, "name": "X", "parts": None})
++        return httpx.Response(200, json={"results": None})
++    rr = Resolver(interactive_tmdb("k", None, transport=httpx.MockTransport(handler)), today=lambda: TODAY)
++    assert rr.resolve("Anything", 2001, "movie") is None
++    assert rr.collection(1) == ("X", [])
++    assert rr.collection_by_name("X") is None
++
++
++def test_unavailable_error_hides_key_and_cause(fake):
++    fake.down = 503
++    with pytest.raises(Unavailable) as e:
++        Resolver(fake.client(), today=lambda: TODAY).resolve("Paper Lanterns", 2019, "movie")
++    assert e.value.__cause__ is None and e.value.__suppress_context__ and "test-key" not in str(e.value)
++
++
++def test_non_latin_original_name_never_shrinks_into_a_match(fake):
++    rr = _with(fake, movie=[{"id": 9401, "title": "Dragon Saga Z", "original_title": "ドラゴンサーガZ",
++                             "release_date": "1990-01-01", "adult": False},
++                            {"id": 9402, "title": "Ninth Company", "original_title": "9 рота",
++                             "release_date": "2005-01-01", "adult": False}])
++    assert rr.resolve("Z", None, "movie") is None
++    assert rr.resolve("9", None, "movie") is None
++    assert rr.resolve("Dragon Saga Z", 1990, "movie").tmdb_id == 9401
++    assert any(9401 in got for q, got in fake.searches if q == "Z")             # returned by search, rejected
++
++
++def test_latin_letters_without_decomposition_still_match(fake):
++    rr = _with(fake, movie=[{"id": 9403, "title": "Æon Flux", "original_title": "Æon Flux",
++                             "release_date": "2005-12-01", "adult": False}])
++    assert rr.resolve("Æon Flux", 2005, "movie").tmdb_id == 9403
++
++
++def test_resolve_many_propagates_unavailable_connect(fake):
++    r = Resolver(fake.client(), today=lambda: TODAY)
++    fake.down = "connect"
++    with pytest.raises(Unavailable):
++        r.resolve_many([("Paper Lanterns", 2019, "movie"), ("Quiet Orbit", 2017, "movie")])
++
++
++def test_resolve_many_threads_share_the_cache(fake):
++    r = Resolver(fake.client(), today=lambda: TODAY)
++    got = r.resolve_many([("Paper Lanterns", 2019, "movie")] * 12)
++    assert {t.tmdb_id for t in got} == {9001}
++    n = len(fake.calls)
++    r.resolve_many([("Paper Lanterns", 2019, "movie")] * 12)
++    assert len(fake.calls) == n                                 # all hits now
++
++
++def test_collection_names_differing_only_by_the_are_ambiguous(fake):
++    two = {**fake.catalog, "collection": fake.catalog["collection"] + [
++        {"id": 703, "name": "Quiet Orbit Collection", "adult": False, "parts": []},
++        {"id": 704, "name": "The Quiet Orbit Collection", "adult": False, "parts": []}]}
++    fake.catalog = two
++    assert Resolver(fake.client(), today=lambda: TODAY).collection_by_name("Quiet Orbit") is None

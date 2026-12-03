@@ -1,0 +1,28 @@
+{
+  "_note": "Synthetic TMDB catalogue for discord-ask tests: invented titles and ids, shaped like TMDB v3.",
+  "movie": [
+    {"id": 9001, "title": "Paper Lanterns", "original_title": "Paper Lanterns", "release_date": "2019-04-12", "adult": false, "status": "Released", "overview": "Two sisters run a lantern shop.", "belongs_to_collection": null},
+    {"id": 9002, "title": "Harbour Lights", "original_title": "Feux du port", "release_date": "2020-09-01", "adult": false, "status": "Released", "overview": "A ferry captain's last season."},
+    {"id": 9003, "title": "Harbour Lights", "original_title": "Harbour Lights", "release_date": "1987-03-03", "adult": false, "status": "Released", "overview": "A noir in the docks."},
+    {"id": 9010, "title": "Skyfall Guardians", "original_title": "Skyfall Guardians", "release_date": "2012-05-04", "adult": false, "status": "Released", "overview": "Heroes assemble.", "belongs_to_collection": {"id": 700, "name": "The Skyfall Guardians Collection"}},
+    {"id": 9011, "title": "Skyfall Guardians: Second Dawn", "original_title": "Skyfall Guardians: Second Dawn", "release_date": "2015-04-22", "adult": false, "status": "Released", "overview": "They return.", "belongs_to_collection": {"id": 700, "name": "The Skyfall Guardians Collection"}},
+    {"id": 9012, "title": "Skyfall Guardians: Endtide", "original_title": "Skyfall Guardians: Endtide", "release_date": "2019-04-24", "adult": false, "status": "Released", "overview": "The end.", "belongs_to_collection": {"id": 700, "name": "The Skyfall Guardians Collection"}},
+    {"id": 9013, "title": "Skyfall Guardians: Reckoning", "original_title": "Skyfall Guardians: Reckoning", "release_date": "2026-12-16", "adult": false, "status": "Post Production", "overview": "A new threat.", "belongs_to_collection": {"id": 700, "name": "The Skyfall Guardians Collection"}},
+    {"id": 9014, "title": "Skyfall Guardians: Last Light", "original_title": "Skyfall Guardians: Last Light", "release_date": "2027-12-17", "adult": false, "status": "Announced", "overview": "", "belongs_to_collection": {"id": 700, "name": "The Skyfall Guardians Collection"}},
+    {"id": 9020, "title": "Amélie's Garden", "original_title": "Le jardin d'Amélie", "release_date": "2003-06-01", "adult": false, "status": "Released", "overview": "A gardener."},
+    {"id": 9030, "title": "Night Tide", "original_title": "Night Tide", "release_date": "2010-01-01", "adult": true, "status": "Released", "overview": "x"},
+    {"id": 9040, "title": "Echo Valley", "original_title": "Echo Valley", "release_date": "2021-02-02", "adult": false, "status": "Released", "overview": "A valley."},
+    {"id": 9041, "title": "Echo Valley", "original_title": "Echo Valley", "release_date": "2021-10-10", "adult": false, "status": "Released", "overview": "Another valley."},
+    {"id": 9050, "title": "Quiet Orbit", "original_title": "Quiet Orbit", "release_date": "2017-07-07", "adult": false, "status": "Released", "overview": "Space."},
+    {"id": 9060, "title": "Salt and Ember", "original_title": "Salt and Ember", "release_date": "2014-02-02", "adult": false, "status": "Released", "overview": "The film."}
+  ],
+  "tv": [
+    {"id": 8001, "name": "Salt and Ember", "original_name": "Salt and Ember", "first_air_date": "2021-03-05", "adult": false, "status": "Returning Series", "overview": "A fishing village."},
+    {"id": 8002, "name": "Lantern Street", "original_name": "Lantern Street", "first_air_date": "2018-01-09", "adult": false, "status": "Ended", "overview": "A street."}
+  ],
+  "collection": [
+    {"id": 700, "name": "The Skyfall Guardians Collection", "adult": false,
+     "parts": [9013, 9011, 9010, 9014, 9012, {"id": 9099, "title": "Skyfall Guardians: After Dark", "release_date": "2016-01-01", "adult": true}]},
+    {"id": 701, "name": "Skyfall Guardians Animated Collection", "adult": false, "parts": []}
+  ]
+}

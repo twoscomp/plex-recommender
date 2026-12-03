@@ -68,3 +68,38 @@ Untested criteria (and why):
 Fixes: `ask_active` → `ask_wired` (bot token + guild only; `ask.enabled` is checked per question and per click, so a switched-off feature still answers A9.4's line); `model` must be non-empty; the stale-sweep comment states the real condition; `ask` added to `lineage.NON_ENGINE_SECTIONS` (the tester's two failures). Tests updated/added: `test_ask_wired_needs_token_and_guild_not_enabled`, `test_ask_model_on_is_capability_only_enabled_checked_per_question`, `test_upper_bounds_and_empty_model_refused[...]`, `test_allow_list_odd_yaml_refused[...]`, `test_allow_list_strips_and_numbers_from_a_file`, the stale-sweep bound now reads the `Le` constraint by type. README keys: T15 (its files list `README.md` with the `ask:` keys); `config.example.yaml` documents every key now.
 
 `uv run pytest -q`: **2182 passed, 1 xfailed** (244 s).
+
+## T3 (TMDB resolution and collections)    Date: 2026-12-03    Result: PASS
+Suite: 2222 passed, 1 xfailed (command: uv run pytest -q, 244 s). tests/test_ask_resolve.py: 40 passed.
+
+The implementer's 18 tests already covered every named test in the T3 line. Added 22 more (tests/test_ask_resolve.py, "tester additions"):
+- test_k1_shown_title_is_tmdbs_spelling_not_the_askers: the title returned is TMDB's spelling (K1).
+- test_collection_by_name_two_exact_matches_ambiguous: "Skyfall Guardians Collection" and "The Skyfall Guardians Collection" both match "Skyfall Guardians", so it returns None (A3.1/A3.3).
+- test_collection_by_name_adult_dropped: an adult collection in the search is dropped (A3.7).
+- test_collection_by_name_degenerate_queries_match_nothing[5]: "Collection", "The", "The Collection", blanks and punctuation match nothing.
+- test_collection_parts_tv_and_undated_handled: tv parts dropped, undated parts sort last and aren't "before" the target.
+- test_catch_up_target_without_date_keeps_dated_parts_only.
+- test_target_new_boundary_and_no_date: exactly 365 days is not new, 364 days is, no date counts as new (A3.6).
+- test_search_requests_exclude_adult_and_use_the_right_year_param: `include_adult=false` on every search; `year` for movies, `first_air_date_year` for shows.
+- test_year_filtered_search_miss_falls_back_to_plain_search.
+- test_movie_and_show_same_name_same_year_untyped_ambiguous.
+- test_cache_is_lru_and_hit_does_not_refetch, test_repeat_resolve_served_from_memory.
+- test_outage_in_collection_calls_is_unavailable_not_none: collection, collection_by_name and exact_matches raise Unavailable, never an empty answer.
+- test_resolve_many_propagates_unavailable.
+- test_tmdb_fetch_and_collection_methods_write_nothing: `Tmdb.fetch`, `.collection` and `.search_collection` leave http_cache empty.
+
+Failures: none (two of my new tests failed first from my own mistakes, an apostrophe in a query and string-vs-int query params; fixed in the tests).
+Source bugs: none found.
+Notes (not bugs):
+- The leading-"The" rule in `_collection_norm` is symmetric, tested above. Any query that normalises to nothing (for example "The") returns None.
+- Titles aren't "The"-folded in `resolve`, only collection names are. That matches the brief.
+- A 404 from a search endpoint is read as "no results"; 404 on details or a collection is None. Both are intended.
+Untested criteria: none for T3. A3.2's dropped-count line and A3.3's display ordering belong to later tasks (answer building).
+
+### T3 re-check (main session, after review fixes)
+
+Fixes: the fake TMDB search is now fuzzy like TMDB's (near misses come back and the resolver's exact check rejects them; `fake.searches` proves it); ±1 years are checked with year-filtered searches (no plain-search fallback for a year question, so a namesake past page 1 can't make it look unique); 400/422 drop one title, 401/403/429/5xx/non-JSON/wrong-shape raise status-only `Unavailable`; null `results`/`parts` tolerated; non-Latin names that `norm` would shrink are never matched; `exact_matches` returns `(titles, total)`. The tester's fallback test now asserts the year search is authoritative. Tests added: near misses rejected, client-side adult filter when TMDB ignores the param, ±1 via year searches, 400/422, 401/403, non-JSON and list bodies, null results/parts, cause hidden, non-Latin original names, `resolve_many` propagation and a shared cache across threads, "The X" vs "X" collections ambiguous.
+
+`uv run pytest -q`: **2236 passed, 1 xfailed** (244 s).
+
+T3 second re-check fixes (duplicate test name, `_latin` keeps Latin letters like Æ): `tests/test_ask_resolve.py` 56 passed.

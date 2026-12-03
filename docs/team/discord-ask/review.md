@@ -25,3 +25,18 @@ Carried forward:
 - Missing tests: upper bounds, odd allow-list YAML, YAML-number ids through `load_config`. Added.
 
 **Re-check: PASS.** No new findings. README `ask:` keys and the engine-validation note are T15's.
+
+## T3: TMDB resolution and collections
+
+**First pass: CHANGES REQUESTED** (reviewer, Opus)
+- [major] the near-miss tests couldn't fail: the fake TMDB search returned only whole-word matches, so "Paper Lantern" got no results and the resolver's exact check was never exercised (real TMDB search is fuzzy). Fixed: the fake is fuzzy and records what each search returned; the tests assert the real entry came back and was rejected.
+- [minor] ±1 "unique" was judged from page 1 of a plain search. Fixed: year-filtered searches for year-1 and year+1; the no-year page-1 limit is documented.
+- [minor] any 4xx raised `Unavailable`, so one odd title (400/422) aborted the answer. Fixed: 400/404/422 drop that title; 401/403/429/5xx raise.
+- [minor] non-JSON or non-dict bodies escaped as raw errors; null `results`/`parts` crashed. Fixed.
+- [minor] non-Latin original titles shrank to a fragment under `norm` ("ドラゴンボールZ" → "z") and could match. Fixed (`_latin`).
+- [minor] `exact_matches` cut to 5 without a count. Fixed: returns `(titles, total)`.
+- Missing tests: all added.
+
+**Re-check: PASS** with two minors (a duplicate test name; `_latin` rejected undecomposed Latin letters such as Æ). Both fixed; **second re-check: PASS.**
+
+Carried forward (tasks.md): T8 bounds resolution by the question's deadline (an untyped year question can make 6 GETs at 5 s each); `cached_details` reads are T5's and T8's.

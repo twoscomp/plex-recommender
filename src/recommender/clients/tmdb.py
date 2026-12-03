@@ -106,6 +106,24 @@ class Tmdb(BaseClient):
             params["year" if media_type == "movie" else "first_air_date_year"] = year
         return self.cached(f"/search/{media_type}", max_age_s, **params).get("results", [])
 
+    # --- uncached reads (discord-ask: cached in memory by ask/resolve.py, never in engine.db) -------------
+    def fetch(self, path: str, **params) -> Any:
+        """One GET with no DB cache and no archive: an interactive caller keeps its own memory cache."""
+        return self.get(path, **params)
+
+    def collection(self, collection_id: int) -> dict:
+        """A TMDB collection (name, parts with release dates and the adult flag); uncached."""
+        return self.fetch(f"/collection/{int(collection_id)}")
+
+    def search_collection(self, query: str) -> list[dict]:
+        return self.fetch("/search/collection", query=query).get("results", [])
+
+
+def interactive_tmdb(api_key: str, db: Any, **kw) -> Tmdb:
+    """The client for questions someone is waiting on: no retries (a retry loop would outlast the answer's
+    deadline) and a 5 s timeout (review checklist: interactive clients)."""
+    return Tmdb(api_key, db, retries=0, timeout=5, **kw)
+
 
 CONSOLE_PREFIX = "console:"
 
