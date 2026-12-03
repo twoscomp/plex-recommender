@@ -54,3 +54,15 @@ Carried forward (tasks.md): T8 bounds resolution by the question's deadline (an 
 **Re-check: PASS.** No findings.
 
 Carried forward (tasks.md): catch `Quota.from_seerr`'s ValueError like a quota read failure (no controls); the renderer maps `requested` ("Requested in Seerr") with a safe fallback; build `TitleStatus` only through `title_status`; T11/T12 wording for `wrong_user` and the 401 sticky.
+
+## T5: asker history and the on-Plex shortlist
+
+**First pass: CHANGES REQUESTED** (reviewer, Opus). No privacy leaks found.
+- [major] kids-labelled titles were removed from the shortlist pool, so a parent's family question couldn't meet the half-on-Plex rule (A5.3 says they still get family titles). Fixed: kept in the pool, still out of taste; plan §2.4.3 records it.
+- [major] `warm_details` swallowed a systematic failure with no attempt cap (an outage would try every library title and report nothing), and refetched TMDB's cached "unknown id". Fixed: attempt cap, gives up after 3 failures in a row, reports `Warmed`, slim bodies; gone ids (404/410/422) remembered as `{}` and not counted as an outage (second re-check).
+- [major] the RSS test read the process peak and couldn't fail. Fixed: tracemalloc of held memory incl. 500 warm entries (1.9 MB).
+- [major] `watch_event.kids` counted only for rows newer than the snapshot, missing the poller's re-flags. Fixed.
+- [minor] `finished_count` before `finish`; rule copies diverging from `profile.py`; reasons for no snapshot / no history; per-question details parsing. All fixed; `test_finish_rules_match_profile` pins the shared rule.
+- Missing tests: all added.
+
+**Re-check: PASS** with two minors (gone ids in the warm pass; a misnamed test). Fixed; **second re-check: PASS.**

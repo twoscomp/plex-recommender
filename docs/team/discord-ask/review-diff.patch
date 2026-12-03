@@ -1,1072 +1,801 @@
-diff --git a/src/recommender/ask/status.py b/src/recommender/ask/status.py
+diff --git a/src/recommender/ask/history.py b/src/recommender/ask/history.py
 new file mode 100644
-index 0000000..479c3a6
+index 0000000..6277626
 --- /dev/null
-+++ b/src/recommender/ask/status.py
-@@ -0,0 +1,184 @@
-+"""Statuses, seasons and quota for discord-ask (plan §2.6, spec A4.3, A6.7-A6.9b).
++++ b/src/recommender/ask/history.py
+@@ -0,0 +1,253 @@
++"""The asker's own viewing, for recommendations (plan §2.4.3, spec A5, A10.2).
 +
-+- `title_status(media, media_type, today)`: Seerr's page for a title → one of `available`, `partial`, `approved`
-+  (on its way), `pending` (waiting for approval), `requested` (a request exists in another state, e.g. failed in
-+  Sonarr: Seerr would refuse a new one), `not_here`, `blocked`, `unknown`. `today` is the Chicago date, from the
-+  caller. `TitleStatus.requestable` is the one rule for what a select may offer. Never `not_here` for a title that wasn't
-+  checked: a missing page is `unknown` to the caller unless Seerr answered. The requester is never read.
-+- `seasons_to_request(media, today)`: the aired seasons (number > 0, with episodes, first aired by today), minus
-+  seasons Seerr already has or holds a request for that isn't declined or completed (Seerr's own rule, plan §H3). That explicit list is what a request
-+  sends, so the cost shown at Confirm is what Seerr's TV quota counts.
-+- `Quota`: what the asker has left (movies, seasons), or unlimited; `fits` and `too_many_seasons`.
-+- `watch_url`: the Watch on Plex link, through the digest's builder (one rule for well-formed links).
++- `snapshot_index(db)`: per snapshot (cached on the DB object, like `identity.active_viewers`): each viewer's
++  engagement per title, the distinct finishers per title, the library and the kids-labelled titles.
++- `asker_view(db, idx, plex_user_id)`: the asker's finished and engaged titles, the same rules as `profile.py`
++  (a movie at 50 % or more, a show at 80 % or more of aired episodes), plus newer `watch_event` finishes.
++  Kids-labelled titles (the snapshot's labels, and `watch_event.kids` whenever the poller set it) are left out of the
++  taste (A5.3). When the kids labels couldn't be read, no history is used and the view says it isn't personalised
++  (fail closed); so does a view with no snapshot or no qualifying plays.
++- `shortlist(idx, view, media_type, details)`: library titles of that type the asker hasn't finished and that
++  aren't in their history, ranked by overlap with their history's genres times the vote quality the engine uses.
++  Kids-labelled titles stay in this pool: they're not taste, but a parent asking for family titles gets them (A5.3).
++- `warm_details(idx, have, fetch)`: once per snapshot, the library titles with no cached details, fetched into memory
++  as slim dicts (`slim`), with an attempt cap; it stops on repeated failures and says so.
++- `finish(idx, details)` then `finished_count(idx, key)`: "finished by N people here", only when N ≥ 3 (A5.4); never
++  names. Call `finish` after the warm pass (show finishes need details); before it, counts are None.
++
++Only the asker's own rows are read into a view: other viewers appear only as counts of 3 or more.
 +"""
 +
 +from __future__ import annotations
 +
-+import datetime as dt
++from collections import defaultdict
 +from dataclasses import dataclass, field
-+from typing import Any
++from typing import Any, Callable
 +
-+from ..feedback.digest_render import plex_url
++from ..profile import episodes_aired, genres_of
++from ..score import bayes
 +
-+# Seerr's media statuses (server/constants/media.ts, v3.5.1)
-+M_UNKNOWN, M_PENDING, M_PROCESSING, M_PARTIAL, M_AVAILABLE, M_BLOCKLISTED, M_DELETED = 1, 2, 3, 4, 5, 6, 7
-+# request statuses
-+R_PENDING, R_APPROVED, R_DECLINED, R_FAILED, R_COMPLETED = 1, 2, 3, 4, 5
-+REQUESTABLE = ("not_here", "partial")      # statuses that can be requestable; see TitleStatus.requestable
-+OPEN_REQUEST = lambda r: r.get("status") not in (R_DECLINED, R_COMPLETED)   # Seerr counts these as existing
++HISTORY_MAX = 25
++SHORTLIST_MAX = 30
++MIN_COUNT = 3
++ROLES = {"movies": "movie", "anime_movies": "movie", "tv": "tv", "anime": "tv"}
++BAYES_M, BAYES_PRIOR = 50, 6.8
 +
-+
-+@dataclass(frozen=True)
-+class TitleStatus:
-+    status: str
-+    available_seasons: tuple[int, ...] = ()   # shows: seasons on Plex
-+    aired_seasons: int = 0                    # shows: aired seasons, for "seasons a-b of N"
-+    seasons: tuple[int, ...] = ()             # shows: what a request would ask for
-+    rating_key: str | None = None
-+    media_type: str = "movie"
-+
-+    @property
-+    def requestable(self) -> bool:
-+        """A movie that isn't here; a show not here or partly here with aired seasons left to ask for. A show with
-+        nothing left to request (not aired yet, all there, or the rest already requested) is never offered."""
-+        if self.media_type == "tv":
-+            return self.status in REQUESTABLE and bool(self.seasons)
-+        return self.status == "not_here"
++Key = tuple[str, int]
++Details = Callable[[str, int], "dict | None"]
 +
 +
-+def _info(media: dict) -> dict:
-+    mi = media.get("mediaInfo")
-+    return mi if isinstance(mi, dict) else {}
-+
-+
-+def _open_requests(mi: dict) -> list[dict]:
-+    """Non-4K requests Seerr counts as existing (anything but declined or completed)."""
-+    return [r for r in mi.get("requests") or [] if isinstance(r, dict) and not r.get("is4k") and OPEN_REQUEST(r)]
-+
-+
-+def _aired(media: dict, today: dt.date) -> list[int]:
-+    out = []
-+    for s in media.get("seasons") or []:
-+        if not isinstance(s, dict):
-+            continue
-+        n, eps, air = s.get("seasonNumber"), s.get("episodeCount"), s.get("airDate")
-+        if not (isinstance(n, int) and n > 0 and isinstance(eps, int) and eps > 0 and isinstance(air, str)):
-+            continue
-+        try:
-+            if dt.date.fromisoformat(air[:10]) <= today:
-+                out.append(n)
-+        except ValueError:
-+            continue
-+    return sorted(set(out))
-+
-+
-+def seasons_to_request(media: dict, today: dt.date) -> list[int]:
-+    mi = _info(media)
-+    have = {s.get("seasonNumber") for s in mi.get("seasons") or []
-+            if isinstance(s, dict) and s.get("status") not in (None, M_UNKNOWN, M_DELETED)}
-+    asked = {s.get("seasonNumber") for r in _open_requests(mi) for s in r.get("seasons") or [] if isinstance(s, dict)}
-+    return [n for n in _aired(media, today) if n not in have and n not in asked]
-+
-+
-+def title_status(media: dict, media_type: str, today: dt.date) -> TitleStatus:
-+    """`media` is Seerr's page ({} when Seerr doesn't know the title, which means not here)."""
-+    mi = _info(media)
-+    ms = mi.get("status")
-+    rk = mi.get("ratingKey") if isinstance(mi.get("ratingKey"), str) else None
-+    reqs = _open_requests(mi)
-+    if media_type == "tv":
-+        aired = _aired(media, today)
-+        avail = tuple(sorted(s.get("seasonNumber") for s in mi.get("seasons") or []
-+                             if isinstance(s, dict) and s.get("status") == M_AVAILABLE and isinstance(s.get("seasonNumber"), int)))
-+        todo = tuple(seasons_to_request(media, today))
-+    else:
-+        aired, avail, todo = [], (), ()
-+    extra = dict(available_seasons=avail, aired_seasons=len(aired), seasons=todo, rating_key=rk, media_type=media_type)
-+    if ms == M_BLOCKLISTED:
-+        return TitleStatus("blocked", **{**extra, "seasons": ()})
-+    if ms == M_AVAILABLE:
-+        return TitleStatus("available", **{**extra, "seasons": ()})
-+    if ms == M_PARTIAL:
-+        return TitleStatus("partial", **extra)
-+    if ms == M_PROCESSING or any(r.get("status") == R_APPROVED for r in reqs):
-+        return TitleStatus("approved", **extra)
-+    if ms == M_PENDING or any(r.get("status") == R_PENDING for r in reqs):
-+        return TitleStatus("pending", **extra)
-+    if reqs and media_type == "movie":
-+        return TitleStatus("requested", **{**extra, "seasons": ()})    # e.g. failed in Radarr: Seerr would say 409
-+    if ms in (None, M_UNKNOWN, M_DELETED):
-+        return TitleStatus("not_here", **extra)
-+    return TitleStatus("unknown", **{**extra, "seasons": ()})
-+
-+
-+def season_range(ts: TitleStatus) -> str:
-+    """"seasons 1-3 of 5" / "season 2 of 5" / "seasons 1, 3 of 5" for a partly available show."""
-+    s = list(ts.available_seasons)
-+    if not s:
-+        return "some seasons"
-+    if len(s) == 1:
-+        span = f"season {s[0]}"
-+    elif s == list(range(s[0], s[-1] + 1)):
-+        span = f"seasons {s[0]}-{s[-1]}"
-+    else:
-+        span = "seasons " + ", ".join(map(str, s))
-+    return f"{span} of {max(ts.aired_seasons, s[-1])}"
++@dataclass
++class SnapshotIndex:
++    run_id: int
++    newest_play: float
++    # plex_user_id -> key -> (best movie percent, last play, distinct episodes at 50 %+)
++    engagement: dict[int, dict[Key, list]]
++    library: dict[Key, dict]                 # key -> {"title", "year"}
++    kids: set[Key] | None                    # None: the labels couldn't be read
++    finishers: dict[Key, int] | None = None   # None until `finish` has run (after the warm pass)
++    facts: dict[Key, tuple[list[int], float]] = field(default_factory=dict)   # memo: genres, quality per title
 +
 +
 +@dataclass(frozen=True)
-+class Quota:
-+    movie_limit: int | None          # None: no limit
-+    movie_left: int | None
-+    tv_limit: int | None
-+    tv_left: int | None
-+    days: dict = field(default_factory=dict)
-+
-+    @classmethod
-+    def from_seerr(cls, body: Any) -> "Quota":
-+        """Seerr's quota body. A limit that's null or 0 means unlimited (Seerr's own rule); `restricted` means
-+        nothing left; a limit without `remaining` means nothing left. Any other shape raises ValueError: the quota
-+        can't be read, so no request is offered (fail closed, A6.7)."""
-+        if not isinstance(body, dict):
-+            raise ValueError("quota: unexpected shape")
-+
-+        def part(k: str) -> tuple[int | None, int | None, Any]:
-+            p = body.get(k)
-+            if not isinstance(p, dict) or "limit" not in p:
-+                raise ValueError("quota: unexpected shape")
-+            limit = p["limit"]
-+            if limit is None or (type(limit) is int and limit == 0):
-+                return None, None, p.get("days")
-+            if type(limit) is not int or limit < 0:
-+                raise ValueError("quota: unexpected limit")
-+            left = p.get("remaining")
-+            left = max(0, left) if type(left) is int else 0
-+            if p.get("restricted"):
-+                left = 0
-+            return limit, min(left, limit), p.get("days")
-+        ml, mleft, md = part("movie")
-+        tl, tleft, td = part("tv")
-+        return cls(ml, mleft, tl, tleft, {"movie": md, "tv": td})
-+
-+    def fits(self, movies: int, seasons: int) -> bool:
-+        return ((self.movie_left is None or movies <= self.movie_left)
-+                and (self.tv_left is None or seasons <= self.tv_left))
-+
-+    def too_many_seasons(self, seasons: int) -> bool:
-+        """More seasons than the whole limit: can never be requested here (pick seasons in Seerr)."""
-+        return self.tv_limit is not None and seasons > self.tv_limit
-+
-+    def over_by(self, movies: int, seasons: int) -> tuple[int, int]:
-+        m = 0 if self.movie_left is None else max(0, movies - self.movie_left)
-+        s = 0 if self.tv_left is None else max(0, seasons - self.tv_left)
-+        return m, s
++class AskerView:
++    personalised: bool
++    history: list[Key]                       # newest first, at most HISTORY_MAX, kids titles left out
++    finished: frozenset[Key]                 # everything the asker finished (kids titles included: never suggest them)
++    reason: str | None = None                # why not personalised: unlinked | no_snapshot | kids_unknown | no_history
 +
 +
-+def cost(media_type: str, seasons: tuple[int, ...] | list[int]) -> tuple[int, int]:
-+    """(movies, seasons) a request uses."""
-+    return (1, 0) if media_type == "movie" else (0, len(seasons))
++def _index(db: Any, run_id: int) -> SnapshotIndex:
++    snap = db.load_snapshot(run_id)
++    plays = snap.get("plays") or []
++    eng: dict[int, dict[Key, list]] = defaultdict(dict)
++    for p in plays:
++        uid, mt, tid = p.get("user_id"), p.get("media_type"), p.get("tmdb_id")
++        if uid is None or mt not in ("movie", "tv") or not tid:
++            continue
++        e = eng[uid].setdefault((mt, int(tid)), [0, 0.0, set()])
++        pct = p.get("percent_complete") or 0
++        if mt == "movie":
++            e[0] = max(e[0], pct)
++            e[1] = max(e[1], p.get("date") or 0.0)
++        elif pct >= 50 and p.get("episode_key"):        # profile.py: a show is dated by its episodes at 50 %+
++            e[2].add(p["episode_key"])
++            e[1] = max(e[1], p.get("date") or 0.0)
++    library: dict[Key, dict] = {}
++    for role, items in (snap.get("library") or {}).items():
++        mt = ROLES.get(role)
++        for it in items or []:
++            if mt and it.get("tmdb_id"):
++                library[(mt, int(it["tmdb_id"]))] = {"title": it.get("title") or "", "year": it.get("year")}
++    kids_raw = snap.get("kids")
++    kids = {(k[0], int(k[1])) for k in kids_raw.get("keys") or []} if isinstance(kids_raw, dict) else None
++    newest = max((p.get("date") or 0.0 for p in plays), default=0.0)
++    return SnapshotIndex(run_id, newest, dict(eng), library, kids)
 +
 +
-+def watch_url(ts: TitleStatus, machine_id: str | None) -> str | None:
-+    if ts.status not in ("available", "partial") or not ts.rating_key or not machine_id:
++def snapshot_index(db: Any) -> SnapshotIndex | None:
++    """The latest snapshot's index, built once per snapshot and cached on the DB object. None without a snapshot."""
++    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
++    if row is None:
 +        return None
-+    return plex_url((machine_id, ts.rating_key))
-diff --git a/src/recommender/clients/seerr.py b/src/recommender/clients/seerr.py
-index 7810f55..e4f6c7c 100644
---- a/src/recommender/clients/seerr.py
-+++ b/src/recommender/clients/seerr.py
-@@ -1,6 +1,10 @@
- from __future__ import annotations
- 
- import logging
-+from dataclasses import dataclass
-+from typing import Any
-+
-+import httpx
- 
- from .base import ApiError, BaseClient
- 
-@@ -73,3 +77,180 @@ class Seerr(BaseClient):
-         if isinstance(ids, (str, int)):                 # a lone value where a list was expected
-             ids = [ids]
-         return [str(i).strip() for i in (ids or []) if str(i).strip()]
++    rid = row[0]
++    cached = db.__dict__.get("_ask_index")
++    if cached is not None and cached.run_id == rid:
++        return cached
++    idx = _index(db, rid)
++    db.__dict__["_ask_index"] = idx         # replaced whole: threads never see it half-built
++    return idx
 +
 +
-+# --- discord-ask (plan §2.6): reads for answers, and the one call that files a request ------------------------
-+
-+REQUEST_PENDING, REQUEST_APPROVED = 1, 2
-+
-+
-+@dataclass(frozen=True)
-+class RequestOutcome:
-+    outcome: str                      # filed_pending | filed_approved | refused | skipped | failed | unknown
-+    reason: str | None = None         # fixed words, never Seerr's text: quota | permission | blocked | refused |
-+                                      # nothing_left | already_requested | user_unusable | wrong_user |
-+                                      # unreachable | server_error | rejected | timeout | unreadable
-+    request_id: int | None = None
-+    status: int | None = None         # the HTTP status, for logs
++def _finished(key: Key, e: list, details: Details) -> bool:
++    mt, tid = key
++    if mt == "movie":
++        return e[0] >= 50
++    d = details(mt, tid)
++    return bool(d) and len(e[2]) / episodes_aired(d) >= 0.8
 +
 +
-+class SeerrAsk(BaseClient):
-+    """Seerr for discord-ask: no retries (a retried POST could file twice) and a 15 s timeout. Every call that acts
-+    for a person sends `X-Api-User`, so Seerr applies that user's own permissions, quota and auto-approve
-+    (verified in the v3.5.1 source, plan §H2). Response bodies carry users' emails: they're never logged, never
-+    put in an exception, and rows are reduced before they leave this class."""
++def finish(idx: SnapshotIndex, details: Details) -> None:
++    """Fill the distinct-finisher counts (show finishes need details for the 80 % rule). Run after the warm pass;
++    running it again later recomputes with whatever details exist then."""
++    counts: dict[Key, int] = defaultdict(int)
++    for per_user in idx.engagement.values():
++        for key, e in per_user.items():
++            if _finished(key, e, details):
++                counts[key] += 1
++    idx.finishers = dict(counts)
 +
-+    name = "seerr"
 +
-+    def __init__(self, url: str, api_key: str, **kw):
-+        super().__init__(url, headers={"X-Api-Key": api_key}, timeout=15, retries=0, **kw)
-+        # Never follow a redirect: httpx would re-send a POST (307/308) and the admin key to the new host.
-+        self.http.follow_redirects = False
++def finished_count(idx: SnapshotIndex, key: Key) -> int | None:
++    """N ≥ 3 distinct finishers (the asker may be one of them), else None; None too before `finish` has run."""
++    if idx.finishers is None:
++        return None
++    n = idx.finishers.get(key, 0)
++    return n if n >= MIN_COUNT else None
 +
-+    def _read(self, path: str, user_id: int | None = None, **params) -> Any:
-+        headers = {"X-Api-User": str(_user_id(user_id))} if user_id is not None else {}
-+        try:
-+            r = self.http.get(path, params=params, headers=headers)
-+        except httpx.HTTPError:
-+            raise ApiError("seerr: unreachable") from None
-+        if r.is_error or r.is_redirect:
-+            raise ApiError(f"seerr: HTTP {r.status_code}", status=r.status_code) from None
-+        try:
-+            return r.json()
-+        except ValueError:
-+            raise ApiError("seerr: not JSON") from None
 +
-+    def quota(self, user_id: int) -> dict:
-+        """`{movie: {limit, days, used, remaining, restricted}, tv: {...}}` for one user (the admin key may read it)."""
-+        body = self._read(f"/api/v1/user/{_user_id(user_id)}/quota")
-+        if not isinstance(body, dict):
-+            raise ApiError("seerr: unexpected shape")
-+        return body
++def _watch_events(db: Any, plex_user_id: int, after: float) -> list[tuple[Key, float]]:
++    rows = db.conn.execute("SELECT media_type, tmdb_id, finished_at FROM watch_event"
++                           " WHERE plex_user_id = ? AND finished_at > ?", (plex_user_id, after)).fetchall()
++    return [((r[0], int(r[1])), float(r[2])) for r in rows if r[0] in ("movie", "tv")]
 +
-+    def media(self, media_type: str, tmdb_id: int) -> dict:
-+        """Seerr's page for a title, reduced to what a status needs: `mediaInfo` (status, ratingKey, seasons, and
-+        requests with status, is4k and seasons only: no people) and, for shows, TMDB's seasons. {} when Seerr
-+        doesn't know the id (404); a 200 that isn't an object raises (never read as "not here")."""
-+        if media_type not in ("movie", "tv"):
-+            raise ValueError("media_type must be movie or tv")
-+        try:
-+            body = self._read(f"/api/v1/{media_type}/{int(tmdb_id)}")
-+        except ApiError as e:
-+            if e.status == 404:
-+                return {}
-+            raise
-+        if not isinstance(body, dict):
-+            raise ApiError("seerr: unexpected shape")
-+        return _reduce_media(body)
 +
-+    def user_requests(self, user_id: int, take: int = 10) -> list[dict]:
-+        """The user's latest requests, newest first, reduced to {id, status, media_type, tmdb_id, media_status,
-+        seasons}. Rows not requested by that user are dropped (the filter comes from the link, never from text)."""
-+        uid = _user_id(user_id)
-+        body = self._read("/api/v1/request", user_id=uid, requestedBy=uid, take=int(take), sort="added", filter="all")
-+        out = []
-+        for r in (body.get("results") if isinstance(body, dict) else None) or []:
-+            by, m = (r.get("requestedBy"), r.get("media")) if isinstance(r, dict) else (None, None)
-+            if not isinstance(by, dict) or by.get("id") != uid or not isinstance(m, dict):
-+                continue                                  # someone else's, or malformed: skipped
-+            tmdb = m.get("tmdbId")
-+            if m.get("mediaType") not in ("movie", "tv") or not isinstance(tmdb, int) or isinstance(tmdb, bool) or tmdb <= 0:
++def _kids_flagged(db: Any, plex_user_id: int) -> set[Key]:
++    """Titles the poller flagged kids for this viewer, whenever (it re-flags old rows when a label is added)."""
++    rows = db.conn.execute("SELECT DISTINCT media_type, tmdb_id FROM watch_event WHERE plex_user_id = ? AND kids = 1",
++                           (plex_user_id,)).fetchall()
++    return {(r[0], int(r[1])) for r in rows}
++
++
++def asker_view(db: Any, idx: SnapshotIndex | None, plex_user_id: int | None, details: Details) -> AskerView:
++    if plex_user_id is None:
++        return AskerView(False, [], frozenset(), "unlinked")
++    mine = (idx.engagement.get(plex_user_id, {}) if idx else {})
++    finished: set[Key] = set()
++    last: dict[Key, float] = {}
++    for key, e in mine.items():
++        if _finished(key, e, details):
++            finished.add(key)
++        # the engine's rule: a movie at 50 %+; a show with episodes at 50 %+ and known details
++        if (key[0] == "movie" and e[0] < 50) or (key[0] == "tv" and (not e[2] or not details(*key))):
++            continue
++        last[key] = e[1]
++    for key, at in _watch_events(db, plex_user_id, idx.newest_play if idx else 0.0):
++        last[key] = max(last.get(key, 0.0), at)
++        if key[0] == "movie":
++            finished.add(key)
++    if idx is None:
++        return AskerView(False, [], frozenset(finished), "no_snapshot")
++    if idx.kids is None:
++        return AskerView(False, [], frozenset(finished), "kids_unknown")
++    kids = idx.kids | _kids_flagged(db, plex_user_id)
++    taste = [k for k in sorted(last, key=lambda k: (-last[k], k)) if k not in kids]
++    if not taste:
++        return AskerView(False, [], frozenset(finished), "no_history")
++    return AskerView(True, taste[:HISTORY_MAX], frozenset(finished))
++
++
++def shortlist(idx: SnapshotIndex, view: AskerView, media_type: str, details: Details,
++              limit: int = SHORTLIST_MAX) -> list[dict]:
++    """[{media_type, tmdb_id, title, year, genres, score}] best first: library titles of the type the asker hasn't
++    finished and that aren't in their history, with known details."""
++    hist_genres: dict[int, int] = defaultdict(int)
++    for mt, tid in view.history:
++        for g in genres_of(details(mt, tid) or {}):
++            hist_genres[g] += 1
++    total = sum(hist_genres.values()) or 1
++    seen = set(view.history) | set(view.finished)
++    out = []
++    for key, item in idx.library.items():
++        if key[0] != media_type or key in seen:
++            continue                          # kids-labelled titles stay in the pool (A5.3: family questions)
++        fact = idx.facts.get(key)
++        if fact is None:
++            d = details(*key)
++            if not d:
 +                continue
-+            out.append({"id": r.get("id"), "status": r.get("status"), "media_type": m["mediaType"],
-+                        "tmdb_id": tmdb, "media_status": m.get("status"),
-+                        "seasons": sorted(s.get("seasonNumber") for s in r.get("seasons") or []
-+                                          if isinstance(s, dict) and isinstance(s.get("seasonNumber"), int))})
-+        return out
-+
-+    def create_request(self, seerr_user_id: int, media_type: str, tmdb_id: int,
-+                       seasons: list[int] | None = None) -> RequestOutcome:
-+        """File one request as `seerr_user_id`. Raises ValueError, before anything is sent, unless the user id is a
-+        positive int and the title is well formed. Never retried; every answer maps to a `RequestOutcome`."""
-+        uid = _user_id(seerr_user_id)
-+        if media_type not in ("movie", "tv") or not isinstance(tmdb_id, int) or isinstance(tmdb_id, bool) or tmdb_id <= 0:
-+            raise ValueError("bad title")
-+        body: dict[str, Any] = {"mediaType": media_type, "mediaId": tmdb_id, "is4k": False}
-+        if media_type == "tv":
-+            if not seasons or not all(isinstance(s, int) and not isinstance(s, bool) and s > 0 for s in seasons):
-+                raise ValueError("a show request needs an explicit list of seasons")
-+            body["seasons"] = sorted(set(seasons))
-+        elif seasons:
-+            raise ValueError("a movie request has no seasons")
-+        try:
-+            r = self.http.post("/api/v1/request", json=body, headers={"X-Api-User": str(uid)})
-+        except (httpx.ConnectError, httpx.ConnectTimeout):
-+            return RequestOutcome("failed", "unreachable")          # nothing was sent
-+        except httpx.HTTPError:
-+            return RequestOutcome("unknown", "timeout")             # sent, or we can't tell: it may exist
-+        return _outcome(r, uid)
++            fact = (genres_of(d), bayes(d.get("vote_average") or 0.0, d.get("vote_count") or 0, BAYES_M, BAYES_PRIOR) / 10)
++            idx.facts[key] = fact             # once per title per index: no JSON parse per question
++        genres, quality = fact
++        overlap = sum(hist_genres.get(g, 0) for g in genres) / total if genres else 0.0
++        out.append({"media_type": key[0], "tmdb_id": key[1], "title": item["title"], "year": item["year"],
++                    "genres": genres, "score": round((0.25 + overlap) * quality, 6)})
++    out.sort(key=lambda r: (-r["score"], r["tmdb_id"]))
++    return out[:limit]
 +
 +
-+def _reduce_media(body: dict) -> dict:
-+    mi = body.get("mediaInfo") if isinstance(body.get("mediaInfo"), dict) else None
-+    out: dict[str, Any] = {"id": body.get("id"),
-+                           "seasons": [{k: s.get(k) for k in ("seasonNumber", "episodeCount", "airDate")}
-+                                       for s in body.get("seasons") or [] if isinstance(s, dict)],
-+                           "mediaInfo": None}
-+    if mi is not None:
-+        def season(s: Any) -> dict | None:
-+            return {"seasonNumber": s.get("seasonNumber"), "status": s.get("status")} if isinstance(s, dict) else None
-+        out["mediaInfo"] = {
-+            "status": mi.get("status"), "ratingKey": mi.get("ratingKey"),
-+            "seasons": [x for x in map(season, mi.get("seasons") or []) if x],
-+            "requests": [{"status": r.get("status"), "is4k": r.get("is4k"),
-+                          "seasons": [x for x in map(season, r.get("seasons") or []) if x]}
-+                         for r in mi.get("requests") or [] if isinstance(r, dict)]}
++SLIM_KEYS = ("genres", "vote_average", "vote_count", "number_of_episodes", "status", "release_date",
++             "first_air_date", "title", "name")
++WARM_GIVE_UP = 3                              # consecutive failures that mean TMDB is down, not one bad title
++GONE = (404, 410, 422)                        # TMDB's answer for a merged or deleted id
++
++
++def slim(d: dict) -> dict:
++    """What history and the shortlist need from a TMDB details body (a few hundred bytes, not tens of KB)."""
++    out = {k: d[k] for k in SLIM_KEYS if k in d}
++    if isinstance(d.get("seasons"), list):
++        out["seasons"] = [{"season_number": s.get("season_number"), "episode_count": s.get("episode_count")}
++                          for s in d["seasons"] if isinstance(s, dict)]
++    last = d.get("last_episode_to_air")
++    if isinstance(last, dict):
++        out["last_episode_to_air"] = {"season_number": last.get("season_number"),
++                                      "episode_number": last.get("episode_number")}
 +    return out
 +
 +
-+def _user_id(v: Any) -> int:
-+    if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
-+        raise ValueError("a Seerr user id must be a positive int")
-+    return v
++@dataclass(frozen=True)
++class Warmed:
++    details: dict[Key, dict]                  # slim bodies for the caller's memory cache; {} = TMDB doesn't know the id
++    attempted: int
++    failed: int
++    gave_up: bool                             # stopped on repeated failures: retry the pass later
 +
 +
-+def _outcome(r: httpx.Response, uid: int) -> RequestOutcome:
-+    s = r.status_code
-+    if s == 201:
++def warm_details(idx: SnapshotIndex, have: Details, fetch: Callable[[str, int], Any], limit: int = 500) -> Warmed:
++    """Library titles with no cached details (`have` returns None; `{}` is TMDB's cached "unknown id" and isn't
++    fetched again), fetched once into memory, never into engine.db. At most `limit` attempts; it gives up after
++    WARM_GIVE_UP failures in a row, so an outage stalls the pass instead of silently trying every title."""
++    got: dict[Key, dict] = {}
++    attempted = failed = streak = 0
++    for key in idx.library:
++        if attempted >= limit:
++            break
++        if have(*key) is not None:
++            continue
++        attempted += 1
 +        try:
-+            body = r.json()
-+        except ValueError:
-+            return RequestOutcome("unknown", "unreadable", status=s)    # created, but we can't read how
-+        if not isinstance(body, dict):
-+            return RequestOutcome("unknown", "unreadable", status=s)
-+        rid = body.get("id") if isinstance(body.get("id"), int) and not isinstance(body.get("id"), bool) else None
-+        by = body.get("requestedBy")
-+        if not isinstance(by, dict) or by.get("id") != uid:
-+            return RequestOutcome("failed", "wrong_user", rid, s)       # it exists, as someone else: the owner is told
-+        if body.get("status") == REQUEST_APPROVED:
-+            return RequestOutcome("filed_approved", None, rid, s)
-+        return RequestOutcome("filed_pending", None, rid, s)        # pending, or anything else: never "on its way"
-+    if s == 202:
-+        return RequestOutcome("skipped", "nothing_left", status=s)
-+    if s == 409:
-+        return RequestOutcome("skipped", "already_requested", status=s)
-+    if s == 401:
-+        return RequestOutcome("failed", "user_unusable", status=s)
-+    if s == 403:
-+        return RequestOutcome("refused", _refusal(r), status=s)
-+    if s == 504:
-+        return RequestOutcome("unknown", "timeout", status=s)           # a proxy gave up: it may have been filed
-+    if s >= 500:
-+        return RequestOutcome("failed", "server_error", status=s)
-+    if r.is_redirect:
-+        return RequestOutcome("failed", "rejected", status=s)           # not followed: nothing was processed
-+    return RequestOutcome("failed", "rejected", status=s)
-+
-+
-+def _refusal(r: httpx.Response) -> str:
-+    try:
-+        msg = str((r.json() or {}).get("message") or "").lower()
-+    except (ValueError, AttributeError):
-+        msg = ""
-+    if "quota" in msg:
-+        return "quota"
-+    if "blocklist" in msg or "blacklist" in msg:
-+        return "blocked"
-+    if "permission" in msg:
-+        return "permission"
-+    return "refused"
-diff --git a/tests/ask_seerr_fake.py b/tests/ask_seerr_fake.py
++            d = fetch(*key)
++        except Exception as e:                # noqa: BLE001 - classified: a gone id vs one bad title vs an outage
++            if getattr(e, "status", None) in GONE:
++                got[key] = {}                 # TMDB doesn't know it: remembered, not retried, not an outage
++                streak = 0
++                continue
++            failed += 1
++            streak += 1
++            if streak >= WARM_GIVE_UP:
++                return Warmed(got, attempted, failed, True)
++            continue
++        streak = 0
++        if d:
++            got[key] = slim(d)
++    return Warmed(got, attempted, failed, False)
+diff --git a/tests/test_ask_history.py b/tests/test_ask_history.py
 new file mode 100644
-index 0000000..36539f4
+index 0000000..63b13c3
 --- /dev/null
-+++ b/tests/ask_seerr_fake.py
-@@ -0,0 +1,36 @@
-+"""A fake Seerr over httpx.MockTransport for discord-ask tests: records every request (method, path, params,
-+headers, JSON body) and answers from a queue or a router. Synthetic data only. No network."""
-+
-+from __future__ import annotations
++++ b/tests/test_ask_history.py
+@@ -0,0 +1,536 @@
++"""discord-ask T5: the asker's own viewing and the on-Plex shortlist (plan §2.4.3, spec A5, A10.2). No network."""
 +
 +import json
-+from pathlib import Path
-+from typing import Any, Callable
++import resource
++import time
 +
-+import httpx
++import pytest
 +
-+from recommender.clients.seerr import SeerrAsk
++from recommender.ask import history as h
++from recommender.db import DB
 +
-+SHAPES = json.loads((Path(__file__).parent / "fixtures/ask/seerr/shapes.json").read_text())
-+KEY = "seerr-admin-key-test"
++ALICE, BOB, CARA, DEV = 11, 22, 33, 44            # synthetic Plex user ids
++T0 = 1_760_000_000.0
 +
-+
-+class FakeSeerr:
-+    def __init__(self, route: Callable[[httpx.Request], httpx.Response | Exception] | None = None):
-+        self.seen: list[dict[str, Any]] = []
-+        self.route = route or (lambda req: httpx.Response(404, json={}))
-+
-+    def handler(self, req: httpx.Request) -> httpx.Response:
-+        body = json.loads(req.content) if req.content else None
-+        self.seen.append({"method": req.method, "path": req.url.path, "params": dict(req.url.params),
-+                          "headers": {k.lower(): v for k, v in req.headers.items()}, "json": body})
-+        out = self.route(req)
-+        if isinstance(out, Exception):
-+            raise out
-+        return out
-+
-+    def client(self) -> SeerrAsk:
-+        return SeerrAsk("http://seerr.test", KEY, transport=httpx.MockTransport(self.handler))
-+
-+    def posts(self) -> list[dict[str, Any]]:
-+        return [s for s in self.seen if s["method"] == "POST"]
-diff --git a/tests/fixtures/ask/seerr/shapes.json b/tests/fixtures/ask/seerr/shapes.json
-new file mode 100644
-index 0000000..d29731a
---- /dev/null
-+++ b/tests/fixtures/ask/seerr/shapes.json
-@@ -0,0 +1,22 @@
-+{
-+  "_note": "Synthetic Seerr v3.5.1-shaped bodies for discord-ask tests: invented ids, names and emails.",
-+  "created_approved": {"id": 501, "status": 2, "is4k": false, "media": {"tmdbId": 9001, "mediaType": "movie", "status": 3},
-+                       "requestedBy": {"id": 12, "email": "viewer12@example.invalid", "displayName": "Viewer Twelve"},
-+                       "seasons": []},
-+  "created_pending": {"id": 502, "status": 1, "is4k": false, "media": {"tmdbId": 8001, "mediaType": "tv", "status": 2},
-+                      "requestedBy": {"id": 12, "email": "viewer12@example.invalid", "displayName": "Viewer Twelve"},
-+                      "seasons": [{"seasonNumber": 1, "status": 1}, {"seasonNumber": 2, "status": 1}]},
-+  "quota_limited": {"movie": {"limit": 7, "days": 7, "used": 2, "remaining": 5, "restricted": false},
-+                    "tv": {"limit": 7, "days": 7, "used": 4, "remaining": 3, "restricted": false}},
-+  "quota_unlimited": {"movie": {"limit": 0, "days": 7, "used": 9, "restricted": false},
-+                      "tv": {"limit": null, "days": 7, "used": 30, "restricted": false}},
-+  "tv_page": {"id": 8001, "name": "Salt and Ember",
-+              "seasons": [{"seasonNumber": 0, "episodeCount": 3, "airDate": "2020-01-01"},
-+                          {"seasonNumber": 1, "episodeCount": 8, "airDate": "2021-03-05"},
-+                          {"seasonNumber": 2, "episodeCount": 8, "airDate": "2022-03-05"},
-+                          {"seasonNumber": 3, "episodeCount": 8, "airDate": "2023-03-05"},
-+                          {"seasonNumber": 4, "episodeCount": 0, "airDate": "2026-01-01"},
-+                          {"seasonNumber": 5, "episodeCount": 8, "airDate": "2027-03-05"},
-+                          {"seasonNumber": 6, "episodeCount": 8, "airDate": null}],
-+              "mediaInfo": null}
++DETAILS = {
++    ("movie", 1): {"genres": [{"id": 18}], "vote_average": 7.5, "vote_count": 900},
++    ("movie", 2): {"genres": [{"id": 18}, {"id": 10749}], "vote_average": 7.0, "vote_count": 400},
++    ("movie", 3): {"genres": [{"id": 28}], "vote_average": 8.0, "vote_count": 2000},
++    ("movie", 4): {"genres": [{"id": 18}], "vote_average": 6.0, "vote_count": 50},
++    ("movie", 5): {"genres": [{"id": 16}], "vote_average": 7.9, "vote_count": 800},      # kids-labelled
++    ("movie", 6): {"genres": [{"id": 18}], "vote_average": 8.2, "vote_count": 1500},
++    ("tv", 100): {"genres": [{"id": 18}], "number_of_episodes": 10, "status": "Ended", "vote_average": 8, "vote_count": 300},
++    ("tv", 101): {"genres": [{"id": 35}], "number_of_episodes": 10, "status": "Ended", "vote_average": 7, "vote_count": 100},
 +}
-diff --git a/tests/test_ask_status.py b/tests/test_ask_status.py
-new file mode 100644
-index 0000000..79b6e50
---- /dev/null
-+++ b/tests/test_ask_status.py
-@@ -0,0 +1,261 @@
-+"""discord-ask T4: statuses, seasons to request and the quota (plan §2.6, spec A4.3, A6.7-A6.9b). No network."""
-+
-+import copy
-+import datetime as dt
-+
-+import pytest
-+from ask_seerr_fake import SHAPES
-+
-+from recommender.ask.status import (REQUESTABLE, Quota, TitleStatus, cost, season_range, seasons_to_request,
-+                                    title_status, watch_url)
-+
-+TODAY = dt.date(2026, 12, 9)
-+MACHINE = "a" * 40
-+
-+
-+def movie(ms=None, requests=(), rating_key=None):
-+    return {"id": 9001, "mediaInfo": None if ms is None and not requests else
-+            {"status": ms, "ratingKey": rating_key, "requests": list(requests)}}
-+
-+
-+def tv(mi=None):
-+    page = copy.deepcopy(SHAPES["tv_page"])
-+    page["mediaInfo"] = mi
-+    return page
-+
-+
-+@pytest.mark.parametrize("media,expect", [
-+    ({}, "not_here"),                                       # Seerr doesn't know it
-+    (movie(), "not_here"),
-+    (movie(1), "not_here"),
-+    (movie(7), "not_here"),                                 # deleted (Maintainerr): requestable again
-+    (movie(2), "pending"),
-+    (movie(1, [{"status": 1}]), "pending"),
-+    (movie(3), "approved"),
-+    (movie(1, [{"status": 2}]), "approved"),
-+    (movie(1, [{"status": 3}]), "not_here"),                # declined request: not here
-+    (movie(1, [{"status": 2, "is4k": True}]), "not_here"),  # a 4K request isn't ours
-+    (movie(5, rating_key="123"), "available"),
-+    (movie(6), "blocked"),
-+    (movie(99), "unknown"),
-+])
-+def test_status_values_all(media, expect):
-+    assert title_status(media, "movie", TODAY).status == expect
-+
-+
-+def test_partial_show_and_season_range():
-+    mi = {"status": 4, "ratingKey": "77", "seasons": [{"seasonNumber": 1, "status": 5}, {"seasonNumber": 2, "status": 5}],
-+          "requests": []}
-+    ts = title_status(tv(mi), "tv", TODAY)
-+    assert ts.status == "partial" and ts.available_seasons == (1, 2) and ts.aired_seasons == 3
-+    assert season_range(ts) == "seasons 1-2 of 3"
-+    assert ts.seasons == (3,) and "partial" in REQUESTABLE
-+    assert season_range(TitleStatus("partial", (2,), 5)) == "season 2 of 5"
-+    assert season_range(TitleStatus("partial", (1, 3), 5)) == "seasons 1, 3 of 5"
-+    assert season_range(TitleStatus("not_here")) == "some seasons"     # never blank for a partial show
-+
-+
-+def test_seasons_aired_minus_existing():
-+    assert seasons_to_request(tv(), TODAY) == [1, 2, 3]       # no season 0, no empty, future or undated seasons
-+    mi = {"status": 4, "seasons": [{"seasonNumber": 1, "status": 5}, {"seasonNumber": 2, "status": 7}],
-+          "requests": [{"status": 1, "seasons": [{"seasonNumber": 3}]}]}
-+    assert seasons_to_request(tv(mi), TODAY) == [2]           # 1 available, 3 requested; deleted 2 is requestable
-+    declined = {"status": 1, "seasons": [], "requests": [{"status": 3, "seasons": [{"seasonNumber": 1}]}]}
-+    assert seasons_to_request(tv(declined), TODAY) == [1, 2, 3]
-+    assert seasons_to_request(tv(), dt.date(2022, 6, 1)) == [1, 2]
-+    assert title_status(tv(), "tv", TODAY).seasons == (1, 2, 3)
-+
-+
-+def test_blocked_and_available_offer_no_seasons():
-+    assert title_status(tv({"status": 6}), "tv", TODAY).seasons == ()
-+    full = {"status": 5, "seasons": [{"seasonNumber": n, "status": 5} for n in (1, 2, 3)]}
-+    assert title_status(tv(full), "tv", TODAY).seasons == ()
-+
-+
-+def test_quota_unlimited_and_limited():
-+    q = Quota.from_seerr(SHAPES["quota_limited"])
-+    assert (q.movie_limit, q.movie_left, q.tv_limit, q.tv_left) == (7, 5, 7, 3)
-+    assert q.fits(5, 3) and not q.fits(6, 0) and not q.fits(0, 4)
-+    assert q.over_by(6, 5) == (1, 2)
-+    assert q.too_many_seasons(8) and not q.too_many_seasons(7)
-+    u = Quota.from_seerr(SHAPES["quota_unlimited"])
-+    assert u.movie_left is None and u.tv_left is None and u.fits(100, 100) and not u.too_many_seasons(50)
-+    r = Quota.from_seerr({"movie": {"limit": 7, "remaining": 4, "restricted": True}, "tv": {"limit": 7, "remaining": -2}})
-+    assert r.movie_left == 0 and r.tv_left == 0
-+    for junk in ({"movie": {"limit": "7", "remaining": 3}, "tv": {"limit": 7}}, {"movie": {"limit": 7}, "tv": "x"},
-+                 {"movie": {"limit": True}, "tv": {"limit": 7}}, {"movie": {"limit": -1}, "tv": {"limit": 7}}):
-+        with pytest.raises(ValueError):                              # can't read it: no requests offered
-+            Quota.from_seerr(junk)
-+
-+
-+def test_cost():
-+    assert cost("movie", ()) == (1, 0)
-+    assert cost("tv", (1, 2, 3)) == (0, 3)
-+
 +
-+def test_watch_link_shared_with_digest():
-+    ts = title_status(movie(5, rating_key="12345"), "movie", TODAY)
-+    assert watch_url(ts, MACHINE) == f"https://app.plex.tv/desktop/#!/server/{MACHINE}/details?key=%2Flibrary%2Fmetadata%2F12345"
-+    assert watch_url(ts, None) is None
-+    assert watch_url(title_status(movie(5, rating_key="12; drop"), "movie", TODAY), MACHINE) is None
-+    assert watch_url(title_status(movie(3, rating_key="123"), "movie", TODAY), MACHINE) is None   # not on Plex yet
 +
-+
-+def test_requester_never_read():
-+    m = movie(1, [{"status": 1, "requestedBy": {"id": 99, "displayName": "Someone", "email": "x@example.invalid"}}])
-+    ts = title_status(m, "movie", TODAY)
-+    assert "Someone" not in repr(ts) and "example" not in repr(ts)
-+
-+
-+# --- T4 tester additions ---------------------------------------------------------------------------------------
-+
-+def _seasons_page(seasons, mi=None):
-+    page = tv(mi)
-+    page["seasons"] = seasons
-+    return page
-+
-+
-+def test_air_date_boundaries_and_bad_dates():
-+    s = [{"seasonNumber": 1, "episodeCount": 3, "airDate": "2026-12-09"},               # today: aired
-+         {"seasonNumber": 2, "episodeCount": 3, "airDate": "2026-12-10"},               # tomorrow: not yet
-+         {"seasonNumber": 3, "episodeCount": 3, "airDate": "2020-01-01T00:00:00.000Z"},  # datetime string
-+         {"seasonNumber": 4, "episodeCount": 3, "airDate": "garbage"},
-+         {"seasonNumber": 5, "episodeCount": 3, "airDate": None},
-+         {"seasonNumber": 6, "episodeCount": 0, "airDate": "2020-01-01"},
-+         {"seasonNumber": 0, "episodeCount": 9, "airDate": "2010-01-01"},
-+         {"seasonNumber": -1, "episodeCount": 9, "airDate": "2010-01-01"},
-+         {"seasonNumber": "7", "episodeCount": 3, "airDate": "2010-01-01"},
-+         {"seasonNumber": 1, "episodeCount": 3, "airDate": "2026-12-09"},               # duplicate row
-+         None, "x"]
-+    assert seasons_to_request(_seasons_page(s), TODAY) == [1, 3]
-+
-+
-+@pytest.mark.parametrize("st", [2, 3, 4, 5, 6])
-+def test_season_in_any_status_but_unknown_or_deleted_is_not_requested(st):
-+    mi = {"status": 4, "seasons": [{"seasonNumber": 1, "status": st}], "requests": []}
-+    assert 1 not in seasons_to_request(tv(mi), TODAY)
-+
-+
-+def test_season_status_unknown_is_requestable():
-+    mi = {"status": 4, "seasons": [{"seasonNumber": 1, "status": 1}], "requests": []}
-+    assert 1 in seasons_to_request(tv(mi), TODAY)
-+
-+
-+def test_approved_request_seasons_and_4k_and_failed_requests():
-+    mi = {"status": 1, "seasons": [], "requests": [
-+        {"status": 2, "seasons": [{"seasonNumber": 1}]},                      # approved: excluded
-+        {"status": 2, "is4k": True, "seasons": [{"seasonNumber": 2}]},        # 4K: not ours
-+        {"status": 4, "seasons": [{"seasonNumber": 3}]},                      # failed: Seerr still counts it
-+        {"status": 5, "seasons": [{"seasonNumber": 2}]}]}                     # completed: no hold
-+    assert seasons_to_request(tv(mi), TODAY) == [2]
-+
-+
-+def test_partial_show_with_aired_seasons_seerr_lacks_is_requestable():
-+    mi = {"status": 4, "ratingKey": "9", "seasons": [{"seasonNumber": 1, "status": 5}], "requests": []}
-+    ts = title_status(tv(mi), "tv", TODAY)
-+    assert ts.status in REQUESTABLE and ts.seasons == (2, 3)
-+    assert cost("tv", ts.seasons) == (0, 2)
-+
-+
-+def test_partial_show_with_nothing_left_to_request_has_no_seasons():
-+    mi = {"status": 4, "seasons": [{"seasonNumber": 1, "status": 5}, {"seasonNumber": 2, "status": 5},
-+                                   {"seasonNumber": 3, "status": 2}], "requests": []}
-+    ts = title_status(tv(mi), "tv", TODAY)
-+    assert ts.status == "partial" and ts.seasons == ()
-+
-+
-+def test_partial_show_with_pending_request_on_the_rest_has_no_seasons():
-+    mi = {"status": 4, "seasons": [{"seasonNumber": 1, "status": 5}],
-+          "requests": [{"status": 1, "seasons": [{"seasonNumber": 2}, {"seasonNumber": 3}]}]}
-+    assert title_status(tv(mi), "tv", TODAY).seasons == ()
-+
-+
-+def test_approved_beats_pending_and_available_beats_requests():
-+    both = movie(1, [{"status": 1}, {"status": 2}])
-+    assert title_status(both, "movie", TODAY).status == "approved"
-+    assert title_status(movie(5, [{"status": 2}], rating_key="1"), "movie", TODAY).status == "available"
-+    assert title_status(movie(6, [{"status": 2}]), "movie", TODAY).status == "blocked"
-+
-+
-+@pytest.mark.parametrize("media", [{"mediaInfo": "x"}, {"mediaInfo": []}, {"mediaInfo": {"requests": "x"}},
-+                                   {"mediaInfo": {"requests": [None, 5], "seasons": [None]}}, {"seasons": "x"}])
-+def test_junk_pages_do_not_crash(media):
-+    for kind in ("movie", "tv"):
-+        assert title_status(media, kind, TODAY).status in ("not_here", "unknown")
-+
-+
-+def test_unknown_media_status_is_not_requestable():
-+    ts = title_status(movie(42), "movie", TODAY)
-+    assert ts.status == "unknown" and ts.status not in REQUESTABLE
-+
-+
-+def test_movie_page_has_no_seasons():
-+    assert title_status(movie(), "movie", TODAY).seasons == ()
-+
-+
-+def test_season_range_when_aired_count_is_stale():
-+    assert season_range(TitleStatus("partial", (1, 2, 3), 2)) == "seasons 1-3 of 3"
-+
-+
-+def test_watch_link_only_for_available_and_partial():
-+    for st, ok in (("available", True), ("partial", True), ("approved", False), ("pending", False),
-+                   ("not_here", False), ("blocked", False), ("unknown", False)):
-+        ts = TitleStatus(st, rating_key="55")
-+        assert (watch_url(ts, MACHINE) is not None) is ok
-+    assert watch_url(TitleStatus("available"), MACHINE) is None            # no ratingKey
-+    assert watch_url(TitleStatus("available", rating_key="55"), "") is None
-+
-+
-+def test_quota_missing_remaining_with_a_limit_fails_safe():
-+    q = Quota.from_seerr({"movie": {"limit": 5}, "tv": {"limit": 5, "remaining": None}})
-+    assert q.movie_left == 0 and q.tv_left == 0 and not q.fits(1, 0)
-+
-+
-+def test_quota_remaining_above_limit_is_capped_and_zero_limit_unlimited():
-+    q = Quota.from_seerr({"movie": {"limit": 3, "remaining": 99}, "tv": {"limit": 0, "remaining": 0}})
-+    assert q.movie_left == 3 and q.tv_left is None and q.tv_limit is None
-+
-+
-+@pytest.mark.parametrize("body", [{}, {"movie": None, "tv": None}, [], None, {"movie": {}, "tv": {}}])
-+def test_quota_odd_body_fails_closed(body):
-+    with pytest.raises(ValueError):
-+        Quota.from_seerr(body)
-+
-+
-+def test_quota_fits_boundaries_and_over_by_unlimited_side():
-+    q = Quota(7, 2, None, None)
-+    assert q.fits(2, 99) and not q.fits(3, 0) and q.over_by(5, 50) == (3, 0)
-+    assert not q.too_many_seasons(10 ** 6)
-+
-+
-+# --- T4 review fixes ----------------------------------------------------------------------------------------
-+
-+
-+def test_requestable_rule_unaired_and_nothing_left():
-+    unaired = copy.deepcopy(SHAPES["tv_page"])
-+    unaired["seasons"] = [{"seasonNumber": 1, "episodeCount": 8, "airDate": "2027-05-01"}]
-+    ts = title_status(unaired, "tv", TODAY)
-+    assert ts.status == "not_here" and not ts.requestable
-+    no_seasons = {"id": 1, "mediaInfo": None}
-+    assert not title_status(no_seasons, "tv", TODAY).requestable
-+    full = {"status": 4, "seasons": [{"seasonNumber": n, "status": 5} for n in (1, 2, 3)], "requests": []}
-+    assert not title_status(tv(full), "tv", TODAY).requestable                  # every aired season is there
-+    rest_pending = {"status": 4, "seasons": [{"seasonNumber": 1, "status": 5}],
-+                    "requests": [{"status": 1, "seasons": [{"seasonNumber": 2}, {"seasonNumber": 3}]}]}
-+    ts = title_status(tv(rest_pending), "tv", TODAY)
-+    assert ts.status == "partial" and not ts.requestable
-+    assert title_status(tv(), "tv", TODAY).requestable
-+    assert title_status(movie(), "movie", TODAY).requestable
-+    assert not title_status(movie(5, rating_key="1"), "movie", TODAY).requestable
-+
-+
-+def test_failed_request_counts_as_existing():
-+    m = title_status(movie(1, [{"status": 4}]), "movie", TODAY)
-+    assert m.status == "requested" and not m.requestable                        # Seerr would answer 409
-+    mi = {"status": 1, "seasons": [], "requests": [{"status": 4, "seasons": [{"seasonNumber": 1}]}]}
-+    assert title_status(tv(mi), "tv", TODAY).seasons == (2, 3)
-+
-+
-+def test_quota_limit_without_remaining_is_nothing_left():
-+    q = Quota.from_seerr({"movie": {"limit": 7}, "tv": {"limit": 0}})
-+    assert q.movie_left == 0 and q.tv_left is None and not q.fits(1, 0)
-diff --git a/tests/test_seerr_ask.py b/tests/test_seerr_ask.py
-new file mode 100644
-index 0000000..21ae4a5
---- /dev/null
-+++ b/tests/test_seerr_ask.py
-@@ -0,0 +1,343 @@
-+"""discord-ask T4: the Seerr client for ask (plan §2.6, spec A6.3, A6.6, A6.12). No network."""
-+
-+import logging
-+
-+import httpx
-+import pytest
-+from ask_seerr_fake import KEY, SHAPES, FakeSeerr
-+
-+from recommender.clients.base import ApiError
-+from recommender.clients.seerr import SeerrAsk
-+
-+
-+def answer(status, body=None):
-+    return lambda req: httpx.Response(status, json=body if body is not None else {})
-+
-+
-+def test_create_always_sends_x_api_user():
-+    f = FakeSeerr(answer(201, SHAPES["created_approved"]))
-+    out = f.client().create_request(12, "movie", 9001)
-+    p = f.posts()[0]
-+    assert p["path"] == "/api/v1/request" and p["headers"]["x-api-user"] == "12" and p["headers"]["x-api-key"] == KEY
-+    assert p["json"] == {"mediaType": "movie", "mediaId": 9001, "is4k": False}
-+    assert (out.outcome, out.request_id) == ("filed_approved", 501)
-+
-+
-+@pytest.mark.parametrize("uid", [None, 0, -3, "12", 12.0, True])
-+def test_refuses_without_user_id(uid):
-+    f = FakeSeerr(answer(201, SHAPES["created_approved"]))
-+    with pytest.raises(ValueError):
-+        f.client().create_request(uid, "movie", 9001)
-+    assert f.seen == []                                          # nothing sent
-+
-+
-+@pytest.mark.parametrize("args", [("book", 1, None), ("movie", 0, None), ("movie", "9001", None),
-+                                  ("tv", 8001, None), ("tv", 8001, []), ("tv", 8001, [0]), ("tv", 8001, ["1"]),
-+                                  ("movie", 9001, [1])])
-+def test_refuses_malformed_titles_before_sending(args):
-+    f = FakeSeerr(answer(201, SHAPES["created_approved"]))
-+    with pytest.raises(ValueError):
-+        f.client().create_request(12, *args)
-+    assert f.seen == []
-+
-+
-+def test_never_sends_userid_or_ignorequota():
-+    f = FakeSeerr(answer(201, SHAPES["created_pending"]))
-+    f.client().create_request(12, "tv", 8001, [2, 1, 2])
-+    body = f.posts()[0]["json"]
-+    assert set(body) == {"mediaType", "mediaId", "is4k", "seasons"}
-+    for k in ("userId", "ignoreQuota", "serverId", "profileId", "rootFolder"):
-+        assert k not in body
-+
-+
-+def test_tv_body_explicit_seasons():
-+    f = FakeSeerr(answer(201, SHAPES["created_pending"]))
-+    out = f.client().create_request(12, "tv", 8001, [2, 1])
-+    assert f.posts()[0]["json"]["seasons"] == [1, 2] and f.posts()[0]["json"]["seasons"] != "all"
-+    assert out.outcome == "filed_pending"
-+
-+
-+def test_no_post_retry():
-+    f = FakeSeerr(answer(503, {"message": "busy"}))
-+    out = f.client().create_request(12, "movie", 9001)
-+    assert len(f.posts()) == 1 and (out.outcome, out.reason) == ("failed", "server_error")
-+
-+
-+@pytest.mark.parametrize("case,expect", [
-+    ((201, SHAPES["created_approved"]), ("filed_approved", None)),
-+    ((201, SHAPES["created_pending"]), ("filed_pending", None)),
-+    ((201, {**SHAPES["created_approved"], "status": 3}), ("filed_pending", None)),     # never "on its way"
-+    ((202, {"message": "No seasons available to request"}), ("skipped", "nothing_left")),
-+    ((403, {"message": "Movie Quota exceeded."}), ("refused", "quota")),
-+    ((403, {"message": "Series Quota exceeded."}), ("refused", "quota")),
-+    ((403, {"message": "You do not have permission to make movie requests."}), ("refused", "permission")),
-+    ((403, {"message": "This media is blocklisted."}), ("refused", "blocked")),
-+    ((403, {"message": "something new"}), ("refused", "refused")),
-+    ((409, {"message": "Request for this media already exists."}), ("skipped", "already_requested")),
-+    ((401, {"message": "You must be logged in"}), ("failed", "user_unusable")),
-+    ((500, {"message": "boom"}), ("failed", "server_error")),
-+    ((400, {"message": "bad"}), ("failed", "rejected")),
-+], ids=["201_approved", "201_pending", "201_other", "202", "403_quota_movie", "403_quota_tv", "403_permission",
-+        "403_blocklisted", "403_other", "409", "401", "500", "400"])
-+def test_outcome_mapping(case, expect):
-+    f = FakeSeerr(answer(*case))
-+    out = f.client().create_request(12, "movie", 9001)
-+    assert (out.outcome, out.reason) == expect and out.status == case[0]
-+
-+
-+def test_outcome_mapping_timeout_and_connect():
-+    connect = FakeSeerr(lambda req: httpx.ConnectError("refused", request=req))
-+    assert (connect.client().create_request(12, "movie", 9001).outcome) == "failed"
-+    timeout = FakeSeerr(lambda req: httpx.ReadTimeout("slow", request=req))
-+    out = timeout.client().create_request(12, "movie", 9001)
-+    assert (out.outcome, out.reason) == ("unknown", "timeout")       # sent: it may exist
-+    assert len(timeout.posts()) == 1
-+    notjson = FakeSeerr(lambda req: httpx.Response(201, content=b"<html>"))
-+    assert notjson.client().create_request(12, "movie", 9001).outcome == "unknown"
-+
-+
-+def test_requested_by_mismatch_failed():
-+    f = FakeSeerr(answer(201, {**SHAPES["created_approved"], "requestedBy": {"id": 1, "email": "admin@example.invalid"}}))
-+    out = f.client().create_request(12, "movie", 9001)
-+    assert (out.outcome, out.reason, out.request_id) == ("failed", "wrong_user", 501)
-+    f2 = FakeSeerr(answer(201, {"id": 7, "status": 2}))                # no requestedBy at all
-+    assert f2.client().create_request(12, "movie", 9001).reason == "wrong_user"
-+
-+
-+def test_bodies_never_logged_or_in_exceptions(caplog):
-+    caplog.set_level(logging.DEBUG)
-+    email = "viewer12@example.invalid"
-+    f = FakeSeerr(answer(201, SHAPES["created_approved"]))
-+    out = f.client().create_request(12, "movie", 9001)
-+    assert email not in repr(out)
-+    bad = FakeSeerr(answer(500, {"message": email, "key": KEY}))
-+    c = bad.client()
-+    for call in (lambda: c.quota(12), lambda: c.media("movie", 9001), lambda: c.user_requests(12)):
-+        with pytest.raises(ApiError) as e:
-+            call()
-+        assert email not in str(e.value) and KEY not in str(e.value) and e.value.__cause__ is None
-+    notjson = FakeSeerr(lambda req: httpx.Response(200, content=email.encode()))
-+    with pytest.raises(ApiError) as e:
-+        notjson.client().quota(12)
-+    assert email not in str(e.value)
-+    for r in caplog.records:
-+        assert email not in r.getMessage() and KEY not in r.getMessage() and "12" not in r.getMessage().split()
-+
-+
-+def test_quota_unlimited_and_limited():
-+    f = FakeSeerr(answer(200, SHAPES["quota_limited"]))
-+    assert f.client().quota(12)["tv"]["remaining"] == 3
-+    assert f.seen[0]["path"] == "/api/v1/user/12/quota"
-+    with pytest.raises(ValueError):
-+        f.client().quota(0)
-+    lst = FakeSeerr(answer(200, [1, 2]))
-+    with pytest.raises(ApiError):
-+        lst.client().quota(12)
-+
-+
-+def test_media_404_is_empty_and_errors_raise():
-+    assert FakeSeerr(answer(404)).client().media("movie", 9001) == {}
-+    with pytest.raises(ApiError):
-+        FakeSeerr(answer(503)).client().media("tv", 8001)
-+    with pytest.raises(ApiError):
-+        FakeSeerr(lambda req: httpx.ConnectError("x", request=req)).client().media("tv", 8001)
-+    with pytest.raises(ValueError):
-+        FakeSeerr().client().media("person", 1)
-+
-+
-+def test_user_requests_filtered_by_link():
-+    rows = [SHAPES["created_approved"], SHAPES["created_pending"],
-+            {**SHAPES["created_approved"], "id": 600, "requestedBy": {"id": 99, "email": "other@example.invalid"}},
-+            {"id": 601, "status": 1, "media": {"mediaType": "person"}, "requestedBy": {"id": 12}}]
-+    f = FakeSeerr(answer(200, {"pageInfo": {"results": 4}, "results": rows}))
-+    got = f.client().user_requests(12, take=10)
-+    assert [r["id"] for r in got] == [501, 502]
-+    assert got[1] == {"id": 502, "status": 1, "media_type": "tv", "tmdb_id": 8001, "media_status": 2, "seasons": [1, 2]}
-+    assert all("email" not in str(r) for r in got)
-+    s = f.seen[0]
-+    assert s["params"] == {"requestedBy": "12", "take": "10", "sort": "added", "filter": "all"}
-+    assert s["headers"]["x-api-user"] == "12"
-+
-+
-+def test_client_has_no_retries_and_short_timeout():
-+    c = SeerrAsk("http://seerr.test", KEY)
-+    assert c.retries == 0 and c.http.timeout.read == 15
-+
-+
-+# --- T4 tester additions: edge cases around the same criteria ---------------------------------------------------
-+
-+@pytest.mark.parametrize("exc,expect", [
-+    (httpx.ConnectTimeout("t"), ("failed", "unreachable")),          # never reached Seerr
-+    (httpx.ConnectError("c"), ("failed", "unreachable")),
-+    (httpx.ReadTimeout("t"), ("unknown", "timeout")),                # sent: may exist
-+    (httpx.ReadError("r"), ("unknown", "timeout")),
-+    (httpx.RemoteProtocolError("p"), ("unknown", "timeout")),
-+    (httpx.WriteTimeout("w"), ("unknown", "timeout")),
-+])
-+def test_transport_errors_classified_and_never_retried(exc, expect):
-+    f = FakeSeerr(lambda req: exc)
-+    out = f.client().create_request(12, "tv", 8001, [1])
-+    assert (out.outcome, out.reason) == expect and len(f.posts()) == 1
-+
-+
-+@pytest.mark.parametrize("by", ["12", None, {}, [], 12.5, True, 13])
-+def test_requested_by_id_must_be_exactly_the_int(by):
-+    f = FakeSeerr(answer(201, {"id": 5, "status": 2, "requestedBy": {"id": by}}))
-+    out = f.client().create_request(12, "movie", 9001)
-+    assert (out.outcome, out.reason) == ("failed", "wrong_user")
-+
-+
-+def test_201_list_body_is_unknown_not_a_crash():
-+    out = FakeSeerr(answer(201, [1])).client().create_request(12, "movie", 9001)
-+    assert (out.outcome, out.reason) == ("unknown", "unreadable")      # created, but unreadable: reconciled later
-+
-+
-+def test_201_pending_without_int_id_still_filed():
-+    f = FakeSeerr(answer(201, {"id": "x", "status": 1, "requestedBy": {"id": 12}}))
-+    out = f.client().create_request(12, "movie", 9001)
-+    assert (out.outcome, out.request_id) == ("filed_pending", None)
-+
-+
-+@pytest.mark.parametrize("status", [301, 404, 422, 429])
-+def test_other_statuses_fail_without_retry(status):
-+    f = FakeSeerr(answer(status, {"message": "x"}))
-+    out = f.client().create_request(12, "movie", 9001)
-+    assert out.outcome == "failed" and len(f.posts()) == 1
-+
-+
-+def test_403_with_non_json_or_odd_body_is_refused_generic():
-+    for resp in (httpx.Response(403, content=b"<html>no</html>"), httpx.Response(403, json=[1]),
-+                 httpx.Response(403, json={"message": None}), httpx.Response(403, json=None)):
-+        out = FakeSeerr(lambda req, r=resp: r).client().create_request(12, "movie", 9001)
-+        assert (out.outcome, out.reason) == ("refused", "refused")
-+
-+
-+def test_403_quota_wins_over_permission_wording():
-+    f = FakeSeerr(answer(403, {"message": "Movie Quota exceeded. You do not have permission"}))
-+    assert f.client().create_request(12, "movie", 9001).reason == "quota"
-+
-+
-+def test_outcome_never_carries_seerr_text():
-+    f = FakeSeerr(answer(403, {"message": "secret@example.invalid quota"}))
-+    out = f.client().create_request(12, "movie", 9001)
-+    assert "secret" not in repr(out)
-+
-+
-+def test_reads_send_the_key_and_requests_read_acts_as_the_user():
-+    f = FakeSeerr(answer(200, {"results": []}))
-+    c = f.client()
-+    c.user_requests(12)
-+    c.quota(12)
-+    assert all(s["headers"]["x-api-key"] == KEY for s in f.seen)
-+    assert f.seen[0]["headers"]["x-api-user"] == "12"
-+
-+
-+@pytest.mark.parametrize("body", [[], None, {"results": None}, {"results": "x"}, {}, {"results": [None, 3, "a"]}])
-+def test_user_requests_tolerates_odd_bodies(body):
-+    assert FakeSeerr(answer(200, body)).client().user_requests(12) == []
-+
-+
-+@pytest.mark.parametrize("uid", [None, 0, -1, "12", True])
-+def test_user_requests_refuses_bad_id_before_sending(uid):
-+    f = FakeSeerr(answer(200, {"results": []}))
-+    with pytest.raises(ValueError):
-+        f.client().user_requests(uid)
-+    assert f.seen == []
-+
-+
-+def test_user_requests_row_without_tmdb_or_seasons_dropped_or_reduced():
-+    rows = [{"id": 1, "status": 2, "media": {"mediaType": "movie"}, "requestedBy": {"id": 12}},          # no tmdbId
-+            {"id": 2, "status": 2, "media": {"mediaType": "tv", "tmdbId": 5, "status": 3}, "requestedBy": {"id": 12},
-+             "seasons": [{"seasonNumber": 2}, {"seasonNumber": "x"}, None, {"seasonNumber": 1}]},
-+            {"id": 3, "status": 2, "media": None, "requestedBy": {"id": 12}},
-+            {"id": 4, "status": 2, "media": {"mediaType": "movie", "tmdbId": 6}, "requestedBy": None}]
-+    got = FakeSeerr(answer(200, {"results": rows})).client().user_requests(12)
-+    assert [(r["id"], r["seasons"]) for r in got] == [(2, [1, 2])]
-+
-+
-+def test_media_non_json_and_list_bodies():
-+    with pytest.raises(ApiError):
-+        FakeSeerr(lambda req: httpx.Response(200, content=b"<html>")).client().media("movie", 1)
-+    with pytest.raises(ApiError):                                       # never read as "not here"
-+        FakeSeerr(answer(200, [1])).client().media("movie", 1)
-+
-+
-+def test_quota_403_raises_status_only():
-+    with pytest.raises(ApiError) as e:
-+        FakeSeerr(answer(403, {"message": "viewer12@example.invalid"})).client().quota(12)
-+    assert "viewer12" not in str(e.value) and e.value.status == 403
-+
-+
-+def test_error_messages_hide_transport_detail_and_cause():
-+    c = FakeSeerr(lambda req: httpx.ConnectError(f"cannot reach {req.url}", request=req)).client()
-+    with pytest.raises(ApiError) as e:
-+        c.quota(12)
-+    assert "seerr.test" not in str(e.value) and e.value.__cause__ is None and e.value.__suppress_context__
-+
-+
-+# --- T4 review fixes ----------------------------------------------------------------------------------------
-+
-+
-+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
-+def test_redirect_on_post_not_followed(status):
-+    f = FakeSeerr(lambda req: httpx.Response(status, headers={"Location": "http://elsewhere.test/api/v1/request"}))
-+    out = f.client().create_request(12, "movie", 9001)
-+    assert len(f.seen) == 1 and f.seen[0]["path"] == "/api/v1/request"    # no re-POST, nothing to another host
-+    assert (out.outcome, out.reason) == ("failed", "rejected")
-+
-+
-+def test_redirect_on_read_raises():
-+    f = FakeSeerr(lambda req: httpx.Response(302, headers={"Location": "http://elsewhere.test/"}))
-+    with pytest.raises(ApiError):
-+        f.client().quota(12)
-+    assert len(f.seen) == 1
-+
-+
-+def test_504_may_have_been_filed():
-+    out = FakeSeerr(answer(504)).client().create_request(12, "movie", 9001)
-+    assert (out.outcome, out.reason) == ("unknown", "timeout")
-+
-+
-+@pytest.mark.parametrize("exc,expect", [
-+    (lambda r: httpx.ConnectError("x", request=r), ("failed", "unreachable")),
-+    (lambda r: httpx.ConnectTimeout("x", request=r), ("failed", "unreachable")),
-+    (lambda r: httpx.WriteTimeout("x", request=r), ("unknown", "timeout")),
-+    (lambda r: httpx.RemoteProtocolError("x", request=r), ("unknown", "timeout")),
-+    (lambda r: httpx.DecodingError("x", request=r), ("unknown", "timeout")),
-+])
-+def test_transport_errors_classified(exc, expect):
-+    f = FakeSeerr(lambda req: exc(req))
-+    out = f.client().create_request(12, "movie", 9001)
-+    assert (out.outcome, out.reason) == expect and len(f.posts()) == 1
-+
-+
-+def test_read_http_errors_status_only():
-+    f = FakeSeerr(lambda req: httpx.DecodingError("body with viewer12@example.invalid", request=req))
-+    with pytest.raises(ApiError) as e:
-+        f.client().quota(12)
-+    assert "example" not in str(e.value)
-+
-+
-+def test_media_is_reduced_no_people():
-+    page = {"id": 9001, "mediaInfo": {"status": 2, "ratingKey": "5", "requests": [
-+        {"status": 1, "is4k": False, "requestedBy": {"id": 3, "email": "a@example.invalid"},
-+         "modifiedBy": {"email": "b@example.invalid"}, "seasons": [{"seasonNumber": 1, "status": 1, "x": 1}]}]},
-+            "seasons": [{"seasonNumber": 1, "episodeCount": 8, "airDate": "2021-01-01", "overview": "long"}]}
-+    got = FakeSeerr(answer(200, page)).client().media("tv", 9001)
-+    assert "example" not in str(got)
-+    assert got["mediaInfo"]["requests"] == [{"status": 1, "is4k": False, "seasons": [{"seasonNumber": 1, "status": 1}]}]
-+    assert got["seasons"] == [{"seasonNumber": 1, "episodeCount": 8, "airDate": "2021-01-01"}]
-+
-+
-+def test_user_requests_malformed_rows_skipped():
-+    rows = [{"id": 1, "requestedBy": "12", "media": {}}, {"id": 2, "requestedBy": {"id": 12}, "media": "x"},
-+            {"id": 3, "requestedBy": {"id": 12}, "media": {"mediaType": "movie", "tmdbId": "abc"}},
-+            {"id": 4, "requestedBy": {"id": 12}, "media": {"mediaType": "movie", "tmdbId": True}},
-+            SHAPES["created_approved"]]
-+    got = FakeSeerr(answer(200, {"results": rows})).client().user_requests(12)
-+    assert [r["id"] for r in got] == [501]
-+
-+
-+def test_wrong_user_request_id_guarded():
-+    out = FakeSeerr(answer(201, {"id": "x", "status": 2, "requestedBy": {"id": 1}})).client().create_request(12, "movie", 9001)
-+    assert (out.outcome, out.reason, out.request_id) == ("failed", "wrong_user", None)
++def details(mt, tid):
++    return DETAILS.get((mt, tid))
++
++
++def play(uid, mt, tid, pct, date, ep=None, user=None):
++    return {"user_id": uid, "user": user or f"user{uid}", "friendly_name": f"Friend {uid}", "media_type": mt,
++            "tmdb_id": tid, "percent_complete": pct, "date": date, "episode_key": ep}
++
++
++def make_db(tmp_path, plays, kids=({"keys": [["movie", 5]]}), library=None, run=1):
++    db = DB(tmp_path / "e.db")
++    library = library or {"movies": [{"tmdb_id": i, "title": f"Movie {i}", "year": 2000 + i} for i in (1, 2, 3, 4, 5, 6)],
++                          "tv": [{"tmdb_id": 100, "title": "Show 100", "year": 2020},
++                                 {"tmdb_id": 101, "title": "Show 101", "year": 2021}]}
++    snap = {"collected_at": "2026-12-07T15:00:00+00:00", "plays": plays, "library": library, "requests": [], "kids": kids}
++    for r in range(1, run + 1):
++        db.conn.execute("INSERT INTO run (id, started_at, kind, status) VALUES (?, 1, 'run', 'ok')", (r,))
++        db.conn.execute("INSERT INTO snapshot (run_id, body) VALUES (?, ?)", (r, json.dumps(snap)))
++    db.conn.commit()
++    return db
++
++
++BASE = [play(ALICE, "movie", 1, 95, T0 + 10), play(ALICE, "movie", 2, 30, T0 + 20),           # 2 sampled, not taste
++        play(ALICE, "movie", 5, 100, T0 + 30),                                                 # kids title
++        *[play(ALICE, "tv", 100, 90, T0 + 40 + i, ep=f"e{i}") for i in range(8)],              # 8/10: finished
++        play(BOB, "movie", 3, 100, T0 + 5), play(BOB, "movie", 6, 100, T0 + 6),
++        play(CARA, "movie", 6, 80, T0 + 7), play(DEV, "movie", 6, 60, T0 + 8), play(DEV, "movie", 3, 99, T0 + 9)]
++
++
++def test_asker_history_own_only(tmp_path):
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++    v = h.asker_view(db, idx, ALICE, details)
++    assert v.personalised and set(v.history) == {("movie", 1), ("tv", 100)}
++    assert ("movie", 3) not in v.history and ("movie", 6) not in v.history         # Bob's, Cara's, Dev's titles
++    b = h.asker_view(db, idx, BOB, details)
++    assert set(b.history) == {("movie", 3), ("movie", 6)} and ("movie", 1) not in b.history
++
++
++def test_finished_rules_match_profile(tmp_path):
++    plays = BASE + [*[play(BOB, "tv", 101, 90, T0 + 50 + i, ep=f"x{i}") for i in range(7)],     # 7/10: not finished
++                    play(BOB, "tv", 101, 40, T0 + 60, ep="x9")]                                 # under 50 %: no episode
++    db = make_db(tmp_path, plays)
++    idx = h.snapshot_index(db)
++    a = h.asker_view(db, idx, ALICE, details)
++    assert a.finished == {("movie", 1), ("movie", 5), ("tv", 100)}                  # movie 2 at 30 % isn't
++    b = h.asker_view(db, idx, BOB, details)
++    assert ("tv", 101) not in b.finished and ("tv", 101) in b.history               # engaged, not finished
++    h.finish(idx, lambda mt, tid: None)                                            # no show details: shows unknown
++    assert idx.finishers.get(("tv", 100), 0) == 0
++
++
++def test_kids_titles_not_taste(tmp_path):
++    db = make_db(tmp_path, BASE)
++    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
++    assert ("movie", 5) not in v.history and ("movie", 5) in v.finished             # never suggested again either
++    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
++                    " VALUES (?, 'movie', 4, 0, ?, 1, 'ineligible')", (ALICE, T0 + 999))
++    db.conn.commit()
++    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
++    assert ("movie", 4) not in v.history and ("movie", 4) in v.finished             # watch_event.kids
++
++
++def test_kids_unknown_fails_closed(tmp_path):
++    db = make_db(tmp_path, BASE, kids=None)
++    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
++    assert not v.personalised and v.history == [] and v.reason == "kids_unknown"
++    assert ("movie", 1) in v.finished                                              # still never re-suggested
++    assert h.asker_view(db, h.snapshot_index(db), None, details).reason == "unlinked"
++
++
++def test_counts_three_or_more_only(tmp_path):
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++    h.finish(idx, details)
++    assert h.finished_count(idx, ("movie", 6)) == 3                                 # Bob, Cara, Dev
++    assert h.finished_count(idx, ("movie", 3)) is None                              # 2: not shown
++    assert h.finished_count(idx, ("movie", 1)) is None
++    names = repr([h.asker_view(db, idx, ALICE, details), idx.finishers])
++    assert "user" not in names and "Friend" not in names
++
++
++def test_snapshot_plus_newer_watch_events(tmp_path):
++    db = make_db(tmp_path, BASE)
++    db.conn.executemany("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
++                        " VALUES (?, ?, ?, ?, ?, 0, 'new')",
++                        [(ALICE, "movie", 3, 0, T0 + 500), (ALICE, "tv", 101, 1, T0 + 600),
++                         (ALICE, "movie", 4, 0, T0 - 500),                          # older than the snapshot: already in it
++                         (BOB, "movie", 4, 0, T0 + 700)])                           # someone else's
++    db.conn.commit()
++    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
++    assert v.history[:2] == [("tv", 101), ("movie", 3)]                             # newest first
++    assert ("movie", 3) in v.finished and ("movie", 4) not in v.finished
++
++
++def test_shortlist_on_plex_unfinished_of_type_ranked(tmp_path):
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++    v = h.asker_view(db, idx, ALICE, details)
++    got = h.shortlist(idx, v, "movie", details)
++    keys = [r["tmdb_id"] for r in got]
++    assert 1 not in keys and 5 not in keys                                         # finished; kids-labelled
++    assert all(r["media_type"] == "movie" for r in got)
++    assert keys.index(6) < keys.index(4)                                           # drama like her taste, higher quality
++    assert keys.index(6) < keys.index(3)                                           # action doesn't match her genres
++    assert got[0]["title"] == "Movie 6" and got[0]["year"] == 2006
++    assert [r["tmdb_id"] for r in h.shortlist(idx, v, "tv", details)] == [101]      # 100 finished
++    assert len(h.shortlist(idx, v, "movie", details, limit=2)) == 2
++
++
++def test_shortlist_skips_titles_without_details(tmp_path):
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++    v = h.asker_view(db, idx, ALICE, details)
++    assert h.shortlist(idx, v, "movie", lambda mt, tid: details(mt, tid) if tid != 6 else None)[0]["tmdb_id"] != 6
++
++
++def test_cached_per_snapshot(tmp_path, monkeypatch):
++    db = make_db(tmp_path, BASE)
++    calls = []
++    real = db.load_snapshot
++    monkeypatch.setattr(db, "load_snapshot", lambda rid: calls.append(rid) or real(rid))
++    a = h.snapshot_index(db)
++    assert h.snapshot_index(db) is a and calls == [1]
++    db.conn.execute("INSERT INTO run (id, started_at, kind, status) VALUES (2, 2, 'run', 'ok')")
++    db.conn.execute("INSERT INTO snapshot (run_id, body) VALUES (2, ?)", (json.dumps(
++        {"collected_at": "x", "plays": [], "library": {}, "kids": {"keys": []}}),))
++    db.conn.commit()
++    b = h.snapshot_index(db)
++    assert b is not a and b.run_id == 2 and calls == [1, 2]
++    assert h.snapshot_index(DB(tmp_path / "empty.db")) is None
++
++
++def test_warmup_fills_missing_details_in_memory_only(tmp_path):
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++    before = db.conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0]
++    fetched = []
++
++    def fetch(mt, tid):
++        fetched.append((mt, tid))
++        if tid == 4:
++            raise RuntimeError("tmdb down")
++        return {"id": tid}
++    got = h.warm_details(idx, lambda mt, tid: details(mt, tid) if tid != 3 and tid != 4 else None, fetch)
++    assert set(fetched) == {("movie", 3), ("movie", 4)} and set(got.details) == {("movie", 3)}
++    assert (got.attempted, got.failed, got.gave_up) == (2, 1, False)
++    assert db.conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == before
++    capped = h.warm_details(idx, lambda *_: None, lambda mt, tid: {"id": tid}, limit=2)
++    assert capped.attempted == 2 and len(capped.details) == 2
++
++
++def test_memory_for_10000_play_snapshot_and_500_warm_entries(tmp_path):
++    """The index plus 500 slim warm-cache entries stays under the plan's +15 MB (tracemalloc: live allocations held
++    by references, not the process peak). The figure is printed for test-results.md."""
++    import tracemalloc
++    plays = [play(1000 + i % 36, "movie" if i % 3 else "tv", 1 + i % 600, 90, T0 + i, ep=f"e{i % 40}")
++             for i in range(10_000)]
++    lib = {"movies": [{"tmdb_id": i, "title": f"M{i}", "year": 2000} for i in range(1, 600)],
++           "tv": [{"tmdb_id": i, "title": f"S{i}", "year": 2000} for i in range(1, 600)]}
++    db = make_db(tmp_path, plays, library=lib)
++    big = {"genres": [{"id": 18, "name": "Drama"}], "vote_average": 7.1, "vote_count": 999, "status": "Ended",
++           "number_of_episodes": 40, "overview": "x" * 2000, "keywords": {"keywords": [{"id": i} for i in range(200)]},
++           "release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [{"x": "y" * 50}] * 20}] * 30},
++           "seasons": [{"season_number": n, "episode_count": 10, "overview": "z" * 500} for n in range(1, 5)]}
++    tracemalloc.start()
++    base = tracemalloc.get_traced_memory()[0]
++    idx = h.snapshot_index(db)
++    h.finish(idx, lambda mt, tid: {"number_of_episodes": 40, "status": "Ended"})
++    warm = h.warm_details(idx, lambda *_: None, lambda mt, tid: big, limit=500)
++    held = (idx, warm)
++    mb = (tracemalloc.get_traced_memory()[0] - base) / 1e6
++    tracemalloc.stop()
++    print(f"\nMemory held: index of 10,000 plays + {len(held[1].details)} slim details = {mb:.1f} MB")
++    assert len(warm.details) == 500 and "overview" not in next(iter(warm.details.values()))
++    assert mb < 15
++
++
++# --- tester additions (T5 first pass) ------------------------------------------------------------------
++
++def _sub(tmp_path, name):
++    d = tmp_path / name
++    d.mkdir()
++    return d
++
++
++def _view(tmp_path, plays, **kw):
++    d = kw.pop("details", details)
++    db = make_db(tmp_path, plays, **kw)
++    idx = h.snapshot_index(db)
++    return db, idx, h.asker_view(db, idx, ALICE, d)
++
++
++def test_movie_threshold_is_exactly_50(tmp_path):
++    _, _, v = _view(tmp_path, [play(ALICE, "movie", 1, 50, T0), play(ALICE, "movie", 2, 49.9, T0 + 1)])
++    assert ("movie", 1) in v.finished and ("movie", 2) not in v.finished
++    assert v.history == [("movie", 1)]
++
++
++def test_show_threshold_is_80_percent_of_aired_and_episodes_are_distinct(tmp_path):
++    plays = [play(ALICE, "tv", 100, 90, T0 + i, ep=f"e{i % 7}") for i in range(20)]       # 7 distinct, replayed
++    plays += [play(ALICE, "tv", 101, 90, T0 + i, ep=f"e{i}") for i in range(8)]           # 8 of 10
++    _, _, v = _view(tmp_path, plays)
++    assert ("tv", 100) not in v.finished and ("tv", 101) in v.finished
++    assert ("tv", 100) in v.history                                                        # engaged still counts
++
++
++def test_show_episode_below_50_percent_or_without_key_is_not_engagement(tmp_path):
++    plays = [play(ALICE, "tv", 100, 49, T0, ep="e1"), play(ALICE, "tv", 101, 95, T0 + 1, ep=None)]
++    _, _, v = _view(tmp_path, plays)
++    assert v.history == [] and v.finished == frozenset()
++
++
++def test_returning_series_uses_aired_episodes_like_profile(tmp_path):
++    ret = {"genres": [{"id": 18}], "status": "Returning Series", "number_of_episodes": 30,
++           "last_episode_to_air": {"season_number": 2, "episode_number": 2},
++           "seasons": [{"season_number": 0, "episode_count": 9}, {"season_number": 1, "episode_count": 8},
++                       {"season_number": 2, "episode_count": 10}]}                         # aired = 8 + 2 = 10
++    d = lambda mt, tid: ret if (mt, tid) == ("tv", 100) else details(mt, tid)
++    plays = [play(ALICE, "tv", 100, 90, T0 + i, ep=f"e{i}") for i in range(8)]
++    db, idx, v = _view(tmp_path, plays, details=d)
++    assert ("tv", 100) in v.finished                                                       # 8/10, not 8/30
++    from recommender.profile import episodes_aired
++    assert episodes_aired(ret) == 10
++
++
++def test_show_without_details_is_not_finished_but_still_engaged(tmp_path):
++    plays = [play(ALICE, "tv", 100, 90, T0 + i, ep=f"e{i}") for i in range(10)]
++    db = make_db(tmp_path, plays)
++    v = h.asker_view(db, h.snapshot_index(db), ALICE, lambda mt, tid: None)
++    assert ("tv", 100) not in v.finished and ("tv", 100) not in v.history       # profile.py drops it too
++
++
++def test_bad_plays_are_skipped_not_crashes(tmp_path):
++    plays = [play(None, "movie", 1, 90, T0), play(ALICE, "music", 1, 90, T0), play(ALICE, "movie", 0, 90, T0),
++             play(ALICE, "movie", None, 90, T0), {"user_id": ALICE, "media_type": "movie", "tmdb_id": 2},
++             play(ALICE, "movie", 3, None, None)]
++    _, _, v = _view(tmp_path, plays)
++    assert v.history == [] and v.finished == frozenset()
++
++
++def test_snapshot_without_plays_library_or_kids_keys(tmp_path):
++    db = make_db(tmp_path, None, kids={}, library={"movies": []})
++    idx = h.snapshot_index(db)
++    v = h.asker_view(db, idx, ALICE, details)
++    assert not v.personalised and v.reason == "no_history" and h.shortlist(idx, v, "movie", details) == []
++    db2 = make_db(_sub(tmp_path, "b"), BASE, kids={"keys": None})
++    assert h.snapshot_index(db2).kids == set()
++
++
++def test_history_is_capped_at_25_newest_first(tmp_path):
++    plays = [play(ALICE, "movie", 1000 + i, 90, T0 + i) for i in range(40)]
++    _, _, v = _view(tmp_path, plays)
++    assert len(v.history) == 25 and v.history[0] == ("movie", 1039) and v.history[-1] == ("movie", 1015)
++    assert len(v.finished) == 40                                                           # the cap is for taste only
++
++
++def test_unlinked_asker_gets_nothing_even_with_a_snapshot(tmp_path):
++    db = make_db(tmp_path, BASE)
++    v = h.asker_view(db, h.snapshot_index(db), None, details)
++    assert (v.personalised, v.history, v.finished, v.reason) == (False, [], frozenset(), "unlinked")
++
++
++def test_asker_not_in_snapshot_is_not_personalised(tmp_path):
++    db = make_db(tmp_path, BASE)
++    v = h.asker_view(db, h.snapshot_index(db), 9999, details)
++    assert not v.personalised and v.reason == "no_history" and v.finished == frozenset()
++
++
++def test_no_snapshot_view_uses_watch_events_but_is_not_personalised(tmp_path):
++    db = DB(tmp_path / "n.db")
++    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
++                    " VALUES (?, 'movie', 1, 0, ?, 0, 'new')", (ALICE, T0))
++    db.conn.commit()
++    v = h.asker_view(db, None, ALICE, details)
++    assert not v.personalised and v.history == [] and v.reason == "no_snapshot"
++    assert ("movie", 1) in v.finished
++
++
++def test_kids_unknown_never_leaks_watch_event_history(tmp_path):
++    db = make_db(tmp_path, BASE, kids=None)
++    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
++                    " VALUES (?, 'movie', 3, 0, ?, 0, 'new')", (ALICE, T0 + 900))
++    db.conn.commit()
++    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
++    assert v.history == [] and not v.personalised
++
++
++def test_kids_label_covers_shows_and_events_for_taste_titles(tmp_path):
++    plays = [play(ALICE, "tv", 100, 90, T0 + i, ep=f"e{i}") for i in range(8)] + [play(ALICE, "movie", 1, 90, T0 + 50)]
++    db, idx, v = _view(tmp_path, plays, kids={"keys": [["tv", 100]]})
++    assert v.history == [("movie", 1)] and ("tv", 100) in v.finished
++    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
++                    " VALUES (?, 'movie', 1, 0, ?, 1, 'ineligible')", (ALICE, T0 + 999))      # kids-labelled re-watch
++    db.conn.commit()
++    assert h.asker_view(db, h.snapshot_index(db), ALICE, details).history == []
++
++
++def test_watch_event_boundaries(tmp_path):
++    plays = [play(ALICE, "movie", 1, 90, T0 + 10)]
++    db = make_db(tmp_path, plays)
++    rows = [(ALICE, "movie", 3, 0, T0 + 10),            # exactly the newest play: not newer
++            (ALICE, "music", 4, 0, T0 + 20),            # odd type ignored
++            (ALICE, "movie", 2, 0, T0 + 11)]
++    db.conn.executemany("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
++                        " VALUES (?, ?, ?, ?, ?, 0, 'new')", rows)
++    db.conn.commit()
++    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
++    assert set(v.finished) == {("movie", 1), ("movie", 2)} and ("music", 4) not in v.history
++    assert v.history[0] == ("movie", 2)
++
++
++def test_newer_season_event_makes_history_not_finished(tmp_path):
++    db = make_db(tmp_path, [play(ALICE, "movie", 1, 90, T0)])
++    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
++                    " VALUES (?, 'tv', 101, 1, ?, 0, 'new')", (ALICE, T0 + 5))
++    db.conn.commit()
++    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
++    assert ("tv", 101) in v.history and ("tv", 101) not in v.finished
++    # so the show is not in the shortlist because it is in her history
++    assert 101 not in [r["tmdb_id"] for r in h.shortlist(h.snapshot_index(db), v, "tv", details)]
++
++
++def test_counts_distinct_viewers_and_boundary(tmp_path):
++    plays = [play(BOB, "movie", 6, 100, T0 + i) for i in range(5)] + [play(CARA, "movie", 6, 100, T0)]   # 2 people
++    db = make_db(tmp_path, plays)
++    idx = h.snapshot_index(db)
++    h.finish(idx, details)
++    assert idx.finishers[("movie", 6)] == 2 and h.finished_count(idx, ("movie", 6)) is None
++    db2 = make_db(_sub(tmp_path, "c"), plays + [play(DEV, "movie", 6, 50, T0)])
++    i2 = h.snapshot_index(db2)
++    h.finish(i2, details)
++    assert h.finished_count(i2, ("movie", 6)) == 3
++    assert h.finished_count(i2, ("movie", 999)) is None
++    assert h.finished_count(h.SnapshotIndex(1, 0.0, {}, {}, set()), ("movie", 6)) is None   # finish() not run: no count
++
++
++def test_shortlist_output_has_only_title_data(tmp_path):
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++    h.finish(idx, details)
++    got = h.shortlist(idx, h.asker_view(db, idx, ALICE, details), "movie", details)
++    assert got and all(set(r) == {"media_type", "tmdb_id", "title", "year", "genres", "score"} for r in got)
++    text = json.dumps(got) + repr(h.asker_view(db, idx, ALICE, details))
++    assert "user" not in text and "Friend" not in text
++
++
++def test_shortlist_excludes_finished_and_history_keeps_kids(tmp_path):
++    plays = BASE + [play(ALICE, "movie", 4, 20, T0 + 70)]                                  # 4 sampled only: allowed
++    db = make_db(tmp_path, plays)
++    idx = h.snapshot_index(db)
++    v = h.asker_view(db, idx, ALICE, details)
++    ids = {r["tmdb_id"] for r in h.shortlist(idx, v, "movie", details)}
++    assert ids == {2, 3, 4, 6}                                              # not 1 or 5: Alice finished both
++    unk = make_db(_sub(tmp_path, "k"), BASE, kids=None)
++    i2 = h.snapshot_index(unk)
++    v2 = h.asker_view(unk, i2, ALICE, details)
++    assert {r["tmdb_id"] for r in h.shortlist(i2, v2, "movie", details)} == {2, 3, 4, 6}        # 5 is finished (never re-suggested)
++
++
++def test_shortlist_empty_history_ranks_by_quality_and_caps_at_30(tmp_path):
++    lib = {"movies": [{"tmdb_id": i, "title": f"M{i}", "year": 2000} for i in range(1, 51)]}
++    d = lambda mt, tid: {"genres": [{"id": 18}], "vote_average": 5 + tid / 10, "vote_count": 500}
++    db = make_db(tmp_path, [], library=lib)
++    idx = h.snapshot_index(db)
++    got = h.shortlist(idx, h.asker_view(db, idx, ALICE, d), "movie", d)
++    assert len(got) == 30 and got[0]["tmdb_id"] == 50 and got[-1]["tmdb_id"] == 21
++
++
++def test_shortlist_handles_missing_votes_and_genres(tmp_path):
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++    v = h.asker_view(db, idx, ALICE, details)
++    bare = lambda mt, tid: {"id": tid}
++    got = h.shortlist(idx, v, "movie", bare)
++    assert got and all(r["genres"] == [] and r["score"] > 0 for r in got)
++
++
++def test_index_holds_other_viewers_only_as_engagement_never_names(tmp_path):
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++    assert "user" not in repr(idx.engagement) and "Friend" not in repr(idx.library)
++
++
++def test_cache_lives_on_the_db_object_and_survives_repeat_calls(tmp_path):
++    db = make_db(tmp_path, BASE)
++    assert h.snapshot_index(db) is h.snapshot_index(db)
++    other = DB(tmp_path / "e.db")
++    assert h.snapshot_index(other) is not h.snapshot_index(db)
++
++
++def test_warmup_skips_cached_and_non_object_and_respects_limit(tmp_path):
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++    got = h.warm_details(idx, lambda mt, tid: {"x": 1}, lambda *_: pytest.fail("fetched a cached title"))
++    assert got.details == {} and got.attempted == 0
++    got = h.warm_details(idx, lambda *_: None, lambda mt, tid: None)
++    assert got.details == {}                                                                       # empty answers aren't kept
++
++
++
++# --- T5 review fixes ----------------------------------------------------------------------------------------
++
++
++def test_kids_flag_set_later_on_an_old_row_stays_out_of_taste(tmp_path):
++    db = make_db(tmp_path, BASE)
++    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
++                    " VALUES (?, 'movie', 1, 0, ?, 1, 'ineligible')", (ALICE, T0 - 99_999))   # older than the snapshot
++    db.conn.commit()
++    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
++    assert ("movie", 1) not in v.history and ("tv", 100) in v.history
++
++
++def test_kids_titles_stay_in_the_shortlist_pool(tmp_path):
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++    bob = h.asker_view(db, idx, BOB, details)
++    assert 5 in [r["tmdb_id"] for r in h.shortlist(idx, bob, "movie", details)]   # family titles still offered
++
++
++def test_warm_gives_up_on_an_outage_and_caps_attempts(tmp_path):
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++    calls = []
++
++    def down(mt, tid):
++        calls.append(tid)
++        raise RuntimeError("503")
++    w = h.warm_details(idx, lambda *_: None, down)
++    assert w.gave_up and w.attempted == h.WARM_GIVE_UP == len(calls) and w.details == {}
++    flaky = iter([RuntimeError("x"), {"id": 1}, RuntimeError("x"), {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}])
++
++    def sometimes(mt, tid):
++        v = next(flaky)
++        if isinstance(v, Exception):
++            raise v
++        return v
++    w = h.warm_details(idx, lambda *_: None, sometimes)
++    assert not w.gave_up and w.failed == 2                                     # one bad title isn't an outage
++
++
++def test_cached_unknown_id_not_fetched_again(tmp_path):
++    db = make_db(tmp_path, BASE)
++    w = h.warm_details(h.snapshot_index(db), lambda mt, tid: {}, lambda *_: pytest.fail("refetched"))
++    assert w.attempted == 0
++
++
++def test_slim_keeps_what_history_needs():
++    d = {"genres": [{"id": 18}], "vote_average": 7, "vote_count": 9, "number_of_episodes": 20, "status": "Returning Series",
++         "seasons": [{"season_number": 1, "episode_count": 10, "overview": "long"}],
++         "last_episode_to_air": {"season_number": 2, "episode_number": 3, "overview": "x"}, "overview": "big"}
++    s = h.slim(d)
++    assert "overview" not in s and s["seasons"] == [{"season_number": 1, "episode_count": 10}]
++    from recommender.profile import episodes_aired, genres_of
++    assert episodes_aired(s) == episodes_aired(d) and genres_of(s) == genres_of(d)
++
++
++def test_movie_finish_boundaries_and_null_user(tmp_path):
++    plays = [play(ALICE, "movie", 1, 50, T0), play(ALICE, "movie", 2, 49, T0 + 1),
++             play(ALICE, "tv", 101, 40, T0 + 2, ep="a"), play(None, "movie", 3, 100, T0 + 3)]
++    db = make_db(tmp_path, plays)
++    idx = h.snapshot_index(db)
++    v = h.asker_view(db, idx, ALICE, details)
++    assert ("movie", 1) in v.finished and ("movie", 2) not in v.finished
++    assert v.history == [("movie", 1)]                                         # 49 % and a show under 50 % aren't taste
++    h.finish(idx, details)
++    assert idx.finishers.get(("movie", 3), 0) == 0                             # a play with no user id is ignored
++
++
++def test_finished_count_is_none_before_finish(tmp_path):
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++    assert idx.finishers is None and h.finished_count(idx, ("movie", 6)) is None
++    h.finish(idx, details)
++    assert h.finished_count(idx, ("movie", 6)) == 3
++
++
++def test_finish_rules_match_profile(tmp_path):
++    """The same synthetic snapshot through profile.build_profiles: its finishers agree with `finish` (one rule)."""
++    from recommender.profile import build_profiles
++
++    class FakeTmdb:
++        def details(self, mt, tid):
++            return {**(DETAILS.get((mt, tid)) or {}), "original_language": "en",
++                    "release_date": "2010-01-01", "first_air_date": "2010-01-01"}
++    plays = BASE + [*[play(BOB, "tv", 101, 90, T0 + 50 + i, ep=f"x{i}") for i in range(8)]]
++    db = make_db(tmp_path, plays)
++    snap = db.load_snapshot(1)
++    profiles = build_profiles(snap, FakeTmdb(), now=T0 + 10_000)
++    engine = {(s.media_type, s.tmdb_id): s.finishers for p in profiles.values() for s in p.seeds}
++    idx = h.snapshot_index(db)
++    h.finish(idx, FakeTmdb().details)
++    assert len(engine) >= 4 and any(n >= 2 for n in engine.values())         # not vacuous
++    for key, n in engine.items():
++        assert idx.finishers.get(key, 0) == n, key
++
++
++
++def test_warm_gone_ids_remembered_not_an_outage(tmp_path):
++    from recommender.clients.base import ApiError
++    db = make_db(tmp_path, BASE)
++    idx = h.snapshot_index(db)
++
++    def gone(mt, tid):
++        raise ApiError("tmdb: HTTP 404", status=404)
++    w = h.warm_details(idx, lambda *_: None, gone)
++    assert not w.gave_up and w.failed == 0 and w.attempted == len(idx.library)
++    assert all(v == {} for v in w.details.values()) and len(w.details) == len(idx.library)
++    again = h.warm_details(idx, lambda mt, tid: w.details.get((mt, tid)), lambda *_: pytest.fail("retried a gone id"))
++    assert again.attempted == 0

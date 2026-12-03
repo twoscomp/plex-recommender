@@ -197,7 +197,7 @@ What the model receives (A10.2), as one JSON object in the user message:
 #### 2.4.3 Recommendations (A5)
 
 - Linked asker with known kids data: history = the asker's own engagement (§2.1 `ask/history.py`) minus kids-labelled titles. Unlinked: no history, and the answer says "Not personalised: your Discord account isn't linked to Plex" (A5.5).
-- **Shortlist (code):** library titles (latest snapshot) of the asked type, not finished by the asker, not on the asker's 25-title history, with cached genres (TMDB details in the engine cache or the memory cache, warmed once per snapshot in a background pass), ranked by overlap with the asker's history genres × the Bayesian vote quality the engine already uses. The top 30 go to the model.
+- **Shortlist (code):** kids-labelled titles stay in the pool (they're never taste, but a parent asking for family titles gets them, A5.3; T5 review). Library titles (latest snapshot) of the asked type, not finished by the asker, not on the asker's 25-title history, with cached genres (TMDB details in the engine cache or the memory cache, warmed once per snapshot in a background pass), ranked by overlap with the asker's history genres × the Bayesian vote quality the engine already uses. The top 30 go to the model.
 - **After the call:** resolve, drop titles the asker finished (A5.2), put titles already on Plex first (A4.4). If fewer than half of the shown titles are on Plex and the shortlist has enough, code adds the shortlist's top unshown titles labelled "From your viewing" until half are (A5.6). Popularity appears only as "finished by N people here" with N ≥ 3 (A5.4), from the snapshot's distinct finishers.
 
 #### 2.4.4 Model output handling and prompt injection (A3.5, A8.3-A8.6)

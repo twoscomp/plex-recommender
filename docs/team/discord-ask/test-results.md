@@ -130,3 +130,38 @@ Untested criteria: none for T4 (answer-building and the confirm flow are later t
 Fixes: `TitleStatus.requestable` is the one rule (a show needs aired seasons left; a movie must be not here); requests Seerr counts as existing include failed ones (new status `requested` for a movie with only such a request); `SeerrAsk` never follows redirects (a 3xx on the POST is `failed`/`rejected`, on a read an error); 504 → `unknown`; every `httpx.HTTPError` is caught (POST → `unknown`, reads → status-only error); `media()` raises on a non-object 200 and returns a reduced page with no people; malformed `user_requests` rows are skipped; a 201 that can't be read is `unknown`/`unreadable`; the wrong-user request id is guarded; `season_range` never blank; **quota parsing fails closed** (tester's note): only null/0 limits are unlimited, a limit without `remaining` is nothing left, any other shape raises. Tester tests that pinned the old behaviour were updated. Tests added: requestable rule (unaired, no seasons, all there, rest pending), failed requests, redirects on POST and reads, 504, transport error classes, reduced media page, malformed rows, wrong-user id guard, quota odd bodies.
 
 `uv run pytest -q`: **2382 passed, 1 xfailed** (244 s).
+
+## T5: asker history and the on-Plex shortlist (tester first pass)
+
+Task: T5    Date: 2026-12-03    Result: PASS
+Suite: 2416 passed, 1 xfailed  (command: uv run pytest -q, 245 s). tests/test_ask_history.py: 34 passed (12 existing, 22 added).
+
+RSS (test_rss_for_10000_play_snapshot, -s): **5.8 MB growth in 0.02 s** for the index of a 10,000-play snapshot plus `finish` (target +15 MB). Caveat: it uses `ru_maxrss`, a peak high-water mark, so in a full-suite run it can read lower than the true growth (an earlier test may have set a higher peak). Run alone, as above, it is a fair figure. It doesn't cover the memory cache of TMDB details (T8) or the per-viewer `AskerView`.
+
+Tests added (tests/test_ask_history.py):
+- test_movie_threshold_is_exactly_50, test_show_threshold_is_80_percent_of_aired_and_episodes_are_distinct, test_show_episode_below_50_percent_or_without_key_is_not_engagement, test_returning_series_uses_aired_episodes_like_profile (8/10 aired, not 8/30), test_show_without_details_is_not_finished_but_still_engaged (A5.1, profile rules).
+- test_bad_plays_are_skipped_not_crashes, test_snapshot_without_plays_library_or_kids_keys (`plays: None`, `kids.keys: None`).
+- test_history_is_capped_at_25_newest_first (cap is for taste; `finished` stays complete).
+- test_unlinked_asker_gets_nothing_even_with_a_snapshot, test_asker_not_in_snapshot_has_empty_but_personalised_view, test_no_snapshot_view_uses_watch_events_but_is_not_personalised.
+- test_kids_unknown_never_leaks_watch_event_history, test_kids_label_covers_shows_and_events_for_taste_titles (A5.3, fail closed).
+- test_watch_event_boundaries (strictly newer than the newest play, odd media type ignored), test_newer_season_event_makes_history_not_finished (A5.7).
+- test_counts_distinct_viewers_and_boundary (5 plays by one person count once; 2 hidden, 3 shown; 50 % counts), test_shortlist_output_has_only_title_data, test_index_holds_other_viewers_only_as_engagement_never_names (A5.4, A10.2).
+- test_shortlist_excludes_kids_titles_finished_and_history, test_shortlist_empty_history_ranks_by_quality_and_caps_at_30, test_shortlist_handles_missing_votes_and_genres (A5.6 pool).
+- test_cache_lives_on_the_db_object_and_survives_repeat_calls, test_warmup_skips_cached_and_non_object_and_respects_limit.
+
+Failures: none. Source bugs: none found. Two test-side slips of mine were fixed before the run (`make_db` treats `library={}` as default; a "22" substring matched a year).
+
+Notes for the reviewer (design, not bugs; none pinned by a test):
+- Season-finish `watch_event` rows (tv) add the show to history but never to `finished`, so a show finished after the snapshot is excluded from the shortlist only through the history (top 25), not through `finished`. A show past the 25-title cap could be re-suggested. A movie event is added to `finished`. Consider adding tv events to `finished` (or accept A5.7).
+- `idx.finishers` is empty until `finish()` runs; `finished_count` then returns None (safe: shows no counts). Callers (T8) must call `finish` once per index, with a details source that is complete enough: shows with unknown details count as not finished, which only lowers counts (fails safe).
+- With kids labels unreadable, `shortlist` can't exclude kids titles (it needs `idx.kids`); the view is then marked not personalised, so the answer should say so. T8 must honour `view.personalised`/`reason`.
+- Profile keys engagement by Plex username, history by `user_id`; plays without a `user_id` are skipped here, so a linked asker's old plays lacking an id wouldn't count.
+Untested criteria: none for T5. (Name-free answer text, the half-on-Plex fill and the prompt contents are T7/T8.)
+
+### T5 re-check (main session, after review fixes)
+
+Fixes: kids-labelled titles stay in the shortlist pool (A5.3 family questions; plan §2.4.3 updated); `watch_event.kids` counts whenever the poller set it (REFLAG of old rows); `warm_details` caps attempts, gives up after 3 failures in a row and reports (`Warmed`), stores slim bodies, and doesn't refetch a cached `{}`; finish/engagement rules aligned with `profile.py` (shows dated by episodes at 50 %+, shows without details not taste) and pinned by `test_finish_rules_match_profile`; `finishers` is None until `finish` runs; reasons `no_snapshot` and `no_history` (not personalised); per-title facts memoised on the index. Tester tests that pinned the old behaviour updated. The RSS test is replaced by a tracemalloc measurement that can fail: **index of 10,000 plays + 500 slim warm entries = 1.9 MB** (target ≤ 15 MB).
+
+`uv run pytest -q`: **2424 passed, 1 xfailed** (245 s).
+
+T5 second re-check fixes (gone ids remembered in the warm pass; test renamed): `tests/test_ask_history.py` 43 passed.
