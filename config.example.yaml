@@ -50,3 +50,19 @@ explain:                    # console only: written explanations on the why page
   batch_timeout_s: 180      # one call, after the Monday run and for the backfill (at most 190)
   batch_window_h: 2         # how long after a run its picks are written
   daily_limit: 100          # explanations (units) per Chicago day, 1 to 100
+ask:                        # console only: questions to the bot by DM and /ask, Seerr requests as the asker (discord-ask)
+  enabled: false            # the master switch; also needs DISCORD_BOT_TOKEN and discord.guild_id
+  requests_enabled: false   # off: answers only, no request buttons; checked again at every click
+  allow_discord_ids: []     # the brake: Discord user ids allowed to ask; empty = everyone in the server
+  per_10min: 5              # questions per person per 10 minutes
+  per_day: 20               # questions per person per Chicago day
+  owner_plex_ids: []        # Plex user ids that get owner_per_day instead
+  owner_per_day: 50
+  model_calls_per_day: 200  # server-wide model calls (shared LITELLM_API_KEY); past it, lists and recommendations pause
+  model: home-ai            # the only model name ever sent; needs LITELLM_API_KEY and urls.litellm, else no-model kinds only
+  timeout_s: 175            # per question, both model calls together (at most 180)
+  concurrency: 2            # questions waiting on the model at once
+  answer_minutes: 30        # select/Confirm buttons stop working after this
+  max_titles: 10            # titles shown per answer (at most 10)
+  new_title_days: 365       # warn that the model may know little about a film this new
+  question_days: 30         # question text kept for the owner's /ask page (at most 30)

@@ -14,3 +14,14 @@
 Carried forward:
 - T10: always pass the real `model_calls` when finishing an answered model question (an answered finish without a count records 0); `save_titles` and `finish_question` in one `write_now`, so a late answer stores no title set; `is_owner` from `owner_plex_ids` and the identity row only.
 - T11/T12: `finish_request` gets a state guard (`outcome IN ('filing', 'unknown')`), so a replayed write can't overwrite a reconciled outcome.
+
+## T2: config and secrets
+
+**First pass: CHANGES REQUESTED** (reviewer, Opus)
+- [major] `ask_active` required `ask.enabled`, so with the kill switch off the handlers wouldn't exist while `/ask` stays registered in Discord: "The application did not respond" instead of A9.4's "The ask feature is off right now". Fixed: `ask_wired` = bot token + guild; `enabled`/`requests_enabled` are checked per question and per click. Plan §2.12 reworded.
+- [minor] the stale-sweep comment overstated the guarantee (the sweep counts from the claim). Fixed: names the real condition; the test asserts the cap plus two 30 s DB waits stays under `STALE_S`.
+- [minor] `model: ""` was accepted. Fixed (`min_length=1`).
+- Tester: `ask` was missing from `lineage.NON_ENGINE_SECTIONS` (two classification tests failed). Fixed.
+- Missing tests: upper bounds, odd allow-list YAML, YAML-number ids through `load_config`. Added.
+
+**Re-check: PASS.** No new findings. README `ask:` keys and the engine-validation note are T15's.

@@ -40,3 +40,31 @@ Untested criteria: none for T1 (A9.1 display and the owner page belong to later 
 Fixes: unanswered/stale questions count at least their reserved model calls; the daily limit is checked before the 10-minute window; the window's retry time is right when the limit is lowered; three `test_explain_store.py` assertions unpinned from v6. Tests added: `test_unanswered_finish_counts_reserved_calls[no_answer, failed]`, `test_answered_finish_counts_actual_calls`, `test_both_limits_hit_says_tomorrow`, `test_window_limit_lowered_gives_true_retry_time`, `test_finish_on_limited_or_capped_row_writes_nothing`, `test_start_request_null_key_raises_not_swallowed`.
 
 `uv run pytest -q`: **2135 passed, 1 xfailed** (243 s).
+
+## T2 (config and secrets)    Date: 2026-12-03    Result: FAIL (source bug, 2 existing tests)
+
+Suite: 2166 passed, 2 failed, 1 xfailed  (command: uv run pytest -q, 242 s)
+
+New/changed tests (tests/test_ask_config.py; the 9 the author wrote already cover A8.1, A8.2, A9.3, A9.4 config side, the example file and the task's named tests; I added 8, now 33 passing in the file with parametrize):
+- test_limit_bounds_are_accepted_at_the_edge: max_titles 10, question_days 30, timeout_s 180, model_calls_per_day 2 are valid (the upper bounds are not off by one).
+- test_requests_switch_is_independent_of_the_master_switch (A9.4).
+- test_allow_list_rejects_non_lists_and_odd_entries: a bare string or int, bool, None, float, empty string and text with junk are refused (A9.3: no silent empty allow-list, which would mean everyone).
+- test_allow_list_strips_spaces_and_accepts_text_ids.
+- test_owner_plex_ids_must_be_ints.
+- test_ask_model_on_false_when_ask_off_even_with_key_and_url.
+- test_console_secrets_from_env_litellm_and_bot_optional: no LITELLM_API_KEY or DISCORD_BOT_TOKEN still loads; the shared key is read and never shown in repr (decision 1 = B).
+- test_no_new_secret_for_ask: ConsoleSecrets fields are exactly the six known ones.
+
+Failures:
+- tests/test_lineage.py::test_every_config_section_is_classified_for_the_hash and tests/test_replay_extra.py::test_engine_sections_all_fields_of_config_classified: the new top-level `Config.ask` field is in neither ENGINE_SECTIONS nor NON_ENGINE_SECTIONS. Fix: add "ask" to NON_ENGINE_SECTIONS in src/recommender/lineage.py:46 (the comment on line 38 can name it too). Correct as non-engine, so ask settings don't change the config hash. Both existing tests are right; do not weaken them.
+
+Source bugs found: the missing "ask" classification above (reaches the engine: without it the engine's hash guard tests fail).
+Untested criteria (and why):
+- "README ... show every key": README.md has no mention of ask at all; only config.example.yaml shows the keys (tested). Reviewer/main session to decide whether T2 owes a README section or it belongs to a later docs task.
+- tests/test_web.py "config loads" is covered by the existing suite passing there (no failure), not by a new test.
+
+### T2 re-check (main session, after review and tester fixes)
+
+Fixes: `ask_active` → `ask_wired` (bot token + guild only; `ask.enabled` is checked per question and per click, so a switched-off feature still answers A9.4's line); `model` must be non-empty; the stale-sweep comment states the real condition; `ask` added to `lineage.NON_ENGINE_SECTIONS` (the tester's two failures). Tests updated/added: `test_ask_wired_needs_token_and_guild_not_enabled`, `test_ask_model_on_is_capability_only_enabled_checked_per_question`, `test_upper_bounds_and_empty_model_refused[...]`, `test_allow_list_odd_yaml_refused[...]`, `test_allow_list_strips_and_numbers_from_a_file`, the stale-sweep bound now reads the `Le` constraint by type. README keys: T15 (its files list `README.md` with the `ask:` keys); `config.example.yaml` documents every key now.
+
+`uv run pytest -q`: **2182 passed, 1 xfailed** (244 s).

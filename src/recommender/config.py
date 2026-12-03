@@ -121,14 +121,16 @@ class Secrets(BaseModel):
 
 
 class ConsoleSecrets(BaseModel):
-    """The console's secrets. No Radarr or Sonarr keys, so the console can't add titles. The LiteLLM key is the
-    engine's shared `home-ai` key (owner decision 2026-12-01), optional: absent, the explainer stays off."""
+    """The console's secrets. No Radarr or Sonarr keys. The Seerr key is the admin key: since discord-ask it also
+    files Seerr requests, only as the asking user (`X-Api-User`) and only after their Confirm. The LiteLLM key is
+    the engine's shared `home-ai` key (owner decisions 2026-12-01 and 2026-12-03: the explainer and ask share it),
+    optional: absent, the explainer and ask's model questions stay off."""
     tmdb_api_key: str = Field(repr=False)          # repr=False: a logged or printed object never shows a key
     tautulli_api_key: str = Field(repr=False)
     plex_token: str = Field(repr=False)
     seerr_api_key: str = Field(repr=False)
     discord_bot_token: str = Field("", repr=False)   # absent: the bot stays off, the console still runs
-    litellm_api_key: str = Field("", repr=False)     # absent: the explainer stays off, the console still runs
+    litellm_api_key: str = Field("", repr=False)     # absent: the explainer and ask's model questions stay off
 
     @classmethod
     def from_env(cls) -> "ConsoleSecrets":
@@ -212,6 +214,56 @@ class Explain(BaseModel):
     # Note: once an engine image with this class ships (T12), a bad value here stops the engine loading too.
 
 
+class Ask(BaseModel):
+    """discord-ask: questions to the bot by DM and `/ask`, and Seerr requests as the asker. Console only: the engine
+    ignores this section. Every request to the model names `model` (`home-ai`), with no fallback model.
+    `requests_enabled` turns off requests and leaves answers; `enabled` turns off the whole feature. A console
+    restart applies a change; the switches are read again at every click."""
+    enabled: bool = False                                    # master switch (A9.4); prod turns it on at deploy
+    requests_enabled: bool = False                           # requests switch (A9.4); prod: on (owner: day one)
+    allow_discord_ids: list[str] = Field(default_factory=list)  # the brake (A9.3); empty = everyone in the guild
+    per_10min: int = Field(5, ge=1, le=100)                  # questions per person per 10 minutes (A8.1)
+    per_day: int = Field(20, ge=1, le=1000)                  # questions per person per Chicago day
+    owner_plex_ids: list[int] = Field(default_factory=list)  # Plex user ids that get owner_per_day
+    owner_per_day: int = Field(50, ge=1, le=1000)
+    model_calls_per_day: int = Field(200, ge=2, le=2000)     # server-wide (A8.2), separate from explain.daily_limit
+    model: str = Field("home-ai", min_length=1)
+    timeout_s: float = Field(175, gt=0, le=180)              # per question, both calls together (A7.3)
+    concurrency: int = Field(2, ge=1, le=4)                  # questions in the model stage at once
+    answer_minutes: int = Field(30, ge=1, le=120)            # controls stop working after this (A6.10)
+    max_titles: int = Field(10, ge=1, le=10)                 # titles shown per answer (A4.1)
+    new_title_days: int = Field(365, ge=0, le=3650)          # "new or not out yet" warning (A3.6)
+    question_days: int = Field(30, ge=1, le=30)              # question text kept (A9.2)
+    # The stale sweep (ask.store.STALE_S, 600 s) counts from the claim. A question's deadline is timeout_s from receipt,
+    # including the wait for a concurrency slot, so claim to finish stays under 600 s as long as the DB waits around
+    # it (at most 30 s each) do: timeout_s is capped at 180 s for that margin.
+    # Note: once an engine image with this class ships, a bad value here stops the engine loading too.
+
+    @field_validator("allow_discord_ids", mode="before")
+    @classmethod
+    def _snowflakes(cls, v: list) -> list[str]:
+        """Ids written as YAML numbers are taken as text (an int is exact up to 2^63, which covers Discord ids)."""
+        if not isinstance(v, list) or not all(isinstance(x, (str, int)) and not isinstance(x, bool) for x in v):
+            raise ValueError("allow_discord_ids must be a list of Discord user ids")
+        v = [str(x).strip() for x in v]
+        if not all(re.fullmatch(r"\d{15,21}", x) for x in v):
+            raise ValueError("allow_discord_ids must be Discord user ids (digits)")
+        return v
+
+
+def ask_wired(cfg: "Config", secrets: ConsoleSecrets) -> bool:
+    """The ask handlers (DMs, `/ask`, buttons) exist: there's a bot token and a guild. `ask.enabled` is NOT part of
+    this: `/ask` stays registered in Discord whatever the config says, so the handlers must exist to answer "The
+    ask feature is off right now" (A9.4). `enabled` and `requests_enabled` are checked per question and per click."""
+    return bool(secrets.discord_bot_token and cfg.discord.guild_id)
+
+
+def ask_model_on(cfg: "Config", secrets: ConsoleSecrets) -> bool:
+    """Model questions can be answered: wired, with the LiteLLM key and URL. Without them the no-model kinds still
+    work and model questions get "No answer from the model right now"."""
+    return bool(ask_wired(cfg, secrets) and secrets.litellm_api_key and cfg.urls.litellm)
+
+
 class Feedback(BaseModel):
     min_responses: int = 8
     clamp: list[float] = Field(default_factory=lambda: [0.7, 1.3])
@@ -238,6 +290,7 @@ class Config(BaseModel):
     summaries: Summaries = Summaries()
     feedback: Feedback = Feedback()
     explain: Explain = Explain()
+    ask: Ask = Ask()
 
     @property
     def db_path(self) -> Path:

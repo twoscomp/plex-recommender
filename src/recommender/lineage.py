@@ -39,11 +39,11 @@ def config_json(cfg: Config) -> str:
 
 
 # The config sections that decide picks. The hash covers only these, so console-only or deployment
-# settings (discord, console, summaries, feedback, explain, data_dir, dry_run, urls) don't look like a change.
+# settings (discord, console, summaries, feedback, explain, ask, data_dir, dry_run, urls) don't look like a change.
 ENGINE_SECTIONS = ("plex_sections", "history", "llm", "discover", "filters", "scoring", "output", "lifecycle")
 # Everything else in Config, deliberately left out of the hash (a new top-level field must be put in one list).
 NON_ENGINE_SECTIONS = ("dry_run", "data_dir", "urls", "schedule", "console", "discord", "summaries", "feedback",
-                       "explain")
+                       "explain", "ask")
 
 
 def config_hash(cfg: Config) -> str:

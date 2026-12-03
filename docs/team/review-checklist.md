@@ -96,3 +96,4 @@ when a new class of bug gets past the first review.
 - [ ] Property/simulation tests assert they exercised something (non-vacuous).
 - [ ] Fixtures synthetic: invented names, IDs, tokens.
 - [ ] Spending caps count what may have been spent: work that times out or is swept after a crash keeps counting its reserved calls (a cancelled wait doesn't cancel a worker thread's billed call). Lesson (discord-ask T1).
+- [ ] A kill switch is checked where the user is answered, not where handlers are registered: anything registered outside the process (a Discord slash command, a webhook) must still get a reply saying the feature is off. Lesson (discord-ask T2).

@@ -1,902 +1,301 @@
-diff --git a/src/recommender/ask/__init__.py b/src/recommender/ask/__init__.py
-new file mode 100644
-index 0000000..e5a400c
---- /dev/null
-+++ b/src/recommender/ask/__init__.py
-@@ -0,0 +1,15 @@
-+"""discord-ask: ask the twosclub bot for recommendations and title lists in Discord, and request titles
-+through Seerr as yourself (docs/team/discord-ask/spec.md, plan.md).
-+
-+Rules every module here keeps:
-+- The model never decides anything that matters. Who the asker is, their Seerr user, the quota, the limits,
-+  the switches and the set of requestable titles come from code and data, never from the question or the
-+  model's output. Only `home-ai` is called, with no fallback model.
-+- Only real titles reach the asker: every title is resolved to exactly one TMDB entry, and only titles in an
-+  answer's stored resolved set (`ask_title`) can be selected. Nothing is requested before the asker clicks
-+  Confirm.
-+- Seerr requests always carry the admin key plus `X-Api-User: <the asker's Seerr id>`; never `userId` or
-+  `ignoreQuota`; never retried.
-+- Logs and exceptions carry kinds, ask ids and status codes only: never question text, response bodies,
-+  keys, or Discord/Plex/Seerr user ids.
-+"""
-diff --git a/src/recommender/ask/store.py b/src/recommender/ask/store.py
-new file mode 100644
-index 0000000..f9f55a5
---- /dev/null
-+++ b/src/recommender/ask/store.py
-@@ -0,0 +1,247 @@
-+"""SQL helpers for discord-ask (schema v7). Each takes a `conn` and never commits: they run inside
-+`FeedbackStore.write_now` (one BEGIN IMMEDIATE), so a claim counts and records in the same transaction.
-+
-+- `claim_question`: the per-person limits (A8.1) and the server-wide model-call cap (A8.2). It first sweeps
-+  questions left `started` for more than `STALE_S` (a crash or restart mid-answer) to `no_answer`, then counts
-+  and inserts the question's row (`started`, `limited` or `capped`) in the same transaction. A rejected
-+  question calls nothing.
-+- `finish_question`: compare-and-set `started` to a final outcome, so an answer that comes back after the
-+  deadline is discarded (A7.5).
-+- `save_titles`, `link_hint_due`/`mark_link_hint`, `flag_wrong`, `open_confirm` (only titles that are
-+  requestable rows of that answer), `take_confirm`/`cancel_confirm` (compare-and-set, so a double click files
-+  once), `start_request`/`finish_request` (one row per confirm and title), `prune` (question text after 30 days).
-+"""
-+
-+from __future__ import annotations
-+
-+import datetime as dt
-+import json
-+import sqlite3
-+from dataclasses import dataclass
-+from typing import Any, Iterable
-+
-+from ..feedback.schedule import TZ
-+
-+STALE_S = 600                 # longer than any question's deadline (ask.timeout_s is at most 180)
-+WINDOW_S = 600                # the short rate-limit window (A8.1: 5 per 10 minutes)
-+CALLS_PER_MODEL_QUESTION = 2  # parse + suggest: reserved until the question finishes
-+NOT_COUNTED = ("limited", "off", "not_allowed", "not_member")
-+FINAL_OUTCOMES = ("answered", "no_answer", "failed")
-+TITLE_COLUMNS = ("media_type", "tmdb_id", "pos", "title", "year", "source", "note", "status", "seasons",
-+                 "shown", "requestable")
-+REQUEST_OUTCOMES = ("filed_pending", "filed_approved", "refused", "skipped", "failed", "unknown")
-+
-+
-+@dataclass(frozen=True)
-+class Limits:
-+    per_10min: int = 5
-+    per_day: int = 20
-+    owner_per_day: int = 50
-+    model_calls_per_day: int = 200
-+
-+
-+@dataclass(frozen=True)
-+class Claim:
-+    ask_id: int
-+    outcome: str                  # started | limited | capped
-+    retry_at: float | None = None  # limited by the 10-minute window: when the oldest counted question leaves it
-+    daily: bool = False            # limited by the daily limit: try again tomorrow
-+
-+
-+def day_start(now: float) -> float:
-+    d = dt.datetime.fromtimestamp(now, TZ).date()
-+    return dt.datetime.combine(d, dt.time(0), TZ).timestamp()
-+
-+
-+def sweep_stale(conn: sqlite3.Connection, now: float) -> int:
-+    # the calls may still have been made (and billed): count what was reserved
-+    return conn.execute("UPDATE ask SET outcome = 'no_answer', error = 'stale',"
-+                        " model_calls = MAX(model_calls, reserved_calls), reserved_calls = 0"
-+                        " WHERE outcome = 'started' AND at < ?", (now - STALE_S,)).rowcount
-+
-+
-+def calls_today(conn: sqlite3.Connection, now: float) -> int:
-+    """Model calls used today, with unfinished questions counted at what they reserved."""
-+    return conn.execute("SELECT COALESCE(SUM(CASE outcome WHEN 'started' THEN reserved_calls ELSE model_calls END), 0)"
-+                        " FROM ask WHERE at >= ?", (day_start(now),)).fetchone()[0]
-+
-+
-+def _insert(conn: sqlite3.Connection, outcome: str, reserved: int, row: dict[str, Any]) -> int:
-+    return conn.execute(
-+        "INSERT INTO ask (at, discord_user_id, discord_name, plex_user_id, via, question, outcome, retry_of,"
-+        " reserved_calls) VALUES (:at, :discord_user_id, :discord_name, :plex_user_id, :via, :question, :outcome,"
-+        " :retry_of, :reserved)", {**row, "outcome": outcome, "reserved": reserved}).lastrowid
-+
-+
-+def record_refusal(conn: sqlite3.Connection, *, outcome: str, discord_user_id: str, via: str, now: float,
-+                   discord_name: str | None = None, plex_user_id: int | None = None) -> int:
-+    """A question refused before the claim (`off`, `not_allowed`, `not_member`): a row for the counts, no text."""
-+    if outcome not in NOT_COUNTED or outcome == "limited":
-+        raise ValueError(f"not a refusal outcome: {outcome}")
-+    return _insert(conn, outcome, 0, {"at": now, "discord_user_id": discord_user_id, "discord_name": discord_name,
-+                                      "plex_user_id": plex_user_id, "via": via, "question": None, "retry_of": None})
-+
-+
-+def claim_question(conn: sqlite3.Connection, *, discord_user_id: str, via: str, question: str, now: float,
-+                   limits: Limits, needs_model: bool, is_owner: bool = False, discord_name: str | None = None,
-+                   plex_user_id: int | None = None, retry_of: int | None = None) -> Claim:
-+    sweep_stale(conn, now)
-+    row = {"at": now, "discord_user_id": discord_user_id, "discord_name": discord_name, "plex_user_id": plex_user_id,
-+           "via": via, "question": question, "retry_of": retry_of}
-+    marks = ",".join("?" * len(NOT_COUNTED))
-+    # the daily limit first: someone over both is told "tomorrow", not a time that would refuse them again
-+    today = conn.execute(f"SELECT COUNT(*) FROM ask WHERE discord_user_id = ? AND at >= ? AND outcome NOT IN ({marks})",
-+                         (discord_user_id, day_start(now), *NOT_COUNTED)).fetchone()[0]
-+    if today >= (limits.owner_per_day if is_owner else limits.per_day):
-+        return Claim(_insert(conn, "limited", 0, row), "limited", daily=True)
-+    recent = [r[0] for r in conn.execute(
-+        f"SELECT at FROM ask WHERE discord_user_id = ? AND at > ? AND outcome NOT IN ({marks}) ORDER BY at",
-+        (discord_user_id, now - WINDOW_S, *NOT_COUNTED))]
-+    if len(recent) >= limits.per_10min:
-+        # the time when one fewer than the limit is left in the window (right even if the limit was lowered)
-+        return Claim(_insert(conn, "limited", 0, row), "limited",
-+                     retry_at=recent[len(recent) - limits.per_10min] + WINDOW_S)
-+    if needs_model:
-+        if calls_today(conn, now) + CALLS_PER_MODEL_QUESTION > limits.model_calls_per_day:
-+            return Claim(_insert(conn, "capped", 0, row), "capped")
-+        return Claim(_insert(conn, "started", CALLS_PER_MODEL_QUESTION, row), "started")
-+    return Claim(_insert(conn, "started", 0, row), "started")
-+
-+
-+_FINISH_FIELDS = ("kind", "model_calls", "model_ms", "answer_ms", "model_label", "target_type", "target_tmdb",
-+                  "resolved", "dropped", "dropped_names", "channel_id", "message_id", "expires_at", "error")
-+
-+
-+def finish_question(conn: sqlite3.Connection, ask_id: int, outcome: str, **fields: Any) -> bool:
-+    """`started` → `outcome`, with the answer's numbers. False (and nothing written) if the question was
-+    already finished: a late answer is discarded. Unless the question was answered, the model calls counted
-+    are at least what was reserved: a timed-out worker can't be cancelled and its calls are still billed."""
-+    if outcome not in FINAL_OUTCOMES:
-+        raise ValueError(f"not a final outcome: {outcome}")
-+    unknown = set(fields) - set(_FINISH_FIELDS)
-+    if unknown:
-+        raise ValueError(f"unknown fields: {sorted(unknown)}")
-+    if "dropped_names" in fields and not isinstance(fields["dropped_names"], (str, type(None))):
-+        fields["dropped_names"] = json.dumps(fields["dropped_names"])
-+    calls = fields.pop("model_calls", None)
-+    sets = "".join(f", {k} = :{k}" for k in fields)
-+    if outcome == "answered":
-+        sets += ", model_calls = :calls" if calls is not None else ""
-+    else:
-+        sets += ", model_calls = MAX(COALESCE(:calls, 0), reserved_calls)"
-+    return conn.execute(f"UPDATE ask SET outcome = :outcome{sets}, reserved_calls = 0"
-+                        " WHERE id = :id AND outcome = 'started'",
-+                        {**fields, "outcome": outcome, "id": ask_id, "calls": calls}).rowcount > 0
-+
-+
-+def set_message(conn: sqlite3.Connection, ask_id: int, channel_id: str, message_id: str) -> None:
-+    conn.execute("UPDATE ask SET channel_id = ?, message_id = ? WHERE id = ?", (channel_id, message_id, ask_id))
-+
-+
-+def save_titles(conn: sqlite3.Connection, ask_id: int, rows: Iterable[dict[str, Any]]) -> int:
-+    n = 0
-+    for r in rows:
-+        unknown = set(r) - set(TITLE_COLUMNS)
-+        if unknown:
-+            raise ValueError(f"unknown title fields: {sorted(unknown)}")
-+        v = {k: r.get(k) for k in TITLE_COLUMNS}
-+        if v["seasons"] is not None and not isinstance(v["seasons"], str):
-+            v["seasons"] = json.dumps(list(v["seasons"]))
-+        v["shown"], v["requestable"] = int(bool(v["shown"])), int(bool(v["requestable"]))
-+        conn.execute(f"INSERT INTO ask_title (ask_id, {', '.join(TITLE_COLUMNS)}) VALUES (:ask_id, "
-+                     + ", ".join(f":{k}" for k in TITLE_COLUMNS) + ")", {**v, "ask_id": ask_id})
-+        n += 1
-+    return n
-+
-+
-+def titles(conn: sqlite3.Connection, ask_id: int) -> list[dict[str, Any]]:
-+    return [dict(r) for r in conn.execute("SELECT * FROM ask_title WHERE ask_id = ? ORDER BY pos", (ask_id,))]
-+
-+
-+def get_question(conn: sqlite3.Connection, ask_id: int) -> dict[str, Any] | None:
-+    r = conn.execute("SELECT * FROM ask WHERE id = ?", (ask_id,)).fetchone()
-+    return dict(r) if r else None
-+
-+
-+def link_hint_due(conn: sqlite3.Connection, discord_user_id: str, now: float) -> bool:
-+    """True when this person hasn't been shown the link line yet today (America/Chicago)."""
-+    return conn.execute("SELECT 1 FROM ask WHERE discord_user_id = ? AND at >= ? AND link_hint = 1 LIMIT 1",
-+                        (discord_user_id, day_start(now))).fetchone() is None
-+
-+
-+def mark_link_hint(conn: sqlite3.Connection, ask_id: int) -> None:
-+    conn.execute("UPDATE ask SET link_hint = 1 WHERE id = ?", (ask_id,))
-+
-+
-+def flag_wrong(conn: sqlite3.Connection, ask_id: int, now: float) -> bool:
-+    """Once per answer."""
-+    return conn.execute("UPDATE ask SET wrong_at = ? WHERE id = ? AND wrong_at IS NULL", (now, ask_id)).rowcount > 0
-+
-+
-+def open_confirm(conn: sqlite3.Connection, ask_id: int, chosen: Iterable[tuple[str, int]], now: float) -> int | None:
-+    """A selection waiting for Confirm. None (nothing written) unless every chosen title is a requestable row of
-+    this answer: a forged or stale select value is refused (A3.8)."""
-+    picked = list(dict.fromkeys((str(m), int(t)) for m, t in chosen))
-+    if not picked:
-+        return None
-+    ok = {(r[0], r[1]) for r in conn.execute(
-+        "SELECT media_type, tmdb_id FROM ask_title WHERE ask_id = ? AND requestable = 1", (ask_id,))}
-+    if any(p not in ok for p in picked):
-+        return None
-+    return conn.execute("INSERT INTO ask_confirm (ask_id, at, titles, state) VALUES (?, ?, ?, 'open')",
-+                        (ask_id, now, json.dumps([list(p) for p in picked]))).lastrowid
-+
-+
-+def get_confirm(conn: sqlite3.Connection, confirm_id: int) -> dict[str, Any] | None:
-+    r = conn.execute("SELECT * FROM ask_confirm WHERE id = ?", (confirm_id,)).fetchone()
-+    if r is None:
-+        return None
-+    out = dict(r)
-+    out["titles"] = [(m, int(t)) for m, t in json.loads(out["titles"])]
-+    return out
-+
-+
-+def take_confirm(conn: sqlite3.Connection, confirm_id: int, ask_id: int) -> bool:
-+    """`open` → `confirmed`, once; the confirm must belong to that answer."""
-+    return conn.execute("UPDATE ask_confirm SET state = 'confirmed' WHERE id = ? AND ask_id = ? AND state = 'open'",
-+                        (confirm_id, ask_id)).rowcount > 0
-+
-+
-+def cancel_confirm(conn: sqlite3.Connection, confirm_id: int, ask_id: int) -> bool:
-+    return conn.execute("UPDATE ask_confirm SET state = 'cancelled' WHERE id = ? AND ask_id = ? AND state = 'open'",
-+                        (confirm_id, ask_id)).rowcount > 0
-+
-+
-+def start_request(conn: sqlite3.Connection, *, ask_id: int, confirm_id: int, now: float, discord_user_id: str,
-+                  plex_user_id: int, seerr_user_id: int, media_type: str, tmdb_id: int, title: str,
-+                  year: int | None, seasons: list[int] | None, source: str) -> int | None:
-+    """The `filing` row, written before anything is sent. None if this confirm already has a row for the title."""
-+    cur = conn.execute(
-+        "INSERT INTO ask_request (ask_id, confirm_id, at, discord_user_id, plex_user_id, seerr_user_id, media_type,"
-+        " tmdb_id, title, year, seasons, source, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'filing')"
-+        " ON CONFLICT (confirm_id, media_type, tmdb_id) DO NOTHING",
-+        (ask_id, confirm_id, now, discord_user_id, plex_user_id, seerr_user_id, media_type, tmdb_id, title, year,
-+         json.dumps(seasons) if seasons is not None else None, source))
-+    return cur.lastrowid if cur.rowcount else None
-+
-+
-+def finish_request(conn: sqlite3.Connection, request_id: int, outcome: str, reason: str | None = None,
-+                   seerr_request_id: int | None = None) -> None:
-+    """Idempotent by id: safe through `save_or_queue`."""
-+    if outcome not in REQUEST_OUTCOMES:
-+        raise ValueError(f"not a request outcome: {outcome}")
-+    conn.execute("UPDATE ask_request SET outcome = ?, reason = ?, seerr_request_id = ? WHERE id = ?",
-+                 (outcome, reason, seerr_request_id, request_id))
-+
-+
-+def prune(conn: sqlite3.Connection, now: float, question_days: int = 30) -> dict[str, int]:
-+    """Question text and dropped names after `question_days`; answers' title sets and confirms after 30 days.
-+    Question rows (counts) and request rows are kept."""
-+    cut = now - question_days * 86400
-+    text = conn.execute("UPDATE ask SET question = NULL, dropped_names = NULL WHERE at < ?"
-+                        " AND (question IS NOT NULL OR dropped_names IS NOT NULL)", (cut,)).rowcount
-+    old = now - 30 * 86400
-+    gone = "SELECT id FROM ask WHERE at < ?"
-+    t = conn.execute(f"DELETE FROM ask_title WHERE ask_id IN ({gone})", (old,)).rowcount
-+    c = conn.execute(f"DELETE FROM ask_confirm WHERE ask_id IN ({gone})", (old,)).rowcount
-+    return {"questions": text, "titles": t, "confirms": c}
-diff --git a/src/recommender/db.py b/src/recommender/db.py
-index 35b2bbc..881db0c 100644
---- a/src/recommender/db.py
-+++ b/src/recommender/db.py
-@@ -364,6 +364,82 @@ SCHEMA = [
-     );
-     CREATE INDEX explanation_attempt_at ON explanation_attempt (at);
-     """,
-+    # v7: discord-ask (console; additive). v6 is frozen from the pick-explainer deploys (ba10f98/65b652f).
-+    """
-+    CREATE TABLE ask (                          -- one row per question; text and dropped names cleared at 30 days
-+        id              INTEGER PRIMARY KEY,
-+        at              REAL NOT NULL,
-+        discord_user_id TEXT NOT NULL,          -- rate limits, "only the asker" (never logged, never on a page)
-+        discord_name    TEXT,                   -- username at ask time, for the owner's page
-+        plex_user_id    INT,                    -- linked viewer at ask time; NULL = unlinked
-+        via             TEXT NOT NULL,          -- dm | slash
-+        question        TEXT,                   -- NULL after ask.question_days
-+        kind            TEXT,                   -- help | off_topic | other_person | recommend | list | status | request | my_requests | pointer
-+        outcome         TEXT NOT NULL,          -- started | answered | no_answer | limited | capped | off | not_allowed | not_member | failed
-+        retry_of        INT,                    -- Try again: the question it repeats
-+        reserved_calls  INT  NOT NULL DEFAULT 0,  -- model calls held against the daily cap until finished
-+        model_calls     INT  NOT NULL DEFAULT 0,
-+        model_ms        INT,
-+        answer_ms       INT,                    -- receipt to answer shown
-+        model_label     TEXT,                   -- who answered (LiteLLM's model or api-base)
-+        target_type     TEXT,
-+        target_tmdb     INT,
-+        resolved        INT,
-+        dropped         INT,
-+        dropped_names   TEXT,                   -- JSON; NULL after 30 days with the question
-+        link_hint       INT  NOT NULL DEFAULT 0,  -- the link line was shown (once per Chicago day per person)
-+        channel_id      TEXT,                   -- the DM answer (edited in place); NULL for /ask
-+        message_id      TEXT,
-+        expires_at      REAL,                   -- controls stop working
-+        wrong_at        REAL,                   -- "Wrong?"
-+        error           TEXT                    -- short code only
-+    );
-+    CREATE INDEX ask_user_at ON ask (discord_user_id, at);
-+    CREATE INDEX ask_at ON ask (at);
-+    CREATE TABLE ask_title (                    -- an answer's resolved set: the only titles a confirm can take
-+        ask_id          INT  NOT NULL,
-+        media_type      TEXT NOT NULL,
-+        tmdb_id         INT  NOT NULL,
-+        pos             INT  NOT NULL,
-+        title           TEXT NOT NULL,
-+        year            INT,
-+        source          TEXT NOT NULL,          -- target | collection | history | model | lookup
-+        note            TEXT,                   -- the model's sanitised note
-+        status          TEXT NOT NULL,          -- available | partial | pending | approved | not_here | blocked | unknown
-+        seasons         TEXT,                   -- JSON list a request would ask for (tv)
-+        shown           INT  NOT NULL,          -- among the titles shown
-+        requestable     INT  NOT NULL,          -- offered in the select
-+        PRIMARY KEY (ask_id, media_type, tmdb_id)
-+    );
-+    CREATE TABLE ask_confirm (                  -- a selection waiting for Confirm
-+        id              INTEGER PRIMARY KEY,
-+        ask_id          INT  NOT NULL,
-+        at              REAL NOT NULL,
-+        titles          TEXT NOT NULL,          -- JSON [[media_type, tmdb_id], ...], all from ask_title
-+        state           TEXT NOT NULL           -- open | confirmed | cancelled
-+    );
-+    CREATE INDEX ask_confirm_ask ON ask_confirm (ask_id);
-+    CREATE TABLE ask_request (                  -- one row per request attempt, kept indefinitely
-+        id              INTEGER PRIMARY KEY,
-+        ask_id          INT  NOT NULL,
-+        confirm_id      INT  NOT NULL,
-+        at              REAL NOT NULL,
-+        discord_user_id TEXT NOT NULL,
-+        plex_user_id    INT  NOT NULL,
-+        seerr_user_id   INT  NOT NULL,
-+        media_type      TEXT NOT NULL,
-+        tmdb_id         INT  NOT NULL,
-+        title           TEXT NOT NULL,
-+        year            INT,
-+        seasons         TEXT,                   -- JSON list sent (tv); NULL for movies
-+        source          TEXT NOT NULL,          -- as ask_title.source
-+        outcome         TEXT NOT NULL,          -- filing | filed_pending | filed_approved | refused | skipped | failed | unknown
-+        reason          TEXT,                   -- Seerr's reason mapped to fixed words, or the skip reason
-+        seerr_request_id INT
-+    );
-+    CREATE UNIQUE INDEX ask_request_once ON ask_request (confirm_id, media_type, tmdb_id);
-+    CREATE INDEX ask_request_at ON ask_request (at);
-+    """,
- ]
+diff --git a/config.example.yaml b/config.example.yaml
+index 6cada7e..d70be25 100644
+--- a/config.example.yaml
++++ b/config.example.yaml
+@@ -50,3 +50,19 @@ explain:                    # console only: written explanations on the why page
+   batch_timeout_s: 180      # one call, after the Monday run and for the backfill (at most 190)
+   batch_window_h: 2         # how long after a run its picks are written
+   daily_limit: 100          # explanations (units) per Chicago day, 1 to 100
++ask:                        # console only: questions to the bot by DM and /ask, Seerr requests as the asker (discord-ask)
++  enabled: false            # the master switch; also needs DISCORD_BOT_TOKEN and discord.guild_id
++  requests_enabled: false   # off: answers only, no request buttons; checked again at every click
++  allow_discord_ids: []     # the brake: Discord user ids allowed to ask; empty = everyone in the server
++  per_10min: 5              # questions per person per 10 minutes
++  per_day: 20               # questions per person per Chicago day
++  owner_plex_ids: []        # Plex user ids that get owner_per_day instead
++  owner_per_day: 50
++  model_calls_per_day: 200  # server-wide model calls (shared LITELLM_API_KEY); past it, lists and recommendations pause
++  model: home-ai            # the only model name ever sent; needs LITELLM_API_KEY and urls.litellm, else no-model kinds only
++  timeout_s: 175            # per question, both model calls together (at most 180)
++  concurrency: 2            # questions waiting on the model at once
++  answer_minutes: 30        # select/Confirm buttons stop working after this
++  max_titles: 10            # titles shown per answer (at most 10)
++  new_title_days: 365       # warn that the model may know little about a film this new
++  question_days: 30         # question text kept for the owner's /ask page (at most 30)
+diff --git a/src/recommender/config.py b/src/recommender/config.py
+index 49d31a6..1b8abbd 100644
+--- a/src/recommender/config.py
++++ b/src/recommender/config.py
+@@ -121,14 +121,16 @@ class Secrets(BaseModel):
  
  
-diff --git a/tests/test_ask_store.py b/tests/test_ask_store.py
-new file mode 100644
-index 0000000..8c06410
---- /dev/null
-+++ b/tests/test_ask_store.py
-@@ -0,0 +1,485 @@
-+"""discord-ask T1: schema v7 and the ask store helpers. No network."""
+ class ConsoleSecrets(BaseModel):
+-    """The console's secrets. No Radarr or Sonarr keys, so the console can't add titles. The LiteLLM key is the
+-    engine's shared `home-ai` key (owner decision 2026-12-01), optional: absent, the explainer stays off."""
++    """The console's secrets. No Radarr or Sonarr keys. The Seerr key is the admin key: since discord-ask it also
++    files Seerr requests, only as the asking user (`X-Api-User`) and only after their Confirm. The LiteLLM key is
++    the engine's shared `home-ai` key (owner decisions 2026-12-01 and 2026-12-03: the explainer and ask share it),
++    optional: absent, the explainer and ask's model questions stay off."""
+     tmdb_api_key: str = Field(repr=False)          # repr=False: a logged or printed object never shows a key
+     tautulli_api_key: str = Field(repr=False)
+     plex_token: str = Field(repr=False)
+     seerr_api_key: str = Field(repr=False)
+     discord_bot_token: str = Field("", repr=False)   # absent: the bot stays off, the console still runs
+-    litellm_api_key: str = Field("", repr=False)     # absent: the explainer stays off, the console still runs
++    litellm_api_key: str = Field("", repr=False)     # absent: the explainer and ask's model questions stay off
+ 
+     @classmethod
+     def from_env(cls) -> "ConsoleSecrets":
+@@ -212,6 +214,56 @@ class Explain(BaseModel):
+     # Note: once an engine image with this class ships (T12), a bad value here stops the engine loading too.
+ 
+ 
++class Ask(BaseModel):
++    """discord-ask: questions to the bot by DM and `/ask`, and Seerr requests as the asker. Console only: the engine
++    ignores this section. Every request to the model names `model` (`home-ai`), with no fallback model.
++    `requests_enabled` turns off requests and leaves answers; `enabled` turns off the whole feature. A console
++    restart applies a change; the switches are read again at every click."""
++    enabled: bool = False                                    # master switch (A9.4); prod turns it on at deploy
++    requests_enabled: bool = False                           # requests switch (A9.4); prod: on (owner: day one)
++    allow_discord_ids: list[str] = Field(default_factory=list)  # the brake (A9.3); empty = everyone in the guild
++    per_10min: int = Field(5, ge=1, le=100)                  # questions per person per 10 minutes (A8.1)
++    per_day: int = Field(20, ge=1, le=1000)                  # questions per person per Chicago day
++    owner_plex_ids: list[int] = Field(default_factory=list)  # Plex user ids that get owner_per_day
++    owner_per_day: int = Field(50, ge=1, le=1000)
++    model_calls_per_day: int = Field(200, ge=2, le=2000)     # server-wide (A8.2), separate from explain.daily_limit
++    model: str = Field("home-ai", min_length=1)
++    timeout_s: float = Field(175, gt=0, le=180)              # per question, both calls together (A7.3)
++    concurrency: int = Field(2, ge=1, le=4)                  # questions in the model stage at once
++    answer_minutes: int = Field(30, ge=1, le=120)            # controls stop working after this (A6.10)
++    max_titles: int = Field(10, ge=1, le=10)                 # titles shown per answer (A4.1)
++    new_title_days: int = Field(365, ge=0, le=3650)          # "new or not out yet" warning (A3.6)
++    question_days: int = Field(30, ge=1, le=30)              # question text kept (A9.2)
++    # The stale sweep (ask.store.STALE_S, 600 s) counts from the claim. A question's deadline is timeout_s from receipt,
++    # including the wait for a concurrency slot, so claim to finish stays under 600 s as long as the DB waits around
++    # it (at most 30 s each) do: timeout_s is capped at 180 s for that margin.
++    # Note: once an engine image with this class ships, a bad value here stops the engine loading too.
 +
-+import datetime as dt
-+import sqlite3
-+import threading
++    @field_validator("allow_discord_ids", mode="before")
++    @classmethod
++    def _snowflakes(cls, v: list) -> list[str]:
++        """Ids written as YAML numbers are taken as text (an int is exact up to 2^63, which covers Discord ids)."""
++        if not isinstance(v, list) or not all(isinstance(x, (str, int)) and not isinstance(x, bool) for x in v):
++            raise ValueError("allow_discord_ids must be a list of Discord user ids")
++        v = [str(x).strip() for x in v]
++        if not all(re.fullmatch(r"\d{15,21}", x) for x in v):
++            raise ValueError("allow_discord_ids must be Discord user ids (digits)")
++        return v
++
++
++def ask_wired(cfg: "Config", secrets: ConsoleSecrets) -> bool:
++    """The ask handlers (DMs, `/ask`, buttons) exist: there's a bot token and a guild. `ask.enabled` is NOT part of
++    this: `/ask` stays registered in Discord whatever the config says, so the handlers must exist to answer "The
++    ask feature is off right now" (A9.4). `enabled` and `requests_enabled` are checked per question and per click."""
++    return bool(secrets.discord_bot_token and cfg.discord.guild_id)
++
++
++def ask_model_on(cfg: "Config", secrets: ConsoleSecrets) -> bool:
++    """Model questions can be answered: wired, with the LiteLLM key and URL. Without them the no-model kinds still
++    work and model questions get "No answer from the model right now"."""
++    return bool(ask_wired(cfg, secrets) and secrets.litellm_api_key and cfg.urls.litellm)
++
++
+ class Feedback(BaseModel):
+     min_responses: int = 8
+     clamp: list[float] = Field(default_factory=lambda: [0.7, 1.3])
+@@ -238,6 +290,7 @@ class Config(BaseModel):
+     summaries: Summaries = Summaries()
+     feedback: Feedback = Feedback()
+     explain: Explain = Explain()
++    ask: Ask = Ask()
+ 
+     @property
+     def db_path(self) -> Path:
+diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
+index 96c49fa..bb4f1ed 100644
+--- a/src/recommender/lineage.py
++++ b/src/recommender/lineage.py
+@@ -39,11 +39,11 @@ def config_json(cfg: Config) -> str:
+ 
+ 
+ # The config sections that decide picks. The hash covers only these, so console-only or deployment
+-# settings (discord, console, summaries, feedback, explain, data_dir, dry_run, urls) don't look like a change.
++# settings (discord, console, summaries, feedback, explain, ask, data_dir, dry_run, urls) don't look like a change.
+ ENGINE_SECTIONS = ("plex_sections", "history", "llm", "discover", "filters", "scoring", "output", "lifecycle")
+ # Everything else in Config, deliberately left out of the hash (a new top-level field must be put in one list).
+ NON_ENGINE_SECTIONS = ("dry_run", "data_dir", "urls", "schedule", "console", "discord", "summaries", "feedback",
+-                       "explain")
++                       "explain", "ask")
+ 
+ 
+ def config_hash(cfg: Config) -> str:
+diff --git a/tests/test_ask_config.py b/tests/test_ask_config.py
+new file mode 100644
+index 0000000..609dbd4
+--- /dev/null
++++ b/tests/test_ask_config.py
+@@ -0,0 +1,164 @@
++"""discord-ask T2: the `ask:` config section and the console's secrets. No network."""
++
++from pathlib import Path
 +
 +import pytest
++import yaml
++from pydantic import ValidationError
 +
-+import recommender.db as dbmod
-+from recommender.ask import store as st
-+from recommender.ask.store import Limits
-+from recommender.db import DB, SCHEMA
-+from recommender.feedback.schedule import TZ
-+from recommender.feedback.store import FeedbackStore
-+
-+NOW = dt.datetime(2026, 12, 9, 12, 0, tzinfo=TZ).timestamp()
-+U = "100000000000000001"          # synthetic Discord ids
-+V = "100000000000000002"
-+V7_TABLES = {"ask", "ask_title", "ask_confirm", "ask_request"}
-+
-+
-+def _v6_db(p):
-+    c = sqlite3.connect(p)
-+    for script in SCHEMA[:6]:
-+        c.executescript(script)
-+    c.execute("PRAGMA user_version = 6")
-+    c.execute("INSERT INTO run (started_at, kind, status) VALUES (1, 'run', 'ok')")
-+    c.execute("INSERT INTO explanation_attempt (at, run_id, media_type, tmdb_id, origin, outcome)"
-+              " VALUES (1, 1, 'movie', 5, 'batch', 'ok')")
-+    c.commit()
-+    c.close()
-+
-+
-+@pytest.fixture
-+def fs(tmp_path):
-+    return FeedbackStore(DB(tmp_path / "e.db"))
-+
-+
-+def claim(fs, who=U, now=NOW, needs_model=False, limits=Limits(), **kw):
-+    return fs.write_now(lambda c: st.claim_question(c, discord_user_id=who, via="dm", question="q?", now=now,
-+                                                    limits=limits, needs_model=needs_model, **kw))
-+
-+
-+def finish(fs, ask_id, outcome="answered", **kw):
-+    return fs.write_now(lambda c: st.finish_question(c, ask_id, outcome, **kw))
-+
-+
-+# --- migration ---------------------------------------------------------------------------------------
-+
-+
-+def test_v6_to_v7_on_fixture_db(tmp_path):
-+    p = tmp_path / "e.db"
-+    _v6_db(p)
-+    d = DB(p)
-+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 7 == len(SCHEMA)
-+    tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-+    assert V7_TABLES <= tables
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_attempt").fetchone()[0] == 1     # v6 data kept
-+    assert sqlite3.connect(tmp_path / "e.db.pre-v7").execute("PRAGMA user_version").fetchone()[0] == 6
-+    idx = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-+    assert {"ask_user_at", "ask_at", "ask_request_once", "ask_request_at", "ask_confirm_ask"} <= idx
-+    for t in V7_TABLES:
-+        assert "trigger" not in {r[1] for r in d.conn.execute(f"PRAGMA table_info({t})")}
-+
-+
-+def test_v7_is_additive_v6_definitions_unchanged(tmp_path):
-+    p = tmp_path / "e.db"
-+    _v6_db(p)
-+    before = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
-+    DB(p).conn.close()
-+    after = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
-+    assert all(after[k] == v for k, v in before.items())
-+    assert not any("CHECK" in (sql or "").upper() for k, sql in after.items() if k.startswith("ask"))
-+
-+
-+def test_v7_idempotent(tmp_path):
-+    p = tmp_path / "e.db"
-+    _v6_db(p)
-+    DB(p).conn.close()
-+    before = sorted(tuple(r) for r in sqlite3.connect(p).execute("SELECT type, name, sql FROM sqlite_master"))
-+    mtime = (tmp_path / "e.db.pre-v7").stat().st_mtime
-+    for _ in range(3):
-+        DB(p).conn.close()
-+    assert sorted(tuple(r) for r in sqlite3.connect(p).execute("SELECT type, name, sql FROM sqlite_master")) == before
-+    assert (tmp_path / "e.db.pre-v7").stat().st_mtime == mtime
-+
-+
-+def test_engine_v6_code_runs_on_v7(tmp_path, monkeypatch):
-+    p = tmp_path / "e.db"
-+    _v6_db(p)
-+    DB(p).conn.close()
-+    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:6])
-+    old = DB(p)                                                   # the deployed 65b652f engine
-+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 7
-+    rid = old.start_run("run")
-+    assert old.conn.execute("SELECT COUNT(*) FROM run WHERE id = ?", (rid,)).fetchone()[0] == 1
-+
-+
-+def test_key_columns_refuse_nulls(tmp_path):
-+    d = DB(tmp_path / "e.db")
-+    bad = ["INSERT INTO ask (at, discord_user_id, via, outcome) VALUES (1, NULL, 'dm', 'started')",
-+           "INSERT INTO ask (at, discord_user_id, via, outcome) VALUES (1, 'u', 'dm', NULL)",
-+           "INSERT INTO ask_title (ask_id, media_type, tmdb_id, pos, title, source, status, shown, requestable)"
-+           " VALUES (1, 'movie', NULL, 0, 't', 'model', 'not_here', 1, 1)",
-+           "INSERT INTO ask_confirm (ask_id, at, titles, state) VALUES (1, 1, '[]', NULL)",
-+           "INSERT INTO ask_request (ask_id, confirm_id, at, discord_user_id, plex_user_id, seerr_user_id, media_type,"
-+           " tmdb_id, title, source, outcome) VALUES (1, 1, 1, 'u', 1, NULL, 'movie', 1, 't', 'model', 'filing')"]
-+    for sql in bad:
-+        with pytest.raises(sqlite3.IntegrityError):
-+            d.conn.execute(sql)
-+    d.conn.rollback()
-+
-+
-+# --- claims and limits -------------------------------------------------------------------------------
-+
-+
-+def test_claim_records_started_and_reserves_model_calls(fs):
-+    c = claim(fs, needs_model=True)
-+    assert c.outcome == "started"
-+    q = fs.db.conn.execute("SELECT * FROM ask WHERE id = ?", (c.ask_id,)).fetchone()
-+    assert q["reserved_calls"] == 2 and q["question"] == "q?" and q["via"] == "dm"
-+    assert claim(fs, now=NOW + 1).outcome == "started"
-+    assert fs.db.conn.execute("SELECT reserved_calls FROM ask ORDER BY id DESC").fetchone()[0] == 0
-+
-+
-+def test_short_window_limit_and_retry_time(fs):
-+    for i in range(5):
-+        assert claim(fs, now=NOW + i).outcome == "started"
-+    c = claim(fs, now=NOW + 10)
-+    assert c.outcome == "limited" and c.retry_at == NOW + 600 and not c.daily
-+    assert claim(fs, who=V, now=NOW + 10).outcome == "started"           # per person
-+    assert claim(fs, now=NOW + 601).outcome == "started"                 # the oldest left the window
-+
-+
-+def test_rejected_calls_nothing(fs):
-+    for i in range(5):
-+        claim(fs, now=NOW + i)
-+    c = claim(fs, now=NOW + 10, needs_model=True)
-+    q = fs.db.conn.execute("SELECT outcome, reserved_calls FROM ask WHERE id = ?", (c.ask_id,)).fetchone()
-+    assert tuple(q) == ("limited", 0)
-+    # limited rows don't count toward the next window
-+    assert claim(fs, now=NOW + 601).outcome == "started"
-+
-+
-+def test_refusals_dont_count(fs):
-+    for outcome in ("off", "not_allowed", "not_member"):
-+        for i in range(6):
-+            fs.write_now(lambda c: st.record_refusal(c, outcome=outcome, discord_user_id=U, via="dm", now=NOW + i))
-+    assert claim(fs, now=NOW + 10).outcome == "started"
-+    assert fs.db.conn.execute("SELECT COUNT(*) FROM ask WHERE question IS NOT NULL AND outcome = 'off'").fetchone()[0] == 0
-+    with pytest.raises(ValueError):
-+        fs.write_now(lambda c: st.record_refusal(c, outcome="limited", discord_user_id=U, via="dm", now=NOW))
-+
-+
-+def test_daily_limit_and_owner_daily_limit(fs):
-+    lim = Limits(per_10min=100, per_day=3, owner_per_day=5)
-+    for i in range(3):
-+        assert claim(fs, now=NOW + i * 700, limits=lim).outcome == "started"
-+    c = claim(fs, now=NOW + 3000, limits=lim)
-+    assert c.outcome == "limited" and c.daily
-+    assert claim(fs, now=NOW + 3000, limits=lim, is_owner=True).outcome == "started"     # owner: 5
-+    assert claim(fs, now=NOW + 3100, limits=lim, is_owner=True).outcome == "started"     # 5 counted
-+    assert claim(fs, now=NOW + 3200, limits=lim, is_owner=True).outcome == "limited"
-+    tomorrow = dt.datetime(2026, 12, 10, 0, 1, tzinfo=TZ).timestamp()
-+    assert claim(fs, now=tomorrow, limits=lim).outcome == "started"
-+
-+
-+def test_claim_chicago_day_dst(fs):
-+    """The day boundary is Chicago midnight, also across the March DST change."""
-+    lim = Limits(per_10min=100, per_day=1)
-+    before = dt.datetime(2027, 3, 13, 23, 30, tzinfo=TZ).timestamp()     # the night before DST starts
-+    after = dt.datetime(2027, 3, 14, 0, 30, tzinfo=TZ).timestamp()
-+    assert claim(fs, now=before, limits=lim).outcome == "started"
-+    assert claim(fs, now=after, limits=lim).outcome == "started"
-+    late = dt.datetime(2027, 3, 14, 23, 50, tzinfo=TZ).timestamp()
-+    assert claim(fs, now=late, limits=lim).outcome == "limited"
-+    assert st.day_start(late) == after - 1800
-+
-+
-+def test_model_call_reservation_cap(fs):
-+    lim = Limits(per_10min=100, per_day=100, model_calls_per_day=5)
-+    a = claim(fs, needs_model=True, limits=lim)
-+    b = claim(fs, who=V, needs_model=True, limits=lim, now=NOW + 1)
-+    assert (a.outcome, b.outcome) == ("started", "started")
-+    assert claim(fs, needs_model=True, limits=lim, now=NOW + 2).outcome == "capped"     # 4 reserved + 2 > 5
-+    assert claim(fs, needs_model=False, limits=lim, now=NOW + 3).outcome == "started"   # no-model kinds still work
-+    finish(fs, a.ask_id, model_calls=1)                                                # actual count replaces 2
-+    assert st.calls_today(fs.db.conn, NOW + 4) == 3
-+    assert claim(fs, needs_model=True, limits=lim, now=NOW + 5).outcome == "started"
-+
-+
-+def test_stale_started_swept_keeps_calls_counted(fs):
-+    """A swept question's calls may still have been made and billed: its reservation becomes actual calls."""
-+    lim = Limits(model_calls_per_day=4)
-+    a = claim(fs, needs_model=True, limits=lim)
-+    b = claim(fs, who=V, needs_model=True, limits=lim, now=NOW + 60)
-+    assert b.outcome == "started"                                             # 2 + 2 <= 4
-+    c = claim(fs, who=V, needs_model=True, limits=lim, now=NOW + st.STALE_S + 1)
-+    assert c.outcome == "capped"                                              # a swept (2 kept) + b reserved 2
-+    q = fs.db.conn.execute("SELECT outcome, error, reserved_calls, model_calls FROM ask WHERE id = ?",
-+                           (a.ask_id,)).fetchone()
-+    assert tuple(q) == ("no_answer", "stale", 0, 2)
-+    assert st.calls_today(fs.db.conn, NOW + st.STALE_S + 1) == 4
-+
-+
-+def test_claim_rate_limits_atomic(tmp_path):
-+    """Two threads claiming at once with a limit of 1: exactly one gets through."""
-+    db = DB(tmp_path / "e.db")
-+    fs = FeedbackStore(db)
-+    lim = Limits(per_10min=1)
-+    barrier, out = threading.Barrier(2), []
-+
-+    def go():
-+        barrier.wait()
-+        out.append(claim(fs, limits=lim).outcome)
-+    ts = [threading.Thread(target=go) for _ in range(2)]
-+    for t in ts:
-+        t.start()
-+    for t in ts:
-+        t.join()
-+    assert sorted(out) == ["limited", "started"]
-+
-+
-+# --- finishing, late answers ----------------------------------------------------------------------------
-+
-+
-+def test_late_answer_cas_discarded(fs):
-+    c = claim(fs, needs_model=True)
-+    assert finish(fs, c.ask_id, "no_answer", error="timeout")
-+    assert not finish(fs, c.ask_id, "answered", resolved=5)                  # the late worker
-+    q = fs.db.conn.execute("SELECT outcome, resolved, reserved_calls FROM ask WHERE id = ?", (c.ask_id,)).fetchone()
-+    assert tuple(q) == ("no_answer", None, 0)
-+
-+
-+def test_finish_validates(fs):
-+    c = claim(fs)
-+    with pytest.raises(ValueError):
-+        finish(fs, c.ask_id, "started")
-+    with pytest.raises(ValueError):
-+        finish(fs, c.ask_id, "answered", question="sneaky")
-+    assert finish(fs, c.ask_id, dropped_names=["Not A Film"], dropped=1)
-+    assert fs.db.conn.execute("SELECT dropped_names FROM ask").fetchone()[0] == '["Not A Film"]'
-+
-+
-+# --- titles, confirms, requests ----------------------------------------------------------------------
-+
-+
-+def _titles(fs, ask_id):
-+    rows = [{"media_type": "movie", "tmdb_id": 10, "pos": 0, "title": "Paper Lanterns", "year": 2019,
-+             "source": "collection", "status": "not_here", "shown": True, "requestable": True},
-+            {"media_type": "tv", "tmdb_id": 20, "pos": 1, "title": "Salt and Ember", "year": 2021, "source": "model",
-+             "note": "quiet", "status": "not_here", "seasons": [1, 2], "shown": True, "requestable": True},
-+            {"media_type": "movie", "tmdb_id": 30, "pos": 2, "title": "Harbour Lights", "year": 2020,
-+             "source": "model", "status": "available", "shown": True, "requestable": False}]
-+    fs.write_now(lambda c: st.save_titles(c, ask_id, rows))
-+
-+
-+def test_save_titles_and_read_back(fs):
-+    a = claim(fs).ask_id
-+    _titles(fs, a)
-+    got = st.titles(fs.db.conn, a)
-+    assert [t["tmdb_id"] for t in got] == [10, 20, 30]
-+    assert got[1]["seasons"] == "[1, 2]" and got[2]["requestable"] == 0
-+    with pytest.raises(ValueError):
-+        fs.write_now(lambda c: st.save_titles(c, a, [{"media_type": "movie", "tmdb_id": 1, "evil": 1}]))
-+
-+
-+def test_open_confirm_refuses_forged_or_unrequestable(fs):
-+    a = claim(fs).ask_id
-+    b = claim(fs, who=V).ask_id
-+    _titles(fs, a)
-+    oc = lambda ask, chosen: fs.write_now(lambda c: st.open_confirm(c, ask, chosen, NOW))
-+    assert oc(a, [("movie", 999)]) is None                     # not in the answer
-+    assert oc(a, [("movie", 30)]) is None                      # in the answer, not requestable
-+    assert oc(b, [("movie", 10)]) is None                      # another answer's title
-+    assert oc(a, []) is None
-+    cid = oc(a, [("movie", 10), ("tv", 20), ("movie", 10)])
-+    assert st.get_confirm(fs.db.conn, cid)["titles"] == [("movie", 10), ("tv", 20)]
-+    assert fs.db.conn.execute("SELECT COUNT(*) FROM ask_confirm").fetchone()[0] == 1
-+
-+
-+def test_confirm_cas_once(tmp_path):
-+    db = DB(tmp_path / "e.db")
-+    fs = FeedbackStore(db)
-+    a = claim(fs).ask_id
-+    _titles(fs, a)
-+    cid = fs.write_now(lambda c: st.open_confirm(c, a, [("movie", 10)], NOW))
-+    barrier, out = threading.Barrier(2), []
-+
-+    def go():
-+        barrier.wait()
-+        out.append(fs.write_now(lambda c: st.take_confirm(c, cid, a)))
-+    ts = [threading.Thread(target=go) for _ in range(2)]
-+    for t in ts:
-+        t.start()
-+    for t in ts:
-+        t.join()
-+    assert sorted(out) == [False, True]
-+    assert not fs.write_now(lambda c: st.cancel_confirm(c, cid, a))           # confirmed can't be cancelled
-+
-+
-+def test_confirm_belongs_to_its_answer(fs):
-+    a = claim(fs).ask_id
-+    _titles(fs, a)
-+    cid = fs.write_now(lambda c: st.open_confirm(c, a, [("movie", 10)], NOW))
-+    assert not fs.write_now(lambda c: st.take_confirm(c, cid, a + 1))
-+    assert fs.write_now(lambda c: st.cancel_confirm(c, cid, a))
-+    assert not fs.write_now(lambda c: st.take_confirm(c, cid, a))
-+
-+
-+def test_request_row_once_per_confirm_title(fs):
-+    a = claim(fs).ask_id
-+    _titles(fs, a)
-+    cid = fs.write_now(lambda c: st.open_confirm(c, a, [("tv", 20)], NOW))
-+    kw = dict(ask_id=a, confirm_id=cid, now=NOW, discord_user_id=U, plex_user_id=7, seerr_user_id=12,
-+              media_type="tv", tmdb_id=20, title="Salt and Ember", year=2021, seasons=[1, 2], source="model")
-+    rid = fs.write_now(lambda c: st.start_request(c, **kw))
-+    assert rid and fs.write_now(lambda c: st.start_request(c, **kw)) is None
-+    fs.write_now(lambda c: st.finish_request(c, rid, "filed_approved", seerr_request_id=501))
-+    fs.write_now(lambda c: st.finish_request(c, rid, "filed_approved", seerr_request_id=501))   # idempotent
-+    r = fs.db.conn.execute("SELECT outcome, seerr_request_id, seasons FROM ask_request").fetchone()
-+    assert tuple(r) == ("filed_approved", 501, "[1, 2]")
-+    with pytest.raises(ValueError):
-+        fs.write_now(lambda c: st.finish_request(c, rid, "filing"))
-+
-+
-+# --- link hint, wrong, prune -------------------------------------------------------------------------
-+
-+
-+def test_link_hint_once_per_day(fs):
-+    a = claim(fs).ask_id
-+    assert st.link_hint_due(fs.db.conn, U, NOW)
-+    fs.write_now(lambda c: st.mark_link_hint(c, a))
-+    assert not st.link_hint_due(fs.db.conn, U, NOW + 3600)
-+    assert st.link_hint_due(fs.db.conn, V, NOW + 3600)
-+    assert st.link_hint_due(fs.db.conn, U, dt.datetime(2026, 12, 10, 0, 5, tzinfo=TZ).timestamp())
-+
-+
-+def test_flag_wrong_once(fs):
-+    a = claim(fs).ask_id
-+    assert fs.write_now(lambda c: st.flag_wrong(c, a, NOW))
-+    assert not fs.write_now(lambda c: st.flag_wrong(c, a, NOW + 5))
-+
-+
-+def test_prune_text_30d_keeps_counts(fs):
-+    old = claim(fs, now=NOW - 31 * 86400).ask_id
-+    finish(fs, old, dropped_names=["X"], dropped=1)
-+    new = claim(fs, now=NOW).ask_id
-+    _titles(fs, old)
-+    _titles(fs, new)
-+    cid = fs.write_now(lambda c: st.open_confirm(c, old, [("movie", 10)], NOW - 31 * 86400))
-+    rid = fs.write_now(lambda c: st.start_request(c, ask_id=old, confirm_id=cid, now=NOW - 31 * 86400,
-+                                                  discord_user_id=U, plex_user_id=7, seerr_user_id=12,
-+                                                  media_type="movie", tmdb_id=10, title="Paper Lanterns", year=2019,
-+                                                  seasons=None, source="collection"))
-+    out = fs.write_now(lambda c: st.prune(c, NOW))
-+    assert out == {"questions": 1, "titles": 3, "confirms": 1}
-+    q = fs.db.conn.execute("SELECT question, dropped_names, dropped FROM ask WHERE id = ?", (old,)).fetchone()
-+    assert tuple(q) == (None, None, 1)
-+    assert fs.db.conn.execute("SELECT question FROM ask WHERE id = ?", (new,)).fetchone()[0] == "q?"
-+    assert fs.db.conn.execute("SELECT COUNT(*) FROM ask_title WHERE ask_id = ?", (new,)).fetchone()[0] == 3
-+    assert fs.db.conn.execute("SELECT COUNT(*) FROM ask_request WHERE id = ?", (rid,)).fetchone()[0] == 1
-+    assert fs.write_now(lambda c: st.prune(c, NOW)) == {"questions": 0, "titles": 0, "confirms": 0}
-+
-+
-+def test_start_request_null_key_raises_not_swallowed(fs):
-+    with pytest.raises(sqlite3.IntegrityError):
-+        fs.write_now(lambda c: st.start_request(c, ask_id=1, confirm_id=1, now=NOW, discord_user_id=U, plex_user_id=7,
-+                                                seerr_user_id=None, media_type="movie", tmdb_id=10, title="t",
-+                                                year=None, seasons=None, source="model"))
-+
-+
-+# --- extra edges (tester) ----------------------------------------------------------------------------
-+
-+
-+def test_helpers_never_commit_failure_rolls_back_claim(fs):
-+    """A claim inside write_now that later raises leaves no row: the helpers don't commit on their own."""
-+    def boom(c):
-+        st.claim_question(c, discord_user_id=U, via="dm", question="q?", now=NOW, limits=Limits(), needs_model=True)
-+        raise RuntimeError("after the claim")
-+    with pytest.raises(RuntimeError):
-+        fs.write_now(boom)
-+    assert fs.db.conn.execute("SELECT COUNT(*) FROM ask").fetchone()[0] == 0
-+    assert claim(fs).outcome == "started"
-+
-+
-+def test_capped_row_counts_toward_person_limit_and_reserves_nothing(fs):
-+    lim = Limits(per_10min=2, model_calls_per_day=0)
-+    c = claim(fs, needs_model=True, limits=lim)
-+    q = fs.db.conn.execute("SELECT outcome, reserved_calls FROM ask WHERE id = ?", (c.ask_id,)).fetchone()
-+    assert tuple(q) == ("capped", 0)
-+    assert claim(fs, now=NOW + 1, limits=lim).outcome == "started"
-+    assert claim(fs, now=NOW + 2, limits=lim).outcome == "limited"          # plan 2.7: only limited/refusals are uncounted
-+
-+
-+def test_recent_started_not_swept_and_retry_of_stored(fs):
-+    a = claim(fs, needs_model=True).ask_id
-+    b = claim(fs, now=NOW + st.STALE_S - 1, retry_of=a, discord_name="someone", plex_user_id=3).ask_id
-+    assert st.get_question(fs.db.conn, a)["outcome"] == "started"           # exactly STALE_S old: not yet swept
-+    row = st.get_question(fs.db.conn, b)
-+    assert row["retry_of"] == a and row["plex_user_id"] == 3 and row["discord_name"] == "someone"
-+
-+
-+def test_swept_question_late_answer_discarded(fs):
-+    a = claim(fs, needs_model=True).ask_id
-+    claim(fs, who=V, now=NOW + st.STALE_S + 5)                               # sweeps a
-+    assert not finish(fs, a, "answered", resolved=3)
-+    assert st.get_question(fs.db.conn, a)["outcome"] == "no_answer"
-+
-+
-+def test_prune_question_days_override_and_boundary(fs):
-+    a = claim(fs, now=NOW - 5 * 86400).ask_id
-+    assert fs.write_now(lambda c: st.prune(c, NOW, question_days=7))["questions"] == 0
-+    assert fs.write_now(lambda c: st.prune(c, NOW, question_days=3))["questions"] == 1
-+    assert st.get_question(fs.db.conn, a)["question"] is None
-+
-+
-+def test_refusal_rows_carry_no_text(fs):
-+    r = fs.write_now(lambda c: st.record_refusal(c, outcome="not_member", discord_user_id=U, via="slash", now=NOW))
-+    row = st.get_question(fs.db.conn, r)
-+    assert row["question"] is None and row["outcome"] == "not_member"
-+
-+
-+def test_finish_failed_or_no_answer_keeps_reserved_calls_answered_uses_actual(fs):
-+    a = claim(fs, needs_model=True).ask_id
-+    b = claim(fs, who=V, needs_model=True).ask_id
-+    c = claim(fs, who="100000000000000003", needs_model=True).ask_id
-+    finish(fs, a, "no_answer", error="timeout")                              # nothing reported: reservation kept
-+    finish(fs, b, "failed", model_calls=1)                                   # less than reserved: still 2
-+    finish(fs, c, "answered", model_calls=1)                                 # answered: the actual count
-+    got = [st.get_question(fs.db.conn, i)["model_calls"] for i in (a, b, c)]
-+    assert got == [2, 2, 1]
-+    assert st.calls_today(fs.db.conn, NOW) == 5
-+
-+
-+def test_finish_answered_without_calls_for_no_model_question(fs):
-+    a = claim(fs).ask_id
-+    assert finish(fs, a, "answered", kind="help")
-+    row = st.get_question(fs.db.conn, a)
-+    assert row["model_calls"] == 0 and row["reserved_calls"] == 0 and row["kind"] == "help"
-+
-+
-+# --- review fixes (T1 first pass) ---------------------------------------------------------------------
-+
-+
-+@pytest.mark.parametrize("outcome", ["no_answer", "failed"])
-+def test_unanswered_finish_counts_reserved_calls(fs, outcome):
-+    c = claim(fs, needs_model=True)
-+    assert finish(fs, c.ask_id, outcome, error="timeout")
-+    assert st.calls_today(fs.db.conn, NOW + 1) == 2                      # the worker's calls may still be billed
-+    d = claim(fs, who=V, needs_model=True, now=NOW + 2)
-+    assert finish(fs, d.ask_id, outcome, model_calls=1)
-+    assert st.calls_today(fs.db.conn, NOW + 3) == 4                      # never fewer than reserved
-+
-+
-+def test_answered_finish_counts_actual_calls(fs):
-+    c = claim(fs, needs_model=True)
-+    assert finish(fs, c.ask_id, "answered", model_calls=1)
-+    assert st.calls_today(fs.db.conn, NOW + 1) == 1
-+
-+
-+def test_both_limits_hit_says_tomorrow(fs):
-+    lim = Limits(per_10min=2, per_day=2)
-+    claim(fs, limits=lim)
-+    claim(fs, now=NOW + 1, limits=lim)
-+    c = claim(fs, now=NOW + 2, limits=lim)
-+    assert c.outcome == "limited" and c.daily and c.retry_at is None
-+
-+
-+def test_window_limit_lowered_gives_true_retry_time(fs):
-+    for i in range(5):
-+        claim(fs, now=NOW + i * 10)
-+    c = claim(fs, now=NOW + 100, limits=Limits(per_10min=3))
-+    assert c.retry_at == NOW + 20 + 600                                  # then only 2 of the 5 are left
-+
-+
-+def test_finish_on_limited_or_capped_row_writes_nothing(fs):
-+    for i in range(5):
-+        claim(fs, now=NOW + i)
-+    lim_row = claim(fs, now=NOW + 10)
-+    capped = claim(fs, who=V, needs_model=True, limits=Limits(model_calls_per_day=1), now=NOW + 11)
-+    for c in (lim_row, capped):
-+        assert not finish(fs, c.ask_id, "answered", resolved=3)
-+        r = fs.db.conn.execute("SELECT outcome, resolved FROM ask WHERE id = ?", (c.ask_id,)).fetchone()
-+        assert r["resolved"] is None and r["outcome"] in ("limited", "capped")
-diff --git a/tests/test_explain_store.py b/tests/test_explain_store.py
-index 152e7dc..eb475a3 100644
---- a/tests/test_explain_store.py
-+++ b/tests/test_explain_store.py
-@@ -41,7 +41,7 @@ def test_v5_to_v6_on_fixture_db(tmp_path):
-     p = tmp_path / "e.db"
-     _v5_db(p)
-     d = DB(p)
--    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 6 == len(SCHEMA)
-+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) >= 6
-     tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-     assert {"explanation", "explanation_flag", "explanation_attempt"} <= tables
-     assert d.conn.execute("SELECT COUNT(*) FROM owner_rule").fetchone()[0] == 1       # v5 data kept
-@@ -66,7 +66,7 @@ def test_old_engine_v4_code_runs_on_v6(tmp_path, monkeypatch):
-     DB(p).conn.close()
-     monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:4])
-     old = DB(p)                                                  # the 3418a24 engine (rollback image)
--    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 6
-+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
-     rid = old.start_run("run")
-     assert old.conn.execute("SELECT COUNT(*) FROM run WHERE id = ?", (rid,)).fetchone()[0] == 1
- 
-@@ -167,7 +167,7 @@ def test_v4_db_migrates_straight_to_v6_with_one_premigration_copy(tmp_path):
-     c.commit()
-     c.close()
-     d = DB(p)
--    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 6
-+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
-     assert d.conn.execute("SELECT COUNT(*) FROM run").fetchone()[0] == 1
-     assert {"explanation", "explanation_flag", "explanation_attempt", "owner_rule"} <= {
-         r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-@@ -534,7 +534,10 @@ def test_prune_flags_previews_and_the_400_day_boundary(tmp_path):
- def test_v6_is_purely_additive(tmp_path):
-     a, b = tmp_path / "a.db", tmp_path / "b.db"
-     _v5_db(a, data=False)
--    DB(b).conn.close()
-+    c = sqlite3.connect(b)
-+    for script in SCHEMA[:6]:                                    # v6 as deployed, whatever comes after it
-+        c.executescript(script)
-+    c.close()
-     q = "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'"
-     v5 = dict(sqlite3.connect(a).execute(q).fetchall())
-     v6 = dict(sqlite3.connect(b).execute(q).fetchall())
-@@ -549,5 +552,5 @@ def test_console_rollback_code_v5_runs_on_v6(tmp_path, monkeypatch):
-     DB(p).conn.close()
-     monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:5])
-     old = DB(p)                                                  # the 796daa1 console (rollback image)
--    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 6
-+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
-     assert old.conn.execute("SELECT COUNT(*) FROM owner_rule").fetchone()[0] == 1
++from recommender.config import Ask, Config, ConsoleSecrets, ask_model_on, ask_wired, load_config
++
++ROOT = Path(__file__).parent.parent
++SECRETS = dict(tmdb_api_key="t", tautulli_api_key="a", plex_token="p", seerr_api_key="s")
++
++
++def _example() -> dict:
++    return yaml.safe_load((ROOT / "config.example.yaml").read_text())
++
++
++def test_ask_defaults_off():
++    a = Ask()
++    assert not a.enabled and not a.requests_enabled
++    assert (a.per_10min, a.per_day, a.owner_per_day, a.model_calls_per_day) == (5, 20, 50, 200)
++    assert (a.model, a.timeout_s, a.max_titles, a.question_days, a.answer_minutes) == ("home-ai", 175, 10, 30, 30)
++    assert a.allow_discord_ids == [] and a.owner_plex_ids == []
++
++
++def test_example_config_shows_every_ask_key_and_loads():
++    ex = _example()
++    assert set(ex["ask"]) == set(Ask.model_fields)
++    cfg = Config.model_validate(ex)
++    assert cfg.ask == Ask()                                  # the example documents the defaults
++
++
++@pytest.mark.parametrize("field,value", [("max_titles", 11), ("question_days", 31), ("timeout_s", 181),
++                                         ("timeout_s", 0), ("per_10min", 0), ("per_day", 0), ("owner_per_day", 0),
++                                         ("model_calls_per_day", 1), ("concurrency", 0), ("answer_minutes", 0)])
++def test_limits_validated(field, value):
++    with pytest.raises(ValidationError):
++        Ask(**{field: value})
++
++
++def test_allow_list_takes_discord_ids_only():
++    assert Ask(allow_discord_ids=[100000000000000001]).allow_discord_ids == ["100000000000000001"]
++    for bad in (["someone"], ["12"], ["<@100000000000000001>"]):
++        with pytest.raises(ValidationError):
++            Ask(allow_discord_ids=bad)
++
++
++def test_engine_loads_config_with_ask_section(tmp_path):
++    ex = _example()
++    ex["data_dir"] = str(tmp_path / "data")
++    ex["ask"] = {"enabled": True, "requests_enabled": True, "owner_plex_ids": [1]}
++    p = tmp_path / "config.yaml"
++    p.write_text(yaml.safe_dump(ex))
++    cfg = load_config(p)
++    assert cfg.ask.enabled and cfg.ask.requests_enabled and cfg.ask.owner_plex_ids == [1]
++    ex.pop("ask")
++    p.write_text(yaml.safe_dump(ex))
++    assert load_config(p).ask == Ask()                       # a config without the section still loads
++
++
++def test_secrets_repr_hides_keys():
++    s = ConsoleSecrets(**SECRETS, discord_bot_token="bot-secret", litellm_api_key="llm-secret")
++    shown = repr(s) + str(s)
++    assert "bot-secret" not in shown and "llm-secret" not in shown and "seerr_api_key" not in shown
++    assert "X-Api-User" in ConsoleSecrets.__doc__ and "asking user" in ConsoleSecrets.__doc__
++
++
++def _cfg(enabled=True, guild="200000000000000001", litellm="http://litellm:4000"):
++    ex = _example()
++    ex["ask"] = {"enabled": enabled}
++    ex["discord"]["guild_id"] = guild
++    ex["urls"]["litellm"] = litellm
++    return Config.model_validate(ex)
++
++
++def test_ask_wired_needs_token_and_guild_not_enabled():
++    full = ConsoleSecrets(**SECRETS, discord_bot_token="b", litellm_api_key="k")
++    assert ask_wired(_cfg(), full) and ask_model_on(_cfg(), full)
++    assert ask_wired(_cfg(enabled=False), full)        # switched off: the handlers still exist to say so (A9.4)
++    assert not ask_wired(_cfg(guild=""), full)
++    assert not ask_wired(_cfg(), ConsoleSecrets(**SECRETS, litellm_api_key="k"))         # no bot token
++    no_key = ConsoleSecrets(**SECRETS, discord_bot_token="b")
++    assert ask_wired(_cfg(), no_key) and not ask_model_on(_cfg(), no_key)                # no-model kinds only
++    assert ask_wired(_cfg(litellm=""), full) and not ask_model_on(_cfg(litellm=""), full)
++
++
++def test_timeout_bound_stays_under_the_stale_sweep():
++    from recommender.ask.store import STALE_S
++    import annotated_types
++    le = next(m.le for m in Ask.model_fields["timeout_s"].metadata if isinstance(m, annotated_types.Le))
++    assert le + 2 * 30 < STALE_S                       # plus a 30 s DB wait on each side
++
++
++def test_limit_bounds_are_accepted_at_the_edge():
++    a = Ask(max_titles=10, question_days=30, timeout_s=180, model_calls_per_day=2, per_10min=1)
++    assert (a.max_titles, a.question_days, a.timeout_s, a.model_calls_per_day) == (10, 30, 180, 2)
++
++
++def test_requests_switch_is_independent_of_the_master_switch():
++    a = Ask(requests_enabled=True)
++    assert a.requests_enabled and not a.enabled
++
++
++@pytest.mark.parametrize("bad", ["100000000000000001", 100000000000000001, True, None, [True], [None], [1.5],
++                                 ["100000000000000001 x"], [""]])
++def test_allow_list_rejects_non_lists_and_odd_entries(bad):
++    with pytest.raises(ValidationError):
++        Ask(allow_discord_ids=bad)
++
++
++def test_allow_list_strips_spaces_and_accepts_text_ids():
++    assert Ask(allow_discord_ids=[" 100000000000000001 "]).allow_discord_ids == ["100000000000000001"]
++    assert Ask(allow_discord_ids=[]).allow_discord_ids == []
++
++
++def test_owner_plex_ids_must_be_ints():
++    with pytest.raises(ValidationError):
++        Ask(owner_plex_ids=["abc"])
++
++
++def test_ask_model_on_is_capability_only_enabled_checked_per_question():
++    full = ConsoleSecrets(**SECRETS, discord_bot_token="b", litellm_api_key="k")
++    assert ask_model_on(_cfg(enabled=False), full)     # `enabled` is the handler's check, not the wiring's
++
++
++def test_console_secrets_from_env_litellm_and_bot_optional(monkeypatch):
++    for k, v in dict(TMDB_API_KEY="t", TAUTULLI_API_KEY="a", PLEX_TOKEN="p", SEERR_API_KEY="s").items():
++        monkeypatch.setenv(k, v)
++    monkeypatch.delenv("LITELLM_API_KEY", raising=False)
++    monkeypatch.delenv("DISCORD_BOT_TOKEN", raising=False)
++    s = ConsoleSecrets.from_env()
++    assert s.litellm_api_key == "" and s.discord_bot_token == ""
++    monkeypatch.setenv("LITELLM_API_KEY", "shared")
++    assert ConsoleSecrets.from_env().litellm_api_key == "shared"
++    assert "shared" not in repr(ConsoleSecrets.from_env())
++
++
++def test_no_new_secret_for_ask():
++    assert set(ConsoleSecrets.model_fields) == {"tmdb_api_key", "tautulli_api_key", "plex_token", "seerr_api_key",
++                                                "discord_bot_token", "litellm_api_key"}   # decision 1 = B
++
++
++@pytest.mark.parametrize("field,value", [("per_10min", 101), ("per_day", 1001), ("owner_per_day", 1001),
++                                         ("model_calls_per_day", 2001), ("concurrency", 5), ("answer_minutes", 121),
++                                         ("new_title_days", 3651), ("new_title_days", -1), ("model", "")])
++def test_upper_bounds_and_empty_model_refused(field, value):
++    with pytest.raises(ValidationError):
++        Ask(**{field: value})
++
++
++@pytest.mark.parametrize("bad", [None, [True], [None], "100000000000000001"])
++def test_allow_list_odd_yaml_refused(bad):
++    with pytest.raises(ValidationError):
++        Ask(allow_discord_ids=bad)
++
++
++def test_allow_list_strips_and_numbers_from_a_file(tmp_path):
++    assert Ask(allow_discord_ids=[" 100000000000000001 "]).allow_discord_ids == ["100000000000000001"]
++    ex = _example()
++    ex["data_dir"] = str(tmp_path / "data")
++    p = tmp_path / "config.yaml"
++    p.write_text(yaml.safe_dump(ex).replace("allow_discord_ids: []", "allow_discord_ids: [100000000000000001]"))
++    assert load_config(p).ask.allow_discord_ids == ["100000000000000001"]

@@ -73,7 +73,7 @@ tasks: tasks.md (15 tasks, T1-T15; numbers are local to this feature: say "DA-T3
 | `explainer/client.py` (changed) | `LiteLlm(..., label="explainer")`: the log prefix becomes a parameter, nothing else |
 | `console/bot.py` (changed) | `AskSelect`/`AskButton` dynamic items (`ak:` prefix) in `DYNAMIC_ITEMS`; `ConsoleBot.on_message` routes DMs (not guild messages, not bots, not itself) to `handlers["ask_dm"]`; `build_tree(client, guild_id, handler)` defines `/ask` (guild-scoped, `allowed_contexts(guilds=True, dms=False, private_channels=False)`, `allowed_installs(guilds=True, users=False)`), attached to every new client. Intents and `allowed_mentions` unchanged |
 | `cli.py` (changed) | `recommender ask-commands --list | --sync | --remove`: logs in over REST (no gateway) and syncs the one guild command from `build_tree` (the single definition). Run once at deploy, not at every start |
-| `console/main.py` (changed) | Builds `AskService` when `ask.enabled`, a bot token and `discord.guild_id` are set; registers handlers; loops `ask_prune` (daily) and `ask_followup` (6 h, §2.10) |
+| `console/main.py` (changed) | Builds `AskService` when a bot token and `discord.guild_id` are set (`ask_wired`; `ask.enabled` is checked per question); registers handlers; loops `ask_prune` (daily) and `ask_followup` (6 h, §2.10) |
 | `console/views_ask.py`, `templates/ask.html`, `base.html` nav (new/changed) | The audit page (§2.11). GET only |
 | `console/health.py` (changed) | The ask sticky (§2.9) |
 | `config.py` (changed) | `Ask` model (§2.12); the existing `ConsoleSecrets.litellm_api_key` (decision 1 = shared key) |
@@ -297,7 +297,7 @@ ask:                          # console only; the engine ignores it (pydantic ex
   question_days: 30           # A9.2 (validated ≤ 30)
 ```
 
-It's active only when `ask.enabled`, a bot token and `discord.guild_id` are present. Without a LiteLLM key, the router's kinds still work and model questions get A7.3's message. Secrets: no new Seerr secret. `SEERR_API_KEY` (the admin key, already in the console) now also files requests, which changes `ConsoleSecrets`' docstring ("can't add titles" becomes "files Seerr requests only as the asking user, after their Confirm; no Radarr/Sonarr keys"). LiteLLM key: decision 1. The engine validates `ask:` too once an image with this class ships (a bad value would stop it loading; README note, as for `explain:`).
+The handlers (DMs, `/ask`, buttons) exist when a bot token and `discord.guild_id` are present (`ask_wired`); `ask.enabled` is checked per question and per click, so a switched-off feature still answers "The ask feature is off right now" (A9.4; T2 review). Without a LiteLLM key, the router's kinds still work and model questions get A7.3's message. Secrets: no new Seerr secret. `SEERR_API_KEY` (the admin key, already in the console) now also files requests, which changes `ConsoleSecrets`' docstring ("can't add titles" becomes "files Seerr requests only as the asking user, after their Confirm; no Radarr/Sonarr keys"). LiteLLM key: decision 1. The engine validates `ask:` too once an image with this class ships (a bad value would stop it loading; README note, as for `explain:`).
 
 ## 3. Spec traceability
 
