@@ -1,33 +1,27 @@
-Task: T11    Date: 2026-12-02    Result: PASS
-Suite: 1974 passed, 1 xfailed / 1975  (command: uv run pytest -q)
+Task: T12    Date: 2026-12-02    Result: PASS (with one finding for the owner/main session, below)
+Suite: 2008 passed, 2 xfailed / 2010  (command: uv run pytest -q; 1 xfail was already there, 1 is new and deliberate)
 
-Mutation check: changed the X1 window in `explanations_context` (`e.created_at <= ?` to `<= ? + 99999999`); `test_x1_counts_only_explanations_within_two_hours` failed; restored. `views_explain.py` sha256 identical before and after (0fa0d3fc...9b92a). (An earlier full run overlapped the mutation and showed 15 spurious failures; it was discarded and the suite re-run clean.)
+Mutation check: in `llm.py` the cache key was changed from `(self.cfg.llm.model + prompt)` to `(prompt)`. `test_cached_answer_from_the_old_model_name_is_not_reused` failed, and so did the strict xfail below (it XPASSed because the cache then matched). Restored; sha256 of `src/recommender/llm.py` identical before and after (`sha256sum -c` OK), and the full suite was run after the restore.
 
-New/changed tests (all in tests/test_web_explain.py, added after the existing T11 tests):
-- test_flag_busy_database_error_fragment_nothing_saved — busy DB: error fragment, no flag row (fails safe, E6.1)
-- test_flag_non_busy_operational_error_is_not_swallowed — other OperationalError is a 500, not reported as "busy", no detail leaked
-- test_flag_dry_run_pick_fragment_uses_runs_base — flag on a dry-run pick returns a fragment with the /runs base, no /picks/
-- test_two_flags_on_the_same_part_count_once — two flags: both stored, X2 counts the explanation once
-- test_note_unicode_kept_and_whitespace_only_is_none, test_clean_note_unit — unicode kept, NBSP/whitespace-only is None, 500 characters not bytes
-- test_explanations_page_no_runs_at_all, test_explanations_page_runs_without_picks_skipped — empty DB and picks-less runs: 200, no button, "0 of 0", no divide by zero
-- test_explanations_page_phone_width — viewport meta, table in .scroll wrapper, nav link, no inline script/style
-- test_x1_counts_only_explanations_within_two_hours — X1 (late, on time, before end), test_x1_ignores_withheld_and_dry_run
-- test_x2_withheld_share_uses_attempts_in_28_day_window — X2 withheld share counts attempts only in the 28-day window
-- test_write_missing_nothing_missing_shows_no_button, test_write_missing_button_hidden_when_limit_exhausted — no button when nothing is missing or the limit leaves 0; a stale POST queues 0
-- test_about_switch_busy_database, test_about_switch_non_busy_error_not_swallowed — busy: redirect with done=busy, kv unchanged, About still on
-- test_about_off_hides_stored_about_on_why_page — E5/X5 switch effect
-- test_every_new_post_requires_csrf_and_origin — flag, about, write-missing: 403 with no token, forged token, or foreign Origin; nothing changed
-- test_get_explanations_has_no_side_effects — GET writes/queues nothing; bad query 422; `done` text not reflected
-- test_rewrite_failed_state_shown_but_not_over_a_current_ok_when_succeeded — T10 carried note: "rewrite got no answer" shown, then cleared by a good rewrite
+New tests (all in tests/test_llm.py, after the developer's T12 tests, which are unchanged):
+- test_run_input_records_model_per_lane — real LlmSource through run_cycle + persist_cycle: every lane's `run_input` stats carry the reported model; a second run the same week says "cached" per lane (G1, E7.2)
+- test_run_input_not_reported_when_the_response_has_no_model, test_non_string_model_field_is_not_reported — "not reported" (absent or non-string `model`)
+- test_failed_lane_has_no_stale_model — a failed lane has `model` None and `last_model` from an earlier lane doesn't leak
+- test_report_cell_with_and_without_model — rendered report row: with a model "(answered by Claude Haiku 5.5 (cloud))", cached "(cached answer)", no model / old "given" stats unchanged, disabled "off", failed "failed (...)" with no "answered by"
+- test_llm_disabled_has_no_model_key_and_report_says_off — llm off: no `model` key, report row says "off" (X4)
+- test_replay_and_preview_make_no_llm_call — httpx.post patched to raise; replay is identical, preview works (G1)
+- test_backfill_makes_no_llm_call_and_uses_the_cache — same for backfill under the current-model config; stats say "cached"
+- test_cached_answer_from_the_old_model_name_is_not_reused — qwen-keyed answer not served after the switch; new answer is cached under the home-ai key
+- test_why_page_llm_note_with_a_home_ai_era_run_input — `facts._llm_note` unaffected by stats with/without `model`
+- test_backfill_of_a_run_made_under_the_old_model_name — strict xfail, see the finding
+Golden tests (test_pipeline_golden.py) and the existing replay/backfill/lineage tests pass unchanged. No test needed a `retry_after_s` sleep (config sets it to 0).
 
 Failures: none.
 
-Observations (not failures, for the reviewer/owner):
-- A busy-DB error on Flag swaps the whole #explanation section (hx-target outerHTML) for the error message, so the explanation text disappears until reload. Functional, but a worse experience than keeping the text. Source: views_explain.py `error()` used by `flag`.
-- `POST /explanations/write-missing` has no busy handling (it only queues in memory, so there is nothing to fail today); noted in case `write_missing` starts to write.
-- X1 counts `created_at <= finished_at + 2h` with no lower bound, so a text created before the run's end counts too; harmless.
+FINDING (real, source behaviour, not fixed here): the LLM cache key is sha256(llm.model + prompt). `backfill_run` runs the cycle with the CURRENT config through `CacheOnlyLlm`, which only reads cache. A backup of a run made under `qwen3.6-35b-a3b` (every run before the T13 switch, e.g. the 29 Nov and 7 Dec runs the backfill was built for) is therefore a cache miss once the config says `home-ai`: `BackfillError: run 1: an LLM answer the run used isn't in the backup`. Reproduced in `test_backfill_of_a_run_made_under_the_old_model_name` (strict xfail; if it ever passes, remove the xfail). T13's "backfill" step runs after the switch, so it hits this for runs made under qwen. Options: backfill uses the run's own recorded model (`run_input.config.llm.model`, or the recorded config) for the cache key, or the backfill is run with `llm.model` set back to the old name via config for the pre-switch runs (no code change). Reviewer/owner to decide; it is not a T12 acceptance criterion as written ("replay, backfill and preview still use recorded suggestions"), but it contradicts the intent for pre-switch backfills. Replay and preview are unaffected (they use recorded suggestions).
 
 Untested criteria (and why):
-- Real-browser rendering of phone width: only markup/CSS assertions (no browser in the suite).
-Re-run after review fixes (main session): PASS, 1985 passed + 1 xfail. Limit-refused rewrites say so (no dead button); X2 withheld = withheld / (ok + withheld), no-answers shown apart; follow-up lines computed live for every run, pre-launch runs marked; rewrite failures worded by side; X2b counts unknown_film too; a busy flag keeps text and form; no flag forms while polling; queued counts after the button; one shared missing selection; LIMIT after the picks filter; flags refused on parts not shown; recent flags with notes listed.
-Final (main session, after PASS): two more tests (rewrite not saved wording; X2b with unknown_film).
+- Prod config switch (`config.yaml` `llm.model: home-ai`) and the report on the real Monday run: T13/step 9, outside the code task.
+- What LiteLLM actually reports in `model` on a fallback answer (R4): unverified by design; tests use invented model names.
+Re-run after review fixes (main session): see count above in the commit; provider label from the api-base header (stats['provider'], label only); labels moved to recommender/model_labels.py; backfill's cache-only source also looks under the pre-T12 model name (the tester's strict xfail now passes, marker removed); privacy guard on the nomination prompt; misnamed test renamed; kill-switch wording fixed.
+Final (main session, after PASS): 2013 passed + 1 xfail at the re-check; the privacy test made unconditional, a stale docstring and an unused import fixed.

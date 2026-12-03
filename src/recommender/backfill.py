@@ -28,6 +28,7 @@ run's inputs, and that run fails with a clear message (nothing written).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -118,6 +119,9 @@ class _LlmMiss(Exception):
     pass
 
 
+LEGACY_LLM_MODELS = ("qwen3.6-35b-a3b",)          # llm.model before T12 (backups from runs made under it)
+
+
 class CacheOnlyLlm(LlmSource):
     """LlmSource that never calls the model: cached answers only. A lane whose LLM call failed or was
     off in the recorded run (`lane_errors` from its summary) gets no suggestions, as it did then."""
@@ -132,6 +136,13 @@ class CacheOnlyLlm(LlmSource):
             return [], {"lane": lane, "asked": self.cfg.llm.suggestions, "returned": 0, "resolved": 0,
                         "error": err, "source": "as recorded"}
         return super().suggestions(lane, profile)
+
+    def cache_keys(self, prompt: str) -> list[str]:
+        """Today's model first, then the models older runs were made under (T12: the default moved to home-ai,
+        so a backup from before the switch holds its answers under the old name)."""
+        keys = super().cache_keys(prompt)
+        return keys + ["llm:" + hashlib.sha256((m + prompt).encode()).hexdigest()
+                       for m in LEGACY_LLM_MODELS if m != self.cfg.llm.model]
 
     def _chat(self, prompt: str) -> dict:
         raise _LlmMiss("an LLM answer the run used isn't in the backup")

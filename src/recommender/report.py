@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 from .config import Config
+from .model_labels import model_label
 from .pipeline import LaneResult, quality_profile
 
 LANE_TITLES = {"movie": "Movies", "tv": "TV", "anime_movie": "Anime Movies", "anime_tv": "Anime"}
 SRC = {"seed_recs": "recs", "discover": "disc", "new_release": "new", "trending": "trend", "llm": "llm", "anticipated": "soon",
        "pin": "pin"}
+
+
+def _answered(model: str, provider: str | None = None) -> str:
+    """Who nominated, in words: the label recorded with the answer (model field or api-base host), else one from
+    the model name; "cached answer" when the week's cached answer was reused."""
+    if model == "cached":
+        return "cached answer"
+    return f"answered by {provider or model_label(model)}"
 
 
 def render_cycle(cfg: Config, results: list[LaneResult], when: str, dry_run: bool, top_n: int = 20) -> str:
@@ -18,7 +27,8 @@ def render_cycle(cfg: Config, results: list[LaneResult], when: str, dry_run: boo
         l = r.llm
         llm = "off" if l.get("error") == "disabled" else (
             f"failed ({l['error']})" if l.get("error") else
-            f"{l.get('asked')} / {l.get('resolved')} / {l.get('survived_filters')} / {l.get('picked')}")
+            f"{l.get('asked')} / {l.get('resolved')} / {l.get('survived_filters')} / {l.get('picked')}"
+            + (f" ({_answered(l['model'], l.get('provider'))})" if l.get("model") else ""))
         out.append(f"| {LANE_TITLES[r.lane]} | {len(r.picks)} | {r.candidates} | {len(r.ranked)} | {llm} |")
     for r in results:
         pick_ids = {p.c.key for p in r.picks}

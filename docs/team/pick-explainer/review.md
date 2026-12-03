@@ -1,11 +1,12 @@
-# Review: pick-explainer T11 flags, Rewrite, the About switch and /explanations
+# Review: pick-explainer T12 engine nominations via home-ai
 
-**Final verdict: PASS** (one re-check)
+**Final verdict: PASS** (one re-check; suite 2013 passed + 1 xfail)
 
 ## First review: CHANGES REQUESTED (all fixed)
-Majors: a Rewrite refused by the daily limit looked like a no-op; X2's withheld share divided by units that wrote nothing; "no explanations recorded" was false for runs without a follow-up row (every pre-launch run after the backfill). **Fixed:** a `rewrite_limited` message with no Rewrite button for the day; withheld / (ok + withheld) with no-answers shown apart; follow-up lines computed live, pre-launch runs marked "before the explainer". Minors fixed: rewrite failures worded by side; X2b counts unknown_film; a busy flag keeps text and form; no flag forms while polling; queued counts after the button; one shared missing selection; LIMIT after the picks filter. Notes applied: About-on message, no X2b advice when About is off, flags refused on parts not shown, recent flags with notes listed.
+1. [major] The engine recorded only the response's `model` field; if LiteLLM reports the alias `home-ai` (R4), every Monday would say "provider chosen by LiteLLM". **Fixed:** the label also comes from LiteLLM's api-base header, as in the explainer (`stats["provider"]`, the label only, never the LAN address); labels moved to `recommender/model_labels.py`, shared by the engine and the console.
+Minors fixed: a misnamed cache-key test renamed; the plan's kill switch reworded (`llm: {model: qwen3.6-35b-a3b}`; removing the line no longer reverts). Added: a privacy guard (the nomination prompt carries no usernames, Plex ids or TMDB ids). From the tester: a lineage backfill of a run made under the old model name now finds its cached answers (`CacheOnlyLlm.cache_keys` adds the pre-T12 name).
 
 ## Re-check: PASS
-Two suggested tests added (rewrite not saved wording; X2b with unknown_film). Notes: X1 reads "before the explainer" until the first explanation exists (the launch backfill sets it); the run page shows the stored follow-up while /explanations computes it live.
+Nits applied: the privacy test builds its viewer unconditionally; a stale docstring and an unused import. Carried to T13: step 9 confirms "answered by …" names a real provider; R4/R5 in step 7.
 
-Tester first pass: PASS (1974), mutation check on X1's time bound.
+Tester first pass: PASS (2008 + 2 xfail), mutation check on the model-keyed cache.

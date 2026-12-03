@@ -40,7 +40,7 @@ class Lane(BaseModel):
 
 class Llm(BaseModel):
     enabled: bool = True
-    model: str = "qwen3.6-35b-a3b"
+    model: str = "home-ai"        # LiteLLM's group (owner, 2026-12-01): it routes and falls back to the cloud itself
     suggestions: int = 30         # per lane
     timeout_s: float = 300
     retry_after_s: float = 180

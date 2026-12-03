@@ -1,1088 +1,589 @@
-diff --git a/src/recommender/console/static/console.css b/src/recommender/console/static/console.css
-index 349f8cd..dce78d8 100644
---- a/src/recommender/console/static/console.css
-+++ b/src/recommender/console/static/console.css
-@@ -38,3 +38,6 @@ nav.pager { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; ma
- .explanation .small { font-size: .85em; }
- .explanation .why, .explanation .about { max-width: 70ch; }
- .explanation button.secondary { opacity: .85; }
-+.explanation .flagged { color: var(--gap, #a33); font-size: .85em; }
-+.explanation details.flag { font-size: .85em; }
-+.explanation details.flag input[type=text] { width: 100%; max-width: 40ch; }
-diff --git a/src/recommender/console/templates/_explanation.html b/src/recommender/console/templates/_explanation.html
-index 72eb585..d3c838f 100644
---- a/src/recommender/console/templates/_explanation.html
-+++ b/src/recommender/console/templates/_explanation.html
-@@ -1,5 +1,13 @@
- {# The why page's written explanation (pick-explainer T10). Rendered in the page and as an htmx fragment.
-    Every segment is autoescaped text; titles in <em>. No inline script or style (CSP). #}
-+{% macro flag(part, item) %}{% if e.poll %}{% elif item.flagged %}<p class="flagged">Flagged by you</p>{% else %}
-+<details class="flag"><summary>Flag as wrong</summary>
-+  <form hx-post="/explanations/{{ item.id }}/flag" hx-target="#explanation" hx-swap="outerHTML">
-+    <input type="hidden" name="part" value="{{ part }}">
-+    <label>Note (optional) <input type="text" name="note" maxlength="500"></label>
-+    <button type="submit">Flag the {{ "About" if part == "about" else "why" }} part</button>
-+  </form>
-+</details>{% endif %}{% endmacro %}
- {% macro segs(items) %}{% for kind, t in items %}{% if kind == "title" %}<em>{{ t }}</em>{% else %}{{ t }}{% endif %}{% endfor %}{% endmacro %}
- {% if e.state == "error" %}
- <section id="explanation" class="explanation"><h2>Why it was picked</h2><p class="gap">{{ e.message }}</p></section>
-@@ -11,18 +19,27 @@
-   <h2>About the film</h2>
-   <p class="muted small">About the film: the model's own description, not checked against the records · {{ e.about.label }}</p>
-   <p class="about">{{ e.about.text }}</p>
-+  {{ flag("about", e.about) }}
-   {% endif %}
-   <h2>Why it was picked</h2>
-+  {% if e.notice %}<p class="gap" role="status">{{ e.notice }}</p>{% endif %}
-   {% if e.why %}
-   <p class="why">{{ segs(e.why.segments) }}</p>
-   {% if e.why.viewers %}<p class="viewers"><span class="muted">From the viewing records:</span> {{ segs(e.why.viewers) }}</p>{% endif %}
-   <p class="muted small">{{ e.why.label }}{% if e.why.stale %} · <span class="gap">Written from an older version of the facts</span>{% endif %}</p>
-   <details class="basis"><summary>Based on</summary><ul>{% for line in e.why.based_on %}<li>{{ line }}</li>{% endfor %}</ul></details>
-+  {{ flag("why", e.why) }}
-   {% endif %}
-   {% if e.state == "withheld" %}
-   <p class="gap">An explanation was written but withheld: it mentioned something not in the records.</p>
-   {% elif e.state == "rewrite_withheld" %}
-   <p class="gap">A rewrite was written but withheld: it mentioned something not in the records. The earlier explanation is shown.</p>
-+  {% elif e.state == "rewrite_failed" %}
-+  <p class="gap">The rewrite got no answer from the model; the earlier explanation is shown.</p>
-+  {% elif e.state == "rewrite_not_saved" %}
-+  <p class="gap">The rewrite wasn't saved (a problem on the console's side); the earlier explanation is shown.</p>
-+  {% elif e.state == "rewrite_limited" %}
-+  <p class="gap">Today's limit of {{ e.limit }} explanations is used up, so the rewrite wasn't written; the earlier explanation is shown.</p>
-   {% elif e.state == "not_saved" %}
-   <p class="muted">The last explanation wasn't saved (a problem on the console's side). Writing it again…</p>
-   {% elif e.state == "writing" %}
-@@ -36,7 +53,7 @@
-   {% elif e.state == "skipped" %}
-   <p class="gap">This pick's details are no longer stored, so it can't be explained.</p>
-   {% endif %}
--  {% if e.state in ("withheld", "rewrite_withheld", "no_answer") and not e.write %}
-+  {% if e.state in ("withheld", "rewrite_withheld", "rewrite_failed", "rewrite_not_saved", "no_answer") and not e.write %}
-   <p><button type="button" hx-post="{{ e.base }}/explanation/again" hx-target="#explanation" hx-swap="outerHTML">Try again</button></p>
-   {% elif e.why and e.can_rewrite and not e.poll %}
-   <p><button type="button" class="secondary" hx-post="{{ e.base }}/explanation/rewrite" hx-target="#explanation" hx-swap="outerHTML">Rewrite</button></p>
-diff --git a/src/recommender/console/templates/base.html b/src/recommender/console/templates/base.html
-index 6d0fa6a..3bf1b46 100644
---- a/src/recommender/console/templates/base.html
-+++ b/src/recommender/console/templates/base.html
-@@ -12,7 +12,7 @@
- <body hx-headers='{"X-CSRF-Token": "{{ csrf_token() }}"}'>
-   <header>
-     <a class="brand" href="/">Recommender console</a>
--    <nav><a href="/picks">Picks</a> <a href="/scoreboard">Scoreboard</a> <a href="/taste">Taste</a> <a href="/feedback">Feedback</a> <a href="/identity">Identity</a> <a href="/rules">Rules</a></nav>
-+    <nav><a href="/picks">Picks</a> <a href="/scoreboard">Scoreboard</a> <a href="/taste">Taste</a> <a href="/feedback">Feedback</a> <a href="/identity">Identity</a> <a href="/rules">Rules</a> <a href="/explanations">Explanations</a></nav>
-   </header>
-   <main>
-     {% block content %}{% endblock %}
-diff --git a/src/recommender/console/views_explain.py b/src/recommender/console/views_explain.py
-index 3842fcb..6243386 100644
---- a/src/recommender/console/views_explain.py
-+++ b/src/recommender/console/views_explain.py
-@@ -11,7 +11,12 @@ Routes, for live picks (`/picks/{rec_id}/explanation…`) and for dry-run and pr
- - `POST …/explanation/write`: on load: queue a unit if there's no current explanation (`open_pick`);
- - `POST …/explanation/again`: Try again: a rewrite when the shown explanation is current (a withheld one), else
-   a fresh unit (an on-demand request bypasses the 10-minute hold after a model failure);
--- `POST …/explanation/rewrite`: Rewrite (T11 limits how often).
-+- `POST …/explanation/rewrite`: Rewrite (a unit like any other: the daily limit applies, one per pick at a time).
-+
-+T11 (plan §2.7): `POST /explanations/{id}/flag` (part, optional one-line note ≤ 500 chars; the why flag goes on
-+the row whose why text is shown, the About flag on the latest row), `POST /explanations/about` (the switch),
-+`POST /explanations/write-missing` (the backfill button) and `GET /explanations` (usage, follow-ups, X1, X2,
-+X2b). These write only the v6 tables and `kv.explain_about` (E6.3).
- Only picks of their run get an explanation (`is_pick`); anything else is a 404 (an error fragment, which the
- page's htmx config swaps in). With the explainer off there's no explanation area and these routes are 404 (the
- why page's order changed for everyone: the template reason now sits under "What viewers see", E3.3).
-@@ -36,8 +41,8 @@ import math
+diff --git a/config.example.yaml b/config.example.yaml
+index 9357bbe..6cada7e 100644
+--- a/config.example.yaml
++++ b/config.example.yaml
+@@ -29,6 +29,8 @@ console:
+     - media_plex-recommender-console   # heartbeat-pusher's /healthz probe on the overlay
+     - localhost
+     - 127.0.0.1
++llm:
++  model: home-ai             # LiteLLM's group: the desktop model, falling back to the cloud by itself
+ discord:
+   guild_id: ""              # twosclub server; real IDs only in nuc8-2's config.yaml
+   digest_channel_id: ""     # Activity Feed channel (a private test channel while staging)
+diff --git a/src/recommender/backfill.py b/src/recommender/backfill.py
+index 8befc82..908e5ab 100644
+--- a/src/recommender/backfill.py
++++ b/src/recommender/backfill.py
+@@ -28,6 +28,7 @@ run's inputs, and that run fails with a clear message (nothing written).
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import json
+ import logging
  import sqlite3
- from typing import Any
+@@ -118,6 +119,9 @@ class _LlmMiss(Exception):
+     pass
  
--from fastapi import HTTPException, Path, Request
--from fastapi.responses import HTMLResponse
-+from fastapi import Form, HTTPException, Path, Query, Request
-+from fastapi.responses import HTMLResponse, RedirectResponse
  
- from ..db import DB
- from ..explain import explain
-@@ -52,6 +57,10 @@ from .views_picks import MAX_ID
++LEGACY_LLM_MODELS = ("qwen3.6-35b-a3b",)          # llm.model before T12 (backups from runs made under it)
++
++
+ class CacheOnlyLlm(LlmSource):
+     """LlmSource that never calls the model: cached answers only. A lane whose LLM call failed or was
+     off in the recorded run (`lane_errors` from its summary) gets no suggestions, as it did then."""
+@@ -133,6 +137,13 @@ class CacheOnlyLlm(LlmSource):
+                         "error": err, "source": "as recorded"}
+         return super().suggestions(lane, profile)
+ 
++    def cache_keys(self, prompt: str) -> list[str]:
++        """Today's model first, then the models older runs were made under (T12: the default moved to home-ai,
++        so a backup from before the switch holds its answers under the old name)."""
++        keys = super().cache_keys(prompt)
++        return keys + ["llm:" + hashlib.sha256((m + prompt).encode()).hexdigest()
++                       for m in LEGACY_LLM_MODELS if m != self.cfg.llm.model]
++
+     def _chat(self, prompt: str) -> dict:
+         raise _LlmMiss("an LLM answer the run used isn't in the backup")
+ 
+diff --git a/src/recommender/config.py b/src/recommender/config.py
+index 348c50f..49d31a6 100644
+--- a/src/recommender/config.py
++++ b/src/recommender/config.py
+@@ -40,7 +40,7 @@ class Lane(BaseModel):
+ 
+ class Llm(BaseModel):
+     enabled: bool = True
+-    model: str = "qwen3.6-35b-a3b"
++    model: str = "home-ai"        # LiteLLM's group (owner, 2026-12-01): it routes and falls back to the cloud itself
+     suggestions: int = 30         # per lane
+     timeout_s: float = 300
+     retry_after_s: float = 180
+diff --git a/src/recommender/llm.py b/src/recommender/llm.py
+index d09524b..c8c35a5 100644
+--- a/src/recommender/llm.py
++++ b/src/recommender/llm.py
+@@ -1,4 +1,9 @@
+-"""LLM candidate source: the local model nominates lesser-known titles; it never ranks (design §4.3).
++"""LLM candidate source: a model nominates lesser-known titles; it never ranks (design §4.3).
++
++Every request names `llm.model`, by default LiteLLM's `home-ai` group (owner decision 2026-12-01): LiteLLM routes
++it to the desktop model and falls back to the cloud by itself; there's no model chain or fallback here (both
++attempts of the retry name the same model). The lane's stats record which model answered (`model`, as LiteLLM
++reports it; "cached" when the week's cached answer was used), so the report and `run_input` say who nominated.
+ 
+ Responses are cached by prompt hash for 6 days, so a re-run in the same week (or a replay) sees the
+ same suggestions. Every suggestion must resolve on TMDB with a matching year (+-1) or it's dropped.
+@@ -18,6 +23,7 @@ from .config import Config
+ from .db import DB
+ from .ids import norm_title
+ from .lanes import media_type_of
++from .model_labels import model_label
+ from .profile import TasteProfile
+ 
  log = logging.getLogger(__name__)
+@@ -59,9 +65,15 @@ Return: {{"suggestions": [{{"title": "...", "year": 2004, "why": "one short sent
+ class LlmSource:
+     def __init__(self, cfg: Config, api_key: str, db: DB, tmdb: Tmdb, recorder=None):
+         self.cfg, self.key, self.db, self.tmdb = cfg, api_key, db, tmdb
++        self.last_model: str | None = None      # who answered the last call (LiteLLM's `model` field)
++        self.last_provider: str | None = None   # ...in words, also from LiteLLM's api-base header (never stored raw)
+         self.recorder = recorder      # archive.Recorder while a run's cycle is being recorded
  
- POLL_S = 75                                         # the page stops polling after this (the unit carries on)
-+NOTE_MAX = 500
-+RATES_DAYS = 28                                     # X2 / X2b over the last four weeks
-+X1_HOURS = 2
-+X2B_WARN = 0.2                                      # above 1 in 5 About parts flagged: consider turning About off
- SHOWN_BUSY_MS = 1000
- WITHHELD = "An explanation was written but withheld: it mentioned something not in the records."
- UNAVAILABLE = "Explanation unavailable: the model didn't answer. The facts below are the full record."
-@@ -142,11 +151,80 @@ def explanation_context(db: DB, svc: Any, x: dict[str, Any], *, base: str, now:
-         if job is not None and job.state == "no_answer" and job.detail in OUR_SIDE:
-             e["state"] = e["state"] or "not_saved"
-         e["state"] = e["state"] or "writing"
-+    if row is not None and job is not None and job.origin == "rewrite" and not s["stale"] and e["state"] is None:
-+        if job.state == "no_answer":                    # say a Rewrite failed (and whose side); the old text stays
-+            e["state"] = "rewrite_not_saved" if job.detail in OUR_SIDE else "rewrite_failed"
-+        elif job.state == "limit" and job.detail == str(store.day_start(now)):
-+            e["state"], e["can_rewrite"] = "rewrite_limited", False   # refused by the limit: no dead button today
-+    flags = {}
-+    ids = [i for i in (row["id"] if row else None, why_row["id"] if why_row else None) if i is not None]
-+    if ids:
-+        flags = {(f[0], f[1]) for f in db.conn.execute(
-+            f"SELECT explanation_id, part FROM explanation_flag WHERE explanation_id IN ({','.join('?' * len(ids))})", ids)}
-+    if e["why"] is not None:
-+        e["why"]["flagged"] = (why_row["id"], "why") in flags
-+        e["why"]["id"] = why_row["id"]
-+    if e["about"] is not None:
-+        e["about"]["flagged"] = (row["id"], "about") in flags
-+        e["about"]["id"] = row["id"]
-     e["marks"] = {"why": why_row is not None and e["why"] is not None and why_row.get("first_shown_at") is None,
-                   "about": row is not None and e["about"] is not None and row.get("about_shown_at") is None}
-     return e
+     def _chat(self, prompt: str) -> dict:
++        """-> the parsed answer. The answering model (as LiteLLM reports it) goes to `self.last_model` and its
++        label to `self.last_provider` (from the `model` field, else LiteLLM's `x-litellm-model-api-base` header,
++        as the explainer does: LiteLLM may report the alias `home-ai` as the model, R4). The api base is a LAN
++        address, so only the label is kept. The return shape stays what overrides (backfill, tests) expect."""
+         body = {
+             "model": self.cfg.llm.model,
+             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
+@@ -73,7 +85,14 @@ class LlmSource:
+         r = httpx.post(self.cfg.urls.litellm.rstrip("/") + "/chat/completions", json=body,
+                        headers={"Authorization": f"Bearer {self.key}"}, timeout=self.cfg.llm.timeout_s)
+         r.raise_for_status()
+-        return json.loads(r.json()["choices"][0]["message"]["content"])
++        resp = r.json()
++        self.last_model = resp.get("model") if isinstance(resp.get("model"), str) else None
++        self.last_provider = model_label(self.last_model, r.headers.get("x-litellm-model-api-base"))
++        return json.loads(resp["choices"][0]["message"]["content"])
++
++    def cache_keys(self, prompt: str) -> list[str]:
++        """The cache keys to look under, in order (the model is part of the key, so a model switch asks afresh)."""
++        return ["llm:" + hashlib.sha256((self.cfg.llm.model + prompt).encode()).hexdigest()]
+ 
+     def suggestions(self, lane: str, profile: TasteProfile) -> tuple[list[dict], dict]:
+         """-> (resolved suggestions [{result, why, title, year}], stats)"""
+@@ -82,13 +101,22 @@ class LlmSource:
+             stats["error"] = "disabled"
+             return [], stats
+         prompt = build_prompt(lane, profile, self.cfg.llm.suggestions)
+-        ck = "llm:" + hashlib.sha256((self.cfg.llm.model + prompt).encode()).hexdigest()
+-        answer = self.db.cache_get(ck, 6 * 86400)
++        keys = self.cache_keys(prompt)
++        ck, answer = keys[0], None
++        for k in keys:                          # the first is today's model; overrides may add older ones
++            answer = self.db.cache_get(k, 6 * 86400)
++            if answer is not None:
++                ck = k
++                break
++        stats["model"] = "cached" if answer is not None else None
+         if answer is None:
+             for attempt in (1, 2):
+                 try:
+                     t = time.time()
++                    self.last_model = self.last_provider = None
+                     answer = self._chat(prompt)
++                    stats["model"] = self.last_model or "not reported"
++                    stats["provider"] = self.last_provider or model_label(self.last_model)
+                     log.info("llm %s: answered in %.0fs", lane, time.time() - t)
+                     break
+                 except (httpx.HTTPError, ValueError, KeyError) as e:
+diff --git a/src/recommender/model_labels.py b/src/recommender/model_labels.py
+index e87e0fb..c8a7d69 100644
+--- a/src/recommender/model_labels.py
++++ b/src/recommender/model_labels.py
+@@ -1,6 +1,6 @@
+-"""Which model answered, in words for the page (plan §2.4, E3.1). Labels only: nothing here is ever a request
+-target (every request names `explain.model`, `home-ai`; LiteLLM picks the provider). Kept out of client.py so
+-the client holds no model name but the configured one."""
++"""Which model answered, in words (plan §2.4, E3.1): for the why page (the explainer) and the engine's run
++report (T12). Labels only: nothing here is ever a request target (every request names `home-ai`; LiteLLM picks
++the provider). Kept out of the clients so they hold no model name but the configured one."""
+ 
+ from __future__ import annotations
+ 
+diff --git a/src/recommender/report.py b/src/recommender/report.py
+index 3ea66d6..543ce26 100644
+--- a/src/recommender/report.py
++++ b/src/recommender/report.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ from .config import Config
++from .model_labels import model_label
+ from .pipeline import LaneResult, quality_profile
+ 
+ LANE_TITLES = {"movie": "Movies", "tv": "TV", "anime_movie": "Anime Movies", "anime_tv": "Anime"}
+@@ -10,6 +11,14 @@ SRC = {"seed_recs": "recs", "discover": "disc", "new_release": "new", "trending"
+        "pin": "pin"}
  
  
-+def clean_note(note: str | None) -> str | None:
-+    """One line, at most 500 characters (E6.1); empty means no note."""
-+    text = " ".join((note or "").split())[:NOTE_MAX]
-+    return text or None
-+
-+
-+def explanations_context(db: DB, svc: Any, now: float) -> dict[str, Any]:  # noqa: C901
-+    """/explanations: today's units, per live run the follow-up line and X1, X2 and X2b over 4 weeks, the About
-+    switch and the Write-missing count."""
-+    since = now - RATES_DAYS * 86400
-+    r = store.rates(db.conn, since)
-+    units = r["units"]
-+    withheld = units.get("withheld", 0)
-+    written = withheld + units.get("ok", 0)             # X2's denominator: units that wrote something (T11 review)
-+    no_answer = units.get("no_answer", 0) + units.get("not_saved", 0)
-+    first = db.conn.execute("SELECT MIN(created_at) FROM explanation").fetchone()[0]
-+    runs = []
-+    for run in db.conn.execute(
-+            "SELECT id, finished_at FROM run r WHERE kind = 'run' AND status = 'ok' AND finished_at IS NOT NULL"
-+            " AND EXISTS (SELECT 1 FROM recommendation rec WHERE rec.run_id = r.id)"
-+            " ORDER BY finished_at DESC LIMIT 8"):
-+        picks = db.conn.execute("SELECT COUNT(*) FROM recommendation WHERE run_id = ?", (run["id"],)).fetchone()[0]
-+        ready = db.conn.execute(
-+            "SELECT COUNT(DISTINCT rec.id) FROM recommendation rec JOIN explanation e ON e.run_id = rec.run_id"
-+            " AND e.media_type = rec.media_type AND e.tmdb_id = rec.tmdb_id"
-+            " WHERE rec.run_id = ? AND e.why_status = 'ok' AND e.created_at <= ?",
-+            (run["id"], run["finished_at"] + X1_HOURS * 3600)).fetchone()[0]
-+        live = svc.followup(run["id"]) if svc is not None else None   # computed now, for every run (T11 review)
-+        stored = db.conn.execute("SELECT detail FROM run_followup WHERE run_id = ? AND kind = 'explain'",
-+                                 (run["id"],)).fetchone()
-+        line = live[1] if live else (stored[0] if stored else "no follow-up line (the explainer is off)")
-+        before = first is None or run["finished_at"] + X1_HOURS * 3600 < first
-+        runs.append({"id": run["id"], "day": _day(run["finished_at"]), "picks": picks, "ready": ready,
-+                     "x1": round(100 * ready / picks), "before": before, "line": line})
-+
-+    def share(a: int, b: int) -> str:
-+        return f"{a} of {b}" + (f" ({round(100 * a / b)}%)" if b else "")
-+    about_rate = r["about_flagged"] / r["about_shown"] if r["about_shown"] else 0.0
-+    return {"on": svc is not None,
-+            "today": store.units_today(db.conn, now), "limit": svc.cfg.explain.daily_limit if svc else None,
-+            "runs": runs,
-+            "x2_withheld": share(withheld, written), "no_answer": no_answer,
-+            "x2_flagged": share(r["why_flagged"], r["why_shown"]),
-+            "x2b": share(r["about_flagged"], r["about_shown"]),
-+            "x2b_warn": r["about_shown"] >= 5 and about_rate > X2B_WARN and bool(svc and svc.about_on()),
-+            "about_on": svc.about_on() if svc else None,
-+            "flags": [dict(f) for f in db.conn.execute(
-+                "SELECT f.part, f.note, f.created_at, e.run_id, e.media_type, e.tmdb_id FROM explanation_flag f"
-+                " JOIN explanation e ON e.id = f.explanation_id WHERE f.created_at >= ? ORDER BY f.id DESC LIMIT 20",
-+                (since,))],
-+            "missing": svc.missing_count() if svc else None, "days": RATES_DAYS}
-+
-+
- def mark_shown(svc: Any, e: dict[str, Any] | None, now: float) -> None:
-     """Best-effort: the first time a stored part is rendered (rates, X2b)."""
-     if not e or not e.get("ids"):
-@@ -193,7 +271,7 @@ def register(app, templates, db: DB, clock) -> None:
-         return templates.TemplateResponse(request, "_explanation.html",
-                                           {"e": {"state": "error", "message": message, "base": ""}}, status_code=status)
- 
--    def fragment(request: Request, svc, x, base, *, t0=None, just_queued=False):
-+    def fragment(request: Request, svc, x, base, *, t0=None, just_queued=False, notice=None):
-         now = clock()
-         if t0 is None or not math.isfinite(t0):
-             t0 = None
-@@ -211,6 +289,7 @@ def register(app, templates, db: DB, clock) -> None:
-             mark_shown(svc, e, now)
-         except Exception:
-             log.exception("explainer: first-shown time not recorded")
-+        e["notice"] = notice
-         return templates.TemplateResponse(request, "_explanation.html", {"e": e})
- 
-     def act(request: Request, x, base, action: str):
-@@ -263,3 +342,69 @@ def register(app, templates, db: DB, clock) -> None:
-                           response_class=HTMLResponse, name=f"explanation_{action}_rec")
-         app.add_api_route(f"/runs/{{run_id}}/why/{{media_type}}/{{tmdb_id}}/explanation/{action}", run_post,
-                           methods=["POST"], response_class=HTMLResponse, name=f"explanation_{action}_run")
-+
-+    # --- T11: flags, the About switch, write missing, the page ------------------------------------------
-+
-+    def pick_base(run_id: int, media_type: str, tmdb_id: int) -> tuple[dict[str, Any], str]:
-+        rec = db.conn.execute("SELECT id FROM recommendation WHERE run_id = ? AND media_type = ? AND tmdb_id = ?",
-+                              (run_id, media_type, tmdb_id)).fetchone()
-+        return from_rec(rec[0]) if rec else from_run(run_id, media_type, tmdb_id)
-+
-+    @app.post("/explanations/{explanation_id}/flag", response_class=HTMLResponse)
-+    def flag(request: Request, explanation_id: int = Path(ge=1, le=MAX_ID), part: str = Form(...),
-+             note: str = Form("")) -> Any:
-+        svc = service(request)
-+        if part not in ("why", "about"):
-+            raise HTTPException(422, "part must be why or about")
-+        row = db.conn.execute("SELECT id, run_id, media_type, tmdb_id, why_status, about_status FROM explanation"
-+                              " WHERE id = ?", (explanation_id,)).fetchone()
-+        if row is None or (part == "why" and row["why_status"] != "ok") or \
-+                (part == "about" and row["about_status"] not in ("ok", "unknown_film")):
-+            return error(request, "That part isn't shown, so it can't be flagged.", 404)
-+        text = clean_note(note)
-+        x, base = pick_base(row["run_id"], row["media_type"], row["tmdb_id"])
-+        try:
-+            svc.store.write_now(lambda c: store.add_flag(c, explanation_id, part, text, clock()), busy_ms=2000)
-+        except sqlite3.OperationalError as err:
-+            if not is_busy(err):
-+                raise
-+            # the text and the form stay; nothing was saved (checklist T32)
-+            return fragment(request, svc, x, base,
-+                            notice="The database is busy (probably the Monday run): the flag wasn't saved. Try again.")
-+        log.info("explainer: owner flagged the %s part of explanation %s", part, explanation_id)
-+        return fragment(request, svc, x, base)
-+
-+    @app.post("/explanations/about")
-+    def about_switch(request: Request, on: str = Form(...)) -> Any:
-+        svc = service(request)
-+        if on not in ("on", "off"):
-+            raise HTTPException(422, "on or off")
-+        try:
-+            svc.set_about(on == "on")
-+        except sqlite3.OperationalError as err:
-+            if not is_busy(err):
-+                raise
-+            return RedirectResponse("/explanations?done=busy", status_code=303)
-+        return RedirectResponse(f"/explanations?done=about_{on}", status_code=303)
-+
-+    @app.post("/explanations/write-missing")
-+    def write_missing(request: Request) -> Any:
-+        svc = service(request)
-+        r = svc.write_missing()
-+        log.info("explainer: owner queued %s missing explanations (%s over today's limit)", r["queued"], r["over_limit"])
-+        return RedirectResponse(f"/explanations?done=queued&n={r['queued']}&over={r['over_limit']}", status_code=303)
-+
-+    DONE = {"about_on": "The About part is on. Picks written while it was off get one when rewritten or when their"
-+                        " facts change.", "about_off": "The About part is off (stored ones are hidden too).",
-+            "busy": "The database is busy (probably the Monday run): nothing was changed. Try again in a minute."}
-+
-+    @app.get("/explanations")
-+    def explanations_page(request: Request, done: str = "", n: int = Query(0, ge=0, le=MAX_ID),
-+                          over: int = Query(0, ge=0, le=MAX_ID)) -> Any:
-+        svc = getattr(request.app.state, "explainer", None)
-+        ctx = explanations_context(db, svc, clock())
-+        if done == "queued":
-+            ctx["done"] = f"Queued {n} explanation(s)." + (f" {over} more are over today's limit." if over else "")
-+        else:
-+            ctx["done"] = DONE.get(done)
-+        return templates.TemplateResponse(request, "explanations.html", ctx)
-diff --git a/src/recommender/explainer/service.py b/src/recommender/explainer/service.py
-index 7999cf5..95e6f5e 100644
---- a/src/recommender/explainer/service.py
-+++ b/src/recommender/explainer/service.py
-@@ -370,8 +370,9 @@ class ExplainService:
- 
-     # --- bulk and switches ------------------------------------------------------------------------------
- 
--    def write_missing(self, origin: str = "backfill") -> dict[str, int]:
--        """Queue every live pick without an explanation (newest run first), at most today's remaining units."""
-+    def _missing(self) -> tuple[list[Key], list[Key], int]:
-+        """Live picks with no explanation row (newest run first), those not already queued, and today's room:
-+        the one selection behind both the /explanations count and the button (T11 review)."""
-         left = max(0, self.cfg.explain.daily_limit - store.units_today(self.db.conn, self.clock()) - self.queued())
-         missing = [tuple(r) for r in self.db.conn.execute(
-             "SELECT rec.run_id, rec.media_type, rec.tmdb_id FROM recommendation rec JOIN run r ON r.id = rec.run_id"
-@@ -379,6 +380,17 @@ class ExplainService:
-             " AND e.media_type = rec.media_type AND e.tmdb_id = rec.tmdb_id)"
-             " ORDER BY r.started_at DESC, rec.lane, rec.score DESC, rec.id")]
-         todo = [k for k in missing if not ((j := self.job(*k)) and j.state in ("queued", "writing"))]
-+        return missing, todo, left
-+
-+    def missing_count(self) -> dict[str, int]:
-+        """What "Write missing explanations now" would queue, without queueing (the /explanations page's count)."""
-+        missing, todo, left = self._missing()
-+        return {"missing": len(missing), "queued": len(missing) - len(todo), "would_queue": min(left, len(todo)),
-+                "left_today": left, "limit_caps": len(todo) > left}
-+
-+    def write_missing(self, origin: str = "backfill") -> dict[str, int]:
-+        """Queue every live pick without an explanation (newest run first), at most today's remaining units."""
-+        missing, todo, left = self._missing()
-         for key in todo[:left]:
-             self.request(*key, origin=origin)
-         return {"missing": len(missing), "queued": min(left, len(todo)), "over_limit": max(0, len(todo) - left)}
-diff --git a/src/recommender/explainer/store.py b/src/recommender/explainer/store.py
-index 76f123f..836fde7 100644
---- a/src/recommender/explainer/store.py
-+++ b/src/recommender/explainer/store.py
-@@ -107,15 +107,17 @@ def rates(conn: sqlite3.Connection, since: float) -> dict[str, Any]:
-                                            " GROUP BY outcome", (since,))}
-     shown_why = conn.execute("SELECT COUNT(*) FROM explanation WHERE why_status = 'ok' AND first_shown_at >= ?",
-                              (since,)).fetchone()[0]
--    shown_about = conn.execute("SELECT COUNT(*) FROM explanation WHERE about_status = 'ok' AND about_shown_at >= ?",
--                               (since,)).fetchone()[0]
-+    # About parts shown include "the model has no description" (unknown_film): the page shows and flags those too
-+    shown_about = conn.execute("SELECT COUNT(*) FROM explanation WHERE about_status IN ('ok', 'unknown_film')"
-+                               " AND about_shown_at >= ?", (since,)).fetchone()[0]
-     # the same population as "shown": a part's flags count only for parts shown since the cutoff, once each
-     why_flagged = conn.execute(
-         "SELECT COUNT(DISTINCT f.explanation_id) FROM explanation_flag f JOIN explanation e ON e.id = f.explanation_id"
-         " WHERE f.part = 'why' AND e.why_status = 'ok' AND e.first_shown_at >= ?", (since,)).fetchone()[0]
-     about_flagged = conn.execute(
-         "SELECT COUNT(DISTINCT f.explanation_id) FROM explanation_flag f JOIN explanation e ON e.id = f.explanation_id"
--        " WHERE f.part = 'about' AND e.about_status = 'ok' AND e.about_shown_at >= ?", (since,)).fetchone()[0]
-+        " WHERE f.part = 'about' AND e.about_status IN ('ok', 'unknown_film') AND e.about_shown_at >= ?",
-+        (since,)).fetchone()[0]
-     return {"units": by, "why_shown": shown_why, "why_flagged": why_flagged,
-             "about_shown": shown_about, "about_flagged": about_flagged}
- 
-diff --git a/tests/test_explain_batch.py b/tests/test_explain_batch.py
-index f21db6f..09a5fab 100644
---- a/tests/test_explain_batch.py
-+++ b/tests/test_explain_batch.py
-@@ -416,7 +416,7 @@ def test_run_page_with_and_without_followup(env):
-     from test_web_picks import client_for
-     d, run, live = env
-     _, client = client_for(Path(d.path).parent, d)
--    assert "Explanations" not in client.get(f"/runs/{run}").text
-+    assert "<dt>Explanations</dt>" not in client.get(f"/runs/{run}").text      # (the nav link has the word)
-     d.conn.execute("INSERT INTO run_followup (run_id, kind, status, detail, at) VALUES (?, 'explain', 'partial',"
-                    " '5 of 7 written; 2 not: <b>x</b>', 1)", (run,))
-     d.conn.commit()
-diff --git a/tests/test_web_explain.py b/tests/test_web_explain.py
-index c42bb49..e244d34 100644
---- a/tests/test_web_explain.py
-+++ b/tests/test_web_explain.py
-@@ -680,3 +680,651 @@ def test_phone_width_with_an_explanation(tmp_path):
-     assert 'name="viewport" content="width=device-width' in page
-     css = c.get("/static/console.css").text
-     assert ".explanation .why, .explanation .about { max-width: 70ch; }" in css     # wraps, never a fixed width
-+
-+
-+# --- pick-explainer T11: flags, Rewrite, the About switch and /explanations ------------------------------
-+
-+def flag(app, c, eid, part, note=""):
-+    return c.post(f"/explanations/{eid}/flag", data={"part": part, "note": note},
-+                  headers={"Origin": BASE, "X-CSRF-Token": app.state.csrf.issue()})
-+
-+
-+def form_post(app, c, url, data=None):
-+    return c.post(url, data={**(data or {}), "csrf_token": app.state.csrf.issue()}, headers={"Origin": BASE},
-+                  follow_redirects=False)
-+
-+
-+def test_flag_part_with_note_stored(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
-+    resp = flag(app, c, eid, "why", "the seed link is wrong")
-+    assert resp.status_code == 200 and "Flagged by you" in resp.text
-+    f = d.conn.execute("SELECT explanation_id, part, note FROM explanation_flag").fetchone()
-+    assert tuple(f) == (eid, "why", "the seed link is wrong")
-+    row = d.conn.execute("SELECT why_text, why_label, facts_hash FROM explanation WHERE id = ?", (eid,)).fetchone()
-+    assert all(row)                                                 # stored with the text, model label and facts
-+
-+
-+def test_flag_about_part(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
-+    s = section(flag(app, c, eid, "about").text)
-+    about = s.split("<h2>Why it was picked</h2>")[0]
-+    assert "Flagged by you" in about and "Flagged by you" not in s.split("<h2>Why it was picked</h2>")[1]
-+    assert d.conn.execute("SELECT part, note FROM explanation_flag").fetchone()[:] == ("about", None)
-+
-+
-+def test_flagged_mark_until_rewrite(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
-+    flag(app, c, eid, "why")
-+    assert "Flagged by you" in section(c.get(f"/picks/{r['id']}").text)
-+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
-+    app.state.explainer.work_pass()
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "Flagged by you" not in s and "Flag as wrong" in s           # the newer row isn't flagged
-+
-+
-+def test_flag_targets_the_shown_why_row(tmp_path):
-+    """A withheld rewrite shows the earlier ok text: its flag goes on that row, not the withheld one (T8 note)."""
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("bad")))
-+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
-+    app.state.explainer.work_pass()
-+    ok_id = d.conn.execute("SELECT id FROM explanation WHERE why_status = 'ok'").fetchone()[0]
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert f'hx-post="/explanations/{ok_id}/flag"' in s
-+
-+
-+def test_rewrite_limited(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=2)
-+    r = write_now(app, d)                                            # unit 1
-+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
-+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")            # one per pick at a time (deduplicated)
-+    app.state.explainer.work_pass()                                  # unit 2
-+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
-+    app.state.explainer.work_pass()                                  # over the limit
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation").fetchone()[0] == 2
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_attempt").fetchone()[0] == 2
-+    assert app.state.explainer.job(r["run_id"], r["media_type"], r["tmdb_id"]).state == "limit"
-+
-+
-+def test_rewrite_without_answer_says_so(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("down")))
-+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
-+    app.state.explainer.work_pass()
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert 'class="why"' in s and "The rewrite got no answer from the model" in s and "Try again" in s
-+
-+
-+def test_about_switch_kv_roundtrip(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    page = c.get("/explanations").text
-+    assert "The About part is <strong>on</strong>" in page
-+    resp = form_post(app, c, "/explanations/about", {"on": "off"})
-+    assert resp.status_code == 303 and resp.headers["location"] == "/explanations?done=about_off"
-+    assert d.conn.execute("SELECT value FROM kv WHERE key = 'explain_about'").fetchone()[0] == "off"
-+    assert "The About part is <strong>off</strong>" in c.get("/explanations?done=about_off").text
-+    form_post(app, c, "/explanations/about", {"on": "on"})
-+    assert app.state.explainer.about_on()
-+    assert form_post(app, c, "/explanations/about", {"on": "maybe"}).status_code == 422
-+
-+
-+def test_write_missing_button_queues_and_shows_count(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=3)
-+    n = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
-+    page = c.get("/explanations").text
-+    assert f"{n} live pick(s) have no explanation yet; this would queue 3 now" in page
-+    assert "Write missing explanations now" in page
-+    resp = form_post(app, c, "/explanations/write-missing")
-+    assert resp.status_code == 303 and "n=3" in resp.headers["location"]
-+    assert app.state.explainer.queued() == 3
-+    assert f"Queued 3 explanation(s). {n - 3} more are over today" in c.get(resp.headers["location"]).text
-+
-+
-+def test_rates_x1_x2_x2b(tmp_path):
-+    from recommender.explainer import store
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    d.conn.execute("UPDATE run SET status = 'ok', finished_at = ? WHERE id = ?", (time.time() - 600, run))
-+    d.conn.commit()
-+    svc = app.state.explainer
-+    recs = d.conn.execute("SELECT id, run_id, media_type, tmdb_id FROM recommendation ORDER BY id").fetchall()
-+    for x in recs[:2]:
-+        svc.request(x["run_id"], x["media_type"], x["tmdb_id"])
-+    svc.work_pass()
-+    for x in recs[:2]:
-+        c.get(f"/picks/{x['id']}")                                   # shown (first_shown_at)
-+    eid = d.conn.execute("SELECT id FROM explanation ORDER BY id").fetchone()[0]
-+    flag(app, c, eid, "why")
-+    flag(app, c, eid, "about")
-+    page = c.get("/explanations").text
-+    n = len(recs)
-+    assert f"2 of {n} ({round(200 / n)}%)" in page                  # X1: ready within 2 h
-+    assert "Why parts flagged as wrong (X2): 1 of 2 (50%)" in page
-+    assert "About parts flagged as wrong (X2b): 1 of 2 (50%)" in page
-+    assert "Withheld by the checks (X2): 0 of 2" in page
-+
-+
-+def test_x2b_warning_above_one_in_five(tmp_path):
-+    from recommender.console.views_explain import explanations_context
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    svc = app.state.explainer
-+    for x in d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation").fetchall()[:6]:
-+        svc.request(*x)
-+    svc.work_pass()
-+    ids = [r[0] for r in d.conn.execute("SELECT id FROM explanation")]
-+    d.conn.execute("UPDATE explanation SET about_shown_at = ?", (time.time(),))
-+    for i in ids[:2]:
-+        d.conn.execute("INSERT INTO explanation_flag (explanation_id, part, note, created_at) VALUES (?, 'about', NULL, ?)",
-+                       (i, time.time()))
-+    d.conn.commit()
-+    assert explanations_context(d, svc, time.time())["x2b_warn"]
-+
-+
-+def test_usage_today_shown(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=50)
-+    write_now(app, d)
-+    assert "Today: 1 of 50 explanations used." in c.get("/explanations").text
-+
-+
-+def test_explanations_page_with_the_explainer_off(tmp_path):
-+    from test_web import _cfg as cfg_off
-+    d, run, live = recorded_run(tmp_path)
-+    app, _s, _h = build(cfg_off(tmp_path), _secrets(), d)
-+    c = TestClient(app, base_url=BASE)
-+    page = c.get("/explanations")
-+    assert page.status_code == 200 and "The explainer is off" in page.text
-+    assert form_post(app, c, "/explanations/write-missing").status_code == 404
-+
-+
-+def test_note_one_line_500_chars(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    write_now(app, d)
-+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
-+    flag(app, c, eid, "why", "line one\nline two\r\n" + "x" * 600)
-+    note = d.conn.execute("SELECT note FROM explanation_flag").fetchone()[0]
-+    assert "\n" not in note and len(note) == 500 and note.startswith("line one line two x")
-+    assert flag(app, c, eid, "nonsense").status_code == 422
-+    assert flag(app, c, 999999, "why").status_code == 404
-+
-+
-+def test_flag_requires_csrf(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    write_now(app, d)
-+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
-+    assert c.post(f"/explanations/{eid}/flag", data={"part": "why"}, headers={"Origin": BASE}).status_code == 403
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
-+
-+
-+def _non_v6(d):
-+    skip = {"explanation", "explanation_flag", "explanation_attempt", "sqlite_sequence"}
-+    out = {}
-+    for (t,) in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'"):
-+        if t in skip:
-+            continue
-+        rows = d.conn.execute(f"SELECT * FROM {t} ORDER BY rowid").fetchall()
-+        out[t] = [tuple(r) for r in rows if not (t == "kv" and r[0] == "explain_about")]
-+    return out
-+
-+
-+def test_controls_change_no_other_table(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    before = _non_v6(d)
-+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
-+    flag(app, c, eid, "why", "wrong")
-+    flag(app, c, eid, "about")
-+    form_post(app, c, "/explanations/about", {"on": "off"})
-+    form_post(app, c, "/explanations/about", {"on": "on"})
-+    form_post(app, c, "/explanations/write-missing")
-+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
-+    app.state.explainer.work_pass()
-+    assert _non_v6(d) == before                                     # E6.3: picks, scores, rules, viewers untouched
-+
-+
-+# --- T11 tester probes ------------------------------------------------------------------------------------
-+
-+def _eid(d):
-+    return d.conn.execute("SELECT id FROM explanation ORDER BY id").fetchone()[0]
-+
-+
-+def test_flag_busy_database_error_fragment_nothing_saved(tmp_path):
-+    import sqlite3
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    write_now(app, d)
-+    eid = _eid(d)
-+
-+    def busy(fn, busy_ms=None):
-+        raise sqlite3.OperationalError("database is locked")
-+    app.state.explainer.store.write_now = busy
-+    resp = flag(app, c, eid, "why", "wrong")
-+    assert resp.status_code == 200 and "the flag wasn&#39;t saved" in resp.text and 'id="explanation"' in resp.text
-+    assert "Flagged by you" not in resp.text
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
-+
-+
-+def test_flag_non_busy_operational_error_is_not_swallowed(tmp_path):
-+    import sqlite3
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    write_now(app, d)
-+    eid = _eid(d)
-+
-+    def broken(fn, busy_ms=None):
-+        raise sqlite3.OperationalError("no such table: explanation_flag")
-+    app.state.explainer.store.write_now = broken
-+    cl = TestClient(app, base_url=BASE, raise_server_exceptions=False)
-+    resp = cl.post(f"/explanations/{eid}/flag", data={"part": "why"},
-+                   headers={"Origin": BASE, "X-CSRF-Token": app.state.csrf.issue()})
-+    assert resp.status_code == 500 and "no such table" not in resp.text      # not shown as "busy"; no detail leaks
-+
-+
-+def test_flag_dry_run_pick_fragment_uses_runs_base(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, kind="dry-run", recs=False)
-+    p = live[0].picks[0].c
-+    base = f"/runs/{run}/why/{p.media_type}/{p.tmdb_id}"
-+    post(app, c, f"{base}/explanation/write")
-+    app.state.explainer.work_pass()
-+    eid = _eid(d)
-+    resp = flag(app, c, eid, "why", "no")
-+    assert resp.status_code == 200 and "Flagged by you" in resp.text
-+    # the About flag form (still unflagged) posts to the flag route; the Rewrite button uses the /runs base
-+    assert f'hx-post="{base}/explanation/rewrite"' in resp.text and "/picks/" not in resp.text
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 1
-+
-+
-+def test_two_flags_on_the_same_part_count_once(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    c.get(f"/picks/{r['id']}")
-+    eid = _eid(d)
-+    assert flag(app, c, eid, "why", "a").status_code == 200
-+    assert flag(app, c, eid, "why", "b").status_code == 200           # form is gone in the UI, but a replay is safe
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 2
-+    page = c.get("/explanations").text
-+    assert "Why parts flagged as wrong (X2): 1 of 1 (100%)" in page   # one explanation, not two flags
-+
-+
-+def test_note_unicode_kept_and_whitespace_only_is_none(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    write_now(app, d)
-+    eid = _eid(d)
-+    flag(app, c, eid, "why", "wrong: é中文 \U0001F3AC")
-+    flag(app, c, eid, "about", " \t\n  \r\n ")
-+    notes = {r[0]: r[1] for r in d.conn.execute("SELECT part, note FROM explanation_flag")}
-+    assert notes["why"] == "wrong: é中文 \U0001F3AC" and notes["about"] is None
-+    # 500 characters, not bytes
-+    flag(app, c, eid, "why", "é" * 700)
-+    assert d.conn.execute("SELECT note FROM explanation_flag ORDER BY id DESC LIMIT 1").fetchone()[0] == "é" * 500
-+
-+
-+def test_clean_note_unit():
-+    from recommender.console.views_explain import clean_note
-+    assert clean_note(None) is None and clean_note("") is None and clean_note("  \n ") is None
-+    assert clean_note(" a \n b ") == "a b" and len(clean_note("y" * 501)) == 500
-+
-+
-+def test_explanations_page_no_runs_at_all(tmp_path):
-+    from recommender.db import DB
-+    cfg = _cfg(tmp_path)
-+    cfg.explain.enabled = True
-+    cfg.urls.litellm = "http://litellm.test/v1"
-+    app, _s, _h = build(cfg, _secrets().model_copy(update={"litellm_api_key": "k"}), DB(tmp_path / "empty.db"))
-+    c = TestClient(app, base_url=BASE)
-+    page = c.get("/explanations")
-+    assert page.status_code == 200 and "No live runs with picks yet." in page.text
-+    assert "0 live pick(s) have no explanation yet." in page.text
-+    assert "Write missing explanations now" not in page.text           # nothing missing: no button
-+    assert "0 of 0" in page.text                                       # no division by zero in the rates
-+
-+
-+def test_explanations_page_runs_without_picks_skipped(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, recs=False)
-+    d.conn.execute("UPDATE run SET finished_at = ? WHERE id = ?", (time.time() - 600, run))
-+    d.conn.commit()
-+    other = d.start_run("run")
-+    d.finish_run(other, "ok")
-+    page = c.get("/explanations")
-+    assert page.status_code == 200 and "No live runs with picks yet." in page.text
-+
-+
-+def test_explanations_page_phone_width(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    d.conn.execute("UPDATE run SET finished_at = ? WHERE id = ?", (time.time() - 600, run))
-+    d.conn.commit()
-+    page = c.get("/explanations").text
-+    assert 'name="viewport" content="width=device-width' in page
-+    assert '<div class="scroll"><table>' in page                      # the wide table scrolls, not the page
-+    assert 'href="/explanations">Explanations</a>' in page            # nav link
-+    assert "style=" not in page and "<script" not in page.replace('<script src="/static/', "")
-+
-+
-+def _live_ok_run(d, run, age=600):
-+    d.conn.execute("UPDATE run SET status = 'ok', finished_at = ? WHERE id = ?", (time.time() - age, run))
-+    d.conn.commit()
-+
-+
-+def test_x1_counts_only_explanations_within_two_hours(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    _live_ok_run(d, run)
-+    svc = app.state.explainer
-+    recs = d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation ORDER BY id").fetchall()
-+    for x in recs[:3]:
-+        svc.request(*x)
-+    svc.work_pass()
-+    ids = [r[0] for r in d.conn.execute("SELECT id FROM explanation ORDER BY id")]
-+    fin = d.conn.execute("SELECT finished_at FROM run WHERE id = ?", (run,)).fetchone()[0]
-+    d.conn.execute("UPDATE explanation SET created_at = ? WHERE id = ?", (fin + 7200 + 60, ids[0]))   # late
-+    d.conn.execute("UPDATE explanation SET created_at = ? WHERE id = ?", (fin + 7200 - 60, ids[1]))   # on time
-+    d.conn.execute("UPDATE explanation SET created_at = ? WHERE id = ?", (fin - 5, ids[2]))           # before the end
-+    d.conn.commit()
-+    n = len(recs)
-+    assert f"2 of {n} ({round(200 / n)}%)" in c.get("/explanations").text
-+
-+
-+def test_x1_ignores_withheld_and_dry_run(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    _live_ok_run(d, run)
-+    svc = app.state.explainer
-+    svc.request(*d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation").fetchone())
-+    svc.work_pass()
-+    d.conn.execute("UPDATE explanation SET why_status = 'withheld'")
-+    d.conn.commit()
-+    n = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
-+    assert f"0 of {n} (0%)" in c.get("/explanations").text
-+
-+
-+def test_x2_withheld_share_uses_attempts_in_28_day_window(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    now = time.time()
-+    cols = [r[1] for r in d.conn.execute("PRAGMA table_info(explanation_attempt)")]
-+    assert "outcome" in cols and "at" in cols
-+    def att(outcome, at):
-+        vals = {"outcome": outcome, "at": at}
-+        for r in d.conn.execute("PRAGMA table_info(explanation_attempt)"):
-+            if r[1] not in vals and r[3] and r[4] is None and not r[5]:
-+                vals[r[1]] = {"INTEGER": 0, "REAL": 0, "TEXT": "x"}.get(r[2].upper(), "x")
-+        d.conn.execute(f"INSERT INTO explanation_attempt ({','.join(vals)}) VALUES ({','.join('?' * len(vals))})",
-+                       tuple(vals.values()))
-+    for _ in range(2):
-+        att("withheld", now - 86400)                     # in the window
-+    for _ in range(2):
-+        att("ok", now - 86400)
-+    for _ in range(10):
-+        att("withheld", now - 40 * 86400)                # out of the window: must not count
-+        att("ok", now - 40 * 86400)
-+    d.conn.commit()
-+    assert "Withheld by the checks (X2): 2 of 4 (50%)" in c.get("/explanations").text
-+
-+
-+def test_write_missing_nothing_missing_shows_no_button(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=100)
-+    svc = app.state.explainer
-+    for x in d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation").fetchall():
-+        svc.request(*x)
-+    svc.work_pass()
-+    page = c.get("/explanations").text
-+    assert "0 live pick(s) have no explanation yet." in page
-+    assert "Write missing explanations now" not in page
-+    resp = form_post(app, c, "/explanations/write-missing")             # a stale form still does nothing harmful
-+    assert resp.status_code == 303 and "n=0" in resp.headers["location"]
-+    assert app.state.explainer.queued() == 0
-+
-+
-+def test_write_missing_button_hidden_when_limit_exhausted(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=1)
-+    write_now(app, d)                                                   # the limit is used up
-+    page = c.get("/explanations").text
-+    assert "have no explanation yet; this would queue 0 now" in page and "Write missing explanations now" not in page
-+
-+
-+def test_about_switch_busy_database(tmp_path):
-+    import sqlite3
-+    d, run, live, app, c, model = make_app(tmp_path)
-+
-+    def busy(fn, busy_ms=None):
-+        raise sqlite3.OperationalError("database is locked")
-+    app.state.explainer.store.write_now = busy
-+    resp = form_post(app, c, "/explanations/about", {"on": "off"})
-+    assert resp.status_code == 303 and resp.headers["location"] == "/explanations?done=busy"
-+    assert "nothing was changed" in c.get(resp.headers["location"]).text
-+    assert d.conn.execute("SELECT COUNT(*) FROM kv WHERE key = 'explain_about'").fetchone()[0] == 0
-+    assert app.state.explainer.about_on()                               # fails safe: unchanged
-+
-+
-+def test_about_switch_non_busy_error_not_swallowed(tmp_path):
-+    import sqlite3
-+    d, run, live, app, c, model = make_app(tmp_path)
-+
-+    def broken(fn, busy_ms=None):
-+        raise sqlite3.OperationalError("disk I/O error")
-+    app.state.explainer.store.write_now = broken
-+    cl = TestClient(app, base_url=BASE, raise_server_exceptions=False)
-+    resp = cl.post("/explanations/about", data={"on": "off", "csrf_token": app.state.csrf.issue()},
-+                   headers={"Origin": BASE}, follow_redirects=False)
-+    assert resp.status_code == 500
-+
-+
-+def test_about_off_hides_stored_about_on_why_page(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    assert "About the film" in c.get(f"/picks/{r['id']}").text
-+    form_post(app, c, "/explanations/about", {"on": "off"})
-+    assert "About the film" not in section(c.get(f"/picks/{r['id']}").text)
-+
-+
-+def test_every_new_post_requires_csrf_and_origin(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    write_now(app, d)
-+    eid = _eid(d)
-+    before = _non_v6(d)
-+    reqs = [(f"/explanations/{eid}/flag", {"part": "why"}), ("/explanations/about", {"on": "off"}),
-+            ("/explanations/write-missing", {})]
-+    for url, data in reqs:
-+        assert c.post(url, data=data, headers={"Origin": BASE}, follow_redirects=False).status_code == 403, url
-+        bad = c.post(url, data={**data, "csrf_token": "forged"}, headers={"Origin": BASE},
-+                     follow_redirects=False)
-+        assert bad.status_code == 403, url
-+        evil = c.post(url, data={**data, "csrf_token": app.state.csrf.issue()},
-+                      headers={"Origin": "http://evil.test"}, follow_redirects=False)
-+        assert evil.status_code == 403, url
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
-+    assert app.state.explainer.about_on() and app.state.explainer.queued() == 0
-+    assert _non_v6(d) == before
-+
-+
-+def test_get_explanations_has_no_side_effects(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    write_now(app, d)
-+    snap = [tuple(r) for r in d.conn.execute("SELECT * FROM explanation")], app.state.explainer.queued()
-+    c.get("/explanations?done=queued&n=5&over=2")
-+    assert ([tuple(r) for r in d.conn.execute("SELECT * FROM explanation")], app.state.explainer.queued()) == snap
-+    assert c.get("/explanations?n=-1").status_code == 422
-+    assert "<script>" not in c.get("/explanations?done=%3Cscript%3E").text
-+
-+
-+def test_rewrite_failed_state_shown_but_not_over_a_current_ok_when_succeeded(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("down")))
-+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
-+    app.state.explainer.work_pass()
-+    assert "rewrite got no answer" in c.get(f"/picks/{r['id']}").text
-+    app.state.explainer.llm = LiteLlm("http://litellm.test/v1", "k", "home-ai", transport=httpx.MockTransport(Model("good")))
-+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
-+    app.state.explainer.work_pass()
-+    assert "rewrite got no answer" not in c.get(f"/picks/{r['id']}").text
-+
-+
-+# --- T11 review --------------------------------------------------------------------------------------------
-+
-+def test_rewrite_refused_by_the_limit_says_so(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, daily_limit=1)
-+    r = write_now(app, d)                                            # the day's only unit
-+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
-+    app.state.explainer.work_pass()
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "Today's limit of 1 explanations is used up, so the rewrite wasn't written" in s
-+    assert 'class="why"' in s and "/explanation/rewrite" not in s     # no dead Rewrite button today
-+
-+
-+def test_x2b_warning_on_the_page_and_its_boundaries(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    svc = app.state.explainer
-+    for x in d.conn.execute("SELECT run_id, media_type, tmdb_id FROM recommendation").fetchall()[:6]:
-+        svc.request(*x)
-+    svc.work_pass()
-+    ids = [r[0] for r in d.conn.execute("SELECT id FROM explanation ORDER BY id")]
-+    now = time.time()
-+
-+    def setup(shown, flagged):
-+        d.conn.execute("DELETE FROM explanation_flag")
-+        d.conn.execute("UPDATE explanation SET about_shown_at = NULL")
-+        for i in ids[:shown]:
-+            d.conn.execute("UPDATE explanation SET about_shown_at = ? WHERE id = ?", (now, i))
-+        for i in ids[:flagged]:
-+            d.conn.execute("INSERT INTO explanation_flag (explanation_id, part, note, created_at) VALUES (?, 'about', NULL, ?)",
-+                           (i, now))
-+        d.conn.commit()
-+        return "consider turning the About part off" in c.get("/explanations").text
-+    assert setup(5, 1) is False                                       # 1 in 5 exactly: no warning
-+    assert setup(5, 2) is True
-+    assert setup(4, 4) is False                                       # fewer than 5 shown: no warning even at 100%
-+    svc.set_about(False)
-+    assert setup(5, 2) is False                                       # About already off: no advice to turn it off
-+
-+
-+def test_owner_posts_404_when_the_explainer_is_off(tmp_path):
-+    from test_web import _cfg as cfg_off
-+    d, run, live = recorded_run(tmp_path)
-+    app, _s, _h = build(cfg_off(tmp_path), _secrets(), d)
-+    c = TestClient(app, base_url=BASE)
-+    assert form_post(app, c, "/explanations/about", {"on": "off"}).status_code == 404
-+    assert c.post("/explanations/1/flag", data={"part": "why"},
-+                  headers={"Origin": BASE, "X-CSRF-Token": app.state.csrf.issue()}).status_code == 404
-+
-+
-+def test_controls_take_effect_and_change_no_other_table(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    before = _non_v6(d)
-+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
-+    flag(app, c, eid, "why", "wrong")
-+    flag(app, c, eid, "about")
-+    form_post(app, c, "/explanations/about", {"on": "off"})
-+    assert d.conn.execute("SELECT value FROM kv WHERE key = 'explain_about'").fetchone()[0] == "off"
-+    form_post(app, c, "/explanations/about", {"on": "on"})
-+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
-+    app.state.explainer.work_pass()
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 2
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation").fetchone()[0] == 2     # the rewrite's new row
-+    assert _non_v6(d) == before
-+
-+
-+def test_flag_busy_keeps_the_text_and_the_form(tmp_path, monkeypatch):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    write_now(app, d)
-+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
-+    svc = app.state.explainer
-+    real = svc.store.write_now
-+
-+    def busy_flag(fn, busy_ms=None):
-+        if busy_ms == 2000:
-+            import sqlite3
-+            raise sqlite3.OperationalError("database is locked")
-+        return real(fn, busy_ms)
-+    monkeypatch.setattr(svc.store, "write_now", busy_flag)
-+    resp = flag(app, c, eid, "why", "x")
-+    assert resp.status_code == 200 and "the flag wasn&#39;t saved" in resp.text
-+    assert 'class="why"' in resp.text and "Flag as wrong" in resp.text
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
-+
-+
-+def test_x2_withheld_share_counts_written_units_only(tmp_path):
-+    from recommender.console.views_explain import explanations_context
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    now = time.time()
-+    for outcome, n in (("ok", 2), ("withheld", 2), ("no_answer", 6)):
-+        for _ in range(n):
-+            d.conn.execute("INSERT INTO explanation_attempt (at, run_id, media_type, tmdb_id, origin, outcome)"
-+                           " VALUES (?, ?, 'movie', 1, 'batch', ?)", (now, run, outcome))
-+    d.conn.commit()
-+    ctx = explanations_context(d, app.state.explainer, now)
-+    assert ctx["x2_withheld"] == "2 of 4 (50%)" and ctx["no_answer"] == 6
-+    assert "(6 more got no answer or weren't saved)" in c.get("/explanations").text
-+
-+
-+def test_run_line_computed_for_runs_without_a_followup_row(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    d.conn.execute("UPDATE run SET status = 'ok', finished_at = ? WHERE id = ?", (time.time() - 30 * 86400, run))
-+    d.conn.commit()
-+    app.state.explainer.write_missing()
-+    app.state.explainer.work_pass()
-+    n = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
-+    page = c.get("/explanations").text
-+    assert f"{n} of {n} written" in page and "no explanations recorded" not in page
-+    assert "before the explainer" in page                             # a pre-launch run's X1 isn't read as 0%
-+
-+
-+def test_write_missing_count_after_queueing_blames_nothing(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    n = d.conn.execute("SELECT COUNT(*) FROM recommendation").fetchone()[0]
-+    form_post(app, c, "/explanations/write-missing")
-+    page = c.get("/explanations").text
-+    assert f"{n} live pick(s) have no explanation yet, {n} of them already queued." in page
-+    assert "today's limit leaves" not in page
-+
-+
-+def test_no_flag_forms_while_polling(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    frag = post(app, c, f"/picks/{r['id']}/explanation/rewrite").text    # polling over the old text
-+    assert "hx-get" in frag and "Flag as wrong" not in frag
-+
-+
-+def test_flag_refused_for_parts_not_shown(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path, mode="bad")
-+    write_now(app, d)
-+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
-+    assert flag(app, c, eid, "why").status_code == 404                 # a withheld why part isn't shown
-+    app.state.explainer.set_about(False)
-+    d.conn.execute("UPDATE explanation SET about_status = 'off'")
-+    d.conn.commit()
-+    assert flag(app, c, eid, "about").status_code == 404
-+    assert d.conn.execute("SELECT COUNT(*) FROM explanation_flag").fetchone()[0] == 0
-+
-+
-+def test_recent_flags_listed_with_notes(tmp_path):
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    write_now(app, d)
-+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
-+    flag(app, c, eid, "why", "the link is backwards")
-+    assert "the link is backwards" in c.get("/explanations").text
-+
-+
-+def test_rewrite_not_saved_is_worded_as_ours(tmp_path, monkeypatch):
-+    from recommender.explainer import service as service_mod
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    r = write_now(app, d)
-+    monkeypatch.setattr(service_mod.ExplainService, "_write", lambda self, *a, **k: ("no_answer", "not_saved"))
-+    post(app, c, f"/picks/{r['id']}/explanation/rewrite")
-+    app.state.explainer.work_pass()
-+    s = section(c.get(f"/picks/{r['id']}").text)
-+    assert "The rewrite wasn't saved (a problem on the console's side)" in s and "the model" not in s.split("<h2>Why")[1].split("Written by")[0]
-+
-+
-+def test_x2b_counts_unknown_film_parts(tmp_path):
-+    from recommender.explainer import store
-+    d, run, live, app, c, model = make_app(tmp_path)
-+    write_now(app, d)
-+    eid = d.conn.execute("SELECT id FROM explanation").fetchone()[0]
-+    d.conn.execute("UPDATE explanation SET about_status = 'unknown_film', about_text = 'The model has no description of this title.'")
-+    d.conn.commit()
-+    flag(app, c, eid, "about")                                         # also marks it shown
-+    r = store.rates(d.conn, 0)
-+    assert (r["about_shown"], r["about_flagged"]) == (1, 1)
-diff --git a/tests/test_web_picks.py b/tests/test_web_picks.py
-index 0b68364..53bd118 100644
---- a/tests/test_web_picks.py
-+++ b/tests/test_web_picks.py
-@@ -133,6 +133,7 @@ def test_only_allowed_post_routes(tmp_path):
-     explanations: write / try again / rewrite, exactly these paths (plan §2.6)."""
-     import re
-     allowed = ("/rules", "/identity", "/feedback-switch")
-+    owner = {"/explanations/{explanation_id}/flag", "/explanations/about", "/explanations/write-missing"}   # T11
-     explainer = re.compile(r"^(/picks/\{rec_id\}|/runs/\{run_id\}/why/\{media_type\}/\{tmdb_id\})"
-                            r"/explanation/(write|again|rewrite)$")
-     app, _ = client_for(tmp_path, DB(tmp_path / "engine.db"))
-@@ -140,7 +141,8 @@ def test_only_allowed_post_routes(tmp_path):
-     for route in app.routes:
-         methods = getattr(route, "methods", set()) or set()
-         if methods - {"GET", "HEAD"}:
--            assert route.path.startswith(allowed) or explainer.match(route.path), (route.path, methods)
-+            assert route.path.startswith(allowed) or explainer.match(route.path) or route.path in owner, \
-+                (route.path, methods)
-             if explainer.match(route.path):
-                 seen.add(route.path)
-     assert len(seen) == 6
-diff --git a/src/recommender/console/templates/explanations.html b/src/recommender/console/templates/explanations.html
++def _answered(model: str, provider: str | None = None) -> str:
++    """Who nominated, in words: the label recorded with the answer (model field or api-base host), else one from
++    the model name; "cached answer" when the week's cached answer was reused."""
++    if model == "cached":
++        return "cached answer"
++    return f"answered by {provider or model_label(model)}"
++
++
+ def render_cycle(cfg: Config, results: list[LaneResult], when: str, dry_run: bool, top_n: int = 20) -> str:
+     out = [f"# twosclub picks: {when}{' (dry run: nothing added)' if dry_run else ''}", ""]
+     out += ["| Library | Picks | Candidates | After filters | LLM asked / resolved / survived / picked |",
+@@ -18,7 +27,8 @@ def render_cycle(cfg: Config, results: list[LaneResult], when: str, dry_run: boo
+         l = r.llm
+         llm = "off" if l.get("error") == "disabled" else (
+             f"failed ({l['error']})" if l.get("error") else
+-            f"{l.get('asked')} / {l.get('resolved')} / {l.get('survived_filters')} / {l.get('picked')}")
++            f"{l.get('asked')} / {l.get('resolved')} / {l.get('survived_filters')} / {l.get('picked')}"
++            + (f" ({_answered(l['model'], l.get('provider'))})" if l.get("model") else ""))
+         out.append(f"| {LANE_TITLES[r.lane]} | {len(r.picks)} | {r.candidates} | {len(r.ranked)} | {llm} |")
+     for r in results:
+         pick_ids = {p.c.key for p in r.picks}
+diff --git a/src/recommender/explainer/labels.py b/src/recommender/explainer/labels.py
 new file mode 100644
-index 0000000..911186e
+index 0000000..25afa1b
 --- /dev/null
-+++ b/src/recommender/console/templates/explanations.html
-@@ -0,0 +1,45 @@
-+{% extends "base.html" %}
-+{% from "_forms.html" import csrf_field %}
-+{% block title %}Explanations · Recommender console{% endblock %}
-+{% block content %}
-+<h1>Explanations</h1>
-+{% if done %}<p class="done" role="status">{{ done }}</p>{% endif %}
-+{% if not on %}
-+<p class="gap">The explainer is off (it needs <code>explain.enabled</code>, <code>urls.litellm</code> and the LiteLLM key). The why pages show the recorded facts only.</p>
-+{% else %}
-+<p>Today: {{ today }} of {{ limit }} explanations used.</p>
++++ b/src/recommender/explainer/labels.py
+@@ -0,0 +1,5 @@
++"""The explainer's model labels: the shared `recommender.model_labels` (the engine's report uses them too)."""
 +
-+<h2>Write missing explanations</h2>
-+<p>{{ missing.missing }} live pick(s) have no explanation yet{% if missing.queued %}, {{ missing.queued }} of them already queued{% endif %}{% if missing.missing > missing.queued %}; this would queue {{ missing.would_queue }} now{% if missing.limit_caps %} (today's limit leaves {{ missing.left_today }}){% endif %}{% endif %}.</p>
-+{% if missing.would_queue %}<form method="post" action="/explanations/write-missing">{{ csrf_field() }}<button type="submit">Write missing explanations now</button></form>{% endif %}
++from ..model_labels import DESKTOP, UNKNOWN, model_label
 +
-+<h2>About the film</h2>
-+<p>The About part is <strong>{{ "on" if about_on else "off" }}</strong>.</p>
-+<form method="post" action="/explanations/about">{{ csrf_field() }}
-+  <input type="hidden" name="on" value="{{ 'off' if about_on else 'on' }}">
-+  <button type="submit">Turn it {{ "off" if about_on else "on" }}</button>
-+</form>
-+{% endif %}
++__all__ = ["DESKTOP", "UNKNOWN", "model_label"]
+diff --git a/tests/test_llm.py b/tests/test_llm.py
+new file mode 100644
+index 0000000..2dc1c15
+--- /dev/null
++++ b/tests/test_llm.py
+@@ -0,0 +1,379 @@
++"""pick-explainer T12: the engine's LLM nominations go through LiteLLM's `home-ai` group. No network."""
 +
-+<h2>Last {{ days }} days</h2>
-+<ul>
-+  <li>Withheld by the checks (X2): {{ x2_withheld }} explanations written{% if no_answer %} ({{ no_answer }} more got no answer or weren't saved){% endif %}</li>
-+  <li>Why parts flagged as wrong (X2): {{ x2_flagged }} shown</li>
-+  <li>About parts flagged as wrong (X2b): {{ x2b }} shown{% if x2b_warn %} · <span class="gap">above 1 in 5: consider turning the About part off</span>{% endif %}</li>
-+</ul>
++import json
 +
-+<h2>Live runs</h2>
-+{% if runs %}
-+<div class="scroll"><table>
-+  <thead><tr><th>Run</th><th>Finished</th><th>Ready within 2 h (X1)</th><th>Follow-up</th></tr></thead>
-+  <tbody>{% for r in runs %}
-+    <tr><td><a href="/runs/{{ r.id }}">run {{ r.id }}</a></td><td>{{ r.day }}</td><td>{% if r.before %}<span class="muted">before the explainer</span>{% else %}{{ r.ready }} of {{ r.picks }} ({{ r.x1 }}%){% endif %}</td><td>{{ r.line }}</td></tr>
-+  {% endfor %}</tbody>
-+</table></div>
-+{% else %}<p class="muted">No live runs with picks yet.</p>{% endif %}
++import httpx
++import pytest
 +
-+<h2>Recent flags</h2>
-+{% if flags %}<ul>{% for f in flags %}
-+  <li>{{ "About" if f.part == "about" else "Why" }} part · <a href="/runs/{{ f.run_id }}/why/{{ f.media_type }}/{{ f.tmdb_id }}">run {{ f.run_id }} pick</a>{% if f.note %} · {{ f.note }}{% endif %}</li>
-+{% endfor %}</ul>{% else %}<p class="muted">No flags in the last {{ days }} days.</p>{% endif %}
-+{% endblock %}
++from recommender import llm as llmmod
++from recommender.clients.tmdb import Tmdb
++from recommender.config import Config, Llm
++from recommender.db import DB
++from recommender.llm import LlmSource
++from recommender.profile import Seed, TasteProfile
++
++
++def cfg():
++    c = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": "",
++                                        "litellm": "http://litellm.test/v1"}})
++    c.llm.retry_after_s = 0
++    return c
++
++
++def profile():
++    return TasteProfile("movie", "2026-11-29", 1, {"Drama": 1.0}, {"en": 1.0}, {}, 0.0, {}, [1.0],
++                        seeds=[Seed(1, "movie", "A", 2000, 1.0, 1, 1, 1.0, ["Drama"], "en")])
++
++
++def tmdb(d):
++    def answer(r):                                   # "B" (2001) resolves to id 77
++        if r.url.path.endswith("/search/movie"):
++            return httpx.Response(200, json={"results": [{"id": 77, "title": "B", "release_date": "2001-05-01"}]})
++        return httpx.Response(200, json={})
++    return Tmdb("k", d, transport=httpx.MockTransport(answer))
++
++
++ANSWER = {"suggestions": [{"title": "B", "year": 2001, "why": "a quiet drama"}]}
++
++
++class Post:
++    """Stands in for httpx.post: records each body and answers from a list."""
++
++    def __init__(self, *answers):
++        self.answers, self.bodies = list(answers), []
++
++    def __call__(self, url, json=None, headers=None, timeout=None):
++        self.bodies.append(json)
++        a = self.answers.pop(0)
++        if isinstance(a, Exception):
++            raise a
++        return httpx.Response(200, json=a, request=httpx.Request("POST", url))
++
++
++def chat(model):
++    return {"model": model, "choices": [{"message": {"content": json.dumps(ANSWER)}}]}
++
++
++def test_default_model_home_ai():
++    assert Llm().model == "home-ai"
++    import yaml
++    from pathlib import Path
++    ex = yaml.safe_load((Path(__file__).parent.parent / "config.example.yaml").read_text())
++    assert ex["llm"]["model"] == "home-ai"
++
++
++def test_every_engine_request_names_home_ai_only(tmp_path, monkeypatch):
++    """Both attempts of the existing retry name home-ai; no other model, no fallback chain in our code."""
++    d = DB(tmp_path / "e.db")
++    post = Post(httpx.ConnectError("down"), chat("qwen3.6-35b-a3b"))
++    monkeypatch.setattr(llmmod.httpx, "post", post)
++    out, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
++    assert [b["model"] for b in post.bodies] == ["home-ai", "home-ai"] and out
++    src = open(llmmod.__file__).read().lower()
++    assert not any(m in src for m in ("qwen", "haiku", "gemini", "gpt-", "claude"))
++
++
++def test_answering_model_recorded_in_stats(tmp_path, monkeypatch):
++    d = DB(tmp_path / "e.db")
++    monkeypatch.setattr(llmmod.httpx, "post", Post(chat("qwen3.6-35b-a3b")))
++    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
++    assert stats["model"] == "qwen3.6-35b-a3b"
++    monkeypatch.setattr(llmmod.httpx, "post", Post())                # a second ask the same week: the cache
++    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
++    assert stats["model"] == "cached"
++
++
++def test_model_not_reported(tmp_path, monkeypatch):
++    d = DB(tmp_path / "e.db")
++    monkeypatch.setattr(llmmod.httpx, "post", Post({"choices": [{"message": {"content": json.dumps(ANSWER)}}]}))
++    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
++    assert stats["model"] == "not reported"
++
++
++def test_home_ai_fallback_answer_used_like_local(tmp_path, monkeypatch):
++    """A cloud fallback (Haiku-labelled) answer resolves suggestions exactly like the desktop's."""
++    results = {}
++    for model in ("qwen3.6-35b-a3b", "claude-haiku-5-5"):
++        d = DB(tmp_path / f"{model}.db")
++        monkeypatch.setattr(llmmod.httpx, "post", Post(chat(model)))
++        out, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
++        results[model] = ([o["result"]["id"] for o in out], stats["resolved"])
++    assert results["qwen3.6-35b-a3b"] == results["claude-haiku-5-5"] == ([77], 1)
++
++
++def test_config_hash_changes_with_model():
++    """Documented: switching llm.model changes the config hash (a replay of an older run says so)."""
++    from recommender.lineage import config_hash
++    a, b = cfg(), cfg()
++    b.llm.model = "qwen3.6-35b-a3b"
++    assert config_hash(a) != config_hash(b)
++
++
++def test_report_says_who_answered(tmp_path):
++    from recommender.report import _answered
++    assert _answered("qwen3.6-35b-a3b") == "answered by the desktop model (Qwen 3.6)"
++    assert _answered("claude-haiku-5-5") == "answered by Claude Haiku 5.5 (cloud)"
++    assert _answered("cached") == "cached answer"
++    assert _answered("not reported") == "answered by provider chosen by LiteLLM"
++
++
++def test_unavailable_after_both_attempts(tmp_path, monkeypatch):
++    d = DB(tmp_path / "e.db")
++    post = Post(httpx.ConnectError("down"), httpx.ConnectError("still down"))
++    monkeypatch.setattr(llmmod.httpx, "post", post)
++    out, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
++    assert out == [] and stats["error"] == "unavailable" and len(post.bodies) == 2   # no third try, no other model
++
++
++@pytest.mark.parametrize("model", ["home-ai", "qwen3.6-35b-a3b"])
++def test_request_names_the_configured_model(tmp_path, monkeypatch, model):
++    """Each request body names llm.model (the cache-key behaviour is test_cached_answer_from_the_old_model_name_is_not_reused)."""
++    d = DB(tmp_path / "e.db")
++    c = cfg()
++    c.llm.model = model
++    post = Post(chat("x"))
++    monkeypatch.setattr(llmmod.httpx, "post", post)
++    LlmSource(c, "key", d, tmdb(d)).suggestions("movie", profile())
++    assert post.bodies[0]["model"] == model
++
++
++def test_chat_override_keeps_its_shape(tmp_path, monkeypatch):
++    """Overrides of `_chat` (backfill's cache-only source, tests) return the answer dict, as before T12: no
++    unpacking error, so no retry and no `retry_after_s` sleep."""
++    d = DB(tmp_path / "e.db")
++    c = cfg()
++    c.llm.retry_after_s = 999
++    monkeypatch.setattr(llmmod.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("retried")))
++    src = LlmSource(c, "key", d, tmdb(d))
++    src._chat = lambda prompt: ANSWER
++    out, stats = src.suggestions("movie", profile())
++    assert [o["result"]["id"] for o in out] == [77] and stats["model"] == "not reported"
++
++
++# ---- T12 first-pass additions: lineage, report, replay/backfill/preview, cache key, explain page, llm off ----
++
++def _world_cycle(tmp_path, monkeypatch, model_reported="qwen3.6-35b-a3b"):
++    """A real LlmSource (httpx.post patched) through run_cycle on the synthetic world, then persist_cycle."""
++    from cycle_fixture import TODAY, fixture_transport, recommended, snapshot
++    from test_backfill import _llm_answer
++    from recommender import lineage
++    from recommender.pipeline import run_cycle
++
++    c = cfg()
++    d = DB(tmp_path / "engine.db")
++    run = d.start_run("run")
++    t = Tmdb("k", d, transport=fixture_transport([]), retries=0)
++
++    def post(url, json=None, headers=None, timeout=None):
++        body = {"choices": [{"message": {"content": __import__("json").dumps(_llm_answer(json["messages"][1]["content"]))}}]}
++        if model_reported:
++            body["model"] = model_reported
++        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
++
++    monkeypatch.setattr(llmmod.httpx, "post", post)
++    res = run_cycle(c, snapshot(), t, d, LlmSource(c, "key", d, t), today=TODAY, recommended=recommended())
++    lineage.persist_cycle(d, run, res, cfg=c, snapshot_run_id=run, trigger="manual")
++    inputs = json.loads(d.conn.execute("SELECT inputs FROM run_input WHERE run_id = ?", (run,)).fetchone()[0])
++    return c, d, run, res, inputs
++
++
++def test_run_input_records_model_per_lane(tmp_path, monkeypatch):
++    c, d, run, res, inputs = _world_cycle(tmp_path, monkeypatch)
++    assert {r.lane for r in res} == set(inputs["llm"]) and res
++    assert all(v["stats"]["model"] == "qwen3.6-35b-a3b" for v in inputs["llm"].values())
++    assert all(v["suggestions"] for v in inputs["llm"].values())               # non-vacuous: the answer was used
++    # a second run the same week uses the cache: every lane says so
++    monkeypatch.setattr(llmmod.httpx, "post", Post())
++    from cycle_fixture import TODAY, fixture_transport, recommended, snapshot
++    from recommender.pipeline import run_cycle
++    t = Tmdb("k", d, transport=fixture_transport([]), retries=0)
++    res2 = run_cycle(c, snapshot(), t, d, LlmSource(c, "key", d, t), today=TODAY, recommended=recommended())
++    assert all(r.llm["model"] == "cached" for r in res2)
++
++
++def test_run_input_not_reported_when_the_response_has_no_model(tmp_path, monkeypatch):
++    *_, inputs = _world_cycle(tmp_path, monkeypatch, model_reported=None)
++    assert all(v["stats"]["model"] == "not reported" for v in inputs["llm"].values())
++
++
++def test_non_string_model_field_is_not_reported(tmp_path, monkeypatch):
++    d = DB(tmp_path / "e.db")
++    monkeypatch.setattr(llmmod.httpx, "post", Post({"model": 7, "choices": [{"message": {"content": json.dumps(ANSWER)}}]}))
++    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
++    assert stats["model"] == "not reported"
++
++
++def test_failed_lane_has_no_stale_model(tmp_path, monkeypatch):
++    """A failed lane never reports a model (no 'answered by' next to 'failed'), and last_model from an
++    earlier answer doesn't leak into it."""
++    d = DB(tmp_path / "e.db")
++    src = LlmSource(cfg(), "key", d, tmdb(d))
++    monkeypatch.setattr(llmmod.httpx, "post", Post(chat("qwen3.6-35b-a3b")))
++    src.suggestions("movie", profile())
++    assert src.last_model == "qwen3.6-35b-a3b"
++    d2 = DB(tmp_path / "e2.db")
++    src.db = d2
++    monkeypatch.setattr(llmmod.httpx, "post", Post(httpx.ConnectError("x"), httpx.ConnectError("y")))
++    out, stats = src.suggestions("movie", profile())
++    assert stats["error"] == "unavailable" and stats["model"] is None and src.last_model is None
++
++
++def _report_row(llm_stats):
++    import dataclasses
++    from cycle_fixture import TODAY, FakeTmdb, recommended, snapshot
++    from recommender.pipeline import run_cycle
++    from recommender.report import LANE_TITLES, render_cycle
++    r = run_cycle(cfg(), snapshot(), FakeTmdb(), None, None, today=TODAY, recommended=recommended())[0]
++    text = render_cycle(cfg(), [dataclasses.replace(r, llm=llm_stats)], "2026-12-07", False)
++    return next(l for l in text.splitlines() if l.startswith(f"| {LANE_TITLES[r.lane]} |"))
++
++
++def test_report_cell_with_and_without_model():
++    base = {"asked": 30, "resolved": 20, "survived_filters": 9, "picked": 2, "error": None}
++    assert _report_row({**base, "model": "claude-haiku-5-5"}).endswith(
++        "30 / 20 / 9 / 2 (answered by Claude Haiku 5.5 (cloud)) |")
++    assert _report_row({**base, "model": "cached"}).endswith("30 / 20 / 9 / 2 (cached answer) |")
++    assert _report_row(base).endswith("| 30 / 20 / 9 / 2 |")                  # old run, "given" stats: unchanged
++    assert _report_row({**base, "model": None}).endswith("| 30 / 20 / 9 / 2 |")
++    assert _report_row({"error": "disabled"}).endswith("| off |")
++    assert "answered" not in _report_row({**base, "error": "unavailable", "model": None})
++    assert _report_row({**base, "error": "unavailable"}).endswith("| failed (unavailable) |")
++
++
++def test_llm_disabled_has_no_model_key_and_report_says_off(tmp_path):
++    from cycle_fixture import TODAY, FakeTmdb, recommended, snapshot
++    from recommender.pipeline import run_cycle
++    res = run_cycle(cfg(), snapshot(), FakeTmdb(), None, None, today=TODAY, recommended=recommended())
++    assert res and all("model" not in r.llm and r.llm["error"] == "disabled" for r in res)
++    from recommender.report import LANE_TITLES, render_cycle
++    text = render_cycle(cfg(), res, "2026-12-07", False)
++    rows = [l for l in text.splitlines() if any(l.startswith(f"| {LANE_TITLES[r.lane]} |") for r in res)]
++    assert len(rows) == len(res) and all(l.endswith("| off |") for l in rows)
++    assert "answered" not in text and "cached answer" not in text
++
++
++def test_replay_and_preview_make_no_llm_call(tmp_path, monkeypatch):
++    """Recorded suggestions are used as given: no httpx.post at all (home-ai or otherwise)."""
++    from test_replay import recorded_run
++    from cycle_fixture import fixture_transport
++    from recommender.explain import replay
++    from recommender.preview import preview
++
++    d, run, live = recorded_run(tmp_path)
++    boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError("httpx.post called"))
++    monkeypatch.setattr(llmmod.httpx, "post", boom)
++    monkeypatch.setattr(httpx, "post", boom)
++    assert replay(d, run).identical
++    t = Tmdb("k", d, transport=fixture_transport([]), retries=0)
++    out = preview(d, cfg(), t, add={"kind": "seed_genre", "genre_id": 18})
++    assert out["lanes"]
++
++
++def test_backfill_makes_no_llm_call_and_uses_the_cache(tmp_path, monkeypatch):
++    import test_backfill as tb
++    from recommender.backfill import SourceDB, backfill_run
++    target, b29, b7, picks, c = tb.world(tmp_path, llm=tb._llm_answer)
++    boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError("httpx.post called"))
++    monkeypatch.setattr(llmmod.httpx, "post", boom)
++    monkeypatch.setattr(httpx, "post", boom)
++    rep = backfill_run(SourceDB(b29), target, 1, "manual", c)
++    assert rep["matched_all"], rep
++    inputs = json.loads(target.conn.execute("SELECT inputs FROM run_input WHERE run_id = 1").fetchone()[0])
++    assert all(v["stats"]["model"] == "cached" for v in inputs["llm"].values())     # recorded as the cached answer
++
++
++def test_cached_answer_from_the_old_model_name_is_not_reused(tmp_path, monkeypatch):
++    """The cache key includes llm.model: after the switch to home-ai, last week's qwen-keyed answer is not
++    served; the engine asks home-ai afresh (and the new answer is then cached under the new key)."""
++    d = DB(tmp_path / "e.db")
++    old = cfg()
++    old.llm.model = "qwen3.6-35b-a3b"
++    p1 = Post(chat("qwen3.6-35b-a3b"))
++    monkeypatch.setattr(llmmod.httpx, "post", p1)
++    LlmSource(old, "key", d, tmdb(d)).suggestions("movie", profile())
++    assert [b["model"] for b in p1.bodies] == ["qwen3.6-35b-a3b"]
++    p2 = Post(chat("claude-haiku-5-5"))
++    monkeypatch.setattr(llmmod.httpx, "post", p2)
++    new = cfg()
++    new.llm.model = "home-ai"
++    _, stats = LlmSource(new, "key", d, tmdb(d)).suggestions("movie", profile())
++    assert [b["model"] for b in p2.bodies] == ["home-ai"] and stats["model"] == "claude-haiku-5-5"
++    p3 = Post()
++    monkeypatch.setattr(llmmod.httpx, "post", p3)
++    _, stats = LlmSource(new, "key", d, tmdb(d)).suggestions("movie", profile())
++    assert p3.bodies == [] and stats["model"] == "cached"
++
++
++def test_backfill_of_a_run_made_under_the_old_model_name(tmp_path, monkeypatch):
++    """A backup from before T12 holds its LLM answers under the old model name: the cache-only source finds them."""
++    import test_backfill as tb
++    from recommender.backfill import SourceDB, backfill_run
++    real = tb.cfg
++
++    def old_cfg(**over):
++        c = real(**over)
++        c.llm.model = "qwen3.6-35b-a3b"
++        return c
++    monkeypatch.setattr(tb, "cfg", old_cfg)
++    target, b29, b7, picks, c = tb.world(tmp_path, llm=tb._llm_answer)
++    now = real()
++    now.urls.litellm = c.urls.litellm
++    assert now.llm.model == "home-ai"
++    rep = backfill_run(SourceDB(b29), target, 1, "manual", now)
++    assert rep["matched_all"], rep
++
++
++def test_why_page_llm_note_with_a_home_ai_era_run_input(tmp_path):
++    """facts._llm_note reads suggestions only: stats carrying `model` (or an older run without it) change nothing."""
++    from recommender.explainer.facts import _llm_note
++    d = DB(tmp_path / "e.db")
++    run = d.start_run("run")
++    for stats in ({"resolved": 1, "model": "claude-haiku-5-5"}, {"resolved": 1, "model": "cached"}, {"resolved": 1}):
++        d.conn.execute("DELETE FROM run_input")
++        d.conn.execute("INSERT INTO run_input (run_id, config_hash, config, inputs) VALUES (?, 'h', '{}', ?)",
++                       (run, json.dumps({"llm": {"movie": {"suggestions": [{"result": {"id": 77}, "why": "a quiet drama"}],
++                                                           "stats": stats}}})))
++        assert _llm_note(d, run, "movie", 77) == "a quiet drama"
++        assert _llm_note(d, run, "movie", 78) == "not recorded"
++
++
++
++# --- T12 review ----------------------------------------------------------------------------------------
++
++class PostWithHeader(Post):
++    def __init__(self, answer, header):
++        super().__init__(answer)
++        self.header = header
++
++    def __call__(self, url, json=None, headers=None, timeout=None):
++        self.bodies.append(json)
++        h = {"x-litellm-model-api-base": self.header} if self.header else {}
++        return httpx.Response(200, json=self.answers.pop(0), headers=h, request=httpx.Request("POST", url))
++
++
++@pytest.mark.parametrize("header,label", [
++    ("http://192.168.1.20:8080/v1", "the desktop model (Qwen 3.6)"),
++    ("https://api.anthropic.com", "Claude Haiku 5.5 (cloud)"),
++    (None, "provider chosen by LiteLLM")])
++def test_provider_label_from_the_api_base_header(tmp_path, monkeypatch, header, label):
++    """LiteLLM may report the alias home-ai as the model (R4): the label comes from the api base, as in the
++    explainer; only the label is kept, never the (LAN) address."""
++    d = DB(tmp_path / "e.db")
++    monkeypatch.setattr(llmmod.httpx, "post", PostWithHeader(chat("home-ai"), header))
++    _, stats = LlmSource(cfg(), "key", d, tmdb(d)).suggestions("movie", profile())
++    assert stats["model"] == "home-ai" and stats["provider"] == label
++    assert "192.168" not in json.dumps(stats)
++    from recommender.report import _answered
++    assert _answered(stats["model"], stats["provider"]) == f"answered by {label}"
++
++
++def test_nomination_prompt_has_no_usernames_or_ids():
++    """The prompt may now reach a cloud model (spec §5 change): titles, years, genres and counts only."""
++    from recommender.profile import SeedViewer
++    seed = Seed(987654, "movie", "A", 2000, 1.0, 1, 1, 1.0, ["Drama"], "en")
++    seed.viewers = [SeedViewer(user_name="alice_private", plex_user_id=123456789, finished=True, engagement=1.0)]
++    assert seed.viewers[0].user_name == "alice_private"           # the name really is on the seed
++    p = TasteProfile("movie", "2026-11-29", 1, {"Drama": 1.0}, {"en": 1.0}, {}, 0.0, {}, [1.0], seeds=[seed])
++    text = llmmod.build_prompt("movie", p, 30) + llmmod.SYSTEM
++    for banned in ("alice_private", "123456789", "987654"):
++        assert banned not in text, banned

@@ -305,7 +305,7 @@ The engine ignores `explain:` (pydantic default `extra='ignore'`). Secret: one k
 | Exposure | Unchanged: LAN/tailnet via NPM host 71, CSRF, Host allowlist. New outbound: console → LiteLLM (`192.168.0.196:30528`) |
 | Monitoring | No new Kuma monitor or `/healthz` condition. `/explanations` and the run page show the batch outcome; the engine's run report shows the answering model per lane (T12) |
 | Backups | `engine.db.pre-v5`/`pre-v6` copies are written by the migration, plus the `.backup` in step 4 |
-| Kill switch | `explain.enabled: false` + console restart (stored text still shows; no calls). Engine: remove `llm.model` from `config.yaml` and restart (back to the image's default; on 3418a24 that's `qwen3.6-35b-a3b`). Rollback: redeploy the previous console tag (v6 tables are additive) |
+| Kill switch | `explain.enabled: false` + console restart (stored text still shows; no calls). Engine: set `llm: {model: qwen3.6-35b-a3b}` in `config.yaml` and restart (once an image with T12 runs, its default is `home-ai`, so removing the line no longer reverts, T12 review). Rollback: redeploy the previous console tag (v6 tables are additive) |
 | Privacy note | When `home-ai` falls back, the explainer's facts (viewer names included) and the engine's nomination prompt (no usernames) go to Anthropic (Haiku) and, if Haiku fails, Google (Gemini 3.6 Flash). Accepted by the owner (Q1, Q2, 2026-12-01) |
 
 **Deploy checklist.** The owner's go-ahead was given 2026-12-01 ("go ahead once ready", relayed by the coordinator) for when T1-T12 are PASS. The main session still avoids Monday ~10:00 and asks again only if something below fails.

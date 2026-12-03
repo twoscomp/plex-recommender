@@ -29,6 +29,8 @@ console:
     - media_plex-recommender-console   # heartbeat-pusher's /healthz probe on the overlay
     - localhost
     - 127.0.0.1
+llm:
+  model: home-ai             # LiteLLM's group: the desktop model, falling back to the cloud by itself
 discord:
   guild_id: ""              # twosclub server; real IDs only in nuc8-2's config.yaml
   digest_channel_id: ""     # Activity Feed channel (a private test channel while staging)

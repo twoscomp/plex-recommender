@@ -1,4 +1,9 @@
-"""LLM candidate source: the local model nominates lesser-known titles; it never ranks (design §4.3).
+"""LLM candidate source: a model nominates lesser-known titles; it never ranks (design §4.3).
+
+Every request names `llm.model`, by default LiteLLM's `home-ai` group (owner decision 2026-12-01): LiteLLM routes
+it to the desktop model and falls back to the cloud by itself; there's no model chain or fallback here (both
+attempts of the retry name the same model). The lane's stats record which model answered (`model`, as LiteLLM
+reports it; "cached" when the week's cached answer was used), so the report and `run_input` say who nominated.
 
 Responses are cached by prompt hash for 6 days, so a re-run in the same week (or a replay) sees the
 same suggestions. Every suggestion must resolve on TMDB with a matching year (+-1) or it's dropped.
@@ -18,6 +23,7 @@ from .config import Config
 from .db import DB
 from .ids import norm_title
 from .lanes import media_type_of
+from .model_labels import model_label
 from .profile import TasteProfile
 
 log = logging.getLogger(__name__)
@@ -59,9 +65,15 @@ Return: {{"suggestions": [{{"title": "...", "year": 2004, "why": "one short sent
 class LlmSource:
     def __init__(self, cfg: Config, api_key: str, db: DB, tmdb: Tmdb, recorder=None):
         self.cfg, self.key, self.db, self.tmdb = cfg, api_key, db, tmdb
+        self.last_model: str | None = None      # who answered the last call (LiteLLM's `model` field)
+        self.last_provider: str | None = None   # ...in words, also from LiteLLM's api-base header (never stored raw)
         self.recorder = recorder      # archive.Recorder while a run's cycle is being recorded
 
     def _chat(self, prompt: str) -> dict:
+        """-> the parsed answer. The answering model (as LiteLLM reports it) goes to `self.last_model` and its
+        label to `self.last_provider` (from the `model` field, else LiteLLM's `x-litellm-model-api-base` header,
+        as the explainer does: LiteLLM may report the alias `home-ai` as the model, R4). The api base is a LAN
+        address, so only the label is kept. The return shape stays what overrides (backfill, tests) expect."""
         body = {
             "model": self.cfg.llm.model,
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
@@ -73,7 +85,14 @@ class LlmSource:
         r = httpx.post(self.cfg.urls.litellm.rstrip("/") + "/chat/completions", json=body,
                        headers={"Authorization": f"Bearer {self.key}"}, timeout=self.cfg.llm.timeout_s)
         r.raise_for_status()
-        return json.loads(r.json()["choices"][0]["message"]["content"])
+        resp = r.json()
+        self.last_model = resp.get("model") if isinstance(resp.get("model"), str) else None
+        self.last_provider = model_label(self.last_model, r.headers.get("x-litellm-model-api-base"))
+        return json.loads(resp["choices"][0]["message"]["content"])
+
+    def cache_keys(self, prompt: str) -> list[str]:
+        """The cache keys to look under, in order (the model is part of the key, so a model switch asks afresh)."""
+        return ["llm:" + hashlib.sha256((self.cfg.llm.model + prompt).encode()).hexdigest()]
 
     def suggestions(self, lane: str, profile: TasteProfile) -> tuple[list[dict], dict]:
         """-> (resolved suggestions [{result, why, title, year}], stats)"""
@@ -82,13 +101,22 @@ class LlmSource:
             stats["error"] = "disabled"
             return [], stats
         prompt = build_prompt(lane, profile, self.cfg.llm.suggestions)
-        ck = "llm:" + hashlib.sha256((self.cfg.llm.model + prompt).encode()).hexdigest()
-        answer = self.db.cache_get(ck, 6 * 86400)
+        keys = self.cache_keys(prompt)
+        ck, answer = keys[0], None
+        for k in keys:                          # the first is today's model; overrides may add older ones
+            answer = self.db.cache_get(k, 6 * 86400)
+            if answer is not None:
+                ck = k
+                break
+        stats["model"] = "cached" if answer is not None else None
         if answer is None:
             for attempt in (1, 2):
                 try:
                     t = time.time()
+                    self.last_model = self.last_provider = None
                     answer = self._chat(prompt)
+                    stats["model"] = self.last_model or "not reported"
+                    stats["provider"] = self.last_provider or model_label(self.last_model)
                     log.info("llm %s: answered in %.0fs", lane, time.time() - t)
                     break
                 except (httpx.HTTPError, ValueError, KeyError) as e:
