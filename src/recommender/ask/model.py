@@ -185,20 +185,31 @@ def validate_suggest(data: dict[str, Any], names: Iterable[str]) -> list[Suggest
 
 
 class AskModel:
-    def __init__(self, llm: Any, names: Callable[[], Iterable[str]] = lambda: ()):
+    def __init__(self, llm: Any, names: Callable[[], Iterable[str]] = lambda: (), slots: Any = None):
         """`llm` is a `LiteLlm` built with `model: home-ai` and label "ask"; `names` gives the known viewer names
         (display names, Plex usernames, Seerr names) used to drop notes that name someone."""
         self.llm = llm
         self.names = names
+        self.slots = slots                   # a threading semaphore: `ask.concurrency` model calls at once (plan §2.3)
 
     def _call(self, messages: list[dict[str, str]], deadline: float, floor: float = MIN_CALL_S):
         left = deadline - _clock()
         if left < floor:
             return None, Call("no_time")
-        t = _clock()
-        ans = self.llm.ask(messages, timeout_s=left)
-        ms = int((_clock() - t) * 1000)
-        return ans, Call(ans.kind, ans.label, ans.model, ms, made=True)
+        if self.slots is not None:
+            if not self.slots.acquire(timeout=max(0.0, left - floor)):   # the wait for a slot is inside the deadline
+                return None, Call("no_time")
+            left = deadline - _clock()
+        try:
+            if left < floor:
+                return None, Call("no_time")
+            t = _clock()
+            ans = self.llm.ask(messages, timeout_s=left)
+            ms = int((_clock() - t) * 1000)
+            return ans, Call(ans.kind, ans.label, ans.model, ms, made=True)
+        finally:
+            if self.slots is not None:
+                self.slots.release()
 
     def parse(self, question: str, deadline: float) -> tuple[Parsed | None, Call]:
         ans, call = self._call(prompt.parse_messages(question), deadline)

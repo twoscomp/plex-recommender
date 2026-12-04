@@ -341,3 +341,50 @@ def test_user_requests_malformed_rows_skipped():
 def test_wrong_user_request_id_guarded():
     out = FakeSeerr(answer(201, {"id": "x", "status": 2, "requestedBy": {"id": 1}})).client().create_request(12, "movie", 9001)
     assert (out.outcome, out.reason, out.request_id) == ("failed", "wrong_user", None)
+
+
+# --- users_list (T10) ---------------------------------------------------------------------------------------
+
+
+def _users(n, start=0):
+    return [{"id": start + i + 1, "plexId": 7000 + start + i, "displayName": f"User{start + i}", "email": f"u{start + i}@example.test",
+             "plexUsername": f"pu{start + i}", "username": None, "jellyfinUsername": "x", "avatar": "http://a"}
+            for i in range(n)]
+
+
+def test_users_list_pages_and_drops_emails():
+    def route(req):
+        skip = int(req.url.params.get("skip", 0))
+        return httpx.Response(200, json={"pageInfo": {"results": 230}, "results": _users(min(100, 230 - skip), skip)})
+    f = FakeSeerr(route)
+    out = f.client().users_list()
+    assert len(out) == 230 and len({u["id"] for u in out}) == 230
+    assert [(s["params"]["take"], s["params"]["skip"]) for s in f.seen] == [("100", "0"), ("100", "100"), ("100", "200")]
+    assert all(set(u) == {"id", "plexId", "displayName", "plexUsername", "username"} for u in out)
+    assert "example.test" not in repr(out) and "avatar" not in repr(out)
+    assert all("x-api-user" not in s["headers"] and s["method"] == "GET" for s in f.seen)
+
+
+def test_users_list_short_or_odd_lists_raise():
+    """A partial list could miss a second account with the same Plex id: it raises, never returns part (T10 review)."""
+    for body in ({"pageInfo": {"results": 999}, "results": []}, ["not", "a", "dict"], {"results": [1, "x"]},
+                 {"pageInfo": {"results": 2}, "results": [_users(1)[0], _users(1)[0]]}):
+        f = FakeSeerr(lambda req, body=body: httpx.Response(200, json=body))
+        with pytest.raises(ApiError):
+            f.client().users_list()
+        assert len(f.seen) == 1
+
+
+@pytest.mark.parametrize("status", [401, 403, 500, 503])
+def test_users_list_errors_raise_api_error(status):
+    f = FakeSeerr(lambda req: httpx.Response(status, json={"message": "no", "email": "leak@example.test"}))
+    with pytest.raises(ApiError) as e:
+        f.client().users_list()
+    assert e.value.status == status and "leak@example.test" not in str(e.value) and KEY not in str(e.value)
+
+
+def test_users_list_unreachable_error_hides_details():
+    f = FakeSeerr(lambda req: httpx.ConnectError("boom http://seerr.test key"))
+    with pytest.raises(ApiError) as e:
+        f.client().users_list()
+    assert KEY not in str(e.value)

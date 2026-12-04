@@ -4,9 +4,12 @@
 - Default intents only (no privileged ones), and `allowed_mentions` none on the client, so no message
   the bot sends can ping anyone unless a later call explicitly allows it (M6.2).
 - Components carry their state in `custom_id`: `dm:…` (DM buttons, T8), `dg:…` (digest selects,
-  T20) and `dgc:…` (digest change buttons, T20). They're registered as dynamic items, so they keep
+  T20), `dgc:…` (digest change buttons, T20) and `ak:…` (discord-ask selects and buttons). They're registered as dynamic items, so they keep
   working across restarts; until a task registers a handler, they answer "not active" privately.
 - Gateway state feeds `/healthz` (G3): down for more than 15 minutes is one 503 until it's back.
+- discord-ask: DMs to the bot go to `handlers["ask_dm"]` (guild messages are never read; message content in DMs
+  needs no privileged intent); `/ask` is a guild command built by `build_tree`, attached to every client when
+  `handlers["ask_slash"]` exists. Commands are synced only by `recommender ask-commands --sync`, never at start.
 - Member search uses REST `GET /guilds/{id}/members/search`, which needs no privileged intent
   (listing members would need GUILD_MEMBERS).
 """
@@ -125,18 +128,101 @@ class DigestChangeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"d
         await dispatch("dgc", self.rest, interaction)
 
 
-DYNAMIC_ITEMS = (DmButton, DigestSelect, DigestChangeButton)
+class AskSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"ak:(?P<rest>\d{1,19}:sel)\Z"):
+    def __init__(self, rest: str, options: list[discord.SelectOption] | None = None, placeholder: str | None = None,
+                 max_values: int = 1):
+        super().__init__(discord.ui.Select(custom_id=f"ak:{rest}", placeholder=placeholder, max_values=max_values,
+                                           options=options or [discord.SelectOption(label="-")]))
+        self.rest = rest
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match, /):  # type: ignore[override]
+        return cls(match["rest"], options=list(item.options) or None, placeholder=item.placeholder,
+                   max_values=item.max_values)
+
+    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
+        await dispatch("ak", self.rest, interaction)
+
+
+class AskButton(discord.ui.DynamicItem[discord.ui.Button],
+                template=r"ak:(?P<rest>\d{1,19}:(?:wrong|retry|ok:\d{1,19}|no:\d{1,19}))\Z"):
+    def __init__(self, rest: str, label: str = "-", style: discord.ButtonStyle = discord.ButtonStyle.secondary):
+        super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"ak:{rest}"))
+        self.rest = rest
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match, /):  # type: ignore[override]
+        return cls(match["rest"], label=item.label or "-", style=item.style)
+
+    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
+        await dispatch("ak", self.rest, interaction)
+
+
+DYNAMIC_ITEMS = (DmButton, DigestSelect, DigestChangeButton, AskSelect, AskButton)
+
+SlashHandler = Callable[[discord.Interaction, str], Awaitable[None]]
+
+
+def build_tree(client: discord.Client, guild_id: str, handler: SlashHandler) -> discord.app_commands.CommandTree:
+    """The one definition of `/ask`: guild-scoped, guild-only contexts and installs (A1.1). The console attaches it
+    to route interactions; `recommender ask-commands --sync` uses it to register the command with Discord."""
+    tree = discord.app_commands.CommandTree(client)
+
+    @discord.app_commands.command(name="ask", description="Ask the twosclub bot about films and shows")
+    @discord.app_commands.describe(question="Your question, e.g. what do I need to watch before Avengers: Doomsday?")
+    @discord.app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+    @discord.app_commands.allowed_installs(guilds=True, users=False)
+    async def ask(interaction: discord.Interaction,
+                  question: discord.app_commands.Range[str, 1, 500]) -> None:
+        try:
+            await handler(interaction, question)
+        except Exception:  # noqa: BLE001 - the asker gets a private line, the log the traceback
+            log.exception("/ask handler failed")
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send(FAILED, ephemeral=True)
+                else:
+                    await interaction.response.send_message(FAILED, ephemeral=True)
+            except Exception:  # noqa: BLE001
+                log.warning("couldn't tell the asker that /ask failed")
+
+    tree.add_command(ask, guild=discord.Object(id=int(guild_id)))
+    return tree
 
 
 class ConsoleBot(discord.Client):
-    def __init__(self, state: BotState, handlers: dict[str, Handler] | None = None):
+    def __init__(self, state: BotState, handlers: dict[str, Handler] | None = None, guild_id: str = ""):
         discord.VoiceClient.warn_nacl = discord.VoiceClient.warn_dave = False   # no voice: not a warning
         super().__init__(intents=discord.Intents.default(), allowed_mentions=discord.AllowedMentions.none())
         self.state = state
         self.handlers: dict[str, Handler] = handlers if handlers is not None else {}   # shared, not copied
+        self.guild_id = guild_id
+        self.tree: discord.app_commands.CommandTree | None = None
 
     async def setup_hook(self) -> None:
         self.add_dynamic_items(*DYNAMIC_ITEMS)
+        slash = self.handlers.get("ask_slash")
+        if slash is not None and self.guild_id:
+            self.tree = build_tree(self, self.guild_id, slash)          # routes /ask; never synced here
+
+    async def on_message(self, message: discord.Message) -> None:
+        """DMs only (guild messages are never read), not from bots or from the bot itself."""
+        if message.guild is not None or message.author.bot or (self.user is not None and message.author.id == self.user.id):
+            return
+        if getattr(message, "type", discord.MessageType.default) not in (discord.MessageType.default,
+                                                                          discord.MessageType.reply):
+            return                                       # calls, pins and other system messages aren't questions
+        handler = self.handlers.get("ask_dm")
+        if handler is None:
+            return
+        try:
+            await handler(message)                                         # type: ignore[arg-type]
+        except Exception:  # noqa: BLE001 - logged; the asker may already have the acknowledgement
+            log.exception("ask_dm handler failed")
+            try:
+                await message.channel.send(FAILED)
+            except Exception:  # noqa: BLE001
+                log.warning("couldn't tell the asker that the DM handler failed")
 
     async def on_ready(self) -> None:
         self.state.up()
@@ -156,13 +242,14 @@ class BotHolder:
     `client.loop` unset and `login()` won't restore it), so every (re)start builds a fresh one.
     Handlers live here and are shared by every client, so T8/T20 can register them once."""
 
-    def __init__(self, state: BotState, handlers: dict[str, Handler] | None = None):
+    def __init__(self, state: BotState, handlers: dict[str, Handler] | None = None, guild_id: str = ""):
         self.state = state
         self.handlers: dict[str, Handler] = handlers if handlers is not None else {}
+        self.guild_id = guild_id
         self.client: ConsoleBot | None = None
 
     def new(self) -> ConsoleBot:
-        self.client = ConsoleBot(self.state, self.handlers)
+        self.client = ConsoleBot(self.state, self.handlers, self.guild_id)
         return self.client
 
     def ready_client(self) -> ConsoleBot | None:

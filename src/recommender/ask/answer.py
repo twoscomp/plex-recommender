@@ -177,7 +177,11 @@ def _no_answer(error: str) -> Answer:
 
 
 def _no_model(state: str) -> Answer:
-    return _fixed("capped", texts.CAPPED) if state == "capped" else _no_answer("no_model")
+    if state == "capped":
+        ans = _fixed("capped", texts.CAPPED)
+        ans.error = "capped"
+        return ans
+    return _no_answer("no_model")
 
 
 def _year_typed(question: str, year: int | None) -> bool:

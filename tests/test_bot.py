@@ -24,9 +24,9 @@ def test_dynamic_items_registered_for_dm_dg_dgc():
     b = ConsoleBot(BotState(enabled=True))
     asyncio.run(b.setup_hook())
     patterns = {p.pattern for p in b._connection._view_store._dynamic_items}
-    assert patterns == {DmButton.__discord_ui_compiled_template__.pattern,
-                        DigestSelect.__discord_ui_compiled_template__.pattern,
-                        DigestChangeButton.__discord_ui_compiled_template__.pattern}
+    from recommender.console.bot import DYNAMIC_ITEMS
+    assert patterns == {cls.__discord_ui_compiled_template__.pattern for cls in DYNAMIC_ITEMS}
+    assert {DmButton, DigestSelect, DigestChangeButton} <= set(DYNAMIC_ITEMS)     # discord-ask adds ak: items
 
 
 @pytest.mark.parametrize("cls,custom_id,rest", [

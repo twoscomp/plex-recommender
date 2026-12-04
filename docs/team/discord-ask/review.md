@@ -118,3 +118,16 @@ Carried forward (tasks.md): T10 reserves model calls for router lookups that can
 - Tester: overlong lines and unbounded groups could break Discord's limits (strict xfails). Fixed; marks removed.
 
 **Re-check: CHANGES REQUESTED**: the new empty-answer line fired on lines-only "my requests" replies (major); URLs after `_` or a non-ASCII letter weren't broken; a clip edge. Fixed (the first attempt hadn't been written to disk; the reviewer caught it). **Third re-check: PASS.**
+
+## T10: bot wiring, waiting and the command
+
+**First pass: CHANGES REQUESTED** (reviewer, Opus). Nothing touches the DB or network before the ack; worker threads use their own connections; intents, `allowed_mentions` and guild-only `/ask` unchanged; sync only in the CLI.
+- [major] past the daily cap, a lookup answer was drawn but never saved (no `ask_title`, no expiry, no preselect). Fixed: a capped question is finished like any other (`error = 'capped'`).
+- [major] router lookups queued behind model questions for the semaphore. Fixed: slots around each model call (`AskModel`).
+- [major] Wrong? wrote before answering (3 s rule). Fixed: defer first, 1 s busy wait.
+- [major] DB errors after the ack left it stuck plus a second message. Fixed: every failure edited into the ack.
+- [minor] late compare-and-set, timeout grace, expiry from the answer, Try again expiry and DM reference, names on the event loop, `users_list` partial lists, system DMs, `ask.kind`. All fixed.
+
+**Re-check: PASS** with two minors (Try again on rows closed without an answer; slash retry message ids). Fixed; **second re-check: PASS.**
+
+Carried forward (tasks.md): T11 keeps `open_confirm`'s refusal of picks without `ask_title` rows; T13 counts capped questions from `error`.

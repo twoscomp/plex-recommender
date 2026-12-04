@@ -4,7 +4,8 @@ The Discord client runs on this loop too (off without a token). Background loops
 feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
 dm_expire (T8), digest_post (T19), digest_edit (T20) and digest_status (T21), with a bot token;
 explain_work, explain_batch and explain_prune (pick-explainer T9), only when `explain.enabled`, `urls.litellm`
-and LITELLM_API_KEY are all set.
+and LITELLM_API_KEY are all set; ask_prune and ask_warm (discord-ask) when the ask handlers are wired (a bot token
+and a guild: `ask.enabled` is checked per question, so a switched-off feature still answers that it's off).
 Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
 """
 
@@ -16,6 +17,7 @@ import logging
 import signal
 import time
 
+import discord
 import uvicorn
 
 from ..config import Config, ConsoleSecrets
@@ -32,6 +34,7 @@ from ..feedback.watch import WatchPoller
 from ..explainer import store as explain_store
 from ..explainer.client import LiteLlm, explainer_active
 from ..explainer.service import ExplainService
+from ..config import ask_model_on, ask_wired
 from .bot import DiscordRest, BotHolder, BotState, run_bot
 from .health import Health
 from .supervisor import Supervisor
@@ -74,7 +77,7 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
     app.state.tmdb = Tmdb(secrets.tmdb_api_key, ConsoleCacheView(db), retries=0, timeout=5)
     from ..preview import prune_previews
     supervisor.every("preview_prune", 86400, lambda: prune_previews(db), initial_delay=3600)
-    holder = BotHolder(bot_state) if bot_state else None
+    holder = BotHolder(bot_state, guild_id=cfg.discord.guild_id) if bot_state else None
     app.state.bot = holder
     if token and cfg.discord.guild_id:          # the identity page's member search (M4.2): REST, no gateway
         rest = DiscordRest(token, retries=0)    # interactive: no retry (a retry sleeps the whole Retry-After)
@@ -94,6 +97,9 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
         holder.handlers["dg"] = digests.handle_select
         holder.handlers["dgc"] = digests.handle_change
         app.state.digests = digests
+    app.state.ask = None
+    if holder is not None and ask_wired(cfg, secrets):
+        app.state.ask = build_ask(cfg, secrets, db, store, holder, supervisor)
     app.state.explainer = None
     if explainer_active(cfg, secrets.litellm_api_key):
         llm = LiteLlm(cfg.urls.litellm, secrets.litellm_api_key, cfg.explain.model)
@@ -108,6 +114,103 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
     else:
         log.info("explainer off (explain.enabled, urls.litellm or LITELLM_API_KEY not set)")
     return app, supervisor, health
+
+
+def build_ask(cfg: Config, secrets: ConsoleSecrets, db: DB, store: FeedbackStore, holder: BotHolder,
+              supervisor: Supervisor):
+    """discord-ask's service and loops. Interactive clients only (no retries, short timeouts); the model only when
+    the LiteLLM key and URL are set (otherwise the no-model kinds still work)."""
+    from ..ask import history as ask_history
+    from ..ask import store as ask_store
+    from ..ask.answer import Deps
+    from ..ask.model import AskModel
+    from ..ask.people import Membership, People
+    from ..ask.resolve import Resolver, TtlCache
+    from ..ask.service import AskService, chicago_today
+    from ..clients.seerr import SeerrAsk
+    from ..clients.tmdb import cached_details, interactive_tmdb
+    from ..lineage import display_names
+
+    seerr = SeerrAsk(cfg.urls.seerr, secrets.seerr_api_key)
+    resolver = Resolver(interactive_tmdb(secrets.tmdb_api_key, ConsoleCacheView(db)), TtlCache(),
+                        new_title_days=cfg.ask.new_title_days, today=chicago_today)
+    warm: dict = {}
+
+    def details(mt: str, tid: int):
+        hit = warm.get((mt, tid))
+        return hit if hit is not None else cached_details(db, mt, tid)
+
+    names_cache: dict = {"at": 0.0, "names": []}
+
+    def names() -> list[str]:
+        if time.monotonic() - names_cache["at"] > 600:
+            try:
+                got = set(display_names(db).values())
+                got |= {r[0] for r in db.conn.execute("SELECT plex_name FROM identity WHERE plex_name IS NOT NULL")}
+                names_cache.update(at=time.monotonic(), names=sorted(n for n in got if n))
+            except Exception as e:  # noqa: BLE001 - keep the last list
+                log.warning("ask: viewer names unreadable (%s)", type(e).__name__)
+        return names_cache["names"]
+
+    model = None
+    if ask_model_on(cfg, secrets):
+        import threading
+        model = AskModel(LiteLlm(cfg.urls.litellm, secrets.litellm_api_key, cfg.ask.model, label="ask"), names=names,
+                         slots=threading.BoundedSemaphore(cfg.ask.concurrency))
+    else:
+        log.info("ask: no LiteLLM key or URL: list and recommendation questions get 'no answer'")
+    deps = Deps(resolver=resolver, seerr=seerr, model=model, db=db, details=details, machine_id=None,
+                today=chicago_today, max_titles=cfg.ask.max_titles, requests_enabled=cfg.ask.requests_enabled,
+                per_10min=cfg.ask.per_10min, per_day=cfg.ask.per_day, question_days=cfg.ask.question_days)
+
+    def machine_id():
+        from ..feedback.digest import MACHINE_KEY
+        from ..feedback.store import kv_get
+        try:
+            deps.machine_id = kv_get(db.conn, MACHINE_KEY)
+        except Exception:  # noqa: BLE001
+            pass
+    machine_id()
+    people = People(db, seerr.users_list, cfg.ask.owner_plex_ids)
+
+    async def is_member(uid: str) -> bool:
+        client = holder.ready_client()
+        if client is None:
+            raise RuntimeError("discord client not ready")
+        guild = client.get_guild(int(cfg.discord.guild_id)) or await client.fetch_guild(int(cfg.discord.guild_id))
+        try:
+            await guild.fetch_member(int(uid))
+        except discord.NotFound:
+            return False
+        return True
+
+    svc = AskService(db=db, store=store, cfg=cfg, people=people, deps=deps, membership=Membership(is_member),
+                     model_on=model is not None, names=names)
+    holder.handlers["ask_dm"] = svc.on_dm
+    holder.handlers["ask_slash"] = svc.on_slash
+    holder.handlers["ak"] = svc.on_component
+    supervisor.every("ask_prune", 86400, lambda: store.write_now(
+        lambda c: ask_store.prune(c, time.time(), cfg.ask.question_days), busy_ms=5000), initial_delay=4500)
+    warmed: dict = {"run": None}
+
+    def warm_pass() -> None:
+        """Once per snapshot: the library's missing TMDB details into memory, then the finisher counts (T5)."""
+        machine_id()
+        names_cache["at"] = 0.0                            # refresh the viewer names here, off the event loop
+        names()
+        if not cfg.ask.enabled:
+            return                                          # switched off: no TMDB traffic
+        idx = ask_history.snapshot_index(db)
+        if idx is None or warmed["run"] == idx.run_id:
+            return
+        w = ask_history.warm_details(idx, details, lambda mt, tid: resolver.tmdb.fetch(f"/{mt}/{tid}"))
+        warm.update(w.details)
+        ask_history.finish(idx, details)
+        log.info("ask: warmed %d titles (%d failed)%s", len(w.details), w.failed, "; giving up for now" if w.gave_up else "")
+        if not w.gave_up:
+            warmed["run"] = idx.run_id
+    supervisor.every("ask_warm", 3600, warm_pass, initial_delay=240)
+    return svc
 
 
 async def serve(cfg: Config, secrets: ConsoleSecrets) -> int:

@@ -384,6 +384,52 @@ def cmd_console(args) -> int:
     return run(cfg, secrets)
 
 
+def cmd_ask_commands(args) -> int:
+    """discord-ask: list, register or remove the guild's `/ask` command (run once at deploy, never at start). Logs in
+    over REST only (no gateway) and syncs exactly one guild, never globally."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    load_dotenv()
+    cfg = load_config(args.config)
+    secrets = ConsoleSecrets.from_env()
+    if not secrets.discord_bot_token or not cfg.discord.guild_id:
+        print("needs DISCORD_BOT_TOKEN and discord.guild_id", file=sys.stderr)
+        return 2
+    import asyncio
+    return asyncio.run(ask_commands(secrets.discord_bot_token, cfg.discord.guild_id,
+                                    "sync" if args.sync else "remove" if args.remove else "list"))
+
+
+async def ask_commands(token: str, guild_id: str, action: str, client_factory=None) -> int:
+    import discord
+    from .console.bot import build_tree
+
+    async def unused(interaction, question):          # the CLI never handles interactions
+        return None
+    client = (client_factory or (lambda: discord.Client(intents=discord.Intents.default())))()
+    try:
+        await client.login(token)
+        tree = build_tree(client, guild_id, unused)
+        guild = discord.Object(id=int(guild_id))
+        if action == "remove":
+            tree.clear_commands(guild=guild)
+            await tree.sync(guild=guild)
+            print("removed /ask from the guild")
+        elif action == "sync":
+            synced = await tree.sync(guild=guild)
+            print("registered in the guild: " + ", ".join(f"/{c.name}" for c in synced))
+        else:
+            cmds = await tree.fetch_commands(guild=guild)
+            print("guild commands: " + (", ".join(f"/{c.name}" for c in cmds) or "none"))
+        return 0
+    except discord.Forbidden:
+        print("Discord refused (403): re-authorise the bot in the server with the scopes 'bot applications.commands'",
+              file=sys.stderr)
+        return 1
+    finally:
+        await client.close()
+
+
 def cmd_archive_prune(args) -> int:
     """Drop archived responses of runs older than N days (and bodies nothing references any more)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
@@ -539,6 +585,12 @@ def main(argv=None) -> int:
     ex.add_argument("--json", action="store_true", help="the dict the console's why page uses")
     ex.set_defaults(fn=cmd_explain)
     sub.add_parser("console", help="console service: web pages on :8080, Discord bot, feedback loops").set_defaults(fn=cmd_console)
+    ac = sub.add_parser("ask-commands", help="discord-ask: --list, --sync or --remove the guild's /ask command")
+    g = ac.add_mutually_exclusive_group()
+    g.add_argument("--list", action="store_true", help="show the guild's commands (default)")
+    g.add_argument("--sync", action="store_true", help="register /ask in the guild (once, at deploy)")
+    g.add_argument("--remove", action="store_true", help="remove /ask from the guild")
+    ac.set_defaults(fn=cmd_ask_commands)
     t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
     t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")
     t.add_argument("--dry-run", action="store_true")

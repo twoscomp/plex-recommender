@@ -120,6 +120,29 @@ class SeerrAsk(BaseClient):
         except ValueError:
             raise ApiError("seerr: not JSON") from None
 
+    def users_list(self) -> list[dict]:
+        """Seerr's users, for the asker lookup (People): id, plexId and display names only (no emails). A short,
+        repeated or odd list raises (People then says Seerr is unknown): a partial list could miss a second
+        account with the same Plex id and file a request as the wrong one."""
+        out, seen = [], set()
+        while True:
+            page = self._read("/api/v1/user", take=100, skip=len(out))
+            if not isinstance(page, dict) or not isinstance(page.get("results"), list):
+                raise ApiError("seerr: unexpected shape")
+            total = (page.get("pageInfo") or {}).get("results")
+            if not isinstance(total, int) or isinstance(total, bool):
+                raise ApiError("seerr: unexpected shape")
+            rows = [u for u in page["results"] if isinstance(u, dict)]
+            for u in rows:
+                if u.get("id") in seen:
+                    raise ApiError("seerr: user list has repeats")
+                seen.add(u.get("id"))
+                out.append({k: u.get(k) for k in ("id", "plexId", "displayName", "plexUsername", "username")})
+            if len(out) >= total:
+                return out
+            if not rows:
+                raise ApiError(f"seerr: user list stopped at {len(out)} of {total}")
+
     def quota(self, user_id: int) -> dict:
         """`{movie: {limit, days, used, remaining, restricted}, tv: {...}}` for one user (the admin key may read it)."""
         body = self._read(f"/api/v1/user/{_user_id(user_id)}/quota")

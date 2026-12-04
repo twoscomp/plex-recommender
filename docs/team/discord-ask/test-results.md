@@ -288,3 +288,34 @@ Fixes (render.py rewritten): header-level lines (new title, target not found, Se
 `uv run pytest -q`: **2818 passed, 1 xfailed** (242 s).
 
 T9 re-check fixes (NOTHING only for suggestion answers; every "://" broken; clip edge; count lines by their texts): render tests 85 passed.
+
+
+## T10 (bot wiring, waiting and the command): first pass, 2026-12-03
+
+Task: T10    Date: 2026-12-03    Result: PASS (no source bugs found)
+Suite: 2878 passed, 1 xfailed (command: uv run pytest -q, 249 s). The xfail was already in the suite.
+
+The named T10 tests already existed and pass. Added 24 test cases to tests/test_ask_bot.py and 4 to tests/test_seerr_ask.py:
+- test_dm_ack_edited_for_every_refusal_kind: not_member, not_allowed, limited (time) and limited (daily): one message, ack first, edited once into the refusal, right outcome row.
+- test_capped_answer_shown_not_started_no_model: model_calls_per_day=2; the second model question is `capped`, 0 calls, nothing reserved, no title set, CAPPED text edited into the ack, no model request.
+- test_router_lookup_reserves_model_calls_and_caps: a status question with the model on reserves, then settles to 0 reserved; with no model it reserves nothing.
+- test_concurrency_semaphore_limiting model questions (test_concurrency_semaphore_limits_model_questions): 5 at once, concurrency 2, observed maximum 2 in the worker; test_semaphore_not_taken_without_model: a no-model question (help) isn't held while the model stage is full.
+- test_slash_retry_stays_slash_and_ephemeral (retry keeps via=slash, retry_of set, no membership check, the click edits the message); test_dm_retry_checks_membership_again; test_retry_with_pruned_text_is_expired; test_wrong_stays_open_seven_days_but_not_longer; test_select_confirm_cancel_are_stubbed_private (T11 stubs answer privately).
+- test_logs_carry_no_question_text: handler failure logs carry neither the question nor the Discord id.
+- Membership: test_membership_error_fails_closed_and_is_cached; test_membership_error_dm_gets_not_member_line; test_build_ask_membership_not_ready_notfound_and_other_errors (client not ready, member, NotFound, HTTPException 500: all fail closed except a real member); test_build_ask_membership_uses_fetch_guild_when_not_cached.
+- build_ask: test_build_ask_wires_no_retry_seerr_and_handlers (People uses the SeerrAsk's users_list; handlers ask_dm, ask_slash, ak set; semaphore size = ask.concurrency); test_build_ask_warm_pass_gives_up_then_retries (3 failures then gives up, next pass tries again, success marks the snapshot warmed, next pass fetches nothing).
+- custom_id templates: test_custom_id_templates_match_render_ids (every id from answer, retry, wrong, text, confirm views, with 19-digit ids, is owned by exactly one of AskSelect/AskButton and rest == the id after "ak:"); test_custom_id_templates_reject_foreign_and_malformed; test_dispatch_routes_ak_and_stays_private_without_handler.
+- tests/test_seerr_ask.py: users_list paging (take=100, skip 0/100/200, 230 users), only id/plexId/displayName/plexUsername/username kept (emails, avatar dropped), no X-Api-User header; empty page with a larger total stops; non-dict body and junk rows tolerated; 401/403/500/503 raise ApiError with status and no body or key in the message; connection errors hide details.
+
+Source bugs: none found.
+Notes for the reviewer (design observations, not failures):
+- A router status/request question takes the model semaphore whenever the model is on (it may fall through to the model), so with concurrency 1 an exact "is X on Plex?" waits behind a slow model question. This follows the T6/T8 carry (reserve for router lookups too) but means the no-model fast path only applies to help, my-requests and the like. Deliberate; mentioned in case the owner expects lookups to be instant.
+- Not tested: a real gateway `on_message` end to end (tested through ConsoleBot.on_message with fakes); the preselect path and Select/Confirm/Cancel (T11 stubs; only their private "unavailable" reply is pinned).
+
+### T10 re-check (main session, after review findings)
+
+Fixes (service.py rewritten): a capped question is finished like any other (`finish_question` accepts `capped`, keeping `error = 'capped'`), so its lookup answer is saved, expires and can be requested; the concurrency slots moved into `AskModel` around each model call (a lookup never waits behind model questions; `threading.BoundedSemaphore`); Wrong? defers first, then writes with a 1 s busy wait and says when it couldn't save; `question()` never raises after the ack (DB busy at claim or finish → FAILED edited into the ack, Try again once a row exists); a failed compare-and-set edits NO_MODEL; the answer timeout allows Seerr's 3 s grace; controls expire `answer_minutes` after the answer; Try again checks expiry, keeps the DM message reference and a limited retry keeps its button; viewer names read off the event loop (refreshed in the warm pass, which skips TMDB while switched off); `users_list` raises on short/odd/repeated lists; only default/reply DMs are questions; `ask.kind` records the question kind, not the answer shape. Tester tests that pinned the old behaviour updated (incl. the T1 store test: capped is now finishable); the review's missing tests added.
+
+`uv run pytest -q`: **2890 passed, 1 xfailed** (249 s).
+
+T10 second re-check fixes (Try again after a failed finish; slash retry keeps NULL ids): full suite **2892 passed, 1 xfailed** (254 s).

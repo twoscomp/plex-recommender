@@ -5,8 +5,9 @@
   questions left `started` for more than `STALE_S` (a crash or restart mid-answer) to `no_answer`, then counts
   and inserts the question's row (`started`, `limited` or `capped`) in the same transaction. A rejected
   question calls nothing.
-- `finish_question`: compare-and-set `started` to a final outcome, so an answer that comes back after the
-  deadline is discarded (A7.5).
+- `finish_question`: compare-and-set `started` (or `capped`: a capped question still gets its no-model answer,
+  A7.4) to a final outcome, so an answer that comes back after the deadline is discarded (A7.5). A capped
+  question keeps `error = 'capped'` unless the caller sets another.
 - `save_titles`, `link_hint_due`/`mark_link_hint`, `flag_wrong`, `open_confirm` (only titles that are
   requestable rows of that answer), `take_confirm`/`cancel_confirm` (compare-and-set, so a double click files
   once), `start_request`/`finish_request` (one row per confirm and title), `prune` (question text after 30 days).
@@ -129,8 +130,10 @@ def finish_question(conn: sqlite3.Connection, ask_id: int, outcome: str, **field
         sets += ", model_calls = :calls" if calls is not None else ""
     else:
         sets += ", model_calls = MAX(COALESCE(:calls, 0), reserved_calls)"
+    if "error" not in fields:
+        sets += ", error = CASE outcome WHEN 'capped' THEN 'capped' ELSE error END"
     return conn.execute(f"UPDATE ask SET outcome = :outcome{sets}, reserved_calls = 0"
-                        " WHERE id = :id AND outcome = 'started'",
+                        " WHERE id = :id AND outcome IN ('started', 'capped')",
                         {**fields, "outcome": outcome, "id": ask_id, "calls": calls}).rowcount > 0
 
 

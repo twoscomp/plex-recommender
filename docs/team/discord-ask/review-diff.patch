@@ -1,896 +1,1863 @@
-diff --git a/src/recommender/ask/render.py b/src/recommender/ask/render.py
+diff --git a/src/recommender/ask/answer.py b/src/recommender/ask/answer.py
+index 46b1191..2db43f7 100644
+--- a/src/recommender/ask/answer.py
++++ b/src/recommender/ask/answer.py
+@@ -177,7 +177,11 @@ def _no_answer(error: str) -> Answer:
+ 
+ 
+ def _no_model(state: str) -> Answer:
+-    return _fixed("capped", texts.CAPPED) if state == "capped" else _no_answer("no_model")
++    if state == "capped":
++        ans = _fixed("capped", texts.CAPPED)
++        ans.error = "capped"
++        return ans
++    return _no_answer("no_model")
+ 
+ 
+ def _year_typed(question: str, year: int | None) -> bool:
+diff --git a/src/recommender/ask/model.py b/src/recommender/ask/model.py
+index ab532d6..327988b 100644
+--- a/src/recommender/ask/model.py
++++ b/src/recommender/ask/model.py
+@@ -185,20 +185,31 @@ def validate_suggest(data: dict[str, Any], names: Iterable[str]) -> list[Suggest
+ 
+ 
+ class AskModel:
+-    def __init__(self, llm: Any, names: Callable[[], Iterable[str]] = lambda: ()):
++    def __init__(self, llm: Any, names: Callable[[], Iterable[str]] = lambda: (), slots: Any = None):
+         """`llm` is a `LiteLlm` built with `model: home-ai` and label "ask"; `names` gives the known viewer names
+         (display names, Plex usernames, Seerr names) used to drop notes that name someone."""
+         self.llm = llm
+         self.names = names
++        self.slots = slots                   # a threading semaphore: `ask.concurrency` model calls at once (plan §2.3)
+ 
+     def _call(self, messages: list[dict[str, str]], deadline: float, floor: float = MIN_CALL_S):
+         left = deadline - _clock()
+         if left < floor:
+             return None, Call("no_time")
+-        t = _clock()
+-        ans = self.llm.ask(messages, timeout_s=left)
+-        ms = int((_clock() - t) * 1000)
+-        return ans, Call(ans.kind, ans.label, ans.model, ms, made=True)
++        if self.slots is not None:
++            if not self.slots.acquire(timeout=max(0.0, left - floor)):   # the wait for a slot is inside the deadline
++                return None, Call("no_time")
++            left = deadline - _clock()
++        try:
++            if left < floor:
++                return None, Call("no_time")
++            t = _clock()
++            ans = self.llm.ask(messages, timeout_s=left)
++            ms = int((_clock() - t) * 1000)
++            return ans, Call(ans.kind, ans.label, ans.model, ms, made=True)
++        finally:
++            if self.slots is not None:
++                self.slots.release()
+ 
+     def parse(self, question: str, deadline: float) -> tuple[Parsed | None, Call]:
+         ans, call = self._call(prompt.parse_messages(question), deadline)
+diff --git a/src/recommender/ask/service.py b/src/recommender/ask/service.py
 new file mode 100644
-index 0000000..9d9423e
+index 0000000..c9b70f1
 --- /dev/null
-+++ b/src/recommender/ask/render.py
-@@ -0,0 +1,349 @@
-+"""Discord views for discord-ask (plan §2.8, spec A3.4, A4, A6.2, A6.6, A6.8, A8.5).
++++ b/src/recommender/ask/service.py
+@@ -0,0 +1,271 @@
++"""The ask service: questions by DM and `/ask`, answers, and the answer's buttons (plan §2.3, spec A1, A2, A7, A9.4).
 +
-+Every reply is one Components V2 `LayoutView`: the acknowledgement, the answer, the confirm step, the results and
-+the fixed replies. Order of an answer (A4.5): the target line, the warnings that change how to read it (new title,
-+target not found, Seerr down, not personalised), the AI label, the groups, then dropped / unchecked / "+N more",
-+the link and request lines, and the quota line; then the select and the buttons.
-+
-+All text from outside (TMDB titles and collection names, the model's notes, Seerr's display name, what the asker
-+typed) is escaped (`escape_markdown` + `escape_mentions`) and has its URL schemes broken, so nothing becomes a
-+link: the only links are Watch on Plex, built by code (A8.5). Budgets are counted after escaping: TEXT_MAX per
-+`TextDisplay` and TOTAL_MAX in all; notes go first, then the least relevant rows (counted in "+N more"). The select
-+offers only titles that are drawn. Custom ids are `ak:<ask_id>:<action>[:<arg>]`, at most 100 characters.
++- `on_dm(message)` / `on_slash(interaction, question)`: the first call is always the reply (`ask.enabled` off or a
++  question over 500 characters get their one line and no row; everything else gets the acknowledgement first, K5).
++  Then, off the event loop: guild membership (DMs), the access list, the asker's link, the rate limits and the
++  model-call cap in one claim (`claim_question`), the answer (`build_answer`) under the question's deadline, and one
++  transaction that finishes the question (compare-and-set: a late answer is discarded, A7.5) with its title set.
++  The acknowledgement is always edited into the outcome, also when the DB is busy or a step fails: a DM stays one
++  message, and `/ask` replies are all ephemeral.
++- The model's concurrency slots are taken around each model call (`AskModel`), so a lookup never waits behind
++  model questions (A7.4). Past the daily cap a question still gets its no-model answer, finished and saved like any
++  other (its row keeps `error = 'capped'`).
++- `on_component(interaction, rest)`: `ak:<ask_id>:<action>[:<arg>]`. Every click is answered within 3 s and checked:
++  only the asker (A6.4), switches read at click time (A9.4), expiry (A6.10; Wrong? stays open 7 days). Try again is
++  a new question through the same claim (it counts toward the limits). Select/Confirm/Cancel are the request flow
++  (T11).
++- Replies never go through the post-watch DM service: no allowlist, quiet hours or cap apply (A1.6).
++- Logs carry kinds, ask ids and status codes only: never question text or Discord/Plex/Seerr ids.
 +"""
 +
 +from __future__ import annotations
 +
++import asyncio
 +import datetime as dt
-+import re
-+from typing import Iterable
++import logging
++import time
++from typing import Any, Awaitable, Callable
 +
 +import discord
 +
-+from . import texts
-+from .answer import Answer, Row, _quota_line
-+from .status import Quota, season_range
++from . import render, texts
++from . import store as st
++from .answer import SEERR_MIN_S, Answer, Deps, build_answer
++from .people import Asker, Membership, People, allowed
++from .router import MAX_CHARS, Routed, clean, route
 +
-+TEXT_MAX = 3800
-+TOTAL_MAX = 3900                      # Discord counts at most 4,000 across a message's Text Displays
-+MAX_COMPONENTS = 40
-+SELECT_MAX = 25
-+NOTE_MAX = 120
-+TITLE_MAX = 90
-+GROUP_MAX = 80
-+MAX_GROUPS = 8                        # header + groups + lines + 2 action rows stay far under 40 components
-+LINE_MAX = 600                        # one fixed or count line
++log = logging.getLogger(__name__)
 +
-+SOURCE = {"target": "", "collection": "TMDB collection", "model": "Model's pick", "history": "From your viewing",
-+          "lookup": "TMDB match"}
-+STATUS = {"available": "On Plex", "approved": "Requested: on its way", "pending": "Requested: waiting for approval",
-+          "requested": "Requested in Seerr", "declined": "Request declined", "blocked": "Not requestable (blocked in Seerr)",
-+          "not_here": "Not here"}
-+UNKNOWN_STATUS = "Status unknown"
-+TOP_LINES = {texts.NEW_TITLE, texts.NEW_TITLE_TV, texts.TARGET_NOT_FOUND, texts.SEERR_DOWN,
-+             *texts.NOT_PERSONALISED.values()}
-+_COUNT_LINE = re.compile(r"^\d+ suggestions? (couldn't be matched|couldn't be checked)")
++WRONG_DAYS = 7
++CLICK_BUSY_MS = 1000                  # a click's write waits at most this long for the DB (the reply came first)
++QUESTION_KINDS = {"help", "off_topic", "other_person", "recommend", "list", "status", "request", "my_requests",
++                  "pointer"}
++Edit = Callable[[discord.ui.LayoutView], Awaitable[Any]]
 +
 +
-+def safe(text: str) -> str:
-+    """One line, escaped, with every `scheme://` broken by a zero-width space so Discord never links it."""
-+    s = discord.utils.escape_mentions(discord.utils.escape_markdown(" ".join(str(text).split())))
-+    return s.replace("://", ":\u200b//")          # whatever comes before it ("_https://", "éhttps://")
++def chicago_today() -> dt.date:
++    from ..feedback.schedule import TZ
++    return dt.datetime.now(TZ).date()
 +
 +
-+def safe_cut(text: str, n: int) -> str:
-+    """`safe`, at most `n` characters after escaping (the raw text is cut, so no escape is split)."""
-+    t = " ".join(str(text).split())
-+    if len(safe(t)) <= n:
-+        return safe(t)
-+    lo, hi = 0, len(t)
-+    while lo < hi:
-+        mid = (lo + hi + 1) // 2
-+        if len(safe(t[:mid].rstrip()) + "…") <= n:
-+            lo = mid
-+        else:
-+            hi = mid - 1
-+    return safe(t[:lo].rstrip()) + "…"
++def _hhmm(ts: float) -> str:
++    from ..feedback.schedule import TZ
++    return dt.datetime.fromtimestamp(ts, TZ).strftime("%H:%M")
 +
 +
-+def _title(r: object) -> str:
-+    year = getattr(r, "year", None)
-+    return safe_cut(getattr(r, "title", "?") or "?", TITLE_MAX) + (f" ({year})" if year else "")
++class AskService:
++    def __init__(self, *, db: Any, store: Any, cfg: Any, people: People, deps: Deps,
++                 membership: Membership | None, model_on: bool, names: Callable[[], list[str]],
++                 clock: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic,
++                 today: Callable[[], dt.date] = chicago_today):
++        self.db, self.store, self.cfg = db, store, cfg
++        self.people, self.deps, self.membership = people, deps, membership
++        self.model_on, self.names = model_on, names
++        self.clock, self.mono, self.today = clock, mono, today
++
++    @property
++    def ask(self):
++        return self.cfg.ask
++
++    def limits(self) -> st.Limits:
++        a = self.ask
++        return st.Limits(a.per_10min, a.per_day, a.owner_per_day, a.model_calls_per_day)
++
++    # --- entry points -------------------------------------------------------------------------------------
++    async def on_dm(self, message: discord.Message) -> None:
++        text = clean(message.content or "")
++        if not self.ask.enabled:
++            await message.channel.send(view=render.text_view(texts.OFF))
++            return
++        if len(text) > MAX_CHARS:
++            await message.channel.send(view=render.text_view(texts.TOO_LONG))
++            return
++        ack = await message.channel.send(view=render.ack_view())        # the first network call after the checks
++
++        async def edit(view: discord.ui.LayoutView) -> None:
++            await ack.edit(view=view)
++        await self.question(str(message.author.id), str(message.author), "dm", text, edit, member_check=True,
++                            channel_id=str(ack.channel.id), message_id=str(ack.id))
++
++    async def on_slash(self, interaction: discord.Interaction, question: str) -> None:
++        text = clean(question or "")
++        if not self.ask.enabled:
++            await interaction.response.send_message(view=render.text_view(texts.OFF), ephemeral=True)
++            return
++        if len(text) > MAX_CHARS:
++            await interaction.response.send_message(view=render.text_view(texts.TOO_LONG), ephemeral=True)
++            return
++        await interaction.response.send_message(view=render.ack_view(), ephemeral=True)
++
++        async def edit(view: discord.ui.LayoutView) -> None:
++            await interaction.edit_original_response(view=view)
++        await self.question(str(interaction.user.id), str(interaction.user), "slash", text, edit, member_check=False)
++
++    # --- one question -------------------------------------------------------------------------------------
++    async def question(self, uid: str, name: str | None, via: str, text: str, edit: Edit, *, member_check: bool,
++                       channel_id: str | None = None, message_id: str | None = None,
++                       retry_of: int | None = None) -> int | None:
++        """Never raises after the acknowledgement: any failure is edited into it (FAILED, with Try again once a
++        question row exists)."""
++        state: dict[str, Any] = {"ask_id": None}
++        try:
++            return await self._question(uid, name, via, text, edit, member_check, channel_id, message_id, retry_of,
++                                        state)
++        except Exception as e:                         # noqa: BLE001 - DB busy, Seerr/Discord errors: one line
++            log.warning("ask %s: question failed (%s)", state["ask_id"] or "-", type(e).__name__)
++            try:
++                await edit(render.text_view(texts.FAILED, state["ask_id"], retry=state["ask_id"] is not None))
++            except Exception as e2:                    # noqa: BLE001 - e.g. the interaction token expired
++                log.warning("ask: couldn't show the failure (%s)", type(e2).__name__)
++            return state["ask_id"]
++
++    async def _question(self, uid: str, name: str | None, via: str, text: str, edit: Edit, member_check: bool,
++                        channel_id: str | None, message_id: str | None, retry_of: int | None,
++                        state: dict[str, Any]) -> int | None:
++        started = self.mono()
++        deadline = started + float(self.ask.timeout_s)
++        now = self.clock()
++        if member_check and self.membership is not None and not await self.membership.is_member(uid):
++            await asyncio.to_thread(self.store.write_now, lambda c: st.record_refusal(
++                c, outcome="not_member", discord_user_id=uid, via=via, now=now))
++            await edit(render.text_view(texts.NOT_MEMBER))
++            return None
++        if not allowed(self.ask.allow_discord_ids, uid):
++            await asyncio.to_thread(self.store.write_now, lambda c: st.record_refusal(
++                c, outcome="not_allowed", discord_user_id=uid, via=via, now=now))
++            await edit(render.text_view(texts.NOT_AVAILABLE))
++            return None
++        asker = await asyncio.to_thread(self.people.asker, uid, name)
++        names = await asyncio.to_thread(self.names)    # may read SQLite: never on the event loop
++        routed = route(text, names)
++        # a router lookup can fall through to the model: reserve for it too (T8 review)
++        needs_model = self.model_on and (routed is None or routed.kind in ("status", "request"))
++        claim = await asyncio.to_thread(self.store.write_now, lambda c: st.claim_question(
++            c, discord_user_id=uid, via=via, question=text, now=now, limits=self.limits(), needs_model=needs_model,
++            is_owner=asker.is_owner, discord_name=name, plex_user_id=asker.plex_user_id, retry_of=retry_of))
++        state["ask_id"] = claim.ask_id
++        if claim.outcome == "limited":
++            line = texts.LIMITED_TOMORROW if claim.daily else texts.LIMITED_AT.format(at=_hhmm(claim.retry_at or now))
++            # a limited Try again keeps the original question's button, so it can be retried later
++            await edit(render.text_view(line, retry_of, retry=retry_of is not None))
++            return claim.ask_id
++        model_state = "capped" if claim.outcome == "capped" else ("ok" if self.model_on else "off")
++        hint_due = asker.state in ("unlinked", "flagged") and await asyncio.to_thread(
++            lambda: st.link_hint_due(self.db.conn, uid, now))         # the worker thread's own connection
++        ans = await self._answer(text, routed, asker, deadline, model_state, hint_due)
++        answer_ms = int((self.mono() - started) * 1000)
++        kind = routed.kind if routed is not None else (ans.kind if ans.kind in QUESTION_KINDS else None)
++        finished = await asyncio.to_thread(self.store.write_now, lambda c: self._finish(
++            c, claim.ask_id, ans, kind, answer_ms, channel_id, message_id, hint_due))
++        if not finished:                               # finished elsewhere (a stale sweep): this answer is too late
++            log.info("ask %d: answer came after the question was closed; discarded", claim.ask_id)
++            await edit(render.text_view(texts.NO_MODEL, claim.ask_id, retry=True))
++            return claim.ask_id
++        await edit(render.answer_view(ans, claim.ask_id, self.today()))
++        if ans.preselect is not None:
++            await self.preselected(claim.ask_id, asker, ans, edit)
++        return claim.ask_id
++
++    async def _answer(self, text: str, routed: Routed | None, asker: Asker, deadline: float, model_state: str,
++                      hint_due: bool) -> Answer:
++        try:
++            # the builder gives Seerr a few seconds past the deadline (answer.SEERR_MIN_S): allow them here too
++            async with asyncio.timeout(max(0.1, deadline - self.mono()) + SEERR_MIN_S + 1):
++                return await asyncio.to_thread(build_answer, text, routed, asker, self.deps, deadline=deadline,
++                                               model_state=model_state, link_hint_due=hint_due)
++        except TimeoutError:
++            return Answer("no_model", outcome="no_answer", text=texts.NO_MODEL, retry=True, wrong=False, error="timeout")
++        except Exception as e:                         # noqa: BLE001 - the asker gets a line, the log the type
++            log.warning("ask: answer failed (%s)", type(e).__name__)
++            return Answer("failed", outcome="failed", text=texts.FAILED, retry=True, wrong=False, error=type(e).__name__)
++
++    def _finish(self, c: Any, ask_id: int, ans: Answer, kind: str | None, answer_ms: int, channel_id: str | None,
++                message_id: str | None, hint_due: bool) -> bool:
++        """One transaction: finish (compare-and-set) and, only if it took, the title set and the link-hint mark.
++        The controls expire `answer_minutes` after the answer is shown, not after the question arrived."""
++        fields = dict(kind=kind, model_calls=ans.model_calls, model_ms=ans.model_ms or None, answer_ms=answer_ms,
++                      model_label=ans.model_name, target_type=ans.target_key[0] if ans.target_key else None,
++                      target_tmdb=ans.target_key[1] if ans.target_key else None, resolved=len(ans.rows),
++                      dropped=len(ans.dropped), dropped_names=ans.dropped or None, channel_id=channel_id,
++                      message_id=message_id, expires_at=self.clock() + self.ask.answer_minutes * 60)
++        if ans.error:
++            fields["error"] = ans.error
++        if not st.finish_question(c, ask_id, ans.outcome, **fields):
++            return False
++        if ans.rows:
++            st.save_titles(c, ask_id, ans.title_rows())
++        if hint_due and texts.LINK_HINT in ans.lines:
++            st.mark_link_hint(c, ask_id)
++        return True
++
++    async def preselected(self, ask_id: int, asker: Asker, ans: Answer, edit: Edit) -> None:
++        """"request X" with one requestable match: straight to the confirm step (A6.11). The request flow (T11)."""
++        return None
++
++    # --- the answer's buttons -------------------------------------------------------------------------------
++    async def on_component(self, interaction: discord.Interaction, rest: str) -> None:
++        parts = rest.split(":")
++        try:
++            ask_id = int(parts[0])
++            action = parts[1]
++        except (ValueError, IndexError):
++            await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
++            return
++        row = await asyncio.to_thread(self._question_row, ask_id)
++        if row is None:
++            await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
++            return
++        if str(interaction.user.id) != row["discord_user_id"]:
++            await interaction.response.send_message(texts.NOT_YOURS, ephemeral=True)
++            return
++        if not self.ask.enabled:
++            await interaction.response.send_message(texts.OFF, ephemeral=True)
++            return
++        now = self.clock()
++        if action == "wrong":
++            await self._wrong(interaction, row, now)
++            return
++        # a question closed without an answer (finish failed, swept) has no expires_at: count from when it was asked
++        expires = row["expires_at"] if row["expires_at"] is not None else row["at"] + self.ask.answer_minutes * 60
++        if now > expires:
++            await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
++            return
++        if action == "retry":
++            await self._retry(interaction, row)
++            return
++        await self.request_action(interaction, row, action, parts[2:])
++
++    async def _wrong(self, interaction: discord.Interaction, row: dict, now: float) -> None:
++        if now > row["at"] + WRONG_DAYS * 86400:
++            await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
++            return
++        await interaction.response.defer(ephemeral=True, thinking=True)   # answered first: the write may wait
++        try:
++            await asyncio.to_thread(self.store.write_now, lambda c: st.flag_wrong(c, row["id"], now), CLICK_BUSY_MS)
++            note = "Thanks: marked as wrong for the server owner to look at."
++        except Exception as e:                         # noqa: BLE001 - DB busy: say so, the asker can try later
++            log.warning("ask %d: Wrong? not saved (%s)", row["id"], type(e).__name__)
++            note = "Couldn't save that right now. Please try again in a few minutes."
++        await interaction.followup.send(note, ephemeral=True)
++
++    async def request_action(self, interaction: discord.Interaction, row: dict, action: str, args: list[str]) -> None:
++        """Select, Confirm and Cancel: the request flow (T11)."""
++        await interaction.response.send_message(texts.REQUESTS_UNAVAILABLE, ephemeral=True)
++
++    async def _retry(self, interaction: discord.Interaction, row: dict) -> None:
++        text = row["question"]
++        if not text:                                    # text pruned after 30 days
++            await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
++            return
++        await interaction.response.edit_message(view=render.ack_view())
++        msg = getattr(interaction, "message", None) if row["via"] == "dm" else None   # /ask rows keep NULL ids
++
++        async def edit(view: discord.ui.LayoutView) -> None:
++            await interaction.edit_original_response(view=view)
++        await self.question(row["discord_user_id"], row["discord_name"], row["via"], text, edit,
++                            member_check=row["via"] == "dm", retry_of=row["id"],
++                            channel_id=row["channel_id"] or (str(msg.channel.id) if msg is not None else None),
++                            message_id=row["message_id"] or (str(msg.id) if msg is not None else None))
++
++    def _question_row(self, ask_id: int) -> dict | None:
++        return st.get_question(self.db.conn, ask_id)
+diff --git a/src/recommender/ask/store.py b/src/recommender/ask/store.py
+index f9f55a5..aea095e 100644
+--- a/src/recommender/ask/store.py
++++ b/src/recommender/ask/store.py
+@@ -5,8 +5,9 @@
+   questions left `started` for more than `STALE_S` (a crash or restart mid-answer) to `no_answer`, then counts
+   and inserts the question's row (`started`, `limited` or `capped`) in the same transaction. A rejected
+   question calls nothing.
+-- `finish_question`: compare-and-set `started` to a final outcome, so an answer that comes back after the
+-  deadline is discarded (A7.5).
++- `finish_question`: compare-and-set `started` (or `capped`: a capped question still gets its no-model answer,
++  A7.4) to a final outcome, so an answer that comes back after the deadline is discarded (A7.5). A capped
++  question keeps `error = 'capped'` unless the caller sets another.
+ - `save_titles`, `link_hint_due`/`mark_link_hint`, `flag_wrong`, `open_confirm` (only titles that are
+   requestable rows of that answer), `take_confirm`/`cancel_confirm` (compare-and-set, so a double click files
+   once), `start_request`/`finish_request` (one row per confirm and title), `prune` (question text after 30 days).
+@@ -129,8 +130,10 @@ def finish_question(conn: sqlite3.Connection, ask_id: int, outcome: str, **field
+         sets += ", model_calls = :calls" if calls is not None else ""
+     else:
+         sets += ", model_calls = MAX(COALESCE(:calls, 0), reserved_calls)"
++    if "error" not in fields:
++        sets += ", error = CASE outcome WHEN 'capped' THEN 'capped' ELSE error END"
+     return conn.execute(f"UPDATE ask SET outcome = :outcome{sets}, reserved_calls = 0"
+-                        " WHERE id = :id AND outcome = 'started'",
++                        " WHERE id = :id AND outcome IN ('started', 'capped')",
+                         {**fields, "outcome": outcome, "id": ask_id, "calls": calls}).rowcount > 0
+ 
+ 
+diff --git a/src/recommender/cli.py b/src/recommender/cli.py
+index 35df3ad..42abe41 100644
+--- a/src/recommender/cli.py
++++ b/src/recommender/cli.py
+@@ -384,6 +384,52 @@ def cmd_console(args) -> int:
+     return run(cfg, secrets)
+ 
+ 
++def cmd_ask_commands(args) -> int:
++    """discord-ask: list, register or remove the guild's `/ask` command (run once at deploy, never at start). Logs in
++    over REST only (no gateway) and syncs exactly one guild, never globally."""
++    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
++    logging.getLogger("httpx").setLevel(logging.WARNING)
++    load_dotenv()
++    cfg = load_config(args.config)
++    secrets = ConsoleSecrets.from_env()
++    if not secrets.discord_bot_token or not cfg.discord.guild_id:
++        print("needs DISCORD_BOT_TOKEN and discord.guild_id", file=sys.stderr)
++        return 2
++    import asyncio
++    return asyncio.run(ask_commands(secrets.discord_bot_token, cfg.discord.guild_id,
++                                    "sync" if args.sync else "remove" if args.remove else "list"))
 +
 +
-+def _kind(media_type: str) -> str:
-+    return "Movie" if media_type == "movie" else "Show"
++async def ask_commands(token: str, guild_id: str, action: str, client_factory=None) -> int:
++    import discord
++    from .console.bot import build_tree
 +
-+
-+def status_text(r: Row) -> str:
-+    s = r.status
-+    if s is None:
-+        return UNKNOWN_STATUS
-+    out = f"On Plex: {season_range(s)}" if s.status == "partial" else STATUS.get(s.status, UNKNOWN_STATUS)
-+    if r.watch and s.status in ("available", "partial"):
-+        out += f" · [Watch on Plex]({r.watch})"
-+    return out
-+
-+
-+def cost_text(r: Row) -> str:
-+    seasons = r.cost[1]
-+    return "1 movie" if r.media_type == "movie" else f"{seasons} season{'s' if seasons != 1 else ''}"
-+
-+
-+def _left_text(r: Row, quota: Quota | None) -> str:
-+    """"6 seasons, 3 left this week" (A6.8)."""
-+    if quota is None:
-+        return f"{cost_text(r)}, more than you have left"
-+    left = quota.movie_left if r.media_type == "movie" else quota.tv_left
-+    days = (quota.days.get("movie" if r.media_type == "movie" else "tv") or 7)
-+    period = "this week" if days == 7 else f"in {days} days"
-+    return f"{cost_text(r)}, {left if left is not None else 0} left {period}"
-+
-+
-+def _reason(r: Row, quota: Quota | None) -> str | None:
-+    if r.requestable:
-+        return cost_text(r)
-+    if r.over == "too_many_seasons":
-+        return "too many seasons to request here; pick seasons in Seerr"
-+    if r.over == "over_quota":
-+        return _left_text(r, quota)
-+    return None
-+
-+
-+def row_line(r: Row, *, note: bool = True, label: bool = True, quota: Quota | None = None) -> str:
-+    parts = [f"**{_title(r)}**", _kind(r.media_type), status_text(r)]
-+    if label and SOURCE.get(r.source):
-+        parts.append(SOURCE[r.source])
-+    if r.finished_by:
-+        parts.append(f"finished by {r.finished_by} people here")
-+    why = _reason(r, quota)
-+    if why:
-+        parts.append(why)
-+    line = " · ".join(parts)
-+    if note and r.note:
-+        line += f"\n  “{safe_cut(r.note, NOTE_MAX)}”"
-+    return line
-+
-+
-+def _date(d: str | None) -> str:
++    async def unused(interaction, question):          # the CLI never handles interactions
++        return None
++    client = (client_factory or (lambda: discord.Client(intents=discord.Intents.default())))()
 +    try:
-+        x = dt.date.fromisoformat((d or "")[:10])
-+    except ValueError:
-+        return ""
-+    return f"{x.day} {x:%b %Y}"
-+
-+
-+def header_text(a: Answer, today: dt.date) -> str:
-+    lines = []
-+    h = a.header
-+    if h is not None:
-+        when = _date(h.title.release_date)
-+        out = ""
-+        if when:
-+            out = f"out {when}" if (h.title.release_date or "")[:10] > today.isoformat() else f"released {when}"
-+        bits = [f"Catching up for **{_title(h.title)}**"] + ([out] if out else [])
-+        if h.row is not None:
-+            bits.append(status_text(h.row))
-+            why = _reason(h.row, a.quota)
-+            if why:
-+                bits.append(why)
-+        lines.append(" · ".join(bits))
-+    lines += [l for l in a.lines if l in TOP_LINES]
-+    if a.model_label:
-+        lines.append(texts.MODEL_LABEL)
-+    return "\n".join(lines)
-+
-+
-+def _bottom_lines(a: Answer, more: int) -> list[str]:
-+    rest = [l for l in a.lines if l not in TOP_LINES and not l.startswith("+")]
-+    counts = [l for l in rest if _COUNT_LINE.match(l)]             # dropped / unchecked (texts.DROPPED*, UNCHECKED)
-+    other = [l for l in rest if l not in counts]
-+    quota = [l for l in other if l.startswith("Your Seerr")]
-+    other = [l for l in other if l not in quota]
-+    mid = [texts.MORE.format(n=more)] if more else []
-+    return counts + mid + other + [f"-# {l}" for l in quota]
-+
-+
-+def _clip(text: str, n: int) -> str:
-+    return text if len(text) <= n else text[: n - 1].rstrip() + "…"
-+
-+
-+def _texts(a: Answer, notes: bool, groups: list[tuple[str, list[Row]]], more: int, today: dt.date) -> list[str]:
-+    out = []
-+    head = header_text(a, today)
-+    if head:
-+        out.append(_clip(head, TEXT_MAX))
-+    label = a.kind == "recommend"          # grouped lists are labelled by their group heading (A3.4)
-+    for name, rows in groups:
-+        if rows:
-+            out.append("\n".join([f"**{safe_cut(name, GROUP_MAX)}**"] +
-+                                 [row_line(r, note=notes, label=label, quota=a.quota) for r in rows]))
-+    bottom = [_clip(l, LINE_MAX) for l in _bottom_lines(a, more)]
-+    if bottom:
-+        out.append(_clip("\n".join(bottom), TEXT_MAX))
-+    return out
-+
-+
-+def _fit(a: Answer, today: dt.date) -> tuple[list[str], list[Row]]:
-+    """The texts within the budgets, and the rows drawn: notes go first, then the least relevant rows (the last
-+    shown rows of `a.rows`, the order relevance was cut in), never the target."""
-+    groups = [(n, list(rows)) for n, rows in a.groups[:MAX_GROUPS]]
-+    more_groups = sum(len(rows) for _, rows in a.groups[MAX_GROUPS:])
-+    drawn = [r for _, rows in groups for r in rows]
-+    removable = [r for r in a.rows if r.shown and r.source != "target" and r in drawn]
-+    more = a.more + more_groups
-+    for notes in (True, False):
-+        while True:
-+            parts = _texts(a, notes, groups, more, today)
-+            if sum(map(len, parts)) <= TOTAL_MAX and all(len(p) <= TEXT_MAX for p in parts):
-+                return parts, [r for _, rows in groups for r in rows]
-+            if notes:
-+                break
-+            if not removable:                          # only fixed text is left: clip it to the total
-+                kept, total = [], 0
-+                for p in parts:
-+                    if TOTAL_MAX - total < 2:
-+                        break
-+                    p = _clip(p, min(TEXT_MAX, TOTAL_MAX - total))
-+                    kept.append(p)
-+                    total += len(p)
-+                return kept, [r for _, rows in groups for r in rows]
-+            victim = removable.pop()
-+            groups = [(n, [r for r in rows if r is not victim]) for n, rows in groups]
-+            more += 1
-+    raise AssertionError("unreachable")
-+
-+
-+def _option(r: Row) -> discord.SelectOption:
-+    value = ("m" if r.media_type == "movie" else "t") + str(r.tmdb_id)
-+    label = (f"{r.title} ({r.year})" if r.year else r.title)[:100] or "?"
-+    return discord.SelectOption(label=label, value=value, description=f"{_kind(r.media_type)} · {cost_text(r)}"[:100])
-+
-+
-+def answer_view(a: Answer, ask_id: int, today: dt.date) -> discord.ui.LayoutView:
-+    view = discord.ui.LayoutView(timeout=None)
-+    if a.text and not a.rows:
-+        # fixed texts are ours (help uses markdown); NOT_FOUND carries what the asker typed: escaped whole
-+        main = _clip(safe(a.text) if a.kind == "not_found" else a.text, TEXT_MAX)
-+        view.add_item(discord.ui.TextDisplay(main))
-+        if a.lines:
-+            view.add_item(discord.ui.TextDisplay(_clip("\n".join(_clip(l, LINE_MAX) for l in a.lines),
-+                                                       max(2, TOTAL_MAX - len(main)))))
-+        _buttons(view, a, ask_id)
-+        return view
-+    parts, drawn = _fit(a, today)
-+    if a.kind in ("recommend", "list") and not drawn and a.header is None and not any(r.shown for r in a.rows):
-+        parts.insert(0, texts.NOTHING)              # a suggestion answer that ended with no titles
-+    for p in parts:
-+        view.add_item(discord.ui.TextDisplay(p))
-+    order = ([a.header.row] if a.header is not None and a.header.row is not None else []) + drawn
-+    allowed = {r.key for r in a.requestable}
-+    options = [_option(r) for r in order if r.key in allowed][:SELECT_MAX]   # drawn and requestable, screen order
-+    if options:
-+        view.add_item(discord.ui.ActionRow(discord.ui.Select(
-+            custom_id=f"ak:{ask_id}:sel", placeholder="Select titles to request", min_values=1,
-+            max_values=len(options), options=options)))
-+    _buttons(view, a, ask_id)
-+    return view
-+
-+
-+def _buttons(view: discord.ui.LayoutView, a: Answer, ask_id: int) -> None:
-+    buttons = []
-+    if a.retry:
-+        buttons.append(discord.ui.Button(label="Try again", style=discord.ButtonStyle.primary, custom_id=f"ak:{ask_id}:retry"))
-+    if a.wrong:
-+        buttons.append(discord.ui.Button(label="Wrong?", style=discord.ButtonStyle.secondary, custom_id=f"ak:{ask_id}:wrong"))
-+    if buttons:
-+        view.add_item(discord.ui.ActionRow(*buttons))
-+
-+
-+def text_view(text: str, ask_id: int | None = None, retry: bool = False) -> discord.ui.LayoutView:
-+    view = discord.ui.LayoutView(timeout=None)
-+    view.add_item(discord.ui.TextDisplay(text[:TEXT_MAX]))
-+    if retry and ask_id is not None:
-+        view.add_item(discord.ui.ActionRow(discord.ui.Button(
-+            label="Try again", style=discord.ButtonStyle.primary, custom_id=f"ak:{ask_id}:retry")))
-+    return view
-+
-+
-+def ack_view() -> discord.ui.LayoutView:
-+    return text_view(texts.ACK)
-+
-+
-+# --- confirm and results (A6.2, A6.6, A6.8) -------------------------------------------------------------------
-+
-+
-+def confirm_view(ask_id: int, confirm_id: int, rows: list[Row], seerr_name: str | None,
-+                 quota: Quota | None) -> discord.ui.LayoutView:
-+    """No quota (unreadable) means no Confirm: fail closed (A6.8)."""
-+    name = safe_cut(seerr_name, 80) if (seerr_name or "").strip() else "your Seerr account"
-+    lines = [f"Request as **{name}**:"]
-+    lines += [f"• {_title(r)} · {_kind(r.media_type)} · {cost_text(r)}" for r in rows]
-+    can_confirm = False
-+    if quota is None:
-+        lines.append(texts.QUOTA_DOWN)
-+    else:
-+        lines.append(_quota_line(quota))
-+        over = quota.over_by(sum(r.cost[0] for r in rows), sum(r.cost[1] for r in rows))
-+        if any(over):
-+            what = [f"{n} {w}{'s' if n != 1 else ''}" for n, w in zip(over, ("movie", "season")) if n]
-+            lines.append(f"That's {' and '.join(what)} more than you have left. Remove some titles.")
++        await client.login(token)
++        tree = build_tree(client, guild_id, unused)
++        guild = discord.Object(id=int(guild_id))
++        if action == "remove":
++            tree.clear_commands(guild=guild)
++            await tree.sync(guild=guild)
++            print("removed /ask from the guild")
++        elif action == "sync":
++            synced = await tree.sync(guild=guild)
++            print("registered in the guild: " + ", ".join(f"/{c.name}" for c in synced))
 +        else:
-+            lines.append(f"**{texts.CONFIRM_WARNING}**")
-+            can_confirm = True
-+    view = discord.ui.LayoutView(timeout=None)
-+    view.add_item(discord.ui.TextDisplay("\n".join(lines)[:TEXT_MAX]))
-+    buttons = [discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary, custom_id=f"ak:{ask_id}:no:{confirm_id}")]
-+    if can_confirm:
-+        buttons.insert(0, discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success,
-+                                            custom_id=f"ak:{ask_id}:ok:{confirm_id}"))
-+    view.add_item(discord.ui.ActionRow(*buttons))
-+    return view
++            cmds = await tree.fetch_commands(guild=guild)
++            print("guild commands: " + (", ".join(f"/{c.name}" for c in cmds) or "none"))
++        return 0
++    except discord.Forbidden:
++        print("Discord refused (403): re-authorise the bot in the server with the scopes 'bot applications.commands'",
++              file=sys.stderr)
++        return 1
++    finally:
++        await client.close()
 +
 +
-+_UNCONFIRMED = "Couldn't confirm with Seerr; check Seerr before trying again"
-+RESULT = {
-+    ("filed_approved", None): "Requested: on its way",
-+    ("filed_pending", None): "Requested: waiting for approval",
-+    ("skipped", "nothing_left"): "Skipped: nothing left to request",
-+    ("skipped", "already_requested"): "Skipped: already requested",
-+    ("skipped", "already_here"): "Skipped: already on Plex or requested by now",
-+    ("refused", "quota"): "Not requested: quota reached",
-+    ("refused", "permission"): "Not requested: your Seerr account can't request this",
-+    ("refused", "blocked"): "Not requested: blocked in Seerr",
-+    ("refused", "refused"): "Not requested: refused by Seerr",
-+    ("failed", "user_unusable"): "Couldn't request: your Seerr account couldn't be used. The owner has been told.",
-+    ("failed", "wrong_user"): "Couldn't confirm whose account it was requested as. The owner has been told; "
-+                              "don't request it again.",
-+    ("failed", "unreachable"): "Failed: try again later",
-+    ("failed", "server_error"): "Failed: try again later",
-+    ("failed", "rejected"): "Failed: try again later",
-+    ("failed", "db"): "Failed: try again later",
-+    ("unknown", "timeout"): _UNCONFIRMED,
-+    ("unknown", "unreadable"): _UNCONFIRMED,
-+}
+ def cmd_archive_prune(args) -> int:
+     """Drop archived responses of runs older than N days (and bodies nothing references any more)."""
+     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+@@ -539,6 +585,12 @@ def main(argv=None) -> int:
+     ex.add_argument("--json", action="store_true", help="the dict the console's why page uses")
+     ex.set_defaults(fn=cmd_explain)
+     sub.add_parser("console", help="console service: web pages on :8080, Discord bot, feedback loops").set_defaults(fn=cmd_console)
++    ac = sub.add_parser("ask-commands", help="discord-ask: --list, --sync or --remove the guild's /ask command")
++    g = ac.add_mutually_exclusive_group()
++    g.add_argument("--list", action="store_true", help="show the guild's commands (default)")
++    g.add_argument("--sync", action="store_true", help="register /ask in the guild (once, at deploy)")
++    g.add_argument("--remove", action="store_true", help="remove /ask from the guild")
++    ac.set_defaults(fn=cmd_ask_commands)
+     t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
+     t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")
+     t.add_argument("--dry-run", action="store_true")
+diff --git a/src/recommender/clients/seerr.py b/src/recommender/clients/seerr.py
+index e4f6c7c..84d11f2 100644
+--- a/src/recommender/clients/seerr.py
++++ b/src/recommender/clients/seerr.py
+@@ -120,6 +120,29 @@ class SeerrAsk(BaseClient):
+         except ValueError:
+             raise ApiError("seerr: not JSON") from None
+ 
++    def users_list(self) -> list[dict]:
++        """Seerr's users, for the asker lookup (People): id, plexId and display names only (no emails). A short,
++        repeated or odd list raises (People then says Seerr is unknown): a partial list could miss a second
++        account with the same Plex id and file a request as the wrong one."""
++        out, seen = [], set()
++        while True:
++            page = self._read("/api/v1/user", take=100, skip=len(out))
++            if not isinstance(page, dict) or not isinstance(page.get("results"), list):
++                raise ApiError("seerr: unexpected shape")
++            total = (page.get("pageInfo") or {}).get("results")
++            if not isinstance(total, int) or isinstance(total, bool):
++                raise ApiError("seerr: unexpected shape")
++            rows = [u for u in page["results"] if isinstance(u, dict)]
++            for u in rows:
++                if u.get("id") in seen:
++                    raise ApiError("seerr: user list has repeats")
++                seen.add(u.get("id"))
++                out.append({k: u.get(k) for k in ("id", "plexId", "displayName", "plexUsername", "username")})
++            if len(out) >= total:
++                return out
++            if not rows:
++                raise ApiError(f"seerr: user list stopped at {len(out)} of {total}")
++
+     def quota(self, user_id: int) -> dict:
+         """`{movie: {limit, days, used, remaining, restricted}, tv: {...}}` for one user (the admin key may read it)."""
+         body = self._read(f"/api/v1/user/{_user_id(user_id)}/quota")
+diff --git a/src/recommender/console/bot.py b/src/recommender/console/bot.py
+index 02c2ba5..550869c 100644
+--- a/src/recommender/console/bot.py
++++ b/src/recommender/console/bot.py
+@@ -4,9 +4,12 @@
+ - Default intents only (no privileged ones), and `allowed_mentions` none on the client, so no message
+   the bot sends can ping anyone unless a later call explicitly allows it (M6.2).
+ - Components carry their state in `custom_id`: `dm:…` (DM buttons, T8), `dg:…` (digest selects,
+-  T20) and `dgc:…` (digest change buttons, T20). They're registered as dynamic items, so they keep
++  T20), `dgc:…` (digest change buttons, T20) and `ak:…` (discord-ask selects and buttons). They're registered as dynamic items, so they keep
+   working across restarts; until a task registers a handler, they answer "not active" privately.
+ - Gateway state feeds `/healthz` (G3): down for more than 15 minutes is one 503 until it's back.
++- discord-ask: DMs to the bot go to `handlers["ask_dm"]` (guild messages are never read; message content in DMs
++  needs no privileged intent); `/ask` is a guild command built by `build_tree`, attached to every client when
++  `handlers["ask_slash"]` exists. Commands are synced only by `recommender ask-commands --sync`, never at start.
+ - Member search uses REST `GET /guilds/{id}/members/search`, which needs no privileged intent
+   (listing members would need GUILD_MEMBERS).
+ """
+@@ -125,18 +128,101 @@ class DigestChangeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"d
+         await dispatch("dgc", self.rest, interaction)
+ 
+ 
+-DYNAMIC_ITEMS = (DmButton, DigestSelect, DigestChangeButton)
++class AskSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"ak:(?P<rest>\d{1,19}:sel)\Z"):
++    def __init__(self, rest: str, options: list[discord.SelectOption] | None = None, placeholder: str | None = None,
++                 max_values: int = 1):
++        super().__init__(discord.ui.Select(custom_id=f"ak:{rest}", placeholder=placeholder, max_values=max_values,
++                                           options=options or [discord.SelectOption(label="-")]))
++        self.rest = rest
++
++    @classmethod
++    async def from_custom_id(cls, interaction, item, match, /):  # type: ignore[override]
++        return cls(match["rest"], options=list(item.options) or None, placeholder=item.placeholder,
++                   max_values=item.max_values)
++
++    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
++        await dispatch("ak", self.rest, interaction)
 +
 +
-+def result_line(row: Row, outcome: str, reason: str | None) -> str:
-+    """`row` is the row as re-checked at Confirm (its seasons are what was sent). An unexpected outcome reads as
-+    "couldn't confirm", never as a failure to retry (that could file twice)."""
-+    text = RESULT.get((outcome, reason)) or RESULT.get((outcome, None))
-+    if text is None:
-+        text = {"refused": "Not requested: refused by Seerr", "skipped": "Skipped"}.get(outcome, _UNCONFIRMED)
-+    if outcome == "filed_approved" and row.media_type == "tv":
-+        n = row.cost[1]
-+        text = f"Requested ({n} season{'s' if n != 1 else ''}): on its way"
-+    return f"• {_title(row)}: {text}"
++class AskButton(discord.ui.DynamicItem[discord.ui.Button],
++                template=r"ak:(?P<rest>\d{1,19}:(?:wrong|retry|ok:\d{1,19}|no:\d{1,19}))\Z"):
++    def __init__(self, rest: str, label: str = "-", style: discord.ButtonStyle = discord.ButtonStyle.secondary):
++        super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"ak:{rest}"))
++        self.rest = rest
++
++    @classmethod
++    async def from_custom_id(cls, interaction, item, match, /):  # type: ignore[override]
++        return cls(match["rest"], label=item.label or "-", style=item.style)
++
++    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
++        await dispatch("ak", self.rest, interaction)
 +
 +
-+def results_view(results: Iterable[tuple[Row, str, str | None]], quota_after: Quota | None) -> discord.ui.LayoutView:
-+    lines = [result_line(r, o, why) for r, o, why in results]
-+    if quota_after is not None:
-+        lines.append(_quota_line(quota_after))
-+    view = discord.ui.LayoutView(timeout=None)
-+    view.add_item(discord.ui.TextDisplay("\n".join(lines)[:TEXT_MAX] or "Nothing was requested."))
-+    return view
++DYNAMIC_ITEMS = (DmButton, DigestSelect, DigestChangeButton, AskSelect, AskButton)
++
++SlashHandler = Callable[[discord.Interaction, str], Awaitable[None]]
 +
 +
-+def component_count(view: discord.ui.LayoutView) -> int:
-+    return sum(1 for _ in view.walk_children())
-diff --git a/src/recommender/ask/texts.py b/src/recommender/ask/texts.py
-index c8a47c1..d5926b9 100644
---- a/src/recommender/ask/texts.py
-+++ b/src/recommender/ask/texts.py
-@@ -31,6 +31,7 @@ NOT_FOUND_GENERIC = "I couldn't find that title on TMDB."
- TARGET_NOT_FOUND = ("I couldn't find the title you asked about on TMDB, so these are the model's suggestions only, "
-                     "with no TMDB collection.")
- UNCHECKED = "{n} suggestions couldn't be checked in time and were left out."
-+NOTHING = "I couldn't find titles to suggest for that. Try asking in a different way."
- FAILED = "Something went wrong answering that. Try again in a few minutes."
- REQUESTS_UNAVAILABLE = "Requests are unavailable right now; try again later."
- NOT_PERSONALISED = {
-diff --git a/tests/test_ask_render.py b/tests/test_ask_render.py
++def build_tree(client: discord.Client, guild_id: str, handler: SlashHandler) -> discord.app_commands.CommandTree:
++    """The one definition of `/ask`: guild-scoped, guild-only contexts and installs (A1.1). The console attaches it
++    to route interactions; `recommender ask-commands --sync` uses it to register the command with Discord."""
++    tree = discord.app_commands.CommandTree(client)
++
++    @discord.app_commands.command(name="ask", description="Ask the twosclub bot about films and shows")
++    @discord.app_commands.describe(question="Your question, e.g. what do I need to watch before Avengers: Doomsday?")
++    @discord.app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
++    @discord.app_commands.allowed_installs(guilds=True, users=False)
++    async def ask(interaction: discord.Interaction,
++                  question: discord.app_commands.Range[str, 1, 500]) -> None:
++        try:
++            await handler(interaction, question)
++        except Exception:  # noqa: BLE001 - the asker gets a private line, the log the traceback
++            log.exception("/ask handler failed")
++            try:
++                if interaction.response.is_done():
++                    await interaction.followup.send(FAILED, ephemeral=True)
++                else:
++                    await interaction.response.send_message(FAILED, ephemeral=True)
++            except Exception:  # noqa: BLE001
++                log.warning("couldn't tell the asker that /ask failed")
++
++    tree.add_command(ask, guild=discord.Object(id=int(guild_id)))
++    return tree
+ 
+ 
+ class ConsoleBot(discord.Client):
+-    def __init__(self, state: BotState, handlers: dict[str, Handler] | None = None):
++    def __init__(self, state: BotState, handlers: dict[str, Handler] | None = None, guild_id: str = ""):
+         discord.VoiceClient.warn_nacl = discord.VoiceClient.warn_dave = False   # no voice: not a warning
+         super().__init__(intents=discord.Intents.default(), allowed_mentions=discord.AllowedMentions.none())
+         self.state = state
+         self.handlers: dict[str, Handler] = handlers if handlers is not None else {}   # shared, not copied
++        self.guild_id = guild_id
++        self.tree: discord.app_commands.CommandTree | None = None
+ 
+     async def setup_hook(self) -> None:
+         self.add_dynamic_items(*DYNAMIC_ITEMS)
++        slash = self.handlers.get("ask_slash")
++        if slash is not None and self.guild_id:
++            self.tree = build_tree(self, self.guild_id, slash)          # routes /ask; never synced here
++
++    async def on_message(self, message: discord.Message) -> None:
++        """DMs only (guild messages are never read), not from bots or from the bot itself."""
++        if message.guild is not None or message.author.bot or (self.user is not None and message.author.id == self.user.id):
++            return
++        if getattr(message, "type", discord.MessageType.default) not in (discord.MessageType.default,
++                                                                          discord.MessageType.reply):
++            return                                       # calls, pins and other system messages aren't questions
++        handler = self.handlers.get("ask_dm")
++        if handler is None:
++            return
++        try:
++            await handler(message)                                         # type: ignore[arg-type]
++        except Exception:  # noqa: BLE001 - logged; the asker may already have the acknowledgement
++            log.exception("ask_dm handler failed")
++            try:
++                await message.channel.send(FAILED)
++            except Exception:  # noqa: BLE001
++                log.warning("couldn't tell the asker that the DM handler failed")
+ 
+     async def on_ready(self) -> None:
+         self.state.up()
+@@ -156,13 +242,14 @@ class BotHolder:
+     `client.loop` unset and `login()` won't restore it), so every (re)start builds a fresh one.
+     Handlers live here and are shared by every client, so T8/T20 can register them once."""
+ 
+-    def __init__(self, state: BotState, handlers: dict[str, Handler] | None = None):
++    def __init__(self, state: BotState, handlers: dict[str, Handler] | None = None, guild_id: str = ""):
+         self.state = state
+         self.handlers: dict[str, Handler] = handlers if handlers is not None else {}
++        self.guild_id = guild_id
+         self.client: ConsoleBot | None = None
+ 
+     def new(self) -> ConsoleBot:
+-        self.client = ConsoleBot(self.state, self.handlers)
++        self.client = ConsoleBot(self.state, self.handlers, self.guild_id)
+         return self.client
+ 
+     def ready_client(self) -> ConsoleBot | None:
+diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
+index d77d596..6987289 100644
+--- a/src/recommender/console/main.py
++++ b/src/recommender/console/main.py
+@@ -4,7 +4,8 @@ The Discord client runs on this loop too (off without a token). Background loops
+ feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
+ dm_expire (T8), digest_post (T19), digest_edit (T20) and digest_status (T21), with a bot token;
+ explain_work, explain_batch and explain_prune (pick-explainer T9), only when `explain.enabled`, `urls.litellm`
+-and LITELLM_API_KEY are all set.
++and LITELLM_API_KEY are all set; ask_prune and ask_warm (discord-ask) when the ask handlers are wired (a bot token
++and a guild: `ask.enabled` is checked per question, so a switched-off feature still answers that it's off).
+ Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
+ """
+ 
+@@ -16,6 +17,7 @@ import logging
+ import signal
+ import time
+ 
++import discord
+ import uvicorn
+ 
+ from ..config import Config, ConsoleSecrets
+@@ -32,6 +34,7 @@ from ..feedback.watch import WatchPoller
+ from ..explainer import store as explain_store
+ from ..explainer.client import LiteLlm, explainer_active
+ from ..explainer.service import ExplainService
++from ..config import ask_model_on, ask_wired
+ from .bot import DiscordRest, BotHolder, BotState, run_bot
+ from .health import Health
+ from .supervisor import Supervisor
+@@ -74,7 +77,7 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
+     app.state.tmdb = Tmdb(secrets.tmdb_api_key, ConsoleCacheView(db), retries=0, timeout=5)
+     from ..preview import prune_previews
+     supervisor.every("preview_prune", 86400, lambda: prune_previews(db), initial_delay=3600)
+-    holder = BotHolder(bot_state) if bot_state else None
++    holder = BotHolder(bot_state, guild_id=cfg.discord.guild_id) if bot_state else None
+     app.state.bot = holder
+     if token and cfg.discord.guild_id:          # the identity page's member search (M4.2): REST, no gateway
+         rest = DiscordRest(token, retries=0)    # interactive: no retry (a retry sleeps the whole Retry-After)
+@@ -94,6 +97,9 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
+         holder.handlers["dg"] = digests.handle_select
+         holder.handlers["dgc"] = digests.handle_change
+         app.state.digests = digests
++    app.state.ask = None
++    if holder is not None and ask_wired(cfg, secrets):
++        app.state.ask = build_ask(cfg, secrets, db, store, holder, supervisor)
+     app.state.explainer = None
+     if explainer_active(cfg, secrets.litellm_api_key):
+         llm = LiteLlm(cfg.urls.litellm, secrets.litellm_api_key, cfg.explain.model)
+@@ -110,6 +116,103 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
+     return app, supervisor, health
+ 
+ 
++def build_ask(cfg: Config, secrets: ConsoleSecrets, db: DB, store: FeedbackStore, holder: BotHolder,
++              supervisor: Supervisor):
++    """discord-ask's service and loops. Interactive clients only (no retries, short timeouts); the model only when
++    the LiteLLM key and URL are set (otherwise the no-model kinds still work)."""
++    from ..ask import history as ask_history
++    from ..ask import store as ask_store
++    from ..ask.answer import Deps
++    from ..ask.model import AskModel
++    from ..ask.people import Membership, People
++    from ..ask.resolve import Resolver, TtlCache
++    from ..ask.service import AskService, chicago_today
++    from ..clients.seerr import SeerrAsk
++    from ..clients.tmdb import cached_details, interactive_tmdb
++    from ..lineage import display_names
++
++    seerr = SeerrAsk(cfg.urls.seerr, secrets.seerr_api_key)
++    resolver = Resolver(interactive_tmdb(secrets.tmdb_api_key, ConsoleCacheView(db)), TtlCache(),
++                        new_title_days=cfg.ask.new_title_days, today=chicago_today)
++    warm: dict = {}
++
++    def details(mt: str, tid: int):
++        hit = warm.get((mt, tid))
++        return hit if hit is not None else cached_details(db, mt, tid)
++
++    names_cache: dict = {"at": 0.0, "names": []}
++
++    def names() -> list[str]:
++        if time.monotonic() - names_cache["at"] > 600:
++            try:
++                got = set(display_names(db).values())
++                got |= {r[0] for r in db.conn.execute("SELECT plex_name FROM identity WHERE plex_name IS NOT NULL")}
++                names_cache.update(at=time.monotonic(), names=sorted(n for n in got if n))
++            except Exception as e:  # noqa: BLE001 - keep the last list
++                log.warning("ask: viewer names unreadable (%s)", type(e).__name__)
++        return names_cache["names"]
++
++    model = None
++    if ask_model_on(cfg, secrets):
++        import threading
++        model = AskModel(LiteLlm(cfg.urls.litellm, secrets.litellm_api_key, cfg.ask.model, label="ask"), names=names,
++                         slots=threading.BoundedSemaphore(cfg.ask.concurrency))
++    else:
++        log.info("ask: no LiteLLM key or URL: list and recommendation questions get 'no answer'")
++    deps = Deps(resolver=resolver, seerr=seerr, model=model, db=db, details=details, machine_id=None,
++                today=chicago_today, max_titles=cfg.ask.max_titles, requests_enabled=cfg.ask.requests_enabled,
++                per_10min=cfg.ask.per_10min, per_day=cfg.ask.per_day, question_days=cfg.ask.question_days)
++
++    def machine_id():
++        from ..feedback.digest import MACHINE_KEY
++        from ..feedback.store import kv_get
++        try:
++            deps.machine_id = kv_get(db.conn, MACHINE_KEY)
++        except Exception:  # noqa: BLE001
++            pass
++    machine_id()
++    people = People(db, seerr.users_list, cfg.ask.owner_plex_ids)
++
++    async def is_member(uid: str) -> bool:
++        client = holder.ready_client()
++        if client is None:
++            raise RuntimeError("discord client not ready")
++        guild = client.get_guild(int(cfg.discord.guild_id)) or await client.fetch_guild(int(cfg.discord.guild_id))
++        try:
++            await guild.fetch_member(int(uid))
++        except discord.NotFound:
++            return False
++        return True
++
++    svc = AskService(db=db, store=store, cfg=cfg, people=people, deps=deps, membership=Membership(is_member),
++                     model_on=model is not None, names=names)
++    holder.handlers["ask_dm"] = svc.on_dm
++    holder.handlers["ask_slash"] = svc.on_slash
++    holder.handlers["ak"] = svc.on_component
++    supervisor.every("ask_prune", 86400, lambda: store.write_now(
++        lambda c: ask_store.prune(c, time.time(), cfg.ask.question_days), busy_ms=5000), initial_delay=4500)
++    warmed: dict = {"run": None}
++
++    def warm_pass() -> None:
++        """Once per snapshot: the library's missing TMDB details into memory, then the finisher counts (T5)."""
++        machine_id()
++        names_cache["at"] = 0.0                            # refresh the viewer names here, off the event loop
++        names()
++        if not cfg.ask.enabled:
++            return                                          # switched off: no TMDB traffic
++        idx = ask_history.snapshot_index(db)
++        if idx is None or warmed["run"] == idx.run_id:
++            return
++        w = ask_history.warm_details(idx, details, lambda mt, tid: resolver.tmdb.fetch(f"/{mt}/{tid}"))
++        warm.update(w.details)
++        ask_history.finish(idx, details)
++        log.info("ask: warmed %d titles (%d failed)%s", len(w.details), w.failed, "; giving up for now" if w.gave_up else "")
++        if not w.gave_up:
++            warmed["run"] = idx.run_id
++    supervisor.every("ask_warm", 3600, warm_pass, initial_delay=240)
++    return svc
++
++
+ async def serve(cfg: Config, secrets: ConsoleSecrets) -> int:
+     """Serve until a stop signal (exit code 0). If the background loops or the web server stop by
+     themselves, stop and return 1, so Swarm restarts the service. A Discord bot that can't stay
+diff --git a/tests/test_ask_bot.py b/tests/test_ask_bot.py
 new file mode 100644
-index 0000000..0da6c00
+index 0000000..ae50086
 --- /dev/null
-+++ b/tests/test_ask_render.py
-@@ -0,0 +1,523 @@
-+"""discord-ask T9: Discord rendering (plan §2.8, spec A3.4, A4, A6.2, A6.6, A8.5). Real discord.py objects. No network."""
++++ b/tests/test_ask_bot.py
+@@ -0,0 +1,1007 @@
++"""discord-ask T10: bot wiring, waiting and the command (plan §2.3, spec A1.1, A1.6, A2.1, A2.2, A7, A8.1, A9.4,
++A10.4, K5). Fake Discord messages and interactions; real DB. No network."""
 +
++import asyncio
 +import datetime as dt
-+import re
++import json
++from pathlib import Path
++from types import SimpleNamespace
 +
 +import discord
 +import pytest
++import yaml
 +
-+from recommender.ask import render as R
-+from recommender.ask import texts
-+from recommender.ask.answer import Answer, Header, Row
-+from recommender.ask.resolve import Title
-+from recommender.ask.status import Quota, TitleStatus
++from recommender.ask import render, texts
++from recommender.ask import store as st
++from recommender.ask.people import People
++from recommender.ask.service import AskService
++from recommender.config import Config, ConsoleSecrets
++from recommender.console.bot import BotState, ConsoleBot, build_tree
++from recommender.feedback.store import FeedbackStore
 +
++ROOT = Path(__file__).parent.parent
++ASKER = "100000000000000001"
++OTHER = "100000000000000002"
++GUILD = "200000000000000001"
 +TODAY = dt.date(2026, 12, 9)
-+MACHINE = "c" * 40
-+
-+
-+def row(tid, title, year, src="collection", status="not_here", mt="movie", note=None, seasons=(), requestable=False,
-+        watch=None, over=None, rel=None):
-+    st = None if status is None else TitleStatus(status, seasons=tuple(seasons), media_type=mt, rating_key="5")
-+    return Row(mt, tid, title, year, rel or (f"{year}-01-01" if year else None), src, note, st, watch=watch,
-+               requestable=requestable, over=over, shown=True)
-+
-+
-+def mockup_answer():
-+    target = row(1003596, "Avengers: Doomsday", 2026, "target", rel="2026-12-16", requestable=True)
-+    coll = [row(24428, "The Avengers", 2012, status="available", watch=f"https://app.plex.tv/desktop/#!/server/{MACHINE}/details?key=%2Flibrary%2Fmetadata%2F5"),
-+            row(99861, "Avengers: Age of Ultron", 2015, status="available"),
-+            row(299536, "Avengers: Infinity War", 2018, status="approved"),
-+            row(299534, "Avengers: Endgame", 2019, requestable=True)]
-+    model = [row(617126, "The Fantastic Four: First Steps", 2025, "model",
-+                 note="introduces the Fantastic Four before they join the Avengers", requestable=True),
-+             row(986056, "Thunderbolts*", 2025, "model", status="available", note="sets up the newest team in the lineup")]
-+    a = Answer("list", header=Header(Title("movie", 1003596, "Avengers: Doomsday", 2026, "2026-12-16"), "Post Production",
-+                                     True, row=target),
-+               groups=[("TMDB collection: The Avengers Collection", coll), ("Model's suggestion", model)],
-+               rows=[target] + coll + model, dropped=["Made Up"], controls=True, model_label=True,
-+               lines=[texts.NEW_TITLE, texts.DROPPED[1], "Your Seerr quota: 5 of 7 movies and 3 of 7 seasons left in the last 7 days."])
-+    return a
-+
-+
-+def texts_of(view):
-+    return [c.content for c in view.walk_children() if isinstance(c, discord.ui.TextDisplay)]
-+
-+
-+def selects_of(view):
-+    return [c for c in view.walk_children() if isinstance(c, discord.ui.Select)]
-+
-+
-+def buttons_of(view):
-+    return [c for c in view.walk_children() if isinstance(c, discord.ui.Button)]
-+
-+
-+def test_mockup_shape():
-+    v = R.answer_view(mockup_answer(), 42, TODAY)
-+    t = "\n".join(texts_of(v))
-+    assert t.startswith("Catching up for **Avengers: Doomsday (2026)** · out 16 Dec 2026 · Not here · 1 movie")
-+    assert texts.MODEL_LABEL in t and texts.NEW_TITLE in t
-+    assert "**TMDB collection: The Avengers Collection**" in t and "**Model's suggestion**" in t
-+    assert "**The Avengers (2012)** · Movie · On Plex · [Watch on Plex](" in t
-+    assert "Requested: on its way" in t
-+    assert "“introduces the Fantastic Four before they join the Avengers”" in t
-+    assert "Made Up" not in t and texts.DROPPED[1] in t
-+    sel = selects_of(v)[0]
-+    assert {o.value for o in sel.options} == {"m1003596", "m299534", "m617126"} and sel.custom_id == "ak:42:sel"
-+    assert [b.label for b in buttons_of(v)] == ["Wrong?"]
-+
-+
-+def test_layout_fits_discord_limits():
-+    many = [row(i, "Long " * 30 + "*_@" * 20, 2000 + i % 20, "model", note="note " * 40, requestable=True)
-+            for i in range(1, 40)]
-+    a = Answer("recommend", groups=[("Model's suggestion", many)], rows=many, controls=True, model_label=True,
-+               lines=["x" * 300])
-+    v = R.answer_view(a, 123456789, TODAY)
-+    assert R.component_count(v) <= R.MAX_COMPONENTS
-+    parts = texts_of(v)
-+    assert all(len(p) <= R.TEXT_MAX for p in parts) and sum(map(len, parts)) <= R.TOTAL_MAX
-+    sel = selects_of(v)
-+    assert not sel or len(sel[0].options) <= R.SELECT_MAX
-+    for c in v.walk_children():
-+        cid = getattr(c, "custom_id", None)
-+        assert cid is None or len(cid) <= 100
-+
-+
-+def test_label_whenever_model_titles():
-+    a = mockup_answer()
-+    assert texts.MODEL_LABEL in "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
-+    a.model_label = False
-+    assert texts.MODEL_LABEL not in "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
-+
-+
-+def test_source_label_per_row():
-+    t = "\n".join(texts_of(R.answer_view(mockup_answer(), 1, TODAY)))
-+    assert "Infinity War (2018)** · Movie · Requested: on its way\n" in t     # a list: the group heading labels it
-+    rec = mockup_answer()
-+    rec.kind = "recommend"
-+    t2 = "\n".join(texts_of(R.answer_view(rec, 1, TODAY)))
-+    assert "Thunderbolts\\* (2025)** · Movie · On Plex · Model's pick" in t2   # mixed sources: per-row labels
-+    h = row(5, "Quiet Orbit", 2017, "history", status="available")
-+    assert "From your viewing" in R.row_line(h)
-+
-+
-+def test_plus_n_more():
-+    a = mockup_answer()
-+    a.more = 3
-+    a.lines.append(texts.MORE.format(n=3))
-+    t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
-+    assert t.count("+3 more") == 1
-+
-+
-+def test_mentions_escaped_budgeted():
-+    nasty = row(7, "@everyone **bold** _x_ " * 30, 2001, "model", note="<@123> @here " * 5)
-+    a = Answer("recommend", groups=[("Model's suggestion", [nasty])], rows=[nasty], model_label=True)
-+    t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
-+    assert "@everyone" not in t.replace("@​everyone", "") and "@here" not in t.replace("@​here", "")
-+    assert "\\*\\*bold\\*\\*" in t
-+    assert all(len(p) <= R.TEXT_MAX for p in texts_of(R.answer_view(a, 1, TODAY)))
 +
 +
-+def test_only_bot_built_links():
-+    evil = row(8, "[click](https://evil.example)", 2001, "model", note="https://evil.example see")
-+    a = Answer("recommend", groups=[("Model's suggestion", [evil])], rows=[evil], model_label=True)
-+    t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
-+    links = re.findall(r"(?<!\\)\[[^\]]*\]\(([^)]+)\)", t)
-+    assert links == []                                         # the title's markdown link is escaped
-+    good = "\n".join(texts_of(R.answer_view(mockup_answer(), 1, TODAY)))
-+    assert all(u.startswith("https://app.plex.tv/desktop/#!/server/") for u in re.findall(r"\]\((https?://[^)]+)\)", good))
++def cfg(**ask):
++    ex = yaml.safe_load((ROOT / "config.example.yaml").read_text())
++    ex["ask"] = {"enabled": True, "requests_enabled": True, **ask}
++    ex["discord"]["guild_id"] = GUILD
++    return Config.model_validate(ex)
 +
 +
-+def test_confirm_text_request_as_quota_warning_seasons():
-+    rows = [row(1, "Paper Lanterns", 2019), row(2, "Salt and Ember", 2021, mt="tv", seasons=(1, 2))]
-+    v = R.confirm_view(42, 7, rows, "Viewer One", Quota(7, 5, 7, 3, {"movie": 7, "tv": 7}))
-+    t = texts_of(v)[0]
-+    assert "Request as **Viewer One**:" in t and "Salt and Ember (2021) · Show · 2 seasons" in t
-+    assert "Paper Lanterns (2019) · Movie · 1 movie" in t and texts.CONFIRM_WARNING in t
-+    assert "5 of 7 movies and 3 of 7 seasons" in t
-+    assert [b.custom_id for b in buttons_of(v)] == ["ak:42:ok:7", "ak:42:no:7"]
++class Sent:
++    def __init__(self, channel, view=None, content=None):
++        self.channel, self.id, self.views = channel, 900 + len(channel.sent), [view]
++        self.content = content
 +
++    async def edit(self, view=None, **kw):
++        self.channel.log.append("edit")
++        self.views.append(view)
 +
-+def test_confirm_without_button_when_over_quota():
-+    rows = [row(2, "Salt and Ember", 2021, mt="tv", seasons=(1, 2, 3, 4, 5))]
-+    v = R.confirm_view(42, 7, rows, "Viewer One", Quota(7, 5, 7, 3, {"movie": 7, "tv": 7}))
-+    t = texts_of(v)[0]
-+    assert "That's 2 seasons more than you have left. Remove some titles." in t and texts.CONFIRM_WARNING not in t
-+    assert [b.label for b in buttons_of(v)] == ["Cancel"]
 +
++class Channel:
++    def __init__(self, log):
++        self.id, self.sent, self.log = 800, [], log
 +
-+@pytest.mark.parametrize("outcome,reason,expect", [
-+    ("filed_approved", None, "Requested: on its way"), ("filed_pending", None, "Requested: waiting for approval"),
-+    ("skipped", "nothing_left", "Skipped: nothing left to request"), ("skipped", "already_requested", "Skipped: already requested"),
-+    ("skipped", "already_here", "Skipped: already on Plex or requested by now"),
-+    ("refused", "quota", "Not requested: quota reached"), ("refused", "permission", "can't request this"),
-+    ("refused", "blocked", "blocked in Seerr"), ("failed", "user_unusable", "The owner has been told."),
-+    ("failed", "wrong_user", "don't request it again"), ("failed", "server_error", "Failed: try again later"),
-+    ("unknown", "timeout", "check Seerr before trying again"), ("weird", "x", "check Seerr before trying again")])
-+def test_results_lines_per_outcome(outcome, reason, expect):
-+    line = R.result_line(row(1, "Paper Lanterns", 2019), outcome, reason)
-+    assert expect in line
-+    if outcome == "filed_pending":
-+        assert "on its way" not in line                      # pending is never "on its way"
-+
-+
-+def test_results_tv_seasons_and_quota_after():
-+    v = R.results_view([(row(2, "Salt and Ember", 2021, mt="tv", seasons=(1, 2)), "filed_approved", None)],
-+                       Quota(7, 5, 7, 1, {"movie": 7, "tv": 7}))
-+    t = texts_of(v)[0]
-+    assert "Requested (2 seasons): on its way" in t and "1 of 7 seasons" in t
-+
-+
-+def test_ack_view_is_components_v2():
-+    v = R.ack_view()
-+    assert isinstance(v, discord.ui.LayoutView) and texts_of(v) == [texts.ACK]
-+    assert v.has_components_v2()
-+
-+
-+def test_status_texts_and_fallback():
-+    assert R.status_text(row(1, "x", 2000, status=None)) == R.UNKNOWN_STATUS
-+    assert R.status_text(row(1, "x", 2000, status="weird_new")) == R.UNKNOWN_STATUS
-+    assert R.status_text(row(1, "x", 2000, status="requested")) == "Requested in Seerr"
-+    assert R.status_text(row(1, "x", 2000, status="declined")) == "Request declined"
-+    part = Row("tv", 3, "Show", 2020, None, "lookup", status=TitleStatus("partial", (1, 2), 4, media_type="tv"), shown=True)
-+    assert R.status_text(part) == "On Plex: seasons 1-2 of 4"
-+
-+
-+def test_fixed_texts_and_retry():
-+    v = R.answer_view(Answer("no_model", text=texts.NO_MODEL, retry=True, wrong=False), 9, TODAY)
-+    assert texts_of(v) == [texts.NO_MODEL] and [b.custom_id for b in buttons_of(v)] == ["ak:9:retry"]
-+    nf = R.answer_view(Answer("not_found", text=texts.NOT_FOUND.format(title="@everyone *x*"), wrong=False), 9, TODAY)
-+    assert "@everyone" not in texts_of(nf)[0].replace("@​everyone", "")
-+    assert R.text_view("hi").has_components_v2()
-+
-+
-+def test_over_quota_and_too_many_seasons_rows():
-+    assert "more than you have left" in R.row_line(row(1, "x", 2000, over="over_quota"))
-+    assert "pick seasons in Seerr" in R.row_line(row(1, "x", 2000, mt="tv", over="too_many_seasons"))
-+
-+
-+# --- T9 tester additions: budget edge cases and controls ---------------------------------------------------------
-+
-+def _all_ids(v):
-+    return [c.custom_id for c in v.walk_children() if getattr(c, "custom_id", None)]
-+
-+
-+def _within_budget(v):
-+    parts = texts_of(v)
-+    assert all(len(p) <= R.TEXT_MAX for p in parts), [len(p) for p in parts]
-+    assert sum(map(len, parts)) <= 4000, sum(map(len, parts))
-+
-+
-+def test_safe_cut_escaping_that_doubles_length():
-+    s = "*" * 500
-+    out = R.safe_cut(s, 90)
-+    assert len(out) <= 90 and out.endswith("…")
-+    assert not out[:-1].endswith("\\")                   # no escape is split in half
-+    assert len(R.safe_cut("@everyone " * 50, 90)) <= 90
-+
-+
-+def test_titles_of_escape_characters_stay_in_budget():
-+    rows = [row(i, "*_~`|>" * 40, 2000, "model", note="*_~`" * 80, requestable=True) for i in range(1, 30)]
-+    a = Answer("recommend", groups=[("Model's suggestion", rows)], rows=rows, controls=True, model_label=True)
-+    v = R.answer_view(a, 1, TODAY)
-+    _within_budget(v)
-+    assert R.component_count(v) <= R.MAX_COMPONENTS
-+
-+
-+def test_row_that_alone_exceeds_a_budget_still_fits():
-+    big = row(1, "x" * 5000, 2001, "model", note="y" * 5000, requestable=True)
-+    a = Answer("recommend", groups=[("Model's suggestion", [big])], rows=[big], controls=True, model_label=True)
-+    v = R.answer_view(a, 1, TODAY)
-+    _within_budget(v)
-+    assert len(R.row_line(big)) < 600
-+
-+
-+def test_overlong_lines_stay_within_budget():
-+    r = row(1, "Quiet Orbit", 2017, "model", requestable=True)
-+    a = Answer("recommend", groups=[("Model's suggestion", [r])], rows=[r], controls=True, lines=["z" * 6000])
-+    _within_budget(R.answer_view(a, 1, TODAY))
-+
-+
-+def test_many_rows_are_cut_with_plus_n_more_and_options_follow():
-+    rows = [row(i, f"Title number {i} " + "w" * 60, 2000, "model", note="n" * 110, requestable=True) for i in range(1, 60)]
-+    a = Answer("recommend", groups=[("Model's suggestion", rows)], rows=rows, controls=True, model_label=True)
-+    v = R.answer_view(a, 1, TODAY)
-+    _within_budget(v)
-+    t = "\n".join(texts_of(v))
-+    shown = t.count("Title number")
-+    assert 0 < shown < 59
-+    assert f"+{59 - shown} more" in t
-+    assert len(selects_of(v)[0].options) <= R.SELECT_MAX
-+    # every option is a row still on screen
-+    for o in selects_of(v)[0].options:
-+        assert f"Title number {o.value[1:]} " in t
-+
-+
-+def test_many_groups_stay_within_component_limit():
-+    groups = [(f"Group {i}", [row(i, f"Title {i}", 2000, "collection", requestable=True)]) for i in range(1, 60)]
-+    rows = [r for _, rs in groups for r in rs]
-+    a = Answer("list", groups=groups, rows=rows, controls=True)
-+    v = R.answer_view(a, 1, TODAY)
-+    _within_budget(v)
-+    assert R.component_count(v) <= R.MAX_COMPONENTS
-+
-+
-+def test_select_labels_and_descriptions_capped_at_100():
-+    rows = [row(i, "L" * 300 + "*", 2001, "model", mt="tv", seasons=(1, 2, 3), requestable=True) for i in range(1, 4)]
-+    a = Answer("recommend", groups=[("g", rows)], rows=rows, controls=True)
-+    for o in selects_of(R.answer_view(a, 1, TODAY))[0].options:
-+        assert 0 < len(o.label) <= 100 and len(o.description) <= 100 and len(o.value) <= 100
-+    empty = row(9, "", None, "model", requestable=True)
-+    a2 = Answer("recommend", groups=[("g", [empty])], rows=[empty], controls=True)
-+    assert selects_of(R.answer_view(a2, 1, TODAY))[0].options[0].label
-+
-+
-+def test_select_offers_at_most_25_and_unique_values():
-+    rows = [row(i, f"T{i}", 2000, "model", requestable=True) for i in range(1, 31)]
-+    a = Answer("recommend", groups=[("g", rows)], rows=rows, controls=True)
-+    sel = selects_of(R.answer_view(a, 1, TODAY))[0]
-+    assert len(sel.options) <= 25 and len({o.value for o in sel.options}) == len(sel.options)
-+    assert sel.max_values == len(sel.options) and sel.min_values == 1
-+
-+
-+def test_no_select_without_controls_or_requestable():
-+    r = row(1, "T", 2000, "model", requestable=True)
-+    a = Answer("recommend", groups=[("g", [r])], rows=[r], controls=False)
-+    assert selects_of(R.answer_view(a, 1, TODAY)) == []
-+
-+
-+def test_custom_ids_with_huge_ask_id():
-+    big = 10 ** 40
-+    r = row(1, "T", 2000, "model", requestable=True)
-+    a = Answer("recommend", groups=[("g", [r])], rows=[r], controls=True, retry=True, wrong=True)
-+    ids = _all_ids(R.answer_view(a, big, TODAY))
-+    assert ids and all(len(i) <= 100 for i in ids)
-+    cv = R.confirm_view(big, big, [r], "V", None)
-+    assert all(len(i) <= 100 for i in _all_ids(cv))
-+    assert all(len(i) <= 100 for i in _all_ids(R.text_view("x", big, retry=True)))
-+
-+
-+def test_components_count_with_every_control():
-+    rows = [row(i, f"T{i}", 2000, "model", requestable=True) for i in range(1, 30)]
-+    target = row(99, "Target", 2026, "target", requestable=True)
-+    a = Answer("list", header=Header(Title("movie", 99, "Target", 2026, "2026-12-16"), "Released", True, row=target),
-+               groups=[("a", rows[:10]), ("b", rows[10:20]), ("c", rows[20:])], rows=[target] + rows, controls=True,
-+               model_label=True, retry=True, wrong=True, lines=["l1", "Your Seerr quota: 1 of 7 movies left."])
-+    v = R.answer_view(a, 5, TODAY)
-+    assert R.component_count(v) <= R.MAX_COMPONENTS
-+    assert len(selects_of(v)) == 1 and {b.label for b in buttons_of(v)} == {"Try again", "Wrong?"}
-+    assert v.has_components_v2()
-+
-+
-+def test_header_row_is_selectable_even_though_not_in_groups():
-+    target = row(99, "Target", 2026, "target", requestable=True)
-+    a = Answer("list", header=Header(Title("movie", 99, "Target", 2026, "2026-12-16"), "Released", True, row=target),
-+               groups=[], rows=[target], controls=True)
-+    v = R.answer_view(a, 1, TODAY)
-+    assert [o.value for o in selects_of(v)[0].options] == ["m99"]
-+    assert "Target" in texts_of(v)[0]
-+
-+
-+@pytest.mark.parametrize("status,link", [("available", True), ("partial", True), ("approved", False), ("pending", False),
-+                                         ("requested", False), ("declined", False), ("blocked", False),
-+                                         ("not_here", False), (None, False), ("weird", False)])
-+def test_watch_link_only_for_available_or_partial(status, link):
-+    url = f"https://app.plex.tv/desktop/#!/server/{MACHINE}/details?key=%2Flibrary%2Fmetadata%2F5"
-+    r = row(1, "x", 2000, status=status, watch=url, seasons=(1,) if status == "partial" else ())
-+    if status == "partial":
-+        r.status = TitleStatus("partial", (1,), 3, media_type="movie", rating_key="5")
-+    assert (url in R.row_line(r)) is link
-+
-+
-+@pytest.mark.parametrize("status,text", [("declined", "Request declined"), ("blocked", "Not requestable (blocked in Seerr)"),
-+                                         ("requested", "Requested in Seerr")])
-+def test_declined_blocked_requested_in_header_and_rows(status, text):
-+    target = row(99, "Target", 2026, "target", status=status)
-+    a = Answer("list", header=Header(Title("movie", 99, "Target", 2026, "2026-12-16"), "Released", True, row=target),
-+               rows=[target])
-+    assert text in texts_of(R.answer_view(a, 1, TODAY))[0]
-+    assert text in R.row_line(row(5, "y", 2001, status=status))
-+
-+
-+def test_unknown_status_header_falls_back_safely():
-+    target = row(99, "Target", 2026, "target", status="mystery")
-+    a = Answer("list", header=Header(Title("movie", 99, "Target", 2026, "2026-12-16"), None, False, row=target), rows=[target])
-+    assert R.UNKNOWN_STATUS in texts_of(R.answer_view(a, 1, TODAY))[0]
-+
-+
-+def test_header_out_or_released_wording():
-+    t = Title("movie", 1, "T", 2026, "2026-12-16")
-+    assert " · out 16 Dec 2026" in R.header_text(Answer("list", header=Header(t, None, True)), TODAY)
-+    t2 = Title("movie", 1, "T", 2020, "2020-01-02")
-+    assert "released 2 Jan 2020" in R.header_text(Answer("list", header=Header(t2, None, True)), TODAY)
-+    t3 = Title("movie", 1, "T", None, None)
-+    assert "out" not in R.header_text(Answer("list", header=Header(t3, None, True)), TODAY)
-+
-+
-+def test_confirm_over_quota_math_movies():
-+    rows = [row(i, f"M{i}", 2000) for i in range(1, 5)]
-+    v = R.confirm_view(1, 2, rows, "V", Quota(7, 2, 7, 3, {}))
-+    t = texts_of(v)[0]
-+    assert "That's 2 movies more than you have left" in t and texts.CONFIRM_WARNING not in t
-+    assert [b.label for b in buttons_of(v)] == ["Cancel"]
-+    one = R.confirm_view(1, 2, rows[:3], "V", Quota(7, 2, 7, 3, {}))
-+    assert "That's 1 movie more than you have left" in texts_of(one)[0]
-+
-+
-+def test_confirm_over_quota_math_mixed_and_exact_fit():
-+    rows = [row(1, "M", 2000), row(2, "S", 2001, mt="tv", seasons=(1, 2, 3, 4))]
-+    t = texts_of(R.confirm_view(1, 2, rows, "V", Quota(7, 0, 7, 3, {})))[0]
-+    assert "That's 1 movie and 1 season more than you have left" in t
-+    ok = R.confirm_view(1, 2, rows, "V", Quota(7, 1, 7, 4, {}))
-+    assert [b.label for b in buttons_of(ok)] == ["Confirm", "Cancel"] and texts.CONFIRM_WARNING in texts_of(ok)[0]
-+
-+
-+def test_confirm_unlimited_keeps_confirm_unknown_quota_fails_closed():
-+    rows = [row(1, "M", 2000), row(2, "S", 2001, mt="tv", seasons=(1, 2, 3))]
-+    assert [b.label for b in buttons_of(R.confirm_view(1, 2, rows, "V", Quota(None, None, None, None, {})))] == \
-+        ["Confirm", "Cancel"]
-+    v = R.confirm_view(1, 2, rows, "V", None)
-+    assert [b.label for b in buttons_of(v)] == ["Cancel"] and texts.QUOTA_DOWN in texts_of(v)[0]
-+
-+
-+def test_confirm_text_is_escaped_and_warning_survives_many_rows():
-+    rows = [row(i, "*_@everyone " * 20, 2000, mt="tv", seasons=(1, 2)) for i in range(1, 26)]
-+    v = R.confirm_view(1, 2, rows, "@everyone *Name*", Quota(None, None, None, None, {}))
-+    t = texts_of(v)[0]
-+    assert "@everyone" not in t.replace("@​everyone", "") and len(t) <= R.TEXT_MAX
-+    assert texts.CONFIRM_WARNING in t, "the warning was cut off the end of a long confirm"
-+    assert "ak:1:ok:2" in _all_ids(v)
-+
-+
-+def test_results_view_pending_never_on_its_way_and_no_quota_line_when_unknown():
-+    r = row(1, "T", 2000)
-+    v = R.results_view([(r, "filed_pending", None), (r, "unknown", "timeout")], None)
-+    t = texts_of(v)[0]
-+    assert "on its way" not in t and "quota" not in t.lower()
-+    assert texts_of(R.results_view([], None)) == ["Nothing was requested."]
-+
-+
-+def test_results_every_known_pair_has_a_line():
-+    r = row(1, "T", 2000)
-+    for (outcome, reason), expect in R.RESULT.items():
-+        line = R.result_line(r, outcome, reason)
-+        assert line.startswith("• T (2000): ") and (expect in line or outcome == "filed_approved")
-+
-+
-+def test_fixed_text_with_overlong_lines_is_capped():
-+    v = R.answer_view(Answer("capped", text="hello", lines=["q" * 9000]), 1, TODAY)
-+    _within_budget(v)
-+
-+
-+
-+# --- T9 review fixes ---------------------------------------------------------------------------------------
-+
-+
-+def test_answer_order_matches_the_mockup():
-+    v = R.answer_view(mockup_answer(), 1, TODAY)
-+    t = "\n".join(texts_of(v))
-+    order = [t.index(x) for x in ("Catching up for", texts.NEW_TITLE, texts.MODEL_LABEL, "**TMDB collection",
-+                                  "**Model's suggestion**", texts.DROPPED[1], "Your Seerr quota")]
-+    assert order == sorted(order)
-+    kinds = [type(c).__name__ for c in v.children]
-+    assert kinds[-2:] == ["ActionRow", "ActionRow"] and selects_of(v) and buttons_of(v)[-1].label == "Wrong?"
-+
-+
-+def test_seerr_down_and_not_personalised_lines_on_top():
-+    a = mockup_answer()
-+    a.lines = [texts.SEERR_DOWN, texts.NOT_PERSONALISED["unlinked"], texts.LINK_HINT]
-+    t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
-+    assert t.index(texts.SEERR_DOWN) < t.index("**TMDB collection") < t.index(texts.LINK_HINT)
-+    assert t.index(texts.NOT_PERSONALISED["unlinked"]) < t.index("**TMDB collection")
-+
-+
-+def test_select_only_offers_drawn_titles_after_budget_cuts():
-+    many = [row(i, f"Title {i} " + "x" * 80, 2000, "model", note="n " * 40, requestable=True) for i in range(1, 40)]
-+    a = Answer("recommend", groups=[("Model's suggestion", many)], rows=many, controls=True, model_label=True)
-+    v = R.answer_view(a, 1, TODAY)
-+    t = "\n".join(texts_of(v))
-+    opts = selects_of(v)[0].options
-+    drawn = [r for r in many if f"Title {r.tmdb_id} " in t]
-+    assert len(drawn) < len(many)                                       # something was cut
-+    assert {o.value for o in opts} == {f"m{r.tmdb_id}" for r in drawn}
-+    assert f"+{len(many) - len(drawn)} more" in t
-+
-+
-+def test_target_once_in_header_and_in_select():
-+    v = R.answer_view(mockup_answer(), 1, TODAY)
-+    t = "\n".join(texts_of(v))
-+    assert t.count("Avengers: Doomsday (2026)") == 1
-+    assert selects_of(v)[0].options[0].value == "m1003596"            # screen order: the header first
-+
-+
-+def test_no_clickable_links_from_outside_text():
-+    url = "https://evil.example/x"
-+    r_ = row(9, f"Film {url}", 2001, "model", note=f"see <{url}>")
-+    a = Answer("list", groups=[(f"TMDB collection: {url}", [r_])], rows=[r_], model_label=True)
-+    t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
-+    assert "https://" not in t
-+    nf = R.answer_view(Answer("not_found", text=texts.NOT_FOUND.format(title=url), wrong=False), 1, TODAY)
-+    assert "https://" not in texts_of(nf)[0]
-+    c = R.confirm_view(1, 2, [r_], url, Quota(7, 5, 7, 3, {"movie": 7, "tv": 7}))
-+    assert "https://" not in texts_of(c)[0]
-+    good = "\n".join(texts_of(R.answer_view(mockup_answer(), 1, TODAY)))
-+    assert re.findall(r"https://[^)\s]+", good) == [f"https://app.plex.tv/desktop/#!/server/{MACHINE}/details?key=%2Flibrary%2Fmetadata%2F5"]
-+
-+
-+def test_over_quota_row_says_what_is_left():
-+    a = Answer("status", rows=[], quota=Quota(7, 0, 7, 3, {"movie": 7, "tv": 7}))
-+    tv = row(2, "Salt and Ember", 2021, mt="tv", seasons=tuple(range(1, 7)), over="over_quota")
-+    assert "6 seasons, 3 left this week" in R.row_line(tv, quota=a.quota)
-+    target = mockup_answer()
-+    target.header.row.requestable, target.header.row.over = False, "too_many_seasons"
-+    assert "pick seasons in Seerr" in texts_of(R.answer_view(target, 1, TODAY))[0]
-+
-+
-+def test_more_line_right_after_the_titles():
-+    a = mockup_answer()
-+    a.more = 2
-+    a.lines.append(texts.LINK_HINT)
-+    t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
-+    assert t.index(texts.DROPPED[1]) < t.index("+2 more") < t.index(texts.LINK_HINT) < t.index("Your Seerr quota")
-+
-+
-+def test_empty_answer_has_a_line():
-+    v = R.answer_view(Answer("recommend", model_label=False), 1, TODAY)
-+    assert texts.NOTHING in "\n".join(texts_of(v))
-+
-+
-+def test_empty_seerr_name_and_combined_over_quota():
-+    rows = [row(1, "M", 2000), row(2, "S", 2001, mt="tv", seasons=(1, 2, 3, 4, 5))]
-+    t = texts_of(R.confirm_view(1, 2, rows, "  ", Quota(7, 0, 7, 3, {"movie": 7, "tv": 7})))[0]
-+    assert "Request as **your Seerr account**" in t and "1 movie and 2 seasons more than you have left" in t
-+
-+
-+@pytest.mark.parametrize("o,why,expect", [("unknown", "unreadable", "check Seerr"), ("failed", "unreachable", "Failed"),
-+                                          ("failed", "rejected", "Failed"), ("failed", "db", "Failed"),
-+                                          ("refused", "refused", "refused by Seerr")])
-+def test_more_result_lines(o, why, expect):
-+    assert expect in R.result_line(row(1, "x", 2000), o, why)
-+    assert "try again" not in R.result_line(row(1, "x", 2000), "failed", "wrong_user").lower().replace("trying again", "")
-+    tv = R.result_line(row(2, "S", 2001, mt="tv", seasons=(1,)), "filed_pending", None)
-+    assert "on its way" not in tv
-+
-+
-+def test_blocked_renders():
-+    assert R.status_text(row(1, "x", 2000, status="blocked")) == "Not requestable (blocked in Seerr)"
-+
-+
-+
-+@pytest.mark.parametrize("line", [texts.LINK_HINT, texts.NO_SEERR, texts.SEERR_DOWN, texts.REQUESTS_UNREADABLE])
-+def test_lines_only_answers_have_no_nothing_line(line):
-+    t = "\n".join(texts_of(R.answer_view(Answer("my_requests", lines=[line], wrong=False), 1, TODAY)))
-+    assert texts.NOTHING not in t and line in t
-+
-+
-+@pytest.mark.parametrize("raw", ["_https://evil.example/x", "éhttps://evil.example/x", "x://y", "a1http://b.c"])
-+def test_scheme_broken_after_any_character(raw):
-+    assert "://" not in R.safe(raw)
-+
-+
-+def test_count_lines_matched_by_their_texts():
-+    for line in (texts.DROPPED[1], texts.DROPPED_MANY.format(n=3), texts.UNCHECKED.format(n=2)):
-+        assert R._COUNT_LINE.match(line)
++    async def send(self, content=None, view=None, **kw):
++        self.log.append("send")
++        m = Sent(self, view, content)
++        self.sent.append(m)
++        return m
++
++
++def message(content, author=ASKER, log=None, bot=False, guild=None):
++    log = log if log is not None else []
++    return SimpleNamespace(content=content, guild=guild, channel=Channel(log),
++                           author=SimpleNamespace(id=int(author), bot=bot, __str__=lambda self: "asker"))
++
++
++class Response:
++    def __init__(self, log):
++        self.log, self.done, self.sent = log, False, []
++
++    def is_done(self):
++        return self.done
++
++    async def send_message(self, content=None, view=None, ephemeral=False, **kw):
++        self.log.append(("send", ephemeral))
++        self.done = True
++        self.sent.append((content, view, ephemeral))
++
++    async def edit_message(self, view=None, **kw):
++        self.log.append(("edit_message",))
++        self.done = True
++        self.sent.append((None, view, None))
++
++    async def defer(self, ephemeral=False, **kw):
++        self.log.append(("defer", ephemeral))
++        self.done = True
++
++
++class Interaction:
++    def __init__(self, user=ASKER):
++        self.log = []
++        self.user = SimpleNamespace(id=int(user), __str__=lambda self: "asker")
++        self.response = Response(self.log)
++        self.edits = []
++        self.followup = SimpleNamespace(send=self._follow)
++
++    async def edit_original_response(self, view=None, **kw):
++        self.log.append(("edit_original",))
++        self.edits.append(view)
++
++    async def _follow(self, content=None, view=None, ephemeral=False, **kw):
++        self.log.append(("followup", ephemeral))
++
++
++def text_of(view):
++    return "\n".join(c.content for c in view.walk_children() if isinstance(c, discord.ui.TextDisplay))
++
++
++class Recording(FeedbackStore):
++    def __init__(self, db, log):
++        super().__init__(db)
++        self.calllog = log
++
++    def write_now(self, fn, busy_ms=None):
++        self.calllog.append("db")
++        return super().write_now(fn, busy_ms)
++
++
++def service(tmp_path, log=None, answers=(), model=True, member=True, users=None, **ask):
++    from test_ask_answer import deps
++    tmp_path.mkdir(parents=True, exist_ok=True)
++    d, rec, _ = deps(tmp_path, answers=answers, model=model)
++    db = d.db
++    log = log if log is not None else []
++    store = Recording(db, log)
++
++    class Member:
++        async def is_member(self, uid):
++            log.append("member")
++            return member
++    people = People(db, lambda: users or [], [])
++    svc = AskService(db=db, store=store, cfg=cfg(**ask), people=people, deps=d, membership=Member(),
++                     model_on=model, names=lambda: ["Sam Viewer"], today=lambda: TODAY)
++    return svc, db, rec, log
++
++
++def asks(db):
++    return [dict(r) for r in db.conn.execute("SELECT * FROM ask ORDER BY id")]
++
++
++def run(coro):
++    return asyncio.run(coro)
++
++
++# --- acknowledgement first ------------------------------------------------------------------------------
++
++
++def test_ack_is_first_call(tmp_path):
++    svc, db, _, log = service(tmp_path)
++    msg = message("help", log=log)
++    run(svc.on_dm(msg))
++    assert log[0] == "send" and log.index("send") < log.index("member") < log.index("db")
++    assert text_of(msg.channel.sent[0].views[0]) == texts.ACK
++    assert "**Ask me about films and shows" in text_of(msg.channel.sent[0].views[-1])
++    assert len(msg.channel.sent) == 1                                   # one message, edited in place
++    svc2, _, _, log2 = service(tmp_path / "s")
++    it = Interaction()
++    run(svc2.on_slash(it, "help"))
++    assert it.log[0] == ("send", True) and "db" in log2 and log2.index("db") >= 0
++
++
++def test_slash_every_reply_ephemeral(tmp_path):
++    svc, db, _, _ = service(tmp_path)
++    it = Interaction()
++    run(svc.on_slash(it, "is Paper Lanterns on Plex?"))
++    assert it.response.sent[0][2] is True and it.edits                   # ack ephemeral; the answer edits it
++    off, _, _, _ = service(tmp_path / "o", enabled=False)
++    it2 = Interaction()
++    run(off.on_slash(it2, "help"))
++    assert it2.response.sent[0][2] is True
++
++
++def test_enabled_off_reply(tmp_path):
++    svc, db, _, log = service(tmp_path, enabled=False)
++    msg = message("help", log=log)
++    run(svc.on_dm(msg))
++    assert text_of(msg.channel.sent[0].views[0]) == texts.OFF and asks(db) == [] and "db" not in log
++    long = message("x" * 501, log=log)
++    run(service(tmp_path / "l")[0].on_dm(long))
++    assert text_of(long.channel.sent[0].views[0]) == texts.TOO_LONG
++
++
++def test_not_member_dm_one_message(tmp_path):
++    svc, db, _, log = service(tmp_path, member=False)
++    msg = message("help", log=log)
++    run(svc.on_dm(msg))
++    assert len(msg.channel.sent) == 1 and text_of(msg.channel.sent[0].views[-1]) == texts.NOT_MEMBER
++    assert [a["outcome"] for a in asks(db)] == ["not_member"] and asks(db)[0]["question"] is None
++
++
++def test_access_list(tmp_path):
++    svc, db, _, _ = service(tmp_path, allow_discord_ids=[OTHER])
++    msg = message("help")
++    run(svc.on_dm(msg))
++    assert text_of(msg.channel.sent[0].views[-1]) == texts.NOT_AVAILABLE
++    assert [a["outcome"] for a in asks(db)] == ["not_allowed"]
++
++
++def test_rate_limited_reply_time(tmp_path):
++    svc, db, _, _ = service(tmp_path, per_10min=1)
++    run(svc.on_dm(message("help")))
++    m2 = message("help")
++    run(svc.on_dm(m2))
++    t = text_of(m2.channel.sent[0].views[-1])
++    assert t.startswith("You've hit the question limit; try again at ") and t[-6:-1].count(":") == 1
++    assert [a["outcome"] for a in asks(db)] == ["answered", "limited"]
++
++
++def test_answer_saved_with_titles_and_finished(tmp_path):
++    svc, db, _, _ = service(tmp_path)
++    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
++    a = asks(db)[0]
++    assert a["outcome"] == "answered" and a["kind"] == "status" and a["resolved"] == 1 and a["expires_at"]
++    assert a["channel_id"] == "800" and a["message_id"]
++    assert db.conn.execute("SELECT COUNT(*) FROM ask_title WHERE ask_id = ?", (a["id"],)).fetchone()[0] == 1
++
++
++def test_model_calls_recorded_and_reserved(tmp_path):
++    from test_ask_answer import LIST_PARSE, SUGGEST
++    svc, db, rec, _ = service(tmp_path, answers=[LIST_PARSE, SUGGEST])
++    run(svc.on_dm(message("what do I need to watch before Reckoning?")))
++    a = asks(db)[0]
++    assert a["model_calls"] == 2 and a["reserved_calls"] == 0 and a["model_label"]
++
++
++# --- waiting, late answers, Try again ---------------------------------------------------------------------
++
++
++def test_timeout_message_try_again(tmp_path, monkeypatch):
++    svc, db, _, _ = service(tmp_path, timeout_s=1)
++    import recommender.ask.service as S
++    monkeypatch.setattr(S, "SEERR_MIN_S", 0)                              # deadline 1 s + 1 s grace
++
++    def slow(*a, **k):
++        import time
++        time.sleep(2.5)
++        raise AssertionError("never used")
++    monkeypatch.setattr(S, "build_answer", slow)
++    msg = message("something cosy for tonight")
++    run(svc.on_dm(msg))
++    view = msg.channel.sent[0].views[-1]
++    assert texts.NO_MODEL in text_of(view)
++    assert any(getattr(c, "custom_id", "") .endswith(":retry") for c in view.walk_children())
++    a = asks(db)[0]
++    assert a["outcome"] == "no_answer" and a["error"] == "timeout" and a["model_calls"] == 2   # reserved, counted
++
++
++def test_late_answer_not_posted(tmp_path, monkeypatch):
++    svc, db, _, _ = service(tmp_path)
++    import recommender.ask.service as S
++    real = S.build_answer
++
++    def finish_first(*a, **k):
++        db2 = svc.db
++        db2.conn.execute("UPDATE ask SET outcome = 'no_answer' WHERE outcome = 'started'")   # someone finished it
++        db2.conn.commit()
++        return real(*a, **k)
++    monkeypatch.setattr(S, "build_answer", finish_first)
++    msg = message("is Paper Lanterns on Plex?")
++    run(svc.on_dm(msg))
++    views = msg.channel.sent[0].views
++    assert len(views) == 2 and texts.NO_MODEL in text_of(views[-1])     # the late answer dropped; no stuck ack
++    assert db.conn.execute("SELECT COUNT(*) FROM ask_title").fetchone()[0] == 0
++
++
++def test_try_again_counts_rate_limit(tmp_path, monkeypatch):
++    svc, db, _, _ = service(tmp_path, per_10min=2, model=False)
++    run(svc.on_dm(message("something cosy for tonight")))             # no model: no answer, Try again
++    first = asks(db)[0]
++    assert first["outcome"] == "no_answer"
++    it = Interaction()
++    run(svc.on_component(it, f"{first['id']}:retry"))
++    rows = asks(db)
++    assert len(rows) == 2 and rows[1]["retry_of"] == first["id"]
++    it2 = Interaction()
++    run(svc.on_component(it2, f"{first['id']}:retry"))
++    assert asks(db)[-1]["outcome"] == "limited"                         # Try again counts toward the limit
++
++
++def test_wrong_flag_only_asker(tmp_path):
++    svc, db, _, _ = service(tmp_path)
++    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
++    aid = asks(db)[0]["id"]
++    other = Interaction(OTHER)
++    run(svc.on_component(other, f"{aid}:wrong"))
++    assert other.response.sent[0][0] == texts.NOT_YOURS and asks(db)[0]["wrong_at"] is None
++    me = Interaction()
++    run(svc.on_component(me, f"{aid}:wrong"))
++    assert me.log[0] == ("defer", True) and ("followup", True) in me.log and asks(db)[0]["wrong_at"] is not None
++
++
++def test_component_checks(tmp_path):
++    svc, db, _, _ = service(tmp_path)
++    for rest in ("x:wrong", "999:wrong", ""):
++        it = Interaction()
++        run(svc.on_component(it, rest))
++        assert it.response.sent[0][0] == texts.EXPIRED
++    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
++    aid = asks(db)[0]["id"]
++    db.conn.execute("UPDATE ask SET expires_at = 1 WHERE id = ?", (aid,))
++    db.conn.commit()
++    it = Interaction()
++    run(svc.on_component(it, f"{aid}:sel"))
++    assert it.response.sent[0][0] == texts.EXPIRED
++    svc.cfg.ask.enabled = False
++    it = Interaction()
++    run(svc.on_component(it, f"{aid}:wrong"))
++    assert it.response.sent[0][0] == texts.OFF                          # switches read at click time
++
++
++def test_replies_ignore_optout_quiet_hours_cap(tmp_path):
++    svc, db, _, _ = service(tmp_path)
++    db.conn.execute("INSERT INTO discord_optout (discord_user_id, reason, at) VALUES (?, 'stop', 1)", (ASKER,))
++    db.conn.commit()
++    msg = message("help")
++    run(svc.on_dm(msg))
++    assert "**Ask me about films" in text_of(msg.channel.sent[0].views[-1])
++    assert db.conn.execute("SELECT COUNT(*) FROM prompt").fetchone()[0] == 0     # never a post-watch DM
++
++
++def test_handler_failure_answers_privately(tmp_path, monkeypatch):
++    svc, db, _, _ = service(tmp_path)
++    import recommender.ask.service as S
++    monkeypatch.setattr(S, "build_answer", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
++    it = Interaction()
++    run(svc.on_slash(it, "is Paper Lanterns on Plex?"))
++    assert texts.FAILED in text_of(it.edits[-1]) and asks(db)[0]["outcome"] == "failed"
++
++
++def test_outage_paths_touch_only_v7_and_kv(tmp_path, monkeypatch):
++    svc, db, _, _ = service(tmp_path, model=False)
++    s = svc.deps.seerr
++    import httpx
++    svc.deps.seerr = type(s)("http://seerr.test", "k", transport=httpx.MockTransport(lambda r: httpx.Response(503)))
++    before = {t: db.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
++              for (t,) in db.conn.execute("SELECT name FROM sqlite_master WHERE type='table'") if not t.startswith("ask")}
++    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
++    run(svc.on_dm(message("something cosy")))
++    after = {t: db.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in before}
++    assert before == after
++
++
++# --- the bot ----------------------------------------------------------------------------------------------
++
++
++def test_guild_messages_never_handled():
++    seen = []
++
++    async def h(m):
++        seen.append(m)
++    b = ConsoleBot(BotState(enabled=True), {"ask_dm": h}, GUILD)
++    run(b.on_message(message("hi", guild=object())))
++    assert seen == []
++    run(b.on_message(message("hi")))
++    assert len(seen) == 1
++
++
++def test_bots_and_self_ignored():
++    seen = []
++
++    async def h(m):
++        seen.append(m)
++    b = ConsoleBot(BotState(enabled=True), {"ask_dm": h}, GUILD)
++    run(b.on_message(message("hi", bot=True)))
++    b._connection.user = SimpleNamespace(id=int(ASKER))                 # the bot itself
++    run(b.on_message(message("hi")))
++    assert seen == []
++
++
++def test_intents_default_allowed_mentions_none_unchanged():
++    b = ConsoleBot(BotState(enabled=True), {}, GUILD)
++    assert b.intents.value == discord.Intents.default().value and not b.intents.message_content
++    am = b.allowed_mentions
++    assert not am.everyone and not am.users and not am.roles
++
++
++def test_command_guild_scoped_contexts_installs():
++    b = ConsoleBot(BotState(enabled=True), {}, GUILD)
++
++    async def h(i, q):
++        return None
++    tree = build_tree(b, GUILD, h)
++    assert tree.get_commands() == []                                    # nothing global
++    cmd = tree.get_command("ask", guild=discord.Object(id=int(GUILD)))
++    assert cmd is not None and cmd.allowed_contexts.guild and not cmd.allowed_contexts.dm_channel
++    assert not cmd.allowed_contexts.private_channel and cmd.allowed_installs.guild and not cmd.allowed_installs.user
++    p = cmd.parameters[0]
++    assert p.name == "question" and p.max_value == 500 and p.required          # string Range: max length
++
++
++def test_setup_hook_builds_tree_only_with_ask_handler():
++    async def h(i, q):
++        return None
++    with_ask = ConsoleBot(BotState(enabled=True), {"ask_slash": h}, GUILD)
++    run(with_ask.setup_hook())
++    assert with_ask.tree is not None
++    without = ConsoleBot(BotState(enabled=True), {}, GUILD)
++    run(without.setup_hook())
++    assert without.tree is None
++
++
++def test_dm_and_digest_handlers_unchanged(tmp_path):
++    from recommender.console.main import build
++    c = cfg()
++    c.data_dir = tmp_path
++    secrets = ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="a", plex_token="p", seerr_api_key="s",
++                             discord_bot_token="b")
++    app, sup, _ = build(c, secrets)
++    h = app.state.bot.handlers
++    assert {"dm", "dg", "dgc", "ak", "ask_dm", "ask_slash"} <= set(h)
++    assert h["dm"].__name__ == "handle" and h["dg"].__name__ == "handle_select"
++    assert {"ask_prune", "ask_warm"} <= set(sup.states())
++
++
++def test_service_built_when_wired_even_if_disabled(tmp_path):
++    from recommender.console.main import build
++    c = cfg(enabled=False)
++    c.data_dir = tmp_path
++    secrets = ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="a", plex_token="p", seerr_api_key="s",
++                             discord_bot_token="b")
++    app, _, _ = build(c, secrets)
++    assert app.state.ask is not None and app.state.ask.deps.model is None   # no LiteLLM key: no model
++    c2 = cfg()
++    c2.data_dir = tmp_path / "x"
++    c2.data_dir.mkdir()
++    app2, _, _ = build(c2, ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="a", plex_token="p", seerr_api_key="s"))
++    assert app2.state.ask is None                                        # no bot token
++
++
++def test_ask_commands_cli_syncs_one_guild():
++    from recommender.cli import ask_commands
++    calls = []
++
++    class FakeClient(discord.Client):
++        def __init__(self):
++            super().__init__(intents=discord.Intents.default())
++
++        async def login(self, token):
++            calls.append(("login", token))
++            self._connection.application_id = 1
++
++        async def close(self):
++            calls.append(("close",))
++
++    synced = []
++
++    async def fake_sync(self, *, guild=None):
++        synced.append(guild.id if guild else None)
++        return [SimpleNamespace(name=c.name) for c in self.get_commands(guild=guild)]
++    orig = discord.app_commands.CommandTree.sync
++    discord.app_commands.CommandTree.sync = fake_sync
++    try:
++        assert run(ask_commands("tok", GUILD, "sync", client_factory=FakeClient)) == 0
++        assert run(ask_commands("tok", GUILD, "remove", client_factory=FakeClient)) == 0
++    finally:
++        discord.app_commands.CommandTree.sync = orig
++    assert synced == [int(GUILD), int(GUILD)] and None not in synced          # never global
++    assert ("login", "tok") in calls and calls.count(("close",)) == 2
++
++
++# --- T10 first-pass additions (tester) --------------------------------------------------------------------
++
++
++def _final(msg):
++    return text_of(msg.channel.sent[0].views[-1])
++
++
++def test_dm_ack_edited_for_every_refusal_kind(tmp_path):
++    """One message, edited in place, for each refusal that comes after the acknowledgement."""
++    cases = {}
++    # not_member
++    svc, db, _, _ = service(tmp_path / "a", member=False)
++    m = message("help")
++    run(svc.on_dm(m))
++    cases["not_member"] = (m, texts.NOT_MEMBER, ["not_member"], db)
++    # not_allowed
++    svc, db, _, _ = service(tmp_path / "b", allow_discord_ids=[OTHER])
++    m = message("help")
++    run(svc.on_dm(m))
++    cases["not_allowed"] = (m, texts.NOT_AVAILABLE, ["not_allowed"], db)
++    # limited at a time
++    svc, db, _, _ = service(tmp_path / "c", per_10min=1)
++    run(svc.on_dm(message("help")))
++    m = message("help")
++    run(svc.on_dm(m))
++    cases["limited"] = (m, "You've hit the question limit; try again at ", ["answered", "limited"], db)
++    # limited for the day
++    svc, db, _, _ = service(tmp_path / "d", per_day=1, per_10min=5)
++    run(svc.on_dm(message("help")))
++    m = message("help")
++    run(svc.on_dm(m))
++    cases["daily"] = (m, texts.LIMITED_TOMORROW, ["answered", "limited"], db)
++    for name, (m, expect, outcomes, db) in cases.items():
++        assert len(m.channel.sent) == 1, name                                  # no second message
++        assert text_of(m.channel.sent[0].views[0]) == texts.ACK, name          # first the acknowledgement
++        assert len(m.channel.sent[0].views) == 2, name                         # edited exactly once
++        assert text_of(m.channel.sent[0].views[-1]).startswith(expect), name
++        assert [a["outcome"] for a in asks(db)] == outcomes, name
++
++
++def test_capped_answer_finished_with_error_capped(tmp_path):
++    from test_ask_answer import LIST_PARSE, SUGGEST
++    svc, db, rec, _ = service(tmp_path, answers=[LIST_PARSE, SUGGEST], model_calls_per_day=2, per_10min=5)
++    run(svc.on_dm(message("what do I need to watch before Reckoning?")))
++    assert asks(db)[0]["outcome"] == "answered" and asks(db)[0]["model_calls"] == 2
++    n = len(rec.requests)
++    m = message("something cosy for tonight")
++    run(svc.on_dm(m))
++    row = asks(db)[1]
++    assert row["outcome"] == "answered" and row["error"] == "capped" and row["model_calls"] == 0
++    assert len(m.channel.sent) == 1 and texts.CAPPED in _final(m) and len(rec.requests) == n
++
++
++def test_capped_lookup_saved_and_expires(tmp_path):
++    svc, db, _, _ = service(tmp_path, model_calls_per_day=2, per_10min=5)
++    db.conn.execute("INSERT INTO ask (at, discord_user_id, via, outcome, model_calls) VALUES (?, ?, 'dm', 'answered', 2)",
++                    (svc.clock(), OTHER))
++    db.conn.commit()
++    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
++    row = asks(db)[-1]
++    assert row["outcome"] == "answered" and row["error"] == "capped" and row["expires_at"] and row["kind"] == "status"
++    assert db.conn.execute("SELECT COUNT(*) FROM ask_title WHERE ask_id = ?", (row["id"],)).fetchone()[0] == 1
++
++
++def test_router_lookup_reserves_model_calls_and_caps(tmp_path):
++    """A status question the router answers can fall through to the model: it reserves too (T8 carry)."""
++    svc, db, _, _ = service(tmp_path, model_calls_per_day=2, per_10min=5)
++    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
++    assert asks(db)[0]["reserved_calls"] == 0 and asks(db)[0]["outcome"] == "answered"
++    svc2, db2, _, _ = service(tmp_path / "m", model=False)
++    run(svc2.on_dm(message("is Paper Lanterns on Plex?")))
++    assert asks(db2)[0]["model_calls"] == 0                                        # no model: nothing reserved
++
++
++def test_concurrency_slots_limit_model_calls():
++    import threading
++    import time
++    from recommender.ask.model import AskModel
++    from recommender.explainer.client import Answer
++    state = {"now": 0, "max": 0}
++    lock = threading.Lock()
++
++    class Slow:
++        def ask(self, messages, *, timeout_s):
++            with lock:
++                state["now"] += 1
++                state["max"] = max(state["max"], state["now"])
++            time.sleep(0.2)
++            with lock:
++                state["now"] -= 1
++            return Answer("ok", data={"kind": "help"}, label="x")
++    m = AskModel(Slow(), slots=threading.BoundedSemaphore(2))
++    ts = [threading.Thread(target=lambda: m.parse("q", time.monotonic() + 30)) for _ in range(5)]
++    for x in ts:
++        x.start()
++    for x in ts:
++        x.join()
++    assert state["max"] == 2
++
++
++def test_lookup_never_waits_behind_model_questions(tmp_path):
++    """The slots are held only around model calls: a lookup answers while every slot is taken (A7.4)."""
++    import threading
++    svc, db, _, _ = service(tmp_path, concurrency=1)
++    slots = threading.BoundedSemaphore(1)
++    svc.deps.model.slots = slots
++    slots.acquire()                                                          # the model stage is full
++    try:
++        m = message("is Paper Lanterns on Plex?")
++        run(asyncio.wait_for(svc.on_dm(m), 10))
++    finally:
++        slots.release()
++    assert "Paper Lanterns" in _final(m)
++
++
++def test_slash_retry_stays_slash_and_ephemeral(tmp_path):
++    svc, db, _, log = service(tmp_path, model=False, per_10min=5)
++    it = Interaction()
++    run(svc.on_slash(it, "something cosy for tonight"))
++    first = asks(db)[0]
++    assert first["via"] == "slash" and first["outcome"] == "no_answer"
++    assert not any(c == "member" for c in log)
++    it2 = Interaction()
++    run(svc.on_component(it2, f"{first['id']}:retry"))
++    rows = asks(db)
++    assert len(rows) == 2 and rows[1]["via"] == "slash" and rows[1]["retry_of"] == first["id"]
++    assert it2.log[0] == ("edit_message",)                                         # the click edits the answer message
++    assert it2.edits and not any(c[0] == "send" and c[1] is False for c in it2.log if len(c) > 1)
++    assert "member" not in log                                                     # slash: no guild-member check
++    assert text_of(it2.edits[-1])                                                  # final answer is posted
++
++
++def test_dm_retry_checks_membership_again(tmp_path):
++    svc, db, _, log = service(tmp_path, model=False, per_10min=5)
++    run(svc.on_dm(message("something cosy for tonight", log=log)))
++    first = asks(db)[0]
++    n = log.count("member")
++    run(svc.on_component(Interaction(), f"{first['id']}:retry"))
++    assert log.count("member") == n + 1 and asks(db)[1]["via"] == "dm"
++
++
++def test_retry_with_pruned_text_is_expired(tmp_path):
++    svc, db, _, _ = service(tmp_path, model=False)
++    run(svc.on_dm(message("something cosy for tonight")))
++    aid = asks(db)[0]["id"]
++    db.conn.execute("UPDATE ask SET question = NULL WHERE id = ?", (aid,))
++    db.conn.commit()
++    it = Interaction()
++    run(svc.on_component(it, f"{aid}:retry"))
++    assert it.response.sent[0][0] == texts.EXPIRED and len(asks(db)) == 1
++
++
++def test_wrong_stays_open_seven_days_but_not_longer(tmp_path):
++    svc, db, _, _ = service(tmp_path)
++    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
++    aid = asks(db)[0]["id"]
++    db.conn.execute("UPDATE ask SET expires_at = 1 WHERE id = ?", (aid,))        # answer's buttons expired
++    db.conn.commit()
++    it = Interaction()
++    run(svc.on_component(it, f"{aid}:wrong"))
++    assert asks(db)[0]["wrong_at"] is not None                                    # Wrong? still works
++    db.conn.execute("UPDATE ask SET at = at - 8 * 86400, wrong_at = NULL WHERE id = ?", (aid,))
++    db.conn.commit()
++    it = Interaction()
++    run(svc.on_component(it, f"{aid}:wrong"))
++    assert it.response.sent[0][0] == texts.EXPIRED and asks(db)[0]["wrong_at"] is None
++
++
++def test_select_confirm_cancel_are_stubbed_private(tmp_path):
++    svc, db, _, _ = service(tmp_path)
++    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
++    aid = asks(db)[0]["id"]
++    for act in ("sel", "ok:5", "no:5"):
++        it = Interaction()
++        run(svc.on_component(it, f"{aid}:{act}"))
++        assert it.response.sent[0][0] == texts.REQUESTS_UNAVAILABLE and it.response.sent[0][2] is True
++
++
++def test_logs_carry_no_question_text(tmp_path, monkeypatch, caplog):
++    import logging
++    import recommender.ask.service as S
++    svc, db, _, _ = service(tmp_path)
++    monkeypatch.setattr(S, "build_answer", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("secret-question-xyz")))
++    with caplog.at_level(logging.DEBUG):
++        run(svc.on_dm(message("is Paper Lanterns on Plex?")))
++    assert "Paper Lanterns" not in caplog.text and ASKER not in caplog.text
++
++
++# --- membership --------------------------------------------------------------------------------------------
++
++
++def test_membership_error_fails_closed_and_is_cached():
++    from recommender.ask.people import Membership
++    n = {"c": 0}
++
++    async def boom(uid):
++        n["c"] += 1
++        raise RuntimeError(f"token abc for {uid}")
++    m = Membership(boom)
++    assert run(m.is_member(ASKER)) is False and run(m.is_member(ASKER)) is False
++    assert n["c"] == 1                                                             # the failure is cached briefly
++
++
++def test_membership_error_dm_gets_not_member_line(tmp_path):
++    from recommender.ask.people import Membership
++    svc, db, _, _ = service(tmp_path)
++
++    async def boom(uid):
++        raise ConnectionError("down")
++    svc.membership = Membership(boom)
++    m = message("help")
++    run(svc.on_dm(m))
++    assert _final(m) == texts.NOT_MEMBER and [a["outcome"] for a in asks(db)] == ["not_member"]
++
++
++def _built(tmp_path, **ask):
++    from recommender.console.main import build
++    c = cfg(**ask)
++    c.data_dir = tmp_path
++    secrets = ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="a", plex_token="p", seerr_api_key="s",
++                             discord_bot_token="b")
++    return build(c, secrets)
++
++
++def test_build_ask_membership_not_ready_notfound_and_other_errors(tmp_path):
++    app, sup, _ = _built(tmp_path)
++    ms = app.state.ask.membership
++    # gateway client not ready: raises inside, so the answer is "not a member" (fail closed)
++    assert run(ms.is_member("1")) is False
++    holder = app.state.bot
++
++    def fake_client(exc):
++        async def fetch_member(uid):
++            if exc is not None:
++                raise exc
++            return object()
++        guild = SimpleNamespace(fetch_member=fetch_member)
++        return SimpleNamespace(get_guild=lambda gid: guild, fetch_guild=None)
++    holder.ready_client = lambda: fake_client(None)
++    assert run(ms.is_member("2")) is True
++    resp = SimpleNamespace(status=404, reason="Not Found")
++    holder.ready_client = lambda: fake_client(discord.NotFound(resp, "unknown member"))
++    assert run(ms.is_member("3")) is False
++    resp5 = SimpleNamespace(status=500, reason="err")
++    holder.ready_client = lambda: fake_client(discord.HTTPException(resp5, "boom"))
++    assert run(ms.is_member("4")) is False                                         # other errors fail closed too
++
++
++def test_build_ask_membership_uses_fetch_guild_when_not_cached(tmp_path):
++    app, _, _ = _built(tmp_path)
++    ms = app.state.ask.membership
++    seen = []
++
++    async def fetch_member(uid):
++        seen.append(uid)
++
++    async def fetch_guild(gid):
++        return SimpleNamespace(fetch_member=fetch_member)
++    app.state.bot.ready_client = lambda: SimpleNamespace(get_guild=lambda gid: None, fetch_guild=fetch_guild)
++    assert run(ms.is_member("7")) is True and seen == [7]
++
++
++# --- build_ask: wiring and the warm pass ------------------------------------------------------------------
++
++
++def test_build_ask_wires_no_retry_seerr_and_handlers(tmp_path):
++    from recommender.clients.seerr import SeerrAsk
++    app, sup, _ = _built(tmp_path)
++    svc = app.state.ask
++    assert isinstance(svc.deps.seerr, SeerrAsk)
++    assert svc.people._fetch.__self__ is svc.deps.seerr                           # the no-retry client, not the background one
++    assert svc.deps.seerr.http.timeout is not None
++    h = app.state.bot.handlers
++    assert h["ask_dm"] == svc.on_dm and h["ask_slash"] == svc.on_slash and h["ak"] == svc.on_component
++    assert svc.deps.model is None or svc.deps.model.slots._value == svc.cfg.ask.concurrency
++
++
++def test_build_ask_warm_pass_gives_up_then_retries(tmp_path, monkeypatch):
++    from test_ask_answer import snapshot_db
++    from recommender.clients.base import ApiError
++    import recommender.clients.tmdb as T
++    from recommender.console.main import build
++    fetched = []
++    mode = {"fail": True}
++
++    class FakeTmdb:
++        def fetch(self, path, **kw):
++            fetched.append(path)
++            if mode["fail"]:
++                raise ApiError("tmdb: HTTP 503", status=503)
++            mt, tid = path.strip("/").split("/")
++            return {"id": int(tid), "genres": [{"id": 18}], "vote_average": 7, "vote_count": 500, "title": f"m{tid}"}
++    monkeypatch.setattr(T, "interactive_tmdb", lambda *a, **k: FakeTmdb())
++    c = cfg()
++    c.data_dir = tmp_path
++    (tmp_path / "snap").mkdir()
++    db = snapshot_db(tmp_path / "snap")
++    secrets = ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="a", plex_token="p", seerr_api_key="s",
++                             discord_bot_token="b")
++    app, sup, _ = build(c, secrets, db=db)
++    warm = sup._loops["ask_warm"].fn
++    warm()
++    assert len(fetched) == 3                                                       # gave up after 3 failures in a row
++    n = len(fetched)
++    warm()
++    assert len(fetched) == n + 3                                                   # not marked done: tried again
++    mode["fail"] = False
++    warm()
++    done = len(fetched)
++    assert done > n + 3
++    warm()
++    assert len(fetched) == done                                                    # this snapshot is warmed: no refetch
++
++
++# --- custom_id templates match what render builds ---------------------------------------------------------
++
++
++def test_custom_id_templates_match_render_ids():
++    from recommender.ask.answer import Answer
++    from test_ask_render import mockup_answer, row
++    from recommender.console.bot import AskButton, AskSelect
++    ask_id = 10 ** 18 + 7                                                          # a large 19-digit id
++    views = [render.answer_view(mockup_answer(), ask_id, TODAY),
++             render.answer_view(Answer("no_model", text=texts.NO_MODEL, retry=True, wrong=True), ask_id, TODAY),
++             render.text_view("x", ask_id, retry=True)]
++    from recommender.ask.status import Quota
++    r = row(1, "A", 2020, requestable=True)
++    q = Quota(movie=None, tv=None) if False else None
++    views.append(render.confirm_view(ask_id, 10 ** 18 + 9, [r], "me", None))
++    ids = [c.custom_id for v in views for c in v.walk_children() if getattr(c, "custom_id", None)]
++    assert any(i.endswith(":sel") for i in ids) and any(i.endswith(":retry") for i in ids)
++    assert any(i.endswith(":wrong") for i in ids) and any(":no:" in i for i in ids)
++    for i in ids:
++        sel = AskSelect.__discord_ui_compiled_template__.fullmatch(i)
++        btn = AskButton.__discord_ui_compiled_template__.fullmatch(i)
++        assert (sel is None) != (btn is None), i                                   # exactly one template owns each id
++        assert len(i) <= 100
++        assert (sel or btn)["rest"] == i[len("ak:"):]
++
++
++def test_custom_id_templates_reject_foreign_and_malformed():
++    from recommender.console.bot import AskButton, AskSelect
++    bt, st_ = AskButton.__discord_ui_compiled_template__, AskSelect.__discord_ui_compiled_template__
++    for bad in ("ak:x:wrong", "ak:1:wrong\n", "ak:1:ok", "ak:1:ok:x", "ak:1:sel:9", "dm:1:wrong", "ak:1:wrong:extra",
++                "ak:" + "9" * 20 + ":retry", "xak:1:retry"):
++        assert bt.fullmatch(bad) is None, bad
++    for bad in ("ak:1:retry", "ak:1:sel\n", "ak:x:sel", "ak:1:sel:2"):
++        assert st_.fullmatch(bad) is None, bad
++
++
++def test_dispatch_routes_ak_and_stays_private_without_handler():
++    from recommender.console.bot import dispatch
++    it = Interaction()
++    it.client = SimpleNamespace(handlers={})
++    run(dispatch("ak", "1:wrong", it))
++    assert it.response.sent[0][2] is True                                         # "not active", private
++    got = []
++
++    async def h(i, rest):
++        got.append(rest)
++    it2 = Interaction()
++    it2.client = SimpleNamespace(handlers={"ak": h})
++    run(dispatch("ak", "1:wrong", it2))
++    assert got == ["1:wrong"]
++
++
++# --- T10 review fixes ---------------------------------------------------------------------------------------
++
++
++class Busy(Recording):
++    """write_now raises "database is locked" for the n-th call."""
++
++    def __init__(self, db, log, fail_at):
++        super().__init__(db, log)
++        self.n, self.fail_at = 0, fail_at
++
++    def write_now(self, fn, busy_ms=None):
++        self.n += 1
++        if self.n == self.fail_at:
++            import sqlite3
++            raise sqlite3.OperationalError("database is locked")
++        return super().write_now(fn, busy_ms)
++
++
++@pytest.mark.parametrize("fail_at,retry", [(1, False), (2, True)])        # 1: the claim, 2: the finish
++def test_db_busy_edits_the_ack_once(tmp_path, fail_at, retry):
++    svc, db, _, log = service(tmp_path)
++    svc.store = Busy(db, log, fail_at)
++    msg = message("is Paper Lanterns on Plex?")
++    run(svc.on_dm(msg))
++    assert len(msg.channel.sent) == 1                                    # one message, edited in place
++    last = msg.channel.sent[0].views[-1]
++    assert texts.FAILED in text_of(last)
++    has_retry = any(getattr(c, "custom_id", "").endswith(":retry") for c in last.walk_children())
++    assert has_retry is retry
++
++
++def test_slash_ack_before_any_db(tmp_path):
++    shared = []
++    svc, db, _, _ = service(tmp_path, log=shared)
++    it = Interaction()
++    it.log = shared
++    it.response.log = shared
++    run(svc.on_slash(it, "is Paper Lanterns on Plex?"))
++    assert shared[0] == ("send", True) and shared.index(("send", True)) < shared.index("db")
++
++
++def test_wrong_answered_first_even_when_db_busy_and_expires_after_7_days(tmp_path):
++    svc, db, _, log = service(tmp_path)
++    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
++    aid = asks(db)[0]["id"]
++
++    class AlwaysBusy(Recording):
++        def write_now(self, fn, busy_ms=None):
++            import sqlite3
++            assert busy_ms is not None and busy_ms <= 1000
++            raise sqlite3.OperationalError("database is locked")
++    svc.store = AlwaysBusy(db, log)
++    it = Interaction()
++    run(svc.on_component(it, f"{aid}:wrong"))
++    assert it.log[0] == ("defer", True) and ("followup", True) in it.log and asks(db)[0]["wrong_at"] is None
++    old = svc.clock
++    svc.clock = lambda: old() + 8 * 86400
++    it2 = Interaction()
++    run(svc.on_component(it2, f"{aid}:wrong"))
++    assert it2.response.sent[0][0] == texts.EXPIRED
++
++
++def test_retry_after_expiry_refused_and_dm_retry_keeps_message(tmp_path):
++    svc, db, _, log = service(tmp_path, model=False)
++    run(svc.on_dm(message("something cosy for tonight")))
++    first = asks(db)[0]
++    it = Interaction()
++    it.message = SimpleNamespace(id=4242, channel=SimpleNamespace(id=800))
++    run(svc.on_component(it, f"{first['id']}:retry"))
++    second = asks(db)[1]
++    assert second["channel_id"] == "800" and second["message_id"] == first["message_id"]
++    assert log.count("member") == 2                                        # the DM retry checks membership again
++    old = svc.clock
++    svc.clock = lambda: old() + 3600
++    it2 = Interaction()
++    run(svc.on_component(it2, f"{second['id']}:retry"))
++    assert it2.response.sent[0][0] == texts.EXPIRED
++
++
++def test_limited_retry_keeps_the_try_again_button(tmp_path):
++    svc, db, _, _ = service(tmp_path, per_10min=1, model=False)
++    run(svc.on_dm(message("something cosy for tonight")))
++    first = asks(db)[0]
++    it = Interaction()
++    run(svc.on_component(it, f"{first['id']}:retry"))
++    view = it.edits[-1]
++    assert "question limit" in text_of(view)
++    assert any(getattr(c, "custom_id", "") == f"ak:{first['id']}:retry" for c in view.walk_children())
++
++
++def test_system_dm_messages_ignored():
++    seen = []
++
++    async def h(m):
++        seen.append(m)
++    b = ConsoleBot(BotState(enabled=True), {"ask_dm": h}, GUILD)
++    m = message("")
++    m.type = discord.MessageType.call
++    run(b.on_message(m))
++    m2 = message("hi")
++    m2.type = discord.MessageType.reply
++    run(b.on_message(m2))
++    assert seen == [m2]
++
++
++def test_on_message_handler_failure_answers_once():
++    async def boom(m):
++        raise RuntimeError("x")
++    b = ConsoleBot(BotState(enabled=True), {"ask_dm": boom}, GUILD)
++    m = message("hi")
++    run(b.on_message(m))
++    assert len(m.channel.sent) == 1 and m.channel.sent[0].content
++
++
++def test_tree_wrapper_failure_after_ack_follows_up():
++    b = ConsoleBot(BotState(enabled=True), {}, GUILD)
++
++    async def boom(i, q):
++        await i.response.send_message("ack", ephemeral=True)
++        raise RuntimeError("x")
++    tree = build_tree(b, GUILD, boom)
++    cmd = tree.get_command("ask", guild=discord.Object(id=int(GUILD)))
++    it = Interaction()
++    run(cmd.callback(it, "q"))
++    assert ("followup", True) in it.log
++
++
++def test_ask_commands_list_and_403():
++    from recommender.cli import ask_commands
++
++    class C(discord.Client):
++        def __init__(self):
++            super().__init__(intents=discord.Intents.default())
++
++        async def login(self, token):
++            self._connection.application_id = 1
++
++        async def close(self):
++            pass
++
++    async def fetch(self, *, guild=None):
++        return [SimpleNamespace(name="ask")]
++
++    async def forbidden(self, *, guild=None):
++        raise discord.Forbidden(SimpleNamespace(status=403, reason="x"), "missing access")
++    o_fetch, o_sync = discord.app_commands.CommandTree.fetch_commands, discord.app_commands.CommandTree.sync
++    discord.app_commands.CommandTree.fetch_commands, discord.app_commands.CommandTree.sync = fetch, forbidden
++    try:
++        assert run(ask_commands("tok", GUILD, "list", client_factory=C)) == 0
++        assert run(ask_commands("tok", GUILD, "sync", client_factory=C)) == 1
++    finally:
++        discord.app_commands.CommandTree.fetch_commands, discord.app_commands.CommandTree.sync = o_fetch, o_sync
++
++
++def test_question_kind_recorded_not_answer_shape(tmp_path):
++    svc, db, _, _ = service(tmp_path, model=False)
++    run(svc.on_dm(message("something cosy for tonight")))
++    assert asks(db)[0]["kind"] is None                                   # no model: the kind isn't known
++    run(svc.on_dm(message("is There Will Be Blood on Plex?")))
++    assert asks(db)[1]["kind"] == "status"                              # not "not_found"
++
++
++
++def test_try_again_works_after_a_failed_finish(tmp_path):
++    svc, db, _, log = service(tmp_path)
++    svc.store = Busy(db, log, 2)                                          # the finish write fails
++    msg = message("is Paper Lanterns on Plex?")
++    run(svc.on_dm(msg))
++    aid = asks(db)[0]["id"]
++    assert asks(db)[0]["expires_at"] is None
++    svc.store = Recording(db, log)
++    it = Interaction()
++    run(svc.on_component(it, f"{aid}:retry"))
++    assert it.log[0] == ("edit_message",) and asks(db)[-1]["retry_of"] == aid
++
++
++def test_slash_retry_keeps_null_message_ids(tmp_path):
++    svc, db, _, _ = service(tmp_path, model=False)
++    run(svc.on_slash(Interaction(), "something cosy for tonight"))
++    first = asks(db)[0]
++    it = Interaction()
++    it.message = SimpleNamespace(id=4242, channel=SimpleNamespace(id=800))
++    run(svc.on_component(it, f"{first['id']}:retry"))
++    second = asks(db)[1]
++    assert second["via"] == "slash" and second["channel_id"] is None and second["message_id"] is None
+diff --git a/tests/test_ask_store.py b/tests/test_ask_store.py
+index 8c06410..f183c63 100644
+--- a/tests/test_ask_store.py
++++ b/tests/test_ask_store.py
+@@ -479,7 +479,10 @@ def test_finish_on_limited_or_capped_row_writes_nothing(fs):
+         claim(fs, now=NOW + i)
+     lim_row = claim(fs, now=NOW + 10)
+     capped = claim(fs, who=V, needs_model=True, limits=Limits(model_calls_per_day=1), now=NOW + 11)
+-    for c in (lim_row, capped):
+-        assert not finish(fs, c.ask_id, "answered", resolved=3)
+-        r = fs.db.conn.execute("SELECT outcome, resolved FROM ask WHERE id = ?", (c.ask_id,)).fetchone()
+-        assert r["resolved"] is None and r["outcome"] in ("limited", "capped")
++    assert not finish(fs, lim_row.ask_id, "answered", resolved=3)
++    r = fs.db.conn.execute("SELECT outcome, resolved FROM ask WHERE id = ?", (lim_row.ask_id,)).fetchone()
++    assert r["resolved"] is None and r["outcome"] == "limited"
++    # a capped question still gets its no-model answer: finishable, and it keeps error = 'capped' (T10 review)
++    assert finish(fs, capped.ask_id, "answered", resolved=3)
++    r = fs.db.conn.execute("SELECT outcome, error, model_calls FROM ask WHERE id = ?", (capped.ask_id,)).fetchone()
++    assert tuple(r) == ("answered", "capped", 0)
+diff --git a/tests/test_bot.py b/tests/test_bot.py
+index 5a5c78a..0e0d1f7 100644
+--- a/tests/test_bot.py
++++ b/tests/test_bot.py
+@@ -24,9 +24,9 @@ def test_dynamic_items_registered_for_dm_dg_dgc():
+     b = ConsoleBot(BotState(enabled=True))
+     asyncio.run(b.setup_hook())
+     patterns = {p.pattern for p in b._connection._view_store._dynamic_items}
+-    assert patterns == {DmButton.__discord_ui_compiled_template__.pattern,
+-                        DigestSelect.__discord_ui_compiled_template__.pattern,
+-                        DigestChangeButton.__discord_ui_compiled_template__.pattern}
++    from recommender.console.bot import DYNAMIC_ITEMS
++    assert patterns == {cls.__discord_ui_compiled_template__.pattern for cls in DYNAMIC_ITEMS}
++    assert {DmButton, DigestSelect, DigestChangeButton} <= set(DYNAMIC_ITEMS)     # discord-ask adds ak: items
+ 
+ 
+ @pytest.mark.parametrize("cls,custom_id,rest", [
+diff --git a/tests/test_seerr_ask.py b/tests/test_seerr_ask.py
+index 21ae4a5..2f36d4d 100644
+--- a/tests/test_seerr_ask.py
++++ b/tests/test_seerr_ask.py
+@@ -341,3 +341,50 @@ def test_user_requests_malformed_rows_skipped():
+ def test_wrong_user_request_id_guarded():
+     out = FakeSeerr(answer(201, {"id": "x", "status": 2, "requestedBy": {"id": 1}})).client().create_request(12, "movie", 9001)
+     assert (out.outcome, out.reason, out.request_id) == ("failed", "wrong_user", None)
++
++
++# --- users_list (T10) ---------------------------------------------------------------------------------------
++
++
++def _users(n, start=0):
++    return [{"id": start + i + 1, "plexId": 7000 + start + i, "displayName": f"User{start + i}", "email": f"u{start + i}@example.test",
++             "plexUsername": f"pu{start + i}", "username": None, "jellyfinUsername": "x", "avatar": "http://a"}
++            for i in range(n)]
++
++
++def test_users_list_pages_and_drops_emails():
++    def route(req):
++        skip = int(req.url.params.get("skip", 0))
++        return httpx.Response(200, json={"pageInfo": {"results": 230}, "results": _users(min(100, 230 - skip), skip)})
++    f = FakeSeerr(route)
++    out = f.client().users_list()
++    assert len(out) == 230 and len({u["id"] for u in out}) == 230
++    assert [(s["params"]["take"], s["params"]["skip"]) for s in f.seen] == [("100", "0"), ("100", "100"), ("100", "200")]
++    assert all(set(u) == {"id", "plexId", "displayName", "plexUsername", "username"} for u in out)
++    assert "example.test" not in repr(out) and "avatar" not in repr(out)
++    assert all("x-api-user" not in s["headers"] and s["method"] == "GET" for s in f.seen)
++
++
++def test_users_list_short_or_odd_lists_raise():
++    """A partial list could miss a second account with the same Plex id: it raises, never returns part (T10 review)."""
++    for body in ({"pageInfo": {"results": 999}, "results": []}, ["not", "a", "dict"], {"results": [1, "x"]},
++                 {"pageInfo": {"results": 2}, "results": [_users(1)[0], _users(1)[0]]}):
++        f = FakeSeerr(lambda req, body=body: httpx.Response(200, json=body))
++        with pytest.raises(ApiError):
++            f.client().users_list()
++        assert len(f.seen) == 1
++
++
++@pytest.mark.parametrize("status", [401, 403, 500, 503])
++def test_users_list_errors_raise_api_error(status):
++    f = FakeSeerr(lambda req: httpx.Response(status, json={"message": "no", "email": "leak@example.test"}))
++    with pytest.raises(ApiError) as e:
++        f.client().users_list()
++    assert e.value.status == status and "leak@example.test" not in str(e.value) and KEY not in str(e.value)
++
++
++def test_users_list_unreachable_error_hides_details():
++    f = FakeSeerr(lambda req: httpx.ConnectError("boom http://seerr.test key"))
++    with pytest.raises(ApiError) as e:
++        f.client().users_list()
++    assert KEY not in str(e.value)

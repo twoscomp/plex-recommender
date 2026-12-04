@@ -479,7 +479,10 @@ def test_finish_on_limited_or_capped_row_writes_nothing(fs):
         claim(fs, now=NOW + i)
     lim_row = claim(fs, now=NOW + 10)
     capped = claim(fs, who=V, needs_model=True, limits=Limits(model_calls_per_day=1), now=NOW + 11)
-    for c in (lim_row, capped):
-        assert not finish(fs, c.ask_id, "answered", resolved=3)
-        r = fs.db.conn.execute("SELECT outcome, resolved FROM ask WHERE id = ?", (c.ask_id,)).fetchone()
-        assert r["resolved"] is None and r["outcome"] in ("limited", "capped")
+    assert not finish(fs, lim_row.ask_id, "answered", resolved=3)
+    r = fs.db.conn.execute("SELECT outcome, resolved FROM ask WHERE id = ?", (lim_row.ask_id,)).fetchone()
+    assert r["resolved"] is None and r["outcome"] == "limited"
+    # a capped question still gets its no-model answer: finishable, and it keeps error = 'capped' (T10 review)
+    assert finish(fs, capped.ask_id, "answered", resolved=3)
+    r = fs.db.conn.execute("SELECT outcome, error, model_calls FROM ask WHERE id = ?", (capped.ask_id,)).fetchone()
+    assert tuple(r) == ("answered", "capped", 0)
