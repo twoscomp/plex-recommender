@@ -86,7 +86,7 @@ def _run(argv, stdin, monkeypatch, capsys):
 def test_dry_run_prints_and_posts_nothing(monkeypatch, capsys):
     text = (ROOT / "docs/team/discord-ask/announcement.md").read_text()
     rc, out = _run(["announce", "--dry-run"], text, monkeypatch, capsys)
-    assert rc == 0 and "Meet twospick" in out.out and "not posted" in out.out
+    assert rc == 0 and "Meet twospicks" in out.out and "not posted" in out.out
 
 
 def test_announcement_text_fits_and_names_no_one():

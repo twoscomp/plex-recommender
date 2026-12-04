@@ -1,4 +1,4 @@
-🎬 **Meet twospick: ask me about films and shows on the server**
+🎬 **Meet twospicks: ask me about films and shows on the server**
 
 DM me, or type `/ask` in any channel (only you see my answer). Things you can ask:
 • `/ask something like Arrival for tonight`
