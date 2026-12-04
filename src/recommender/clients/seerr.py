@@ -168,11 +168,14 @@ class SeerrAsk(BaseClient):
 
     def user_requests(self, user_id: int, take: int = 10) -> list[dict]:
         """The user's latest requests, newest first, reduced to {id, status, media_type, tmdb_id, media_status,
-        seasons}. Rows not requested by that user are dropped (the filter comes from the link, never from text)."""
+        seasons, created_at (epoch seconds or None)}. Rows not requested by that user are dropped (the filter comes from
+        the link, never from text). A body that isn't the expected shape raises."""
         uid = _user_id(user_id)
         body = self._read("/api/v1/request", user_id=uid, requestedBy=uid, take=int(take), sort="added", filter="all")
+        if not isinstance(body, dict) or not isinstance(body.get("results"), list):
+            raise ApiError("seerr: unexpected shape")      # never read a changed shape as "no requests"
         out = []
-        for r in (body.get("results") if isinstance(body, dict) else None) or []:
+        for r in body["results"]:
             by, m = (r.get("requestedBy"), r.get("media")) if isinstance(r, dict) else (None, None)
             if not isinstance(by, dict) or by.get("id") != uid or not isinstance(m, dict):
                 continue                                  # someone else's, or malformed: skipped
@@ -180,7 +183,7 @@ class SeerrAsk(BaseClient):
             if m.get("mediaType") not in ("movie", "tv") or not isinstance(tmdb, int) or isinstance(tmdb, bool) or tmdb <= 0:
                 continue
             out.append({"id": r.get("id"), "status": r.get("status"), "media_type": m["mediaType"],
-                        "tmdb_id": tmdb, "media_status": m.get("status"),
+                        "tmdb_id": tmdb, "media_status": m.get("status"), "created_at": _epoch(r.get("createdAt")),
                         "seasons": sorted(s.get("seasonNumber") for s in r.get("seasons") or []
                                           if isinstance(s, dict) and isinstance(s.get("seasonNumber"), int))})
         return out
@@ -206,6 +209,17 @@ class SeerrAsk(BaseClient):
         except httpx.HTTPError:
             return RequestOutcome("unknown", "timeout")             # sent, or we can't tell: it may exist
         return _outcome(r, uid)
+
+
+def _epoch(v: Any) -> float | None:
+    if not isinstance(v, str):
+        return None
+    try:
+        import datetime as _dt
+        d = _dt.datetime.fromisoformat(v.replace("Z", "+00:00"))
+        return (d if d.tzinfo else d.replace(tzinfo=_dt.timezone.utc)).timestamp()   # Seerr stores UTC
+    except ValueError:
+        return None
 
 
 def _reduce_media(body: dict) -> dict:

@@ -253,7 +253,7 @@ def test_user_unusable_nothing_filed_owner_told(tmp_path):
     told = []
     s = Seerr(post=lambda req, body: httpx.Response(401, json={"message": "You must be logged in"}))
     svc, db, _ = setup(tmp_path, seerr=s)
-    svc.seerr_problem = told.append
+    svc.seerr_problem = lambda reason, uid: told.append(reason)
     a, _ = answer(svc, db)
     it = confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
     assert "your Seerr account couldn't be used. The owner has been told." in text_of(it_view(it))
@@ -619,7 +619,7 @@ def test_201_with_wrong_requester_reported_not_as_requested(tmp_path):
     told = []
     s = Seerr(post=lambda req, body: httpx.Response(201, json={"id": 5, "status": 2, "requestedBy": {"id": 99}}))
     svc, db, _ = setup(tmp_path, seerr=s)
-    svc.seerr_problem = told.append
+    svc.seerr_problem = lambda reason, uid: told.append(reason)
     a, _ = answer(svc, db)
     it = confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
     t = text_of(it_view(it))

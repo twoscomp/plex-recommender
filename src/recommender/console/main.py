@@ -4,7 +4,7 @@ The Discord client runs on this loop too (off without a token). Background loops
 feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
 dm_expire (T8), digest_post (T19), digest_edit (T20) and digest_status (T21), with a bot token;
 explain_work, explain_batch and explain_prune (pick-explainer T9), only when `explain.enabled`, `urls.litellm`
-and LITELLM_API_KEY are all set; ask_prune and ask_warm (discord-ask) when the ask handlers are wired (a bot token
+and LITELLM_API_KEY are all set; ask_prune, ask_warm and ask_followup (discord-ask) when the ask handlers are wired (a bot token
 and a guild: `ask.enabled` is checked per question, so a switched-off feature still answers that it's off).
 Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
 """
@@ -210,6 +210,8 @@ def build_ask(cfg: Config, secrets: ConsoleSecrets, db: DB, store: FeedbackStore
         if not w.gave_up:
             warmed["run"] = idx.run_id
     supervisor.every("ask_warm", 3600, warm_pass, initial_delay=240)
+    from ..ask.followup import reconcile
+    supervisor.every("ask_followup", 6 * 3600, lambda: reconcile(db, store, seerr), initial_delay=900)
     return svc
 
 

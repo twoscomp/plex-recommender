@@ -446,13 +446,32 @@ class AskService:
         elif not res.written:
             log.error("ask %d: request outcome NOT saved (the row stays 'filing')", row["id"])
         if out.reason in ("user_unusable", "wrong_user", "permission"):
-            self.seerr_problem(out.reason)
+            self.seerr_problem(out.reason, asker.seerr_user_id)
+        elif out.outcome in ("filed_approved", "filed_pending"):
+            self.seerr_ok(asker.seerr_user_id)
         return r, out.outcome, out.reason
 
-    def seerr_problem(self, reason: str) -> None:
+    def seerr_problem(self, reason: str, seerr_user_id: int) -> None:
         """A request couldn't be filed as the asker (401, a different requester, a permission refusal): the owner is
-        told through /healthz (T12)."""
-        return None
+        told through /healthz, held 24 h from the last failure, or until that user files a request again at least 15
+        minutes later (plan §2.9; G3: one alert per episode). Never raises: the confirm goes on."""
+        from ..console.health import mark_ask_seerr
+        now = self.clock()
+        try:
+            res = self.store.save_or_queue("ask seerr sticky", lambda c: mark_ask_seerr(c, reason, now, seerr_user_id))
+            if not res.saved:
+                log.error("ask: the Seerr problem couldn't be recorded for /healthz")
+        except Exception as e:                         # noqa: BLE001
+            log.error("ask: the Seerr problem couldn't be recorded for /healthz (%s)", type(e).__name__)
+
+    def seerr_ok(self, seerr_user_id: int) -> None:
+        """A request filed by this user. Queued like the mark, so the two apply in order; never raises."""
+        from ..console.health import clear_ask_seerr
+        now = self.clock()
+        try:
+            self.store.save_or_queue("ask seerr sticky clear", lambda c: clear_ask_seerr(c, seerr_user_id, now))
+        except Exception as e:                         # noqa: BLE001
+            log.warning("ask: the Seerr problem clear wasn't recorded (%s)", type(e).__name__)
 
     async def _retry(self, interaction: discord.Interaction, row: dict) -> None:
         text = row["question"]

@@ -107,3 +107,4 @@ when a new class of bug gets past the first review.
 - [ ] Before telling a reviewer a fix is in, check the edit landed (an aborted edit script writes nothing). Lesson (discord-ask T9).
 - [ ] A concurrency limit for an expensive dependency is held only around the calls to it, not around whole requests that may not use it; and once a user has been acknowledged, every later failure is shown in that acknowledgement. Lesson (discord-ask T10).
 - [ ] An action the user confirmed is carried out on exactly what they were shown: values re-read at confirm time may only narrow it (intersect), never widen it. Lesson (discord-ask T11).
+- [ ] A health condition that a success can clear holds long enough for the monitor's poll to see it (at least one heartbeat), and is cleared only by a success that proves the same thing works again; reconciling against an outside list matches on time and contents, never on the title alone. Lesson (discord-ask T12).

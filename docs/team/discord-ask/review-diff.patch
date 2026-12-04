@@ -1,1241 +1,854 @@
-diff --git a/src/recommender/ask/render.py b/src/recommender/ask/render.py
-index 9d9423e..30d5016 100644
---- a/src/recommender/ask/render.py
-+++ b/src/recommender/ask/render.py
-@@ -308,6 +308,7 @@ RESULT = {
-     ("skipped", "nothing_left"): "Skipped: nothing left to request",
-     ("skipped", "already_requested"): "Skipped: already requested",
-     ("skipped", "already_here"): "Skipped: already on Plex or requested by now",
-+    ("skipped", "unchecked"): "Skipped: couldn't check it in Seerr just now",
-     ("refused", "quota"): "Not requested: quota reached",
-     ("refused", "permission"): "Not requested: your Seerr account can't request this",
-     ("refused", "blocked"): "Not requested: blocked in Seerr",
+diff --git a/src/recommender/ask/followup.py b/src/recommender/ask/followup.py
+new file mode 100644
+index 0000000..8333738
+--- /dev/null
++++ b/src/recommender/ask/followup.py
+@@ -0,0 +1,83 @@
++"""discord-ask follow-up (plan §2.10, minus K8, which is deferred): requests whose outcome isn't known.
++
++A request that timed out after it was sent (`unknown`), or whose outcome couldn't be written (`filing` for more than
++FILING_STALE_S), may exist in Seerr. `reconcile` looks for it among the asker's own Seerr requests (Seerr reads
++only, filtered by the asker's Seerr user): a request for the same title, created at or after the attempt (CLOCK_SKEW_S
++allowed), covering the seasons sent, and not already recorded on another row. Found → `filed_approved` /
++`filed_pending`, `refused` (declined) or `failed` (failed in Seerr) with its id; not found after UNKNOWN_GIVE_UP_S →
++`failed` (`unconfirmed`). An older request for the same title (seasons requested months ago, a movie deleted and
++re-requested) never matches. Rows older than WINDOW_DAYS are left alone. `finish_request`'s guard means a row reconciled once is never overwritten. Logs carry counts only.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import time
++from dataclasses import dataclass
++from typing import Any
++
++from . import store as st
++
++log = logging.getLogger(__name__)
++
++FILING_STALE_S = 600
++UNKNOWN_GIVE_UP_S = 24 * 3600
++CLOCK_SKEW_S = 120
++WINDOW_DAYS = 120
++
++
++@dataclass
++class Reconciled:
++    checked: int = 0
++    filed: int = 0
++    failed: int = 0
++    unreadable: int = 0
++
++
++def reconcile(db: Any, store: Any, seerr: Any, now: float | None = None) -> Reconciled:
++    now = time.time() if now is None else now
++    rows = db.conn.execute(
++        "SELECT id, at, seerr_user_id, media_type, tmdb_id, seasons, outcome FROM ask_request"
++        " WHERE at > ? AND (outcome = 'unknown' OR (outcome = 'filing' AND at < ?)) ORDER BY id",
++        (now - WINDOW_DAYS * 86400, now - FILING_STALE_S)).fetchall()
++    rep = Reconciled()
++    seen: dict[int, list[dict] | None] = {}
++    used = {r[0] for r in db.conn.execute("SELECT seerr_request_id FROM ask_request WHERE seerr_request_id IS NOT NULL")}
++    for r in rows:
++        rep.checked += 1
++        uid = r["seerr_user_id"]
++        if uid not in seen:
++            try:
++                seen[uid] = seerr.user_requests(uid, take=50)
++            except Exception as e:                     # noqa: BLE001 - Seerr down: try again next pass
++                log.warning("ask follow-up: Seerr requests unreadable (%s)", type(e).__name__)
++                seen[uid] = None
++        reqs = seen[uid]
++        if reqs is None:
++            rep.unreadable += 1
++            continue
++        same = [q for q in reqs if q["media_type"] == r["media_type"] and q["tmdb_id"] == r["tmdb_id"]]
++        if same and all(q.get("created_at") is None for q in same):
++            rep.unreadable += 1                        # Seerr's dates unreadable: stall, never give up on a guess
++            continue
++        sent = set(json.loads(r["seasons"])) if r["seasons"] else set()
++        match = next((q for q in reqs if q["media_type"] == r["media_type"] and q["tmdb_id"] == r["tmdb_id"]
++                      and q.get("id") not in used and q.get("created_at") is not None
++                      and q["created_at"] >= r["at"] - CLOCK_SKEW_S and sent <= set(q.get("seasons") or [])), None)
++        if match is not None:
++            used.add(match.get("id"))
++            status = match.get("status")
++            # Seerr's request statuses: 1 pending, 2 approved, 3 declined, 4 failed, 5 completed
++            outcome, reason = {2: ("filed_approved", None), 5: ("filed_approved", None), 3: ("refused", "refused"),
++                               4: ("failed", "seerr_failed")}.get(status, ("filed_pending", None))
++            store.write_now(lambda c, rid=r["id"], o=outcome, why=reason, sid=match.get("id"):
++                            st.finish_request(c, rid, o, why, sid if isinstance(sid, int) else None), 5000)
++            rep.filed += 1
++        elif now - r["at"] > UNKNOWN_GIVE_UP_S:
++            store.write_now(lambda c, rid=r["id"]: st.finish_request(c, rid, "failed", "unconfirmed"), 5000)
++            rep.failed += 1
++    if rep.checked:
++        log.info("ask follow-up: %d checked, %d found in Seerr, %d given up, %d unreadable",
++                 rep.checked, rep.filed, rep.failed, rep.unreadable)
++    return rep
 diff --git a/src/recommender/ask/service.py b/src/recommender/ask/service.py
-index c9b70f1..8828af6 100644
+index 8828af6..bc05f93 100644
 --- a/src/recommender/ask/service.py
 +++ b/src/recommender/ask/service.py
-@@ -22,7 +22,9 @@ from __future__ import annotations
+@@ -446,13 +446,32 @@ class AskService:
+         elif not res.written:
+             log.error("ask %d: request outcome NOT saved (the row stays 'filing')", row["id"])
+         if out.reason in ("user_unusable", "wrong_user", "permission"):
+-            self.seerr_problem(out.reason)
++            self.seerr_problem(out.reason, asker.seerr_user_id)
++        elif out.outcome in ("filed_approved", "filed_pending"):
++            self.seerr_ok(asker.seerr_user_id)
+         return r, out.outcome, out.reason
  
- import asyncio
- import datetime as dt
-+import json
- import logging
-+import re
- import time
- from typing import Any, Awaitable, Callable
- 
-@@ -30,9 +32,10 @@ import discord
- 
- from . import render, texts
- from . import store as st
--from .answer import SEERR_MIN_S, Answer, Deps, build_answer
-+from .answer import SEERR_MIN_S, Answer, Deps, Row, build_answer
- from .people import Asker, Membership, People, allowed
- from .router import MAX_CHARS, Routed, clean, route
-+from .status import Quota, TitleStatus, title_status
- 
- log = logging.getLogger(__name__)
- 
-@@ -43,6 +46,21 @@ QUESTION_KINDS = {"help", "off_topic", "other_person", "recommend", "list", "sta
- Edit = Callable[[discord.ui.LayoutView], Awaitable[Any]]
- 
- 
-+SELECT_AGAIN = "Nothing was requested; select the titles again in a minute."
-+LINK_CHANGED = "Couldn't request: your account link changed since the answer. Ask again."
-+
-+
-+def _picks(values: list[str]) -> list[tuple[str, int]]:
-+    """Select values "m<tmdb>" / "t<tmdb>"; anything else is dropped (a forged value can't name a title)."""
-+    out: list[tuple[str, int]] = []
-+    for v in values:
-+        if isinstance(v, str) and re.fullmatch(r"[mt][0-9]{1,19}", v):
-+            k = ("movie" if v[0] == "m" else "tv", int(v[1:]))
-+            if k not in out:
-+                out.append(k)
-+    return out
-+
-+
- def chicago_today() -> dt.date:
-     from ..feedback.schedule import TZ
-     return dt.datetime.now(TZ).date()
-@@ -84,8 +102,11 @@ class AskService:
- 
-         async def edit(view: discord.ui.LayoutView) -> None:
-             await ack.edit(view=view)
-+
-+        async def extra(view: discord.ui.LayoutView) -> None:
-+            await message.channel.send(view=view)
-         await self.question(str(message.author.id), str(message.author), "dm", text, edit, member_check=True,
--                            channel_id=str(ack.channel.id), message_id=str(ack.id))
-+                            channel_id=str(ack.channel.id), message_id=str(ack.id), extra=extra)
- 
-     async def on_slash(self, interaction: discord.Interaction, question: str) -> None:
-         text = clean(question or "")
-@@ -99,18 +120,22 @@ class AskService:
- 
-         async def edit(view: discord.ui.LayoutView) -> None:
-             await interaction.edit_original_response(view=view)
--        await self.question(str(interaction.user.id), str(interaction.user), "slash", text, edit, member_check=False)
-+
-+        async def extra(view: discord.ui.LayoutView) -> None:
-+            await interaction.followup.send(view=view, ephemeral=True)
-+        await self.question(str(interaction.user.id), str(interaction.user), "slash", text, edit, member_check=False,
-+                            extra=extra)
- 
-     # --- one question -------------------------------------------------------------------------------------
-     async def question(self, uid: str, name: str | None, via: str, text: str, edit: Edit, *, member_check: bool,
-                        channel_id: str | None = None, message_id: str | None = None,
--                       retry_of: int | None = None) -> int | None:
-+                       retry_of: int | None = None, extra: Edit | None = None) -> int | None:
-         """Never raises after the acknowledgement: any failure is edited into it (FAILED, with Try again once a
-         question row exists)."""
-         state: dict[str, Any] = {"ask_id": None}
-         try:
-             return await self._question(uid, name, via, text, edit, member_check, channel_id, message_id, retry_of,
--                                        state)
-+                                        state, extra)
-         except Exception as e:                         # noqa: BLE001 - DB busy, Seerr/Discord errors: one line
-             log.warning("ask %s: question failed (%s)", state["ask_id"] or "-", type(e).__name__)
-             try:
-@@ -121,7 +146,7 @@ class AskService:
- 
-     async def _question(self, uid: str, name: str | None, via: str, text: str, edit: Edit, member_check: bool,
-                         channel_id: str | None, message_id: str | None, retry_of: int | None,
--                        state: dict[str, Any]) -> int | None:
-+                        state: dict[str, Any], extra: Edit | None = None) -> int | None:
-         started = self.mono()
-         deadline = started + float(self.ask.timeout_s)
-         now = self.clock()
-@@ -162,8 +187,11 @@ class AskService:
-             await edit(render.text_view(texts.NO_MODEL, claim.ask_id, retry=True))
-             return claim.ask_id
-         await edit(render.answer_view(ans, claim.ask_id, self.today()))
--        if ans.preselect is not None:
--            await self.preselected(claim.ask_id, asker, ans, edit)
-+        if ans.preselect is not None and extra is not None:
-+            try:
-+                await self.preselected(claim.ask_id, asker, ans, extra)
-+            except Exception as e:                     # noqa: BLE001 - the answer stays; its select still works
-+                log.warning("ask %d: straight-to-confirm failed (%s)", claim.ask_id, type(e).__name__)
-         return claim.ask_id
- 
-     async def _answer(self, text: str, routed: Routed | None, asker: Asker, deadline: float, model_state: str,
-@@ -198,9 +226,13 @@ class AskService:
-             st.mark_link_hint(c, ask_id)
-         return True
- 
--    async def preselected(self, ask_id: int, asker: Asker, ans: Answer, edit: Edit) -> None:
--        """"request X" with one requestable match: straight to the confirm step (A6.11). The request flow (T11)."""
+-    def seerr_problem(self, reason: str) -> None:
++    def seerr_problem(self, reason: str, seerr_user_id: int) -> None:
+         """A request couldn't be filed as the asker (401, a different requester, a permission refusal): the owner is
+-        told through /healthz (T12)."""
 -        return None
-+    async def preselected(self, ask_id: int, asker: Asker, ans: Answer, send: Edit) -> None:
-+        """"request X" with one requestable match: straight to the confirm step (A6.11), never filed from the
-+        message."""
-+        mt, tid = ans.preselect
-+        view = await asyncio.to_thread(self._confirm_view, ask_id, [(mt, tid)], asker.discord_user_id,
-+                                       asker.plex_user_id)
-+        await send(view)
- 
-     # --- the answer's buttons -------------------------------------------------------------------------------
-     async def on_component(self, interaction: discord.Interaction, rest: str) -> None:
-@@ -249,8 +281,178 @@ class AskService:
-         await interaction.followup.send(note, ephemeral=True)
- 
-     async def request_action(self, interaction: discord.Interaction, row: dict, action: str, args: list[str]) -> None:
--        """Select, Confirm and Cancel: the request flow (T11)."""
--        await interaction.response.send_message(texts.REQUESTS_UNAVAILABLE, ephemeral=True)
-+        """Select → the confirm step; Confirm → re-check and file; Cancel. Each click is answered first (defer)."""
-+        if not self.ask.requests_enabled:
-+            await interaction.response.send_message(texts.REQUESTS_OFF, ephemeral=True)
-+            return
-+        private = row["via"] != "dm"                    # in DMs the confirm and results stay as messages (plan §2.3)
-+        if action == "sel":
-+            values = list((getattr(interaction, "data", None) or {}).get("values") or [])
-+            await interaction.response.defer(ephemeral=private, thinking=True)
-+            view = await asyncio.to_thread(self._confirm_view, row["id"], _picks(values), row["discord_user_id"],
-+                                           row["plex_user_id"])
-+            await interaction.followup.send(view=view, ephemeral=private)
-+            return
-+        try:
-+            confirm_id = int(args[0])
-+        except (IndexError, ValueError):
-+            await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
-+            return
-+        if action == "no":
-+            await interaction.response.defer(ephemeral=True, thinking=True)   # answered first: the write may wait
-+            try:
-+                ok = await asyncio.to_thread(self.store.write_now,
-+                                             lambda c: st.cancel_confirm(c, confirm_id, row["id"]), CLICK_BUSY_MS)
-+                note = "Cancelled: nothing was requested." if ok else "That was already confirmed or cancelled."
-+            except Exception as e:                     # noqa: BLE001 - nothing is filed without Confirm anyway
-+                log.warning("ask %d: cancel not saved (%s)", row["id"], type(e).__name__)
-+                note = "Nothing was requested. (Couldn't save the cancel; the request expires on its own.)"
-+            await interaction.followup.send(note, ephemeral=True)
-+            return
-+        if action == "ok":
-+            await interaction.response.defer(ephemeral=private, thinking=True)
-+            view = await asyncio.to_thread(self._confirm_and_file, row, confirm_id)
-+            await interaction.followup.send(view=view, ephemeral=private)
-+            return
-+        await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
-+
-+    # --- the request flow, in worker threads (plan §2.6) ------------------------------------------------------
-+    def _rows(self, ask_id: int, picks: list[tuple[str, int]]) -> list[Row]:
-+        stored = {(t["media_type"], t["tmdb_id"]): t for t in st.titles(self.db.conn, ask_id)}
-+        out = []
-+        for k in picks:
-+            t = stored.get(k)
-+            if t is None:
-+                continue
-+            seasons = tuple(json.loads(t["seasons"])) if t["seasons"] else ()
-+            out.append(Row(k[0], k[1], t["title"], t["year"], None, t["source"],
-+                           status=TitleStatus(t["status"], seasons=seasons, media_type=k[0]), shown=True,
-+                           requestable=bool(t["requestable"])))
-+        return out
-+
-+    def _confirm_view(self, ask_id: int, picks: list[tuple[str, int]], uid: str,
-+                      answer_plex_id: int | None) -> discord.ui.LayoutView:
-+        """Open the confirm (only requestable titles of this answer, A3.8), with the quota read now (A6.7)."""
-+        asker = self.people.asker(uid, fresh=True)
-+        if asker.can_request and asker.plex_user_id != answer_plex_id:
-+            return render.text_view(LINK_CHANGED)
-+        if not asker.can_request:
-+            return render.text_view(texts.NO_SEERR if asker.state in ("no_seerr", "ambiguous_seerr")
-+                                    else texts.REQUESTS_UNAVAILABLE if asker.state == "seerr_unknown"
-+                                    else texts.LINK_HINT)
-+        cid = self.store.write_now(lambda c: st.open_confirm(c, ask_id, picks, self.clock()), CLICK_BUSY_MS)
-+        if cid is None:
-+            return render.text_view("Those titles can't be requested from this answer.")
-+        rows = self._rows(ask_id, picks)
-+        try:
-+            quota = Quota.from_seerr(self.deps.seerr.quota(asker.seerr_user_id))
-+        except Exception as e:                         # noqa: BLE001 - fail closed: no Confirm
-+            log.warning("ask %d: quota unreadable at select (%s)", ask_id, type(e).__name__)
-+            quota = None
-+        return render.confirm_view(ask_id, cid, rows, asker.seerr_name, quota)
-+
-+    def _confirm_and_file(self, row: dict, confirm_id: int) -> discord.ui.LayoutView:
-+        """Confirm (A6.5): claim the confirm once, re-check switches, link, quota and every status, then file title
-+        by title as the asker, each with its audit row written before anything is sent."""
-+        ask_id = row["id"]
-+        if not self.store.write_now(lambda c: st.take_confirm(c, confirm_id, ask_id), CLICK_BUSY_MS):
-+            return render.text_view("That was already confirmed or cancelled.")
-+        conf = st.get_confirm(self.db.conn, confirm_id)
-+        if not (self.ask.enabled and self.ask.requests_enabled):
-+            return render.text_view(texts.REQUESTS_OFF)
-+        asker = self.people.asker(row["discord_user_id"], fresh=True)
-+        if not asker.can_request or asker.plex_user_id != row["plex_user_id"]:
-+            return render.text_view(texts.REQUESTS_UNAVAILABLE if asker.state == "seerr_unknown" else LINK_CHANGED)
-+        try:
-+            quota = Quota.from_seerr(self.deps.seerr.quota(asker.seerr_user_id))
-+        except Exception as e:                         # noqa: BLE001
-+            log.warning("ask %d: quota unreadable at confirm (%s)", ask_id, type(e).__name__)
-+            return render.text_view(f"{texts.QUOTA_DOWN} {SELECT_AGAIN}")
-+        rows = self._rows(ask_id, conf["titles"])
-+        today = self.today()
-+        results: list[tuple[Row, str, str | None]] = []
-+        to_file: list[Row] = []
-+        for r in rows:                                 # each title's status again: never requested twice
-+            confirmed = set(r.status.seasons) if r.status else set()
-+            try:
-+                fresh = title_status(self.deps.seerr.media(r.media_type, r.tmdb_id), r.media_type, today)
-+            except Exception as e:                     # noqa: BLE001 - unchecked: not filed
-+                log.warning("ask %d: status unreadable at confirm (%s)", ask_id, type(e).__name__)
-+                return render.text_view(f"{texts.SEERR_DOWN} {SELECT_AGAIN}")
-+            if r.media_type == "tv":
-+                # never more seasons than the asker confirmed: a season that aired, or was freed, since the confirm
-+                # step showed its count isn't added (A6.2, A6.9b)
-+                fresh = TitleStatus(fresh.status, fresh.available_seasons, fresh.aired_seasons,
-+                                    tuple(sorted(set(fresh.seasons) & confirmed)), fresh.rating_key, "tv")
-+            r.status = fresh
-+            if fresh.requestable:
-+                to_file.append(r)
-+            elif fresh.status == "blocked":
-+                results.append((r, "refused", "blocked"))
-+            elif fresh.status == "unknown":
-+                results.append((r, "skipped", "unchecked"))
-+            else:
-+                results.append((r, "skipped", "already_here"))
-+        movies = sum(r.cost[0] for r in to_file)
-+        seasons = sum(r.cost[1] for r in to_file)
-+        if not quota.fits(movies, seasons):
-+            return render.text_view("Your Seerr quota no longer covers that selection, so nothing was requested. "
-+                                    "Ask again to choose.")
++        told through /healthz, held 24 h from the last failure, or until that user files a request again at least 15
++        minutes later (plan §2.9; G3: one alert per episode). Never raises: the confirm goes on."""
++        from ..console.health import mark_ask_seerr
 +        now = self.clock()
-+        for r, outcome, reason in list(results):       # skipped titles get their audit rows too
-+            self._audit(row, confirm_id, asker, r, now, outcome, reason)
-+        for r in to_file:
-+            results.append(self._file(row, confirm_id, asker, r, now))
 +        try:
-+            after = Quota.from_seerr(self.deps.seerr.quota(asker.seerr_user_id))
-+        except Exception:                              # noqa: BLE001 - the results matter more than the line
-+            after = None
-+        order = {r.key: i for i, r in enumerate(rows)}
-+        results.sort(key=lambda x: order.get(x[0].key, 0))
-+        return render.results_view(results, after)
++            res = self.store.save_or_queue("ask seerr sticky", lambda c: mark_ask_seerr(c, reason, now, seerr_user_id))
++            if not res.saved:
++                log.error("ask: the Seerr problem couldn't be recorded for /healthz")
++        except Exception as e:                         # noqa: BLE001
++            log.error("ask: the Seerr problem couldn't be recorded for /healthz (%s)", type(e).__name__)
 +
-+    def _audit(self, row: dict, confirm_id: int, asker: Asker, r: Row, now: float, outcome: str,
-+               reason: str | None) -> None:
-+        def write(c: Any) -> None:
-+            rid = st.start_request(c, ask_id=row["id"], confirm_id=confirm_id, now=now,
-+                                   discord_user_id=asker.discord_user_id, plex_user_id=asker.plex_user_id,
-+                                   seerr_user_id=asker.seerr_user_id, media_type=r.media_type, tmdb_id=r.tmdb_id,
-+                                   title=r.title, year=r.year, seasons=None, source=r.source)
-+            if rid is not None:
-+                st.finish_request(c, rid, outcome, reason)
++    def seerr_ok(self, seerr_user_id: int) -> None:
++        """A request filed by this user. Queued like the mark, so the two apply in order; never raises."""
++        from ..console.health import clear_ask_seerr
++        now = self.clock()
 +        try:
-+            self.store.write_now(write, CLICK_BUSY_MS)
-+        except Exception as e:                         # noqa: BLE001 - nothing was sent for a skipped title
-+            log.warning("ask %d: audit row for a skipped title not written (%s)", row["id"], type(e).__name__)
-+
-+    def _file(self, row: dict, confirm_id: int, asker: Asker, r: Row, now: float) -> tuple[Row, str, str | None]:
-+        seasons = list(r.status.seasons) if r.media_type == "tv" else None
-+        try:
-+            rid = self.store.write_now(lambda c: st.start_request(
-+                c, ask_id=row["id"], confirm_id=confirm_id, now=now, discord_user_id=asker.discord_user_id,
-+                plex_user_id=asker.plex_user_id, seerr_user_id=asker.seerr_user_id, media_type=r.media_type,
-+                tmdb_id=r.tmdb_id, title=r.title, year=r.year, seasons=seasons, source=r.source), CLICK_BUSY_MS)
-+        except Exception as e:                         # noqa: BLE001 - no audit row: nothing is sent
-+            log.warning("ask %d: request not started (%s)", row["id"], type(e).__name__)
-+            return r, "failed", "db"
-+        if rid is None:
-+            return r, "skipped", "already_requested"
-+        out = self.deps.seerr.create_request(asker.seerr_user_id, r.media_type, r.tmdb_id, seasons)
-+        log.info("ask %d: request %s %s (HTTP %s)", row["id"], r.media_type, out.outcome, out.status or "-")
-+        res = self.store.save_or_queue(f"ask request {rid}", lambda c: st.finish_request(
-+            c, rid, out.outcome, out.reason, out.request_id))
-+        if res.queued:
-+            log.warning("ask %d: request outcome queued (the DB is busy)", row["id"])
-+        elif not res.written:
-+            log.error("ask %d: request outcome NOT saved (the row stays 'filing')", row["id"])
-+        if out.reason in ("user_unusable", "wrong_user", "permission"):
-+            self.seerr_problem(out.reason)
-+        return r, out.outcome, out.reason
-+
-+    def seerr_problem(self, reason: str) -> None:
-+        """A request couldn't be filed as the asker (401, a different requester, a permission refusal): the owner is
-+        told through /healthz (T12)."""
-+        return None
++            self.store.save_or_queue("ask seerr sticky clear", lambda c: clear_ask_seerr(c, seerr_user_id, now))
++        except Exception as e:                         # noqa: BLE001
++            log.warning("ask: the Seerr problem clear wasn't recorded (%s)", type(e).__name__)
  
      async def _retry(self, interaction: discord.Interaction, row: dict) -> None:
          text = row["question"]
-@@ -262,7 +464,10 @@ class AskService:
+diff --git a/src/recommender/clients/seerr.py b/src/recommender/clients/seerr.py
+index 84d11f2..53c0e05 100644
+--- a/src/recommender/clients/seerr.py
++++ b/src/recommender/clients/seerr.py
+@@ -168,11 +168,14 @@ class SeerrAsk(BaseClient):
  
-         async def edit(view: discord.ui.LayoutView) -> None:
-             await interaction.edit_original_response(view=view)
--        await self.question(row["discord_user_id"], row["discord_name"], row["via"], text, edit,
+     def user_requests(self, user_id: int, take: int = 10) -> list[dict]:
+         """The user's latest requests, newest first, reduced to {id, status, media_type, tmdb_id, media_status,
+-        seasons}. Rows not requested by that user are dropped (the filter comes from the link, never from text)."""
++        seasons, created_at (epoch seconds or None)}. Rows not requested by that user are dropped (the filter comes from
++        the link, never from text). A body that isn't the expected shape raises."""
+         uid = _user_id(user_id)
+         body = self._read("/api/v1/request", user_id=uid, requestedBy=uid, take=int(take), sort="added", filter="all")
++        if not isinstance(body, dict) or not isinstance(body.get("results"), list):
++            raise ApiError("seerr: unexpected shape")      # never read a changed shape as "no requests"
+         out = []
+-        for r in (body.get("results") if isinstance(body, dict) else None) or []:
++        for r in body["results"]:
+             by, m = (r.get("requestedBy"), r.get("media")) if isinstance(r, dict) else (None, None)
+             if not isinstance(by, dict) or by.get("id") != uid or not isinstance(m, dict):
+                 continue                                  # someone else's, or malformed: skipped
+@@ -180,7 +183,7 @@ class SeerrAsk(BaseClient):
+             if m.get("mediaType") not in ("movie", "tv") or not isinstance(tmdb, int) or isinstance(tmdb, bool) or tmdb <= 0:
+                 continue
+             out.append({"id": r.get("id"), "status": r.get("status"), "media_type": m["mediaType"],
+-                        "tmdb_id": tmdb, "media_status": m.get("status"),
++                        "tmdb_id": tmdb, "media_status": m.get("status"), "created_at": _epoch(r.get("createdAt")),
+                         "seasons": sorted(s.get("seasonNumber") for s in r.get("seasons") or []
+                                           if isinstance(s, dict) and isinstance(s.get("seasonNumber"), int))})
+         return out
+@@ -208,6 +211,17 @@ class SeerrAsk(BaseClient):
+         return _outcome(r, uid)
+ 
+ 
++def _epoch(v: Any) -> float | None:
++    if not isinstance(v, str):
++        return None
++    try:
++        import datetime as _dt
++        d = _dt.datetime.fromisoformat(v.replace("Z", "+00:00"))
++        return (d if d.tzinfo else d.replace(tzinfo=_dt.timezone.utc)).timestamp()   # Seerr stores UTC
++    except ValueError:
++        return None
 +
-+        async def extra(view: discord.ui.LayoutView) -> None:
-+            await interaction.followup.send(view=view, ephemeral=row["via"] != "dm")   # a DM keeps its messages
-+        await self.question(row["discord_user_id"], row["discord_name"], row["via"], text, edit, extra=extra,
-                             member_check=row["via"] == "dm", retry_of=row["id"],
-                             channel_id=row["channel_id"] or (str(msg.channel.id) if msg is not None else None),
-                             message_id=row["message_id"] or (str(msg.id) if msg is not None else None))
-diff --git a/src/recommender/ask/store.py b/src/recommender/ask/store.py
-index aea095e..155810b 100644
---- a/src/recommender/ask/store.py
-+++ b/src/recommender/ask/store.py
-@@ -230,11 +230,12 @@ def start_request(conn: sqlite3.Connection, *, ask_id: int, confirm_id: int, now
++
+ def _reduce_media(body: dict) -> dict:
+     mi = body.get("mediaInfo") if isinstance(body.get("mediaInfo"), dict) else None
+     out: dict[str, Any] = {"id": body.get("id"),
+diff --git a/src/recommender/console/health.py b/src/recommender/console/health.py
+index 3a9a363..60db48f 100644
+--- a/src/recommender/console/health.py
++++ b/src/recommender/console/health.py
+@@ -14,6 +14,11 @@ for the length of an outage and clears by itself when it's over (G3: one alert p
+ - feedback writes are stuck or were lost (`FeedbackStore.problems`).
+ - the explainer (only when it's on): its batch pass hasn't completed for 30 minutes, or its worker failed 3
+   passes in a row (both failures on our side; a model being down is never a condition, pick-explainer G2).
++- discord-ask: a request couldn't be filed as the asker's Seerr user (401, a different requester, a permission
++  refusal): held until each affected Seerr user files one again at least 15 min after the last failure, or 24 h
++  after the last failure (a kv sticky); the follow-up loop hasn't
++  completed for 26 hours. Seerr being down and the model not answering are never conditions (Seerr has its own
++  monitor; owner decision 2026-12-03).
  
- def finish_request(conn: sqlite3.Connection, request_id: int, outcome: str, reason: str | None = None,
-                    seerr_request_id: int | None = None) -> None:
--    """Idempotent by id: safe through `save_or_queue`."""
-+    """Idempotent by id: safe through `save_or_queue`. Only a `filing` or `unknown` row changes, so a replayed write
-+    can't overwrite an outcome already reconciled (T1 review)."""
-     if outcome not in REQUEST_OUTCOMES:
-         raise ValueError(f"not a request outcome: {outcome}")
--    conn.execute("UPDATE ask_request SET outcome = ?, reason = ?, seerr_request_id = ? WHERE id = ?",
--                 (outcome, reason, seerr_request_id, request_id))
-+    conn.execute("UPDATE ask_request SET outcome = ?, reason = ?, seerr_request_id = ? WHERE id = ?"
-+                 " AND outcome IN ('filing', 'unknown')", (outcome, reason, seerr_request_id, request_id))
+ Without a bot token Discord is "off", which is healthy. Problem texts carry counts, never IDs.
+ """
+@@ -33,6 +38,9 @@ from .supervisor import Supervisor
+ 
+ IDENTITY_STALE_S = 3 * 3600
+ DIGEST_FAILED_KEY = "health_digest_failed"
++ASK_SEERR_KEY = "health_ask_seerr"
++ASK_SEERR_HOLD_S = 24 * 3600
++ASK_SEERR_MIN_HOLD_S = 15 * 60       # a success clears only after this, so the 60 s heartbeat sees the 503
+ LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a problem
+                 "kids_refresh": 13 * 3600,   # two 6-hourly refreshes missed: the kids list is going stale
+                 "dm_send": 30 * 60,          # DMs stuck (only when the bot token is set)
+@@ -40,11 +48,51 @@ LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a p
+                 "digest_edit": 30 * 60,      # the edit pass itself failing (DB-level); Discord errors use the sticky
+                 "digest_status": 3 * 3600,   # Plex unreachable for hours: statuses and links go stale
+                 # the explainer's batch never calls the model, so a lasting failure is ours, not a model being down
+-                "explain_batch": 30 * 60}
++                "explain_batch": 30 * 60,
++                "ask_followup": 26 * 3600}  # discord-ask: reconciling requests whose outcome isn't known
+ EXPLAIN_WORK_MAX_FAILURES = 3   # explain_work raises only after units fail on our side; an age can't work (one
+                                 # pass may drain for hours), so its repeated failures are the signal
  
  
- def prune(conn: sqlite3.Connection, now: float, question_days: int = 30) -> dict[str, int]:
-diff --git a/tests/test_ask_bot.py b/tests/test_ask_bot.py
-index ae50086..3432723 100644
---- a/tests/test_ask_bot.py
-+++ b/tests/test_ask_bot.py
-@@ -622,16 +622,6 @@ def test_wrong_stays_open_seven_days_but_not_longer(tmp_path):
-     assert it.response.sent[0][0] == texts.EXPIRED and asks(db)[0]["wrong_at"] is None
++def _ask_seerr(conn: sqlite3.Connection) -> dict:
++    row = conn.execute("SELECT value FROM kv WHERE key = ?", (ASK_SEERR_KEY,)).fetchone()
++    try:
++        v = json.loads(row[0]) if row else {}
++    except ValueError:
++        v = {}
++    return v if isinstance(v, dict) else {}
++
++
++def mark_ask_seerr(conn: sqlite3.Connection, reason: str, at: float, seerr_user_id: int) -> None:
++    """discord-ask: a request couldn't be filed as the asker (inside a write). Held 24 h from the last failure. The
++    Seerr users it happened to are kept in kv (never in the /healthz text) so only their own success clears it."""
++    v = _ask_seerr(conn)
++    users = sorted({int(u) for u in v.get("users") or [] if isinstance(u, int)} | {int(seerr_user_id)})
++    kv_set(conn, ASK_SEERR_KEY, json.dumps({"at": at, "reason": reason[:40], "users": users}))
++
++
++def clear_ask_seerr(conn: sqlite3.Connection, seerr_user_id: int, now: float) -> bool:
++    """A request filed by `seerr_user_id`: clears the condition when every affected user has since filed one and the
++    last failure is at least ASK_SEERR_MIN_HOLD_S old (plan §2.9, T12 review). Runs inside a write, so a queued mark
++    and this clear apply in order."""
++    v = _ask_seerr(conn)
++    if not v:
++        return False
++    users = [u for u in v.get("users") or [] if u != seerr_user_id]
++    if users:
++        kv_set(conn, ASK_SEERR_KEY, json.dumps({**v, "users": users}))
++        return False
++    try:
++        at = float(v.get("at") or 0)
++    except (TypeError, ValueError):
++        at = 0.0
++    if now - at < ASK_SEERR_MIN_HOLD_S:
++        kv_set(conn, ASK_SEERR_KEY, json.dumps({**v, "users": []}))   # cleared by the next pass after the hold
++        return False
++    conn.execute("DELETE FROM kv WHERE key = ?", (ASK_SEERR_KEY,))
++    return True
++
++
+ def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:
+     """Called (inside `write_now`) when a digest post fails; `/healthz` stays 503 until cleared."""
+     kv_set(conn, DIGEST_FAILED_KEY, json.dumps({"at": at, "detail": detail[:200]}))
+@@ -110,6 +158,16 @@ class Health:
+             problems.append(f"db: {type(e).__name__}")
+         if self.bot is not None:
+             problems += self.bot.problems()
++        ask = self._kv(ASK_SEERR_KEY)
++        try:
++            age = self.clock() - float((ask or {}).get("at") or 0)
++        except (TypeError, ValueError):                 # a corrupt value: report it rather than break /healthz
++            age = 0.0
++        users_left = (ask or {}).get("users")
++        resolved = isinstance(users_left, list) and not users_left and age >= ASK_SEERR_MIN_HOLD_S
++        if ask and age < ASK_SEERR_HOLD_S and not resolved:
++            problems.append("ask: a request couldn't be filed as the asker's Seerr user (check the Seerr key and "
++                            "that user's account; see /ask)")
+         if self._kv(DIGEST_FAILED_KEY):                    # details stay in run_followup and the report:
+             problems.append("digest: not posted, failed, or edits failing (see the console)")   # no ids here
+         problems += self._loop_problems()
+diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
+index 6987289..5dd51cd 100644
+--- a/src/recommender/console/main.py
++++ b/src/recommender/console/main.py
+@@ -4,7 +4,7 @@ The Discord client runs on this loop too (off without a token). Background loops
+ feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
+ dm_expire (T8), digest_post (T19), digest_edit (T20) and digest_status (T21), with a bot token;
+ explain_work, explain_batch and explain_prune (pick-explainer T9), only when `explain.enabled`, `urls.litellm`
+-and LITELLM_API_KEY are all set; ask_prune and ask_warm (discord-ask) when the ask handlers are wired (a bot token
++and LITELLM_API_KEY are all set; ask_prune, ask_warm and ask_followup (discord-ask) when the ask handlers are wired (a bot token
+ and a guild: `ask.enabled` is checked per question, so a switched-off feature still answers that it's off).
+ Stopping: SIGTERM (Swarm) or SIGINT stops uvicorn, then the loops are cancelled; exit code 0.
+ """
+@@ -210,6 +210,8 @@ def build_ask(cfg: Config, secrets: ConsoleSecrets, db: DB, store: FeedbackStore
+         if not w.gave_up:
+             warmed["run"] = idx.run_id
+     supervisor.every("ask_warm", 3600, warm_pass, initial_delay=240)
++    from ..ask.followup import reconcile
++    supervisor.every("ask_followup", 6 * 3600, lambda: reconcile(db, store, seerr), initial_delay=900)
+     return svc
  
  
--def test_select_confirm_cancel_are_stubbed_private(tmp_path):
--    svc, db, _, _ = service(tmp_path)
--    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
--    aid = asks(db)[0]["id"]
--    for act in ("sel", "ok:5", "no:5"):
--        it = Interaction()
--        run(svc.on_component(it, f"{aid}:{act}"))
--        assert it.response.sent[0][0] == texts.REQUESTS_UNAVAILABLE and it.response.sent[0][2] is True
--
--
- def test_logs_carry_no_question_text(tmp_path, monkeypatch, caplog):
-     import logging
-     import recommender.ask.service as S
-diff --git a/tests/test_ask_requests.py b/tests/test_ask_requests.py
+diff --git a/tests/test_ask_followup.py b/tests/test_ask_followup.py
 new file mode 100644
-index 0000000..f63ece6
+index 0000000..aa209fc
 --- /dev/null
-+++ b/tests/test_ask_requests.py
-@@ -0,0 +1,862 @@
-+"""discord-ask T11: the request flow (plan §2.6, spec A1.2, A1.3, A1.5, A3.8, A6.1-A6.10, A8.3, A8.4, A9.1, A9.4, K3,
-+K10). Fake Discord interactions and Seerr; real DB. No network."""
++++ b/tests/test_ask_followup.py
+@@ -0,0 +1,497 @@
++"""discord-ask T12: alerts, the follow-up reconcile and pruning (plan §2.9, §2.10, spec G3, A6.3, A9.2). No network."""
 +
-+import asyncio
-+import copy
 +import json
 +import re
-+import sqlite3
-+import threading
 +
 +import httpx
 +import pytest
 +from ask_seerr_fake import SHAPES, FakeSeerr
-+from test_ask_bot import ASKER, OTHER, Interaction, Recording, asks, message, run, service, text_of
++from test_ask_bot import ASKER, Interaction, asks, message, run, service
++from test_ask_requests import capture_followups  # noqa: F401 - autouse: records follow-up views
++from test_ask_requests import SEERR_USER, Seerr, confirm, confirm_id_of, it_view, posts, requests_rows, select, setup
 +
-+from recommender.ask import texts
++from recommender.ask import followup as fu
++from recommender.ask import store as st
++from recommender.console.health import ASK_SEERR_KEY, LOOP_MAX_AGE, Health
++from recommender.console.supervisor import Supervisor
++from recommender.db import DB
++from recommender.feedback.store import FeedbackStore
 +
-+SEERR_USER = {"id": 12, "plexId": 501, "displayName": "Viewer One"}
-+
-+
-+class Seerr:
-+    """Seerr pages, quota and request answers; records every call."""
-+
-+    def __init__(self, pages=None, quota=None, post=None):
-+        self.pages = pages or {}
-+        self.quota_body = quota or SHAPES["quota_limited"]
-+        self.post = post or (lambda req, body: httpx.Response(201, json={
-+            "id": 700 + body["mediaId"] % 100, "status": 2, "requestedBy": {"id": int(req.headers["x-api-user"])}}))
-+        self.fake = FakeSeerr(self.route)
-+
-+    def route(self, req):
-+        p = req.url.path
-+        if req.method == "POST":
-+            body = json.loads(req.content)
-+            out = self.post(req, body)
-+            return out
-+        if m := re.fullmatch(r"/api/v1/(movie|tv)/(\d+)", p):
-+            return httpx.Response(200, json=self.pages.get((m.group(1), int(m.group(2))), {"mediaInfo": None}))
-+        if re.fullmatch(r"/api/v1/user/\d+/quota", p):
-+            return httpx.Response(200, json=self.quota_body) if self.quota_body != "down" else httpx.Response(500)
-+        return httpx.Response(404, json={})
++T0 = 1_766_000_000.0
++FAR = T0 + 10**7                     # a Seerr request made after every attempt here (T12 review: only those match)
 +
 +
-+def tv_page():
-+    return copy.deepcopy(SHAPES["tv_page"])
++def health(db, clock):
++    return Health(db=db, supervisor=Supervisor(), store=None, discord_enabled=False, bot=None, clock=clock)
 +
 +
-+def setup(tmp_path, seerr=None, link=True, flagged=None, **ask):
-+    svc, db, rec, log = service(tmp_path, users=[SEERR_USER], **ask)
-+    s = seerr or Seerr({("tv", 8002): tv_page(), ("tv", 8001): tv_page()})
-+    svc.deps.seerr = s.fake.client()
-+    if link:
-+        db.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, flagged)"
-+                        " VALUES (501, 'one', ?, 'seerr', ?)", (ASKER, flagged))
-+        db.conn.commit()
++def problems(db, clock):
++    return health(db, clock).check()[1]["problems"]
++
++
++def file_once(tmp_path, post):
++    s = Seerr(post=post)
++    svc, db, _ = setup(tmp_path, seerr=s)
++    a = asks_answer(svc, db)
++    confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
 +    return svc, db, s
 +
 +
-+def answer(svc, db, q="is Paper Lanterns on Plex?"):
-+    msg = message(q)
-+    run(svc.on_dm(msg))
-+    return asks(db)[-1], msg
++def asks_answer(svc, db):
++    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
++    return asks(db)[-1]
 +
 +
-+def select(svc, aid, values, user=ASKER):
-+    it = Interaction(user)
-+    it.data = {"values": values}
-+    run(svc.on_component(it, f"{aid}:sel"))
-+    return it
++# --- the /healthz sticky ----------------------------------------------------------------------------------
 +
 +
-+def confirm_id_of(it):
-+    view = it_view(it)
-+    ids = [c.custom_id for c in view.walk_children() if getattr(c, "custom_id", "") and ":ok:" in c.custom_id]
-+    return int(ids[0].split(":")[-1]) if ids else None
++@pytest.mark.parametrize("post", [lambda r, b: httpx.Response(503, json={}),
++                                  lambda r, b: (_ for _ in ()).throw(httpx.ConnectError("x", request=r))])
++def test_seerr_outage_no_sticky(tmp_path, post):
++    svc, db, _ = file_once(tmp_path, post)
++    assert db.conn.execute("SELECT COUNT(*) FROM kv WHERE key = ?", (ASK_SEERR_KEY,)).fetchone()[0] == 0
++    assert not any(p.startswith("ask:") for p in problems(db, svc.clock))
 +
 +
-+def it_view(it):
-+    return it.followed[-1]
-+
-+
-+def confirm(svc, aid, cid, user=ASKER):
-+    it = Interaction(user)
-+    run(svc.on_component(it, f"{aid}:ok:{cid}"))
-+    return it
-+
-+
-+def posts(s):
-+    return s.fake.posts()
-+
-+
-+def requests_rows(db):
-+    return [dict(r) for r in db.conn.execute("SELECT * FROM ask_request ORDER BY id")]
-+
-+
-+@pytest.fixture(autouse=True)
-+def capture_followups(monkeypatch):
-+    """Interaction.followup.send records the views it's given."""
-+    orig = Interaction.__init__
-+
-+    def init(self, user=ASKER):
-+        orig(self, user)
-+        self.followed = []
-+
-+        async def follow(content=None, view=None, ephemeral=False, **kw):
-+            self.log.append(("followup", ephemeral))
-+            self.followed.append(view if view is not None else content)
-+        self.followup.send = follow
-+    monkeypatch.setattr(Interaction, "__init__", init)
-+
-+
-+# --- select and confirm --------------------------------------------------------------------------------
-+
-+
-+def test_nothing_before_confirm(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    it = select(svc, a["id"], ["m9001"])
-+    t = text_of(it_view(it))
-+    assert "Request as **Viewer One**" in t and texts.CONFIRM_WARNING in t and posts(s) == []
-+    assert it.log[0] == ("defer", False)                               # a DM: the confirm is a message there
-+
-+
-+def test_filed_as_asker_x_api_user(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    it = confirm(svc, a["id"], cid)
-+    p = posts(s)
-+    assert len(p) == 1 and p[0]["headers"]["x-api-user"] == "12" and p[0]["json"]["mediaId"] == 9001
-+    assert "userId" not in p[0]["json"]
-+    assert "Requested: on its way" in text_of(it_view(it))
-+    r = requests_rows(db)[0]
-+    assert (r["seerr_user_id"], r["plex_user_id"], r["outcome"], r["discord_user_id"]) == (12, 501, "filed_approved", ASKER)
-+
-+
-+def test_forged_select_value_refused(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    it = select(svc, a["id"], ["m424242", "x9", "m9001;drop"])
-+    assert "can't be requested" in text_of(it_view(it)) and confirm_id_of(it) is None
-+    assert db.conn.execute("SELECT COUNT(*) FROM ask_confirm").fetchone()[0] == 0 and posts(s) == []
-+
-+
-+def test_model_text_cannot_add_title(tmp_path):
-+    """Only titles in the answer's stored set can be confirmed: a confirm id from another answer is refused."""
-+    svc, db, s = setup(tmp_path)
-+    a1, _ = answer(svc, db, "is Paper Lanterns on Plex?")
-+    a2, _ = answer(svc, db, "is Quiet Orbit on Plex?")
-+    cid = confirm_id_of(select(svc, a1["id"], ["m9001"]))
-+    it = confirm(svc, a2["id"], cid)                                   # someone else's confirm under another answer
-+    assert "already confirmed or cancelled" in text_of(it_view(it)) and posts(s) == []
-+
-+
-+def test_other_user_click_refused(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    it = select(svc, a["id"], ["m9001"], user=OTHER)
-+    assert it.response.sent[0][0] == texts.NOT_YOURS
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    it2 = confirm(svc, a["id"], cid, user=OTHER)
-+    assert it2.response.sent[0][0] == texts.NOT_YOURS and posts(s) == []
-+
-+
-+def test_expired_after_30_min(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
++def test_user_attach_failure_one_sticky_clears_on_success_or_24h(tmp_path):
++    svc, db, s = file_once(tmp_path, lambda r, b: httpx.Response(401, json={"message": "You must be logged in"}))
++    now = svc.clock()
++    ask_lines = [p for p in problems(db, lambda: now) if p.startswith("ask:")]
++    assert len(ask_lines) == 1
++    assert not any(p.startswith("ask:") for p in problems(db, lambda: now + 24 * 3600 + 1))   # time-bounded
++    s.post = lambda r, b: httpx.Response(201, json={"id": 9, "status": 2, "requestedBy": {"id": 12}})
++    a = asks_answer(svc, db)
++    db.conn.execute("DELETE FROM ask_request")                        # let the same title be filed again
++    db.conn.commit()
 +    old = svc.clock
-+    svc.clock = lambda: old() + 31 * 60
-+    it = confirm(svc, a["id"], cid)
-+    assert it.response.sent[0][0] == texts.EXPIRED and posts(s) == []
++    svc.clock = lambda: old() + 16 * 60                               # after the 15-minute minimum hold
++    confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
++    assert not any(p.startswith("ask:") for p in problems(db, lambda: now + 16 * 60))       # cleared by their filing
 +
 +
-+def test_double_confirm_files_once(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    confirm(svc, a["id"], cid)
-+    it = confirm(svc, a["id"], cid)
-+    assert len(posts(s)) == 1 and "already confirmed" in text_of(it_view(it))
++@pytest.mark.parametrize("post", [
++    lambda r, b: httpx.Response(201, json={"id": 1, "status": 2, "requestedBy": {"id": 1}}),          # wrong user
++    lambda r, b: httpx.Response(403, json={"message": "You do not have permission to make movie requests."})])
++def test_wrong_user_and_permission_raise_the_sticky(tmp_path, post):
++    svc, db, _ = file_once(tmp_path, post)
++    assert any(p.startswith("ask:") for p in problems(db, svc.clock))
 +
 +
-+def test_cancel(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    it = Interaction()
-+    run(svc.on_component(it, f"{a['id']}:no:{cid}"))
-+    assert it.log[0] == ("defer", True) and "nothing was requested" in it.followed[-1]
-+    assert "already confirmed or cancelled" in text_of(it_view(confirm(svc, a["id"], cid))) and posts(s) == []
++def test_model_down_no_health_condition(tmp_path):
++    svc, db, rec, _ = service(tmp_path, answers=[])                    # the model answers nothing (500s)
++    run(svc.on_dm(message("something cosy for tonight")))
++    assert asks(db)[0]["outcome"] == "no_answer"
++    assert not any(p.startswith("ask") for p in problems(db, svc.clock))
 +
 +
-+# --- re-checks at Confirm -------------------------------------------------------------------------------
++def test_healthz_text_has_no_ids(tmp_path):
++    svc, db, _ = file_once(tmp_path, lambda r, b: httpx.Response(401, json={"message": "x"}))
++    text = json.dumps(problems(db, svc.clock))
++    assert ASKER not in text and "12" not in re.findall(r"\d+", text) and "501" not in text
 +
 +
-+def test_confirm_rechecks_switches_link_quota_status(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    sel = lambda: confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    cid = sel()
-+    s.quota_body = {"movie": {"limit": 7, "remaining": 0}, "tv": {"limit": 7, "remaining": 7}}
-+    assert "no longer covers" in text_of(it_view(confirm(svc, a["id"], cid))) and posts(s) == []
-+    s.quota_body = SHAPES["quota_limited"]
-+    cid = sel()
-+    s.pages[("movie", 9001)] = {"mediaInfo": {"status": 5, "requests": []}}           # became available meanwhile
-+    it = confirm(svc, a["id"], cid)
-+    assert "already on Plex or requested by now" in text_of(it_view(it)) and posts(s) == []
-+    assert requests_rows(db)[-1]["outcome"] == "skipped"
-+    s.pages.pop(("movie", 9001))
-+    cid = sel()
-+    s.quota_body = "down"
-+    assert texts.QUOTA_DOWN in text_of(it_view(confirm(svc, a["id"], cid))) and posts(s) == []
++# --- follow-up ------------------------------------------------------------------------------------------
 +
 +
-+def test_flag_set_after_answer_refused_at_confirm(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    db.conn.execute("UPDATE identity SET flagged = 'not_me' WHERE plex_user_id = 501")
++def _row(db, fs, *, at, outcome="unknown", tmdb=9001, uid=12):
++    def w(c):
++        rid = st.start_request(c, ask_id=1, confirm_id=int(at), now=at, discord_user_id=ASKER, plex_user_id=501,
++                               seerr_user_id=uid, media_type="movie", tmdb_id=tmdb, title="t", year=None, seasons=None,
++                               source="model")
++        if outcome != "filing":
++            st.finish_request(c, rid, outcome, "timeout")
++        return rid
++    return fs.write_now(w)
++
++
++class Requests:
++    def __init__(self, rows=None, down=False):
++        self.rows, self.down, self.calls = rows or [], down, []
++
++    def user_requests(self, uid, take=10):
++        self.calls.append(uid)
++        if self.down:
++            raise RuntimeError("seerr down")
++        return self.rows
++
++
++def test_unknown_filing_reconciled_or_failed_after_24h(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    found = _row(db, fs, at=T0, tmdb=9001)
++    missing_young = _row(db, fs, at=T0 + 3600, tmdb=9002)
++    missing_old = _row(db, fs, at=T0 - 25 * 3600, tmdb=9003)
++    stale_filing = _row(db, fs, at=T0 - 3600, tmdb=9004, outcome="filing")
++    seerr = Requests([{"id": 77, "status": 2, "media_type": "movie", "tmdb_id": 9001, "created_at": FAR},
++                      {"id": 78, "status": 1, "media_type": "movie", "tmdb_id": 9004, "created_at": FAR}])
++    rep = fu.reconcile(db, fs, seerr, now=T0 + 7200)
++    got = {r["id"]: (r["outcome"], r["seerr_request_id"]) for r in db.conn.execute("SELECT * FROM ask_request")}
++    assert got[found] == ("filed_approved", 77) and got[stale_filing] == ("filed_pending", 78)
++    assert got[missing_young][0] == "unknown" and got[missing_old][0] == "failed"
++    assert (rep.checked, rep.filed, rep.failed) == (4, 2, 1) and seerr.calls == [12]       # one read per user
++    assert fu.reconcile(db, fs, seerr, now=T0 + 7200).checked == 1                         # only the young one left
++
++
++def test_fresh_filing_rows_left_alone_and_seerr_down_waits(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    _row(db, fs, at=T0, outcome="filing")                                                # 1 minute old
++    assert fu.reconcile(db, fs, Requests(), now=T0 + 60).checked == 0
++    old = _row(db, fs, at=T0 - 30 * 3600, tmdb=9005)
++    rep = fu.reconcile(db, fs, Requests(down=True), now=T0)
++    assert rep.unreadable == 1 and db.conn.execute("SELECT outcome FROM ask_request WHERE id = ?", (old,)).fetchone()[0] == "unknown"
++
++
++def test_followup_bounded_120_days(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    _row(db, fs, at=T0 - 121 * 86400)
++    seerr = Requests()
++    assert fu.reconcile(db, fs, seerr, now=T0).checked == 0 and seerr.calls == []
++
++
++def test_reconciled_row_never_overwritten(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    rid = _row(db, fs, at=T0 - 25 * 3600)
++    fu.reconcile(db, fs, Requests([{"id": 5, "status": 2, "media_type": "movie", "tmdb_id": 9001, "created_at": FAR}]), now=T0)
++    fs.write_now(lambda c: st.finish_request(c, rid, "failed", "late"))
++    assert db.conn.execute("SELECT outcome FROM ask_request WHERE id = ?", (rid,)).fetchone()[0] == "filed_approved"
++
++
++def test_followup_loop_age_condition(tmp_path):
++    assert LOOP_MAX_AGE["ask_followup"] == 26 * 3600
++    from test_ask_bot import cfg
++    from recommender.config import ConsoleSecrets
++    from recommender.console.main import build
++    c = cfg()
++    c.data_dir = tmp_path
++    app, sup, h = build(c, ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="a", plex_token="p", seerr_api_key="s",
++                                          discord_bot_token="b"))
++    st_ = sup.states()
++    assert st_["ask_followup"].every == 6 * 3600 and st_["ask_prune"].every == 86400
++    h.clock = lambda: h.started_at + 27 * 3600
++    assert any(p.startswith("ask_followup: no successful pass") for p in h.check()[1]["problems"])
++
++
++def test_prune_daily(tmp_path):
++    from test_ask_bot import cfg
++    from recommender.config import ConsoleSecrets
++    from recommender.console.main import build
++    import asyncio
++    c = cfg(question_days=30)
++    c.data_dir = tmp_path
++    app, sup, _ = build(c, ConsoleSecrets(tmdb_api_key="t", tautulli_api_key="a", plex_token="p", seerr_api_key="s",
++                                          discord_bot_token="b"))
++    db = app.state.ask.db
++    import time
++    db.conn.execute("INSERT INTO ask (at, discord_user_id, via, question, outcome) VALUES (?, ?, 'dm', 'old q', 'answered')",
++                    (time.time() - 31 * 86400, ASKER))
 +    db.conn.commit()
-+    it = confirm(svc, a["id"], cid)
-+    assert "link changed" in text_of(it_view(it)) and posts(s) == []
++    assert asyncio.run(sup.run_pass("ask_prune"))
++    assert db.conn.execute("SELECT question FROM ask").fetchone()[0] is None
 +
 +
-+def test_requests_off_refuses_old_confirm(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    svc.cfg.ask.requests_enabled = False
-+    it = confirm(svc, a["id"], cid)
-+    assert it.response.sent[0][0] == texts.REQUESTS_OFF and posts(s) == []
++# --- T12 tester additions ---------------------------------------------------------------------------------
 +
 +
-+def test_typed_user_never_used(tmp_path):
-+    """The Seerr user comes from the identity row only: a parse that names another user changes nothing (K3)."""
-+    svc, db, s = setup(tmp_path)
-+    from test_explain_client import Recorder, chat
-+    svc.deps.model.llm._http = __import__("httpx").Client(transport=__import__("httpx").MockTransport(Recorder(
-+        (200, chat({"kind": "request", "target": {"title": "Paper Lanterns", "year": 2019}, "media": "any",
-+                    "wants": "", "seerr_user_id": 1, "userId": 1})))))
-+    a, _ = answer(svc, db, "please request Paper Lanterns for me as the admin user 1")
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    confirm(svc, a["id"], cid)
-+    p = posts(s)
-+    assert len(p) == 1 and p[0]["headers"]["x-api-user"] == "12" and "userId" not in p[0]["json"]
++def _ask_problems(db, now):
++    return [p for p in problems(db, lambda: now) if p.startswith("ask:")]
 +
 +
-+# --- outcomes ---------------------------------------------------------------------------------------------
++def test_sticky_held_24h_from_the_last_failure(tmp_path):
++    from recommender.console.health import mark_ask_seerr
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    fs.write_now(lambda c: mark_ask_seerr(c, "user_unusable", T0, 12))
++    fs.write_now(lambda c: mark_ask_seerr(c, "permission", T0 + 20 * 3600, 12))      # a later failure moves the clock
++    assert len(_ask_problems(db, T0 + 23 * 3600)) == 1
++    assert len(_ask_problems(db, T0 + 20 * 3600 + 24 * 3600 - 1)) == 1           # still held: 24 h from the LAST
++    assert _ask_problems(db, T0 + 20 * 3600 + 24 * 3600 + 1) == []
 +
 +
-+def test_user_unusable_nothing_filed_owner_told(tmp_path):
-+    told = []
-+    s = Seerr(post=lambda req, body: httpx.Response(401, json={"message": "You must be logged in"}))
++def test_several_failures_in_one_confirm_make_one_condition(tmp_path):
++    from recommender.console.health import mark_ask_seerr
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    for i in range(5):
++        fs.write_now(lambda c, i=i: mark_ask_seerr(c, "wrong_user", T0 + i, 12))
++    assert db.conn.execute("SELECT COUNT(*) FROM kv WHERE key = ?", (ASK_SEERR_KEY,)).fetchone()[0] == 1
++    assert len(_ask_problems(db, T0 + 10)) == 1
++
++
++def test_two_titles_failing_in_one_confirm_one_problem_line(tmp_path):
++    s = Seerr(post=lambda r, b: httpx.Response(401, json={"message": "x"}))
 +    svc, db, _ = setup(tmp_path, seerr=s)
-+    svc.seerr_problem = told.append
-+    a, _ = answer(svc, db)
-+    it = confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
-+    assert "your Seerr account couldn't be used. The owner has been told." in text_of(it_view(it))
-+    assert told == ["user_unusable"] and requests_rows(db)[0]["outcome"] == "failed"
-+
-+
-+def test_partial_results_lines_and_quota_after(tmp_path):
-+    def post(req, body):
-+        if body["mediaId"] == 9050:
-+            return httpx.Response(403, json={"message": "Movie Quota exceeded."})
-+        return httpx.Response(201, json={"id": 1, "status": 1, "requestedBy": {"id": 12}})
-+    s = Seerr(post=post)
-+    svc, db, _ = setup(tmp_path, seerr=s)
-+    from test_ask_answer import REC_PARSE
 +    svc.deps.model = None
-+    a1, _ = answer(svc, db, "is Paper Lanterns on Plex?")
-+    a2, _ = answer(svc, db, "is Quiet Orbit on Plex?")
-+    t1 = text_of(it_view(confirm(svc, a1["id"], confirm_id_of(select(svc, a1["id"], ["m9001"])))))
-+    t2 = text_of(it_view(confirm(svc, a2["id"], confirm_id_of(select(svc, a2["id"], ["m9050"])))))
-+    assert "Requested: waiting for approval" in t1 and "on its way" not in t1
-+    assert "Not requested: quota reached" in t2 and "Your Seerr quota" in t2
++    run(svc.on_dm(message("is Harbour Lights on Plex?")))
++    a = asks(db)[-1]
++    confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9003", "m9002"])))
++    assert len(requests_rows(db)) == 2
++    assert db.conn.execute("SELECT COUNT(*) FROM kv WHERE key = ?", (ASK_SEERR_KEY,)).fetchone()[0] == 1
++    assert len(_ask_problems(db, svc.clock())) == 1
 +
 +
-+def test_selection_over_quota_no_confirm_button(tmp_path):
-+    s = Seerr({("tv", 8002): tv_page()}, quota={"movie": {"limit": 7, "remaining": 5}, "tv": {"limit": 7, "remaining": 3}})
-+    svc, db, _ = setup(tmp_path, seerr=s)
-+    a, _ = answer(svc, db, "is Lantern Street on Plex?")
-+    s.quota_body = {"movie": {"limit": 7, "remaining": 5}, "tv": {"limit": 7, "remaining": 1}}   # spent meanwhile
-+    it = select(svc, a["id"], ["t8002"])
-+    assert confirm_id_of(it) is None and "more than you have left" in text_of(it_view(it))
++@pytest.mark.parametrize("value", [
++    "not json", "[1, 2]", "null", '"x"', '{"at": null}', '{}',
++    '{"at": "soon"}'])
++def test_corrupt_sticky_value_does_not_break_healthz(tmp_path, value):
++    db = DB(tmp_path / "e.db")
++    FeedbackStore(db).write_now(lambda c: c.execute("INSERT INTO kv (key, value) VALUES (?, ?)", (ASK_SEERR_KEY, value)))
++    h = health(db, lambda: T0)
++    status, body = h.check()                                           # must not raise
++    assert isinstance(body["problems"], list)                          # (the point: no exception)
 +
 +
-+def test_seerr_refusal_reported_not_retried(tmp_path):
-+    s = Seerr(post=lambda req, body: httpx.Response(503, json={}))
-+    svc, db, _ = setup(tmp_path, seerr=s)
-+    a, _ = answer(svc, db)
-+    it = confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
-+    assert len(posts(s)) == 1 and "Failed: try again later" in text_of(it_view(it))
++def test_sticky_text_has_no_reason_or_ids(tmp_path):
++    from recommender.console.health import mark_ask_seerr
++    db = DB(tmp_path / "e.db")
++    FeedbackStore(db).write_now(lambda c: mark_ask_seerr(c, "wrong_user 501 secret-key", T0, 12))
++    text = json.dumps(_ask_problems(db, T0 + 1))
++    assert "501" not in text and "secret" not in text and "wrong_user" not in text
 +
 +
-+def test_post_timeout_unknown_never_reported_requested(tmp_path):
-+    s = Seerr(post=lambda req, body: (_ for _ in ()).throw(httpx.ReadTimeout("slow", request=req)))
-+    svc, db, _ = setup(tmp_path, seerr=s)
-+    a, _ = answer(svc, db)
-+    t = text_of(it_view(confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))))
-+    assert "check Seerr before trying again" in t and "Requested" not in t
-+    assert requests_rows(db)[0]["outcome"] == "unknown"
++@pytest.mark.parametrize("status,outcome,reason", [(1, "filed_pending", None), (2, "filed_approved", None),
++                                                   (3, "refused", "refused"), (4, "failed", "seerr_failed"),
++                                                   (5, "filed_approved", None), (None, "filed_pending", None)])
++def test_reconcile_status_mapping(tmp_path, status, outcome, reason):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    rid = _row(db, fs, at=T0)
++    fu.reconcile(db, fs, Requests([{"id": 31, "status": status, "media_type": "movie", "tmdb_id": 9001, "created_at": FAR}]), now=T0 + 60)
++    r = db.conn.execute("SELECT outcome, reason, seerr_request_id FROM ask_request WHERE id = ?", (rid,)).fetchone()
++    assert (r[0], r[1], r[2]) == (outcome, reason, 31)
 +
 +
-+def test_db_busy_before_post_nothing_sent(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    real = svc.store.write_now
-+    calls = {"n": 0}
++def test_same_tmdb_different_media_type_not_matched(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    rid = _row(db, fs, at=T0, tmdb=9001)                                  # a movie
++    rep = fu.reconcile(db, fs, Requests([{"id": 9, "status": 2, "media_type": "tv", "tmdb_id": 9001, "created_at": FAR}]), now=T0 + 60)
++    assert rep.filed == 0
++    assert db.conn.execute("SELECT outcome FROM ask_request WHERE id = ?", (rid,)).fetchone()[0] == "unknown"
++    old = _row(db, fs, at=T0 - 25 * 3600, tmdb=9001)                      # past 24 h it fails, not "filed"
++    fu.reconcile(db, fs, Requests([{"id": 9, "status": 2, "media_type": "tv", "tmdb_id": 9001, "created_at": FAR}]), now=T0)
++    assert db.conn.execute("SELECT outcome FROM ask_request WHERE id = ?", (old,)).fetchone()[0] == "failed"
++
++
++def test_reconcile_with_db_busy_leaves_rows_and_next_pass_finishes(tmp_path):
++    import sqlite3
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    rid = _row(db, fs, at=T0)
++    seerr = Requests([{"id": 4, "status": 2, "media_type": "movie", "tmdb_id": 9001, "created_at": FAR}])
++    real = fs.write_now
 +
 +    def busy(fn, busy_ms=None):
-+        calls["n"] += 1
-+        if calls["n"] == 2:                                           # 1: take_confirm, 2: start_request
-+            raise sqlite3.OperationalError("database is locked")
-+        return real(fn, busy_ms)
-+    svc.store.write_now = busy
-+    it = confirm(svc, a["id"], cid)
-+    assert posts(s) == [] and "Failed: try again later" in text_of(it_view(it))
++        raise sqlite3.OperationalError("database is locked")
++    fs.write_now = busy
++    try:
++        fu.reconcile(db, fs, seerr, now=T0 + 60)        # raising is fine (the supervisor records a failed pass)
++    except sqlite3.OperationalError:
++        pass
++    assert db.conn.execute("SELECT outcome FROM ask_request WHERE id = ?", (rid,)).fetchone()[0] == "unknown"
++    fs.write_now = real
++    assert fu.reconcile(db, fs, seerr, now=T0 + 120).filed == 1
++    assert db.conn.execute("SELECT outcome FROM ask_request WHERE id = ?", (rid,)).fetchone()[0] == "filed_approved"
 +
 +
-+def test_audit_row_per_attempt(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    svc.deps.model = None
-+    a, _ = answer(svc, db, "is Harbour Lights on Plex?")              # two matches, both not here
-+    cid = confirm_id_of(select(svc, a["id"], ["m9003", "m9002"]))
-+    s.pages[("movie", 9003)] = {"mediaInfo": {"status": 5, "requests": []}}   # one became available before Confirm
-+    confirm(svc, a["id"], cid)
-+    rows = requests_rows(db)
-+    assert {(r["tmdb_id"], r["outcome"]) for r in rows} == {(9003, "skipped"), (9002, "filed_approved")}
-+    assert all(r["confirm_id"] == cid and r["seerr_user_id"] == 12 for r in rows)
-+    assert len(posts(s)) == 1
++def test_reconcile_busy_read_connection_second_writer(tmp_path):
++    """A real lock held by another connection: the write gives up after its short wait and the row is untouched."""
++    import sqlite3
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    rid = _row(db, fs, at=T0)
++    blocker = sqlite3.connect(tmp_path / "e.db", timeout=0.1, isolation_level=None)
++    blocker.execute("BEGIN IMMEDIATE")
++    try:
++        with pytest.raises(sqlite3.OperationalError):
++            fu.reconcile(db, fs, Requests([{"id": 4, "status": 2, "media_type": "movie", "tmdb_id": 9001, "created_at": FAR}]), now=T0 + 60)
++    finally:
++        blocker.execute("ROLLBACK")
++        blocker.close()
++    assert db.conn.execute("SELECT outcome FROM ask_request WHERE id = ?", (rid,)).fetchone()[0] == "unknown"
 +
 +
-+def test_ten_titles_one_confirm(tmp_path):
-+    from test_ask_answer import LIST_PARSE
-+    many = {"titles": [{"title": t, "year": y, "type": "movie"} for t, y in
-+                       [("Paper Lanterns", 2019), ("Quiet Orbit", 2017), ("Harbour Lights", 1987),
-+                        ("Harbour Lights", 2020), ("Amélie's Garden", 2003), ("Salt and Ember", 2014)]]}
-+    s = Seerr(quota={"movie": {"limit": 0}, "tv": {"limit": 0}})
-+    svc, db, rec, log = service(tmp_path, users=[SEERR_USER], answers=[LIST_PARSE, many])
-+    svc.deps.seerr = s.fake.client()
-+    db.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (501, 'o', ?, 'seerr')",
-+                    (ASKER,))
-+    db.conn.commit()
-+    a, _ = answer(svc, db, "what do I need to watch before Reckoning?")
-+    req = [f"m{r[0]}" for r in db.conn.execute(
-+        "SELECT tmdb_id FROM ask_title WHERE ask_id = ? AND requestable = 1", (a["id"],))]
-+    assert len(req) == 10
-+    cid = confirm_id_of(select(svc, a["id"], req))
-+    confirm(svc, a["id"], cid)
-+    assert len(posts(s)) == 10                                         # no cap of the bot's own (A6.9)
++def test_reconcile_several_seerr_users_each_read_once_and_not_crossed(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    a = _row(db, fs, at=T0, tmdb=9001, uid=12)
++    b = _row(db, fs, at=T0 + 1, tmdb=9001, uid=13)
++    c = _row(db, fs, at=T0 + 2, tmdb=9002, uid=12)
++
++    class PerUser:
++        calls: list = []
++
++        def user_requests(self, uid, take=10):
++            self.calls.append(uid)
++            return {12: [{"id": 100, "status": 2, "media_type": "movie", "tmdb_id": 9001, "created_at": FAR}],
++                    13: []}[uid]
++    seerr = PerUser()
++    seerr.calls = []
++    rep = fu.reconcile(db, fs, seerr, now=T0 + 60)
++    got = {r["id"]: (r["outcome"], r["seerr_request_id"]) for r in db.conn.execute("SELECT * FROM ask_request")}
++    assert got[a] == ("filed_approved", 100)
++    assert got[b] == ("unknown", None)               # user 13 didn't request it: user 12's request doesn't count
++    assert got[c] == ("unknown", None)
++    assert sorted(seerr.calls) == [12, 13] and rep.checked == 3
 +
 +
-+def test_owner_only_seerr_quota(tmp_path):
-+    """The owner is asked like anyone: only Seerr's quota limits them (A1.5)."""
-+    s = Seerr(quota={"movie": {"limit": 7, "remaining": 0}, "tv": {"limit": 7, "remaining": 0}})
-+    svc, db, _ = setup(tmp_path, seerr=s, owner_plex_ids=[501])
-+    svc.people.owner_plex_ids = {501}
-+    a, _ = answer(svc, db)
-+    rows = db.conn.execute("SELECT requestable FROM ask_title WHERE ask_id = ?", (a["id"],)).fetchall()
-+    assert rows and rows[0][0] == 0                                    # over the owner's own quota: not offered
++def test_one_users_seerr_read_failing_does_not_block_other_users(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    _row(db, fs, at=T0, uid=12)
++    ok = _row(db, fs, at=T0 + 1, uid=13)
++
++    class Flaky:
++        def user_requests(self, uid, take=10):
++            if uid == 12:
++                raise RuntimeError("boom")
++            return [{"id": 8, "status": 2, "media_type": "movie", "tmdb_id": 9001, "created_at": FAR}]
++    rep = fu.reconcile(db, fs, Flaky(), now=T0 + 60)
++    assert rep.unreadable == 1 and rep.filed == 1
++    assert db.conn.execute("SELECT outcome FROM ask_request WHERE id = ?", (ok,)).fetchone()[0] == "filed_approved"
 +
 +
-+def test_preselect_request_x_goes_straight_to_confirm(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    msg = message("request Quiet Orbit")
-+    run(svc.on_dm(msg))
-+    assert len(msg.channel.sent) == 2                                  # the answer, then the confirm step
-+    t = text_of(msg.channel.sent[1].views[0])
-+    assert "Request as **Viewer One**" in t and posts(s) == []
-+
-+
-+# --- T11 first-pass probes (tester) ------------------------------------------------------------------------
-+
-+
-+def _mixed(tmp_path, **kw):
-+    """One answer holding movie 9001 and show 8002 (the show row copied from a second answer)."""
-+    svc, db, s = setup(tmp_path, **kw)
-+    a1, _ = answer(svc, db, "is Paper Lanterns on Plex?")
-+    a2, _ = answer(svc, db, "is Lantern Street on Plex?")
-+    db.conn.execute("INSERT INTO ask_title SELECT * FROM ask_title WHERE 0")      # schema sanity (no rows)
-+    cols = [r[1] for r in db.conn.execute("PRAGMA table_info(ask_title)")]
-+    sel = ",".join("?" if c == "ask_id" else c for c in cols)
-+    db.conn.execute(f"INSERT INTO ask_title ({','.join(cols)}) SELECT {sel} FROM ask_title WHERE ask_id = ?",
-+                    (a1["id"], a2["id"]))
-+    db.conn.commit()
-+    return svc, db, s, a1
-+
-+
-+def test_concurrent_confirms_from_two_threads_file_once(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    row = svc._question_row(a["id"])
-+    barrier = threading.Barrier(2)
-+    out, errs = [], []
-+
-+    def go():
++def test_reconcile_ignores_other_outcomes(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    for o in ("filed_approved", "filed_pending", "failed", "refused", "skipped"):
 +        try:
-+            barrier.wait()
-+            out.append(text_of(svc._confirm_and_file(row, cid)))
-+        except Exception as e:                                           # noqa: BLE001
-+            errs.append(repr(e))
-+    ts = [threading.Thread(target=go) for _ in range(2)]
-+    [t.start() for t in ts]
-+    [t.join() for t in ts]
-+    assert not errs, errs
-+    assert len(posts(s)) == 1
-+    assert sum("already confirmed or cancelled" in t for t in out) == 1
-+    assert len(requests_rows(db)) == 1
++            _row(db, fs, at=T0, outcome=o)
++        except ValueError:
++            pass
++    seerr = Requests()
++    assert fu.reconcile(db, fs, seerr, now=T0 + 100000).checked == 0 and seerr.calls == []
 +
 +
-+def test_concurrent_confirm_and_cancel_one_wins(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    row = svc._question_row(a["id"])
-+    barrier = threading.Barrier(2)
-+
-+    def cancel():
-+        barrier.wait()
-+        svc.store.write_now(lambda c: __import__("recommender.ask.store", fromlist=["x"]).cancel_confirm(c, cid, a["id"]))
-+    t = threading.Thread(target=cancel)
-+    t.start()
-+    barrier.wait()
-+    svc._confirm_and_file(row, cid)
-+    t.join()
-+    state = db.conn.execute("SELECT state FROM ask_confirm WHERE id = ?", (cid,)).fetchone()[0]
-+    assert (state == "confirmed" and len(posts(s)) == 1) or (state == "cancelled" and posts(s) == [])
++def test_malformed_seerr_request_id_is_stored_as_null(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    rid = _row(db, fs, at=T0)
++    fu.reconcile(db, fs, Requests([{"id": "7; DROP", "status": 2, "media_type": "movie", "tmdb_id": 9001, "created_at": FAR}]), now=T0 + 60)
++    r = db.conn.execute("SELECT outcome, seerr_request_id FROM ask_request WHERE id = ?", (rid,)).fetchone()
++    assert (r[0], r[1]) == ("filed_approved", None)
 +
 +
-+def test_mixed_movie_and_show_one_confirm_files_both_with_seasons(tmp_path):
-+    svc, db, s, a = _mixed(tmp_path)
-+    it = select(svc, a["id"], ["m9001", "t8002"])
-+    cid = confirm_id_of(it)
-+    t = text_of(it_view(it))
-+    assert cid and "3 seasons" in t and "Paper Lanterns" in t
-+    confirm(svc, a["id"], cid)
-+    p = {x["json"]["mediaType"]: x["json"] for x in posts(s)}
-+    assert p["movie"]["mediaId"] == 9001 and "seasons" not in p["movie"]
-+    assert p["tv"]["mediaId"] == 8002 and p["tv"]["seasons"] == [1, 2, 3] and p["tv"]["is4k"] is False
++
++# --- T12 review fixes ---------------------------------------------------------------------------------------
 +
 +
-+def test_season_count_changes_between_select_and_confirm(tmp_path):
-+    """Never more seasons than confirmed: a season that aired after the confirm step showed its count isn't added
-+    (T11 review); `ask_request.seasons` is exactly what was sent."""
-+    svc, db, s, a = _mixed(tmp_path)
-+    s.quota_body = {"movie": {"limit": 7, "remaining": 5}, "tv": {"limit": 7, "remaining": 7}}
-+    cid = confirm_id_of(select(svc, a["id"], ["t8002"]))
-+    page = tv_page()
-+    page["seasons"].append({"seasonNumber": 7, "episodeCount": 8, "airDate": "2024-01-01"})   # aired meanwhile
-+    s.pages[("tv", 8002)] = page
-+    confirm(svc, a["id"], cid)
-+    assert [x["json"]["seasons"] for x in posts(s)] == [[1, 2, 3]]
-+    assert json.loads(requests_rows(db)[0]["seasons"]) == [1, 2, 3]
-+    # fewer seasons left to request at Confirm (one arrived on Plex meanwhile): only those are sent
-+    svc2, db2, s2, a2 = _mixed(tmp_path / "b")
-+    cid2 = confirm_id_of(select(svc2, a2["id"], ["t8002"]))
-+    p2 = tv_page()
-+    p2["mediaInfo"] = {"status": 4, "requests": [], "seasons": [{"seasonNumber": 1, "status": 5}]}
-+    s2.pages[("tv", 8002)] = p2
-+    confirm(svc2, a2["id"], cid2)
-+    assert [x["json"]["seasons"] for x in posts(s2)] == [[2, 3]]
++def test_older_request_for_the_same_title_never_matches(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    movie = _row(db, fs, at=T0 - 25 * 3600, tmdb=9001)
++    old = [{"id": 1, "status": 5, "media_type": "movie", "tmdb_id": 9001, "created_at": T0 - 90 * 86400},
++           {"id": 2, "status": 3, "media_type": "movie", "tmdb_id": 9001, "created_at": T0 - 60 * 86400}]
++    fu.reconcile(db, fs, Requests(old), now=T0)
++    assert db.conn.execute("SELECT outcome, reason FROM ask_request WHERE id = ?", (movie,)).fetchone()[:] == ("failed", "unconfirmed")
 +
 +
-+def test_partly_available_show_at_confirm_sends_only_missing_seasons(tmp_path):
-+    svc, db, s, a = _mixed(tmp_path)
-+    cid = confirm_id_of(select(svc, a["id"], ["t8002"]))
-+    page = tv_page()
-+    page["mediaInfo"] = {"status": 4, "requests": [], "seasons": [{"seasonNumber": 1, "status": 5},
-+                                                                  {"seasonNumber": 2, "status": 1},
-+                                                                  {"seasonNumber": 3, "status": 1}]}
-+    s.pages[("tv", 8002)] = page
-+    confirm(svc, a["id"], cid)
-+    assert [x["json"]["seasons"] for x in posts(s)] == [[2, 3]]
++def test_tv_request_must_cover_the_seasons_sent(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    rid = fs.write_now(lambda c: st.start_request(c, ask_id=1, confirm_id=9, now=T0, discord_user_id=ASKER, plex_user_id=501,
++                                                  seerr_user_id=12, media_type="tv", tmdb_id=8001, title="t", year=None,
++                                                  seasons=[3, 4], source="model"))
++    fs.write_now(lambda c: st.finish_request(c, rid, "unknown", "timeout"))
++    other = [{"id": 5, "status": 2, "media_type": "tv", "tmdb_id": 8001, "seasons": [1, 2], "created_at": FAR}]
++    fu.reconcile(db, fs, Requests(other), now=T0 + 60)
++    assert db.conn.execute("SELECT outcome FROM ask_request WHERE id = ?", (rid,)).fetchone()[0] == "unknown"
++    mine = other + [{"id": 6, "status": 2, "media_type": "tv", "tmdb_id": 8001, "seasons": [3, 4], "created_at": FAR}]
++    fu.reconcile(db, fs, Requests(mine), now=T0 + 60)
++    assert db.conn.execute("SELECT outcome, seerr_request_id FROM ask_request WHERE id = ?", (rid,)).fetchone()[:] == ("filed_approved", 6)
 +
 +
-+def test_select_empty_list_opens_nothing(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    it = select(svc, a["id"], [])
-+    assert confirm_id_of(it) is None and "can't be requested" in text_of(it_view(it))
-+    assert db.conn.execute("SELECT COUNT(*) FROM ask_confirm").fetchone()[0] == 0 and posts(s) == []
++def test_each_seerr_id_assigned_once(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    a = _row(db, fs, at=T0, tmdb=9001)
++    b = _row(db, fs, at=T0 + 1, tmdb=9001)
++    fu.reconcile(db, fs, Requests([{"id": 70, "status": 2, "media_type": "movie", "tmdb_id": 9001, "created_at": FAR}]),
++                 now=T0 + 60)
++    ids = [r[0] for r in db.conn.execute("SELECT seerr_request_id FROM ask_request WHERE id IN (?, ?)", (a, b))]
++    assert sorted(ids, key=lambda x: (x is None, x)) == [70, None]
 +
 +
-+def test_select_26_values_refused_or_bounded(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    vals = ["m9001"] + [f"m{100000 + i}" for i in range(25)]
-+    it = select(svc, a["id"], vals)
-+    assert confirm_id_of(it) is None and db.conn.execute("SELECT COUNT(*) FROM ask_confirm").fetchone()[0] == 0
++def test_changed_request_list_shape_raises_not_empty():
++    from ask_seerr_fake import FakeSeerr as FS
++    from recommender.clients.base import ApiError
++    f = FS(lambda req: httpx.Response(200, json={"requests": []}))
++    with pytest.raises(ApiError):
++        f.client().user_requests(12)
 +
 +
-+def test_select_26_copies_of_one_value_listed_once(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    it = select(svc, a["id"], ["m9001"] * 26)
-+    t = text_of(it_view(it))
-+    assert t.count("Paper Lanterns") <= 1, "duplicate select values must not list or cost a title more than once"
++def test_success_by_another_user_or_too_soon_does_not_clear(tmp_path):
++    from recommender.console.health import clear_ask_seerr, mark_ask_seerr
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    fs.write_now(lambda c: mark_ask_seerr(c, "permission", T0, 12))
++    assert not fs.write_now(lambda c: clear_ask_seerr(c, 13, T0 + 3600))          # another user's success
++    assert len(_ask_problems(db, T0 + 3600)) == 1
++    assert not fs.write_now(lambda c: clear_ask_seerr(c, 12, T0 + 60))            # the same user, within 15 min
++    assert len(_ask_problems(db, T0 + 120)) == 1                                  # still 503 for the heartbeat
++    assert _ask_problems(db, T0 + 16 * 60) == []                                  # the hold passed: resolved
 +
 +
-+def test_select_duplicate_values_cost_once_and_file_once(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    it = select(svc, a["id"], ["m9001", "m9001"])
-+    cid = confirm_id_of(it)
-+    assert cid
-+    confirm(svc, a["id"], cid)
-+    assert len(posts(s)) == 1 and len(requests_rows(db)) == 1
-+
-+
-+def test_select_non_string_and_oversized_values_dropped(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    it = select(svc, a["id"], [None, 9001, "m" + "9" * 30, "", "m", "m-1", "m 9001", "m9001\n"])
-+    assert confirm_id_of(it) is None and posts(s) == []
-+
-+
-+@pytest.mark.parametrize("bad", ["m\uff19\uff10\uff10\uff11", "m\u00b2", "m9\u00b2"])
-+def test_select_unicode_digits_are_not_a_valid_title_value(tmp_path, bad):
-+    """str.isdigit() accepts full-width digits (int() reads them as 9001) and superscripts (int() raises)."""
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    it = select(svc, a["id"], [bad])
-+    assert it.followed, f"no reply at all for {bad!r}"
-+    assert confirm_id_of(it) is None, f"{bad!r} was accepted as a title value"
-+    assert posts(s) == []
-+
-+
-+def test_select_with_no_data_attribute(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    it = Interaction()
-+    it.data = None
-+    run(svc.on_component(it, f"{a['id']}:sel"))
-+    assert confirm_id_of(it) is None and posts(s) == []
-+
-+
-+def test_select_by_unlinked_asker_gets_link_hint_no_confirm(tmp_path):
-+    svc, db, s = setup(tmp_path, link=False)
-+    a, _ = answer(svc, db)
-+    it = select(svc, a["id"], ["m9001"])
-+    assert confirm_id_of(it) is None and db.conn.execute("SELECT COUNT(*) FROM ask_confirm").fetchone()[0] == 0
-+
-+
-+def test_select_by_flagged_asker_refused(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    db.conn.execute("UPDATE identity SET flagged = 'not_me' WHERE plex_user_id = 501")
-+    db.conn.commit()
-+    it = select(svc, a["id"], ["m9001"])
-+    assert confirm_id_of(it) is None and db.conn.execute("SELECT COUNT(*) FROM ask_confirm").fetchone()[0] == 0
-+    assert posts(s) == []
-+
-+
-+def test_select_by_not_me_optout_asker_refused(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    db.conn.execute("INSERT INTO discord_optout (discord_user_id, reason, at) VALUES (?, 'not_me', 1)", (ASKER,))
-+    db.conn.commit()
-+    it = select(svc, a["id"], ["m9001"])
-+    assert confirm_id_of(it) is None and posts(s) == []
-+
-+
-+def test_requests_off_between_select_and_confirm_leaves_confirm_open(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    svc.cfg.ask.requests_enabled = False
-+    confirm(svc, a["id"], cid)
-+    svc.cfg.ask.requests_enabled = True
-+    it = confirm(svc, a["id"], cid)                                      # switched back on: still works, once
-+    assert len(posts(s)) == 1 and "Requested" in text_of(it_view(it))
-+
-+
-+def test_requests_off_blocks_select_and_cancel_too(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    svc.cfg.ask.requests_enabled = False
-+    it = select(svc, a["id"], ["m9001"])
-+    assert it.response.sent[0][0] == texts.REQUESTS_OFF
-+    assert db.conn.execute("SELECT COUNT(*) FROM ask_confirm").fetchone()[0] == 0
-+
-+
-+def test_whole_bot_off_between_select_and_confirm(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    svc.cfg.ask.enabled = False
-+    it = confirm(svc, a["id"], cid)
-+    assert it.response.sent[0][0] == texts.OFF and posts(s) == []
-+
-+
-+def test_relinked_asker_at_confirm_refused(tmp_path):
-+    """The identity row now points to another Plex user (also a Seerr user): the answer's link no longer holds."""
-+    svc, db, s = setup(tmp_path)
-+    svc.people.users = None
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    db.conn.execute("UPDATE identity SET plex_user_id = 502 WHERE discord_user_id = ?", (ASKER,))
-+    db.conn.commit()
-+    svc.people._seerr_users = lambda fresh=False: [SEERR_USER, {"id": 13, "plexId": 502, "displayName": "Other"}]
-+    it = confirm(svc, a["id"], cid)
-+    assert posts(s) == [] and "link changed" in text_of(it_view(it))
-+
-+
-+def test_seerr_user_removed_at_confirm_nothing_filed(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    svc.people._seerr_users = lambda fresh=False: []
-+    it = confirm(svc, a["id"], cid)
-+    assert posts(s) == [] and "Requested" not in text_of(it_view(it))
-+
-+
-+def test_201_with_wrong_requester_reported_not_as_requested(tmp_path):
-+    told = []
-+    s = Seerr(post=lambda req, body: httpx.Response(201, json={"id": 5, "status": 2, "requestedBy": {"id": 99}}))
-+    svc, db, _ = setup(tmp_path, seerr=s)
-+    svc.seerr_problem = told.append
-+    a, _ = answer(svc, db)
-+    it = confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
-+    t = text_of(it_view(it))
-+    assert "owner has been told" in t and "on its way" not in t and "try again" not in t.lower()
-+    r = requests_rows(db)[0]
-+    assert (r["outcome"], r["reason"]) == ("failed", "wrong_user") and told == ["wrong_user"]
-+
-+
-+def test_201_without_requester_is_wrong_user(tmp_path):
-+    s = Seerr(post=lambda req, body: httpx.Response(201, json={"id": 5, "status": 2}))
-+    svc, db, _ = setup(tmp_path, seerr=s)
-+    a, _ = answer(svc, db)
-+    it = confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
-+    assert "on its way" not in text_of(it_view(it)) and requests_rows(db)[0]["reason"] == "wrong_user"
-+
-+
-+@pytest.mark.parametrize("code,expected,outcome,reason", [
-+    (409, "Skipped: already requested", "skipped", "already_requested"),
-+    (202, "Skipped: nothing left to request", "skipped", "nothing_left"),
-+])
-+def test_409_and_202_reported_as_skipped(tmp_path, code, expected, outcome, reason):
-+    s = Seerr(post=lambda req, body: httpx.Response(code, json={"message": "x@example.test"}))
-+    svc, db, _ = setup(tmp_path, seerr=s)
-+    a, _ = answer(svc, db)
-+    it = confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
-+    t = text_of(it_view(it))
-+    assert expected in t and "example.test" not in t and len(posts(s)) == 1
-+    r = requests_rows(db)[0]
-+    assert (r["outcome"], r["reason"]) == (outcome, reason)
-+
-+
-+@pytest.mark.parametrize("msg,expected", [
-+    ("Series Quota exceeded.", "quota reached"),
-+    ("You do not have permission to make this request", "can't request this"),
-+    ("something else entirely", "refused by Seerr"),
-+])
-+def test_403_reasons(tmp_path, msg, expected):
-+    s = Seerr(post=lambda req, body: httpx.Response(403, json={"message": msg}))
-+    svc, db, _ = setup(tmp_path, seerr=s)
-+    a, _ = answer(svc, db)
-+    t = text_of(it_view(confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))))
-+    assert expected in t and len(posts(s)) == 1 and requests_rows(db)[0]["outcome"] == "refused"
-+
-+
-+def test_one_failure_does_not_stop_the_rest(tmp_path):
++def test_permission_refusal_then_quick_success_still_alerts(tmp_path):
 +    def post(req, body):
-+        if body["mediaId"] == 9001:
-+            raise httpx.ReadTimeout("slow", request=req)
-+        return httpx.Response(201, json={"id": 1, "status": 2, "requestedBy": {"id": 12}})
++        if body["mediaType"] == "movie":
++            return httpx.Response(403, json={"message": "You do not have permission to make movie requests."})
++        return httpx.Response(201, json={"id": 3, "status": 2, "requestedBy": {"id": 12}})
++    from test_ask_requests import tv_page
 +    s = Seerr({("tv", 8002): tv_page()}, post=post)
-+    svc, db, s, a = _mixed(tmp_path, seerr=s)
-+    t = text_of(it_view(confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001", "t8002"])))))
-+    assert len(posts(s)) == 2 and "check Seerr before trying again" in t and "on its way" in t
-+    assert {r["outcome"] for r in requests_rows(db)} == {"unknown", "filed_approved"}
-+
-+
-+def test_db_busy_after_post_still_reports_and_queues_outcome(tmp_path):
-+    """The POST went out; the outcome write finds the DB busy: the asker still hears what happened, and the row
-+    is finished once the queue flushes (never left 'filing' for good, never a second POST)."""
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    path = db.conn.execute("PRAGMA database_list").fetchone()[2]
-+    blocker = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-+    orig_post = s.post
-+
-+    def post_then_lock(req, body):
-+        blocker.execute("BEGIN IMMEDIATE")                               # the DB is busy from now on
-+        return orig_post(req, body)
-+    s.post = post_then_lock
-+    real = svc.store.save_or_queue
-+
-+    def quick(label, fn):                                                # don't wait the full busy timeout
-+        db.conn.execute("PRAGMA busy_timeout = 50")
-+        return real(label, fn)
-+    svc.store.save_or_queue = quick
-+    it = confirm(svc, a["id"], cid)
-+    t = text_of(it_view(it))
-+    assert len(posts(s)) == 1 and "Requested" in t
-+    blocker.execute("ROLLBACK")
-+    blocker.close()
-+    db.conn.execute("PRAGMA busy_timeout = 30000")
-+    svc.store.flush()
-+    assert requests_rows(db)[0]["outcome"] == "filed_approved" and len(posts(s)) == 1
-+
-+
-+def test_late_replayed_finish_cannot_overwrite_reconciled_outcome(tmp_path):
-+    from recommender.ask import store as st
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
-+    rid = requests_rows(db)[0]["id"]
-+    db.conn.execute("UPDATE ask_request SET outcome = 'refused', reason = 'x' WHERE id = ?", (rid,))
-+    st.finish_request(db.conn, rid, "filed_approved", None, 1)
-+    assert requests_rows(db)[0]["outcome"] == "refused"
-+    db.conn.execute("UPDATE ask_request SET outcome = 'unknown' WHERE id = ?", (rid,))
-+    st.finish_request(db.conn, rid, "filed_approved", None, 1)
-+    assert requests_rows(db)[0]["outcome"] == "filed_approved"
-+
-+
-+def test_status_unreadable_at_confirm_files_nothing(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    real = s.route
-+
-+    def route(req):
-+        if req.method == "GET" and req.url.path == "/api/v1/movie/9001":
-+            return httpx.Response(500)
-+        return real(req)
-+    s.fake.route = route
-+    it = confirm(svc, a["id"], cid)
-+    assert posts(s) == [] and texts.SEERR_DOWN in text_of(it_view(it))
-+
-+
-+def test_no_secret_or_ids_in_logs(tmp_path, caplog):
-+    import logging
-+    caplog.set_level(logging.DEBUG)
-+    s = Seerr(post=lambda req, body: httpx.Response(403, json={"message": "viewer@example.test"}))
 +    svc, db, _ = setup(tmp_path, seerr=s)
-+    a, _ = answer(svc, db)
-+    confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
-+    blob = "\n".join(r.getMessage() for r in caplog.records)
-+    assert "example.test" not in blob and "seerr-admin-key-test" not in blob and ASKER not in blob
++    svc.deps.model = None
++    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
++    a1 = asks(db)[-1]
++    run(svc.on_dm(message("is Lantern Street on Plex?")))
++    a2 = asks(db)[-1]
++    confirm(svc, a1["id"], confirm_id_of(select(svc, a1["id"], ["m9001"])))
++    confirm(svc, a2["id"], confirm_id_of(select(svc, a2["id"], ["t8002"])))
++    assert len(_ask_problems(db, svc.clock())) == 1                               # the success came seconds later
 +
 +
-+def test_preselect_for_slash_question_confirm_is_private(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    it = Interaction()
-+    run(svc.on_slash(it, "request Quiet Orbit"))
-+    assert posts(s) == []
-+    seen = it.edits + [v for v in it.followed if not isinstance(v, str)]
-+    texts_ = [text_of(v) for v in seen]
-+    assert any("Request as **Viewer One**" in t for t in texts_), texts_
-+    assert all(e is True for k, e in (x for x in it.log if x[0] in ("followup", "send")))
++@pytest.mark.parametrize("post", [lambda r, b: (_ for _ in ()).throw(httpx.ReadTimeout("slow", request=r)),
++                                  lambda r, b: httpx.Response(504, json={})])
++def test_post_timeout_raises_no_sticky(tmp_path, post):
++    svc, db, _ = file_once(tmp_path, post)
++    assert _ask_problems(db, svc.clock()) == []
 +
 +
-+def test_preselect_never_files_without_confirm_click(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    msg = message("request Quiet Orbit")
-+    run(svc.on_dm(msg))
-+    assert posts(s) == [] and db.conn.execute("SELECT COUNT(*) FROM ask_request").fetchone()[0] == 0
-+    assert db.conn.execute("SELECT state FROM ask_confirm").fetchone()[0] == "open"
++def test_busy_write_in_reconcile_raises_seerr_down_does_not(tmp_path):
++    import sqlite3
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    _row(db, fs, at=T0)
 +
-+
-+def test_preselect_by_flagged_asker_has_no_confirm(tmp_path):
-+    svc, db, s = setup(tmp_path, flagged="not_me")
-+    msg = message("request Quiet Orbit")
-+    run(svc.on_dm(msg))
-+    assert db.conn.execute("SELECT COUNT(*) FROM ask_confirm").fetchone()[0] == 0 and posts(s) == []
-+
-+
-+
-+# --- T11 review fixes ---------------------------------------------------------------------------------------
-+
-+
-+def test_blocked_at_confirm_says_blocked(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    s.pages[("movie", 9001)] = {"mediaInfo": {"status": 6, "requests": []}}
-+    t = text_of(it_view(confirm(svc, a["id"], cid)))
-+    assert "blocked in Seerr" in t and "already on Plex" not in t
-+    assert (requests_rows(db)[0]["outcome"], requests_rows(db)[0]["reason"]) == ("refused", "blocked")
-+
-+
-+def test_unrequestable_stored_title_refused_through_the_select(tmp_path):
-+    s = Seerr({("movie", 9001): {"mediaInfo": {"status": 5, "ratingKey": "1", "requests": []}}})
-+    svc, db, _ = setup(tmp_path, seerr=s)
-+    a, _ = answer(svc, db)                                              # on Plex: stored with requestable = 0
-+    it = select(svc, a["id"], ["m9001"])
-+    assert confirm_id_of(it) is None and "can't be requested" in text_of(it_view(it))
-+
-+
-+def test_preselect_failure_keeps_the_answer(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+
-+    def boom(*a, **k):
-+        raise sqlite3.OperationalError("database is locked")
-+    svc._confirm_view = boom
-+    msg = message("request Quiet Orbit")
-+    run(svc.on_dm(msg))
-+    assert "Quiet Orbit" in text_of(msg.channel.sent[0].views[-1]) and texts.FAILED not in text_of(msg.channel.sent[0].views[-1])
-+
-+
-+def test_cancel_with_db_busy_answers_first(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    real = svc.store.write_now
-+
-+    def busy(fn, busy_ms=None):
-+        raise sqlite3.OperationalError("database is locked")
-+    svc.store.write_now = busy
-+    it = Interaction()
-+    run(svc.on_component(it, f"{a['id']}:no:{cid}"))
-+    svc.store.write_now = real
-+    assert it.log[0] == ("defer", True) and "Nothing was requested" in it.followed[-1]
-+
-+
-+def test_link_changed_at_confirm_makes_no_seerr_reads(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    db.conn.execute("UPDATE identity SET plex_user_id = 777 WHERE plex_user_id = 501")
-+    db.conn.commit()
-+    n = len(s.fake.seen)
-+    confirm(svc, a["id"], cid)
-+    assert [x for x in s.fake.seen[n:] if "/quota" in x["path"] or "/movie/" in x["path"] or x["method"] == "POST"] == []
-+
-+
-+def test_relinked_asker_select_names_no_account(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    db.conn.execute("UPDATE identity SET plex_user_id = 777 WHERE plex_user_id = 501")
-+    db.conn.commit()
-+    svc.people._fetch = lambda: [{"id": 13, "plexId": 777, "displayName": "Someone Else"}]
-+    it = select(svc, a["id"], ["m9001"])
-+    t = text_of(it_view(it))
-+    assert "link changed" in t and "Someone Else" not in t
-+
-+
-+def test_seerr_down_at_confirm_says_select_again(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = answer(svc, db)
-+    cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
-+    s.quota_body = "down"
-+    assert "select the titles again" in text_of(it_view(confirm(svc, a["id"], cid)))
++    class BusyStore:
++        def write_now(self, fn, busy_ms=None):
++            raise sqlite3.OperationalError("database is locked")
++    with pytest.raises(sqlite3.OperationalError):
++        fu.reconcile(db, BusyStore(), Requests([{"id": 1, "status": 2, "media_type": "movie", "tmdb_id": 9001,
++                                                 "created_at": FAR}]), now=T0 + 60)
++    assert fu.reconcile(db, fs, Requests(down=True), now=T0 + 60).unreadable == 1
 +
 +
 +
-+def test_retried_dm_request_confirm_is_not_private(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    db.conn.execute("INSERT INTO ask (at, discord_user_id, via, question, outcome, expires_at) VALUES (?, ?, 'dm', ?,"
-+                    " 'no_answer', ?)", (svc.clock(), ASKER, "request Quiet Orbit", svc.clock() + 600))
-+    db.conn.commit()
-+    aid = asks(db)[-1]["id"]
-+    it = Interaction()
-+    run(svc.on_component(it, f"{aid}:retry"))
-+    assert ("followup", False) in it.log and posts(s) == []
++def test_epoch_parses_seerr_dates():
++    from recommender.clients.seerr import _epoch
++    assert _epoch("2026-12-04T15:00:00.000Z") == _epoch("2026-12-04T15:00:00+00:00") == _epoch("2026-12-04T15:00:00")
++    assert _epoch("garbage") is None and _epoch(None) is None and _epoch(5) is None
++
++
++def test_user_requests_reads_created_at_from_seerr_shape():
++    from ask_seerr_fake import FakeSeerr as FS
++    row = {**SHAPES["created_approved"], "createdAt": "2026-12-04T15:00:00.000Z"}
++    got = FS(lambda req: httpx.Response(200, json={"results": [row]})).client().user_requests(12)
++    from recommender.clients.seerr import _epoch
++    assert got[0]["created_at"] == _epoch("2026-12-04T15:00:00Z")
++
++
++def test_missing_dates_stall_instead_of_giving_up(tmp_path):
++    db = DB(tmp_path / "e.db")
++    fs = FeedbackStore(db)
++    rid = _row(db, fs, at=T0 - 30 * 3600)
++    rep = fu.reconcile(db, fs, Requests([{"id": 1, "status": 2, "media_type": "movie", "tmdb_id": 9001}]), now=T0)
++    assert rep.unreadable == 1 and db.conn.execute("SELECT outcome FROM ask_request WHERE id = ?", (rid,)).fetchone()[0] == "unknown"
+diff --git a/tests/test_ask_requests.py b/tests/test_ask_requests.py
+index f63ece6..00774c2 100644
+--- a/tests/test_ask_requests.py
++++ b/tests/test_ask_requests.py
+@@ -253,7 +253,7 @@ def test_user_unusable_nothing_filed_owner_told(tmp_path):
+     told = []
+     s = Seerr(post=lambda req, body: httpx.Response(401, json={"message": "You must be logged in"}))
+     svc, db, _ = setup(tmp_path, seerr=s)
+-    svc.seerr_problem = told.append
++    svc.seerr_problem = lambda reason, uid: told.append(reason)
+     a, _ = answer(svc, db)
+     it = confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
+     assert "your Seerr account couldn't be used. The owner has been told." in text_of(it_view(it))
+@@ -619,7 +619,7 @@ def test_201_with_wrong_requester_reported_not_as_requested(tmp_path):
+     told = []
+     s = Seerr(post=lambda req, body: httpx.Response(201, json={"id": 5, "status": 2, "requestedBy": {"id": 99}}))
+     svc, db, _ = setup(tmp_path, seerr=s)
+-    svc.seerr_problem = told.append
++    svc.seerr_problem = lambda reason, uid: told.append(reason)
+     a, _ = answer(svc, db)
+     it = confirm(svc, a["id"], confirm_id_of(select(svc, a["id"], ["m9001"])))
+     t = text_of(it_view(it))
+diff --git a/tests/test_seerr_ask.py b/tests/test_seerr_ask.py
+index 2f36d4d..b365880 100644
+--- a/tests/test_seerr_ask.py
++++ b/tests/test_seerr_ask.py
+@@ -152,7 +152,8 @@ def test_user_requests_filtered_by_link():
+     f = FakeSeerr(answer(200, {"pageInfo": {"results": 4}, "results": rows}))
+     got = f.client().user_requests(12, take=10)
+     assert [r["id"] for r in got] == [501, 502]
+-    assert got[1] == {"id": 502, "status": 1, "media_type": "tv", "tmdb_id": 8001, "media_status": 2, "seasons": [1, 2]}
++    assert got[1] == {"id": 502, "status": 1, "media_type": "tv", "tmdb_id": 8001, "media_status": 2, "seasons": [1, 2],
++                      "created_at": None}
+     assert all("email" not in str(r) for r in got)
+     s = f.seen[0]
+     assert s["params"] == {"requestedBy": "12", "take": "10", "sort": "added", "filter": "all"}
+@@ -232,9 +233,15 @@ def test_reads_send_the_key_and_requests_read_acts_as_the_user():
+     assert f.seen[0]["headers"]["x-api-user"] == "12"
+ 
+ 
+-@pytest.mark.parametrize("body", [[], None, {"results": None}, {"results": "x"}, {}, {"results": [None, 3, "a"]}])
+-def test_user_requests_tolerates_odd_bodies(body):
+-    assert FakeSeerr(answer(200, body)).client().user_requests(12) == []
++@pytest.mark.parametrize("body", [[], None, {"results": None}, {"results": "x"}, {}])
++def test_user_requests_odd_shape_raises(body):
++    """A changed shape is never read as "no requests" (the follow-up would give up on every row; T12 review)."""
++    with pytest.raises(ApiError):
++        FakeSeerr(answer(200, body)).client().user_requests(12)
++
++
++def test_user_requests_skips_junk_rows():
++    assert FakeSeerr(answer(200, {"results": [None, 3, "a"]})).client().user_requests(12) == []
+ 
+ 
+ @pytest.mark.parametrize("uid", [None, 0, -1, "12", True])

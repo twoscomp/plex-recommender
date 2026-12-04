@@ -255,7 +255,7 @@ One `LayoutView`: "(only you can see this)" for `/ask` is Discord's own marker, 
 ### 2.9 Alerts (G3, A6.3)
 
 - **Seerr down:** Seerr's own Kuma monitor already alerts once per outage (H10). The bot adds no alert for connect errors or 5xx; askers get A7.6's line.
-- **Requests that can't be filed as the user** (401 with `X-Api-User`, a `requestedBy` mismatch, a 403 permission refusal for a linked user): `kv.health_ask_seerr` sticky → `/healthz` 503 "ask: requests couldn't be filed as the asker's Seerr user (see /ask)". Cleared by the next successfully filed request, or 24 h after the last such failure (checklist: time-bounded holds). One Kuma alert per episode.
+- **Requests that can't be filed as the user** (401 with `X-Api-User`, a `requestedBy` mismatch, a 403 permission refusal for a linked user): `kv.health_ask_seerr` sticky → `/healthz` 503 "ask: requests couldn't be filed as the asker's Seerr user (see /ask)". Cleared when every affected Seerr user has filed a request again and the last failure is at least 15 minutes old (so the 60 s heartbeat sees the 503), or 24 h after the last such failure (checklist: time-bounded holds). A success by another user doesn't clear it (`permission` and `wrong_user` are per user). One Kuma alert per episode (T12 review).
 - **TMDB down:** no alert (an external service; A7.6 lines).
 - **`home-ai` no answers:** decision 2 (default: no alert, the `/ask` page shows the no-answer count).
 - No loop of ours calls the model on a schedule, so there's no loop-age condition for the model. `ask_followup` is in `LOOP_MAX_AGE` at 26 h (its failure is ours or Seerr's, and is lasting).
@@ -263,7 +263,7 @@ One `LayoutView`: "(only you can see this)" for `/ask` is Discord's own marker, 
 ### 2.10 Follow-up, K8 and retention
 
 `ask_followup` (every 6 h, Seerr reads only):
-- reconciles `unknown` rows: a request by that Seerr user for that title created after the attempt → `filed_pending/approved` with its id, else `failed` after 24 h;
+- reconciles `unknown` (and stale `filing`) rows: a request by that Seerr user for that title created at or after the attempt (2 min skew), covering the seasons sent, and not already recorded on another row → its outcome with its id, else `failed` after 24 h (T12 review);
 - **K8 (deferred, owner 2026-12-03):** the watch-rate comparison with other Seerr requests (`available_at`/`finished_at`, a comparison table) is left for a later v8; `ask_request` keeps everything it needs.
 
 `ask_prune` (daily): `question` and `dropped_names` set to NULL after `ask.question_days` (30); `ask_title` and `ask_confirm` rows older than 30 days deleted. `ask` rows (counts) and `ask_request` rows are kept (A9.1, A9.2).
@@ -305,7 +305,7 @@ The handlers (DMs, `/ask`, buttons) exist when a bot token and `discord.guild_id
 |---|---|---|
 | G1 run, DB, DMs, digest unaffected | T1, T10, T12 | `test_db.py::test_engine_v6_code_runs_on_v7`; `test_ask_service.py::test_outage_paths_touch_only_v7_and_kv` (diff of every other table); `test_ask_bot.py::test_dm_and_digest_handlers_unchanged` |
 | G2 default intents, no mentions | T10 | `test_ask_bot.py::test_intents_default_allowed_mentions_none_unchanged`, `::test_guild_messages_never_handled` |
-| G3 one alert per outage | T12 | `test_ask_health.py::test_seerr_outage_no_sticky`, `::test_user_attach_failure_one_sticky_clears_on_success_or_24h` |
+| G3 one alert per outage | T12 | `test_ask_followup.py::test_seerr_outage_no_sticky`, `::test_user_attach_failure_one_sticky_clears_on_success_or_24h` |
 | A1.1 members; guild-only `/ask` | T6, T10 | `test_ask_people.py::test_not_member_dm_one_line`; `test_ask_bot.py::test_command_guild_scoped_contexts_installs` |
 | A1.2 request needs link + Seerr user from the map | T6, T11 | `test_ask_people.py::test_seerr_user_from_identity_plex_id_only`, `::test_two_seerr_users_no_requests`; `test_ask_requests.py::test_typed_user_never_used` |
 | A1.3 flagged links | T6, T11 | `test_ask_people.py::test_any_flag_counts_unlinked[not_me, held, seerr_conflict]`; `test_ask_requests.py::test_flag_set_after_answer_refused_at_confirm` |

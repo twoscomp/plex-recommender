@@ -152,7 +152,8 @@ def test_user_requests_filtered_by_link():
     f = FakeSeerr(answer(200, {"pageInfo": {"results": 4}, "results": rows}))
     got = f.client().user_requests(12, take=10)
     assert [r["id"] for r in got] == [501, 502]
-    assert got[1] == {"id": 502, "status": 1, "media_type": "tv", "tmdb_id": 8001, "media_status": 2, "seasons": [1, 2]}
+    assert got[1] == {"id": 502, "status": 1, "media_type": "tv", "tmdb_id": 8001, "media_status": 2, "seasons": [1, 2],
+                      "created_at": None}
     assert all("email" not in str(r) for r in got)
     s = f.seen[0]
     assert s["params"] == {"requestedBy": "12", "take": "10", "sort": "added", "filter": "all"}
@@ -232,9 +233,15 @@ def test_reads_send_the_key_and_requests_read_acts_as_the_user():
     assert f.seen[0]["headers"]["x-api-user"] == "12"
 
 
-@pytest.mark.parametrize("body", [[], None, {"results": None}, {"results": "x"}, {}, {"results": [None, 3, "a"]}])
-def test_user_requests_tolerates_odd_bodies(body):
-    assert FakeSeerr(answer(200, body)).client().user_requests(12) == []
+@pytest.mark.parametrize("body", [[], None, {"results": None}, {"results": "x"}, {}])
+def test_user_requests_odd_shape_raises(body):
+    """A changed shape is never read as "no requests" (the follow-up would give up on every row; T12 review)."""
+    with pytest.raises(ApiError):
+        FakeSeerr(answer(200, body)).client().user_requests(12)
+
+
+def test_user_requests_skips_junk_rows():
+    assert FakeSeerr(answer(200, {"results": [None, 3, "a"]})).client().user_requests(12) == []
 
 
 @pytest.mark.parametrize("uid", [None, 0, -1, "12", True])

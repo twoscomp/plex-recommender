@@ -354,3 +354,38 @@ Fixes: at Confirm a show is filed with only the seasons both confirmed and still
 `uv run pytest -q`: **2957 passed, 1 xfailed** (246 s).
 
 T11 second re-check fix (a retried DM confirm is a message): full suite **2958 passed, 1 xfailed** (256 s).
+
+
+## T12 (alerts, follow-up reconcile, pruning) - tester first pass, 2026-12-04
+
+Result: PASS, with one source bug (strict xfail).
+Suite: 2994 passed, 2 xfailed (command: uv run pytest -q, 260 s). One xfail is T12's new one, the other was already in the suite.
+
+Existing T12 tests in tests/test_ask_followup.py (outage no sticky, attach failure sticky clear/24 h, model down, no ids, prune daily, reconcile, 120 days, loop age) all pass. Added to tests/test_ask_followup.py:
+- test_sticky_held_24h_from_the_last_failure: a later failure moves the 24 h clock; clears exactly 24 h after the last.
+- test_several_failures_in_one_confirm_make_one_condition: five marks, one kv row, one problem line.
+- test_two_titles_failing_in_one_confirm_one_problem_line: through the service, two titles both 401, two audit rows, one sticky, one line.
+- test_corrupt_sticky_value_does_not_break_healthz (7 values): not json, list, null, string, `{"at": null}`, `{}` pass; `{"at": "soon"}` is the xfail (bug 1).
+- test_sticky_text_has_no_reason_or_ids.
+- test_reconcile_status_mapping (statuses 1, 2, 3, 4, 5, None): 2/5 filed_approved, 3 refused/"refused", others filed_pending; request id stored.
+- test_same_tmdb_different_media_type_not_matched: a tv request with the same tmdb id doesn't match a movie row; after 24 h the row fails.
+- test_reconcile_with_db_busy_leaves_rows_and_next_pass_finishes and test_reconcile_busy_read_connection_second_writer (real lock from a second connection): row stays `unknown`, a later pass finishes it.
+- test_reconcile_several_seerr_users_each_read_once_and_not_crossed: one read per Seerr user; user 12's request doesn't satisfy user 13's row.
+- test_one_users_seerr_read_failing_does_not_block_other_users.
+- test_reconcile_ignores_other_outcomes; test_malformed_seerr_request_id_is_stored_as_null.
+
+Source bugs (not fixed):
+1. src/recommender/console/health.py:130 (`Health.check`): `float(ask.get("at") or 0)` is unguarded. A sticky whose `at` is a non-numeric string raises ValueError out of /healthz. `_kv` already tolerates non-dict and invalid JSON, so only this shape slips through. Unlikely in practice (only our code writes the key). Fix: guard the conversion. Test: `test_corrupt_sticky_value_does_not_break_healthz[{"at": "soon"}]` (strict xfail; remove the mark after the fix).
+
+Notes (not failures):
+- `reconcile` lets a busy `write_now` (5 s) raise out of the pass, leaving later rows for the next pass (6 h); the supervisor records a failed pass.
+- The reconcile reads only the newest 50 requests per user (`take=50`); a row whose request is older than that would be marked failed after 24 h though it exists. Unlikely; not tested.
+- The sticky is cleared only by a successful filing; otherwise it ends after the 24 h hold (by design).
+
+### T12 re-check (main session, after review and tester findings)
+
+Fixes: reconcile matches only a request created at or after the attempt (2 min skew), covering the seasons sent, and not already recorded on another row (so an old request for the same title never marks a lost attempt as filed); Seerr status 4 → `failed`/`seerr_failed`, 5 → approved; `user_requests` returns `created_at` and raises on a changed shape (never "no requests"); the /healthz condition keeps the affected Seerr users in kv (never in the text) and clears only when each has filed again and the last failure is 15+ min old (the 60 s heartbeat sees the 503), else 24 h after the last failure (plan §2.9 updated); the clear is queued in order with the mark; sticky writes never raise into the confirm; a corrupt sticky time doesn't break /healthz (tester's strict xfail, mark removed); main.py docstring. Tests: fake Seerr requests carry `created_at`; the review's missing tests added (older request never matches, TV seasons coverage, each id once, changed shape raises, another user's or a too-early success doesn't clear, permission + success in one confirm still alerts, POST timeout/504 no sticky, busy write raises vs Seerr down doesn't).
+
+`uv run pytest -q`: **3004 passed, 1 xfailed** (264 s).
+
+T12 re-check fixes (stall on missing Seerr dates; naive dates as UTC; literal date asserts): full suite **3007 passed, 1 xfailed** (258 s).

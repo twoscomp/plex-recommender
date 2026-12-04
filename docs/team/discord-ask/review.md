@@ -143,3 +143,15 @@ Carried forward (tasks.md): T11 keeps `open_confirm`'s refusal of picks without 
 **Re-check: PASS** with one minor (a retried DM's confirm was private). Fixed; **second re-check: PASS.**
 
 Carried forward (tasks.md): T12's `seerr_problem` sticky and reconcile of old `filing` rows must land before the T14 deploy.
+
+## T12: alerts, follow-up and pruning
+
+**First pass: CHANGES REQUESTED** (reviewer, Opus)
+- [major] reconcile took any earlier request for the same title (old seasons, a deleted movie re-requested, an old decline), so a lost attempt could be recorded as filed with another request's id. Fixed: created at or after the attempt, covering the seasons sent, each id once.
+- [major] a success seconds after a failure (even another user's) cleared the sticky before the 60 s heartbeat saw it, so "the owner has been told" was false. Fixed: only the affected users' own filings clear it, after a 15 min minimum hold; 24 h from the last failure otherwise.
+- [minor] a queued mark vs a skipped clear; sticky writes could raise into the confirm; a changed request-list shape read as "none"; status 4; the main.py docstring. All fixed.
+- Tester: a corrupt sticky time broke /healthz (strict xfail). Fixed; mark removed.
+
+**Re-check: PASS** with minors (missing Seerr dates gave up instead of stalling; naive timestamps; a docstring; a vacuous assertion; a misnamed test). Fixed. **Second re-check: PASS** with one test minor (date tests that couldn't fail). Fixed; **third re-check: PASS.**
+
+Carried forward (tasks.md): the T13 page labels the new reasons and counts rows still `unknown`.

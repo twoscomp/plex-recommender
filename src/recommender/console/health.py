@@ -14,6 +14,11 @@ for the length of an outage and clears by itself when it's over (G3: one alert p
 - feedback writes are stuck or were lost (`FeedbackStore.problems`).
 - the explainer (only when it's on): its batch pass hasn't completed for 30 minutes, or its worker failed 3
   passes in a row (both failures on our side; a model being down is never a condition, pick-explainer G2).
+- discord-ask: a request couldn't be filed as the asker's Seerr user (401, a different requester, a permission
+  refusal): held until each affected Seerr user files one again at least 15 min after the last failure, or 24 h
+  after the last failure (a kv sticky); the follow-up loop hasn't
+  completed for 26 hours. Seerr being down and the model not answering are never conditions (Seerr has its own
+  monitor; owner decision 2026-12-03).
 
 Without a bot token Discord is "off", which is healthy. Problem texts carry counts, never IDs.
 """
@@ -33,6 +38,9 @@ from .supervisor import Supervisor
 
 IDENTITY_STALE_S = 3 * 3600
 DIGEST_FAILED_KEY = "health_digest_failed"
+ASK_SEERR_KEY = "health_ask_seerr"
+ASK_SEERR_HOLD_S = 24 * 3600
+ASK_SEERR_MIN_HOLD_S = 15 * 60       # a success clears only after this, so the 60 s heartbeat sees the 503
 LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a problem
                 "kids_refresh": 13 * 3600,   # two 6-hourly refreshes missed: the kids list is going stale
                 "dm_send": 30 * 60,          # DMs stuck (only when the bot token is set)
@@ -40,9 +48,49 @@ LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a p
                 "digest_edit": 30 * 60,      # the edit pass itself failing (DB-level); Discord errors use the sticky
                 "digest_status": 3 * 3600,   # Plex unreachable for hours: statuses and links go stale
                 # the explainer's batch never calls the model, so a lasting failure is ours, not a model being down
-                "explain_batch": 30 * 60}
+                "explain_batch": 30 * 60,
+                "ask_followup": 26 * 3600}  # discord-ask: reconciling requests whose outcome isn't known
 EXPLAIN_WORK_MAX_FAILURES = 3   # explain_work raises only after units fail on our side; an age can't work (one
                                 # pass may drain for hours), so its repeated failures are the signal
+
+
+def _ask_seerr(conn: sqlite3.Connection) -> dict:
+    row = conn.execute("SELECT value FROM kv WHERE key = ?", (ASK_SEERR_KEY,)).fetchone()
+    try:
+        v = json.loads(row[0]) if row else {}
+    except ValueError:
+        v = {}
+    return v if isinstance(v, dict) else {}
+
+
+def mark_ask_seerr(conn: sqlite3.Connection, reason: str, at: float, seerr_user_id: int) -> None:
+    """discord-ask: a request couldn't be filed as the asker (inside a write). Held 24 h from the last failure. The
+    Seerr users it happened to are kept in kv (never in the /healthz text) so only their own success clears it."""
+    v = _ask_seerr(conn)
+    users = sorted({int(u) for u in v.get("users") or [] if isinstance(u, int)} | {int(seerr_user_id)})
+    kv_set(conn, ASK_SEERR_KEY, json.dumps({"at": at, "reason": reason[:40], "users": users}))
+
+
+def clear_ask_seerr(conn: sqlite3.Connection, seerr_user_id: int, now: float) -> bool:
+    """A request filed by `seerr_user_id`: clears the condition when every affected user has since filed one and the
+    last failure is at least ASK_SEERR_MIN_HOLD_S old (plan §2.9, T12 review). Runs inside a write, so a queued mark
+    and this clear apply in order."""
+    v = _ask_seerr(conn)
+    if not v:
+        return False
+    users = [u for u in v.get("users") or [] if u != seerr_user_id]
+    if users:
+        kv_set(conn, ASK_SEERR_KEY, json.dumps({**v, "users": users}))
+        return False
+    try:
+        at = float(v.get("at") or 0)
+    except (TypeError, ValueError):
+        at = 0.0
+    if now - at < ASK_SEERR_MIN_HOLD_S:
+        kv_set(conn, ASK_SEERR_KEY, json.dumps({**v, "users": []}))   # cleared by the next pass after the hold
+        return False
+    conn.execute("DELETE FROM kv WHERE key = ?", (ASK_SEERR_KEY,))
+    return True
 
 
 def mark_digest_failed(conn: sqlite3.Connection, detail: str, at: float) -> None:
@@ -110,6 +158,16 @@ class Health:
             problems.append(f"db: {type(e).__name__}")
         if self.bot is not None:
             problems += self.bot.problems()
+        ask = self._kv(ASK_SEERR_KEY)
+        try:
+            age = self.clock() - float((ask or {}).get("at") or 0)
+        except (TypeError, ValueError):                 # a corrupt value: report it rather than break /healthz
+            age = 0.0
+        users_left = (ask or {}).get("users")
+        resolved = isinstance(users_left, list) and not users_left and age >= ASK_SEERR_MIN_HOLD_S
+        if ask and age < ASK_SEERR_HOLD_S and not resolved:
+            problems.append("ask: a request couldn't be filed as the asker's Seerr user (check the Seerr key and "
+                            "that user's account; see /ask)")
         if self._kv(DIGEST_FAILED_KEY):                    # details stay in run_followup and the report:
             problems.append("digest: not posted, failed, or edits failing (see the console)")   # no ids here
         problems += self._loop_problems()
