@@ -54,3 +54,28 @@ ssh nuc8-2 'cd ~/plex-recommender && git pull && docker build -t plex-recommende
 **Don't tag `:latest`.** Until the engine deploy in console-feedback T17, the engine service runs today's
 `:latest` and must not change (owner decision P-2); retagging it would swap the engine's code at its next
 restart. From T17 on, both services pin an explicit `<sha>` in `media.yaml`.
+
+## Discord: ask the bot (discord-ask)
+
+Anyone in the twosclub Discord server can DM the bot or use `/ask` (replies only they can see) for recommendations, catch-up lists ("what do I need to watch before Avengers: Doomsday?"), "is X on Plex?", "request X" and "my requests". Linked viewers can request titles: the bot files them in Seerr **as that viewer's own Seerr user** (admin key + `X-Api-User`), with their own quota and auto-approve, only after they press **Confirm**. Spec and plan: `docs/team/discord-ask/`.
+
+Rules that hold everywhere:
+- Only `home-ai` is called (no fallback model in our code), and the model never decides anything: who asks, whose Seerr account, the quota and what can be requested come from code and data. Every title shown is one real TMDB entry; names that don't match are dropped and counted.
+- No bot caps on requests: Seerr's quota is the limit (owner decision). Question limits: `ask.per_10min`, `ask.per_day` (`ask.owner_per_day` for `ask.owner_plex_ids`), and `ask.model_calls_per_day` across the server on the shared LiteLLM key.
+- Replies aren't post-watch DMs: no allowlist, quiet hours or cap apply. A text reply to a post-watch DM is a question too.
+
+Config (`ask:` in `config.yaml`; every key with its default is in `config.example.yaml`):
+- **Switches:** `ask.enabled` (the whole feature; off, DMs and `/ask` answer "The ask feature is off right now") and `ask.requests_enabled` (answers stay, no request buttons). Both are read at every click, but a change needs a console restart: `docker service update --force media_plex-recommender-console`. `ask.allow_discord_ids` is the brake (empty = everyone in the server).
+- The engine ignores `ask:` today. Once an engine image with this config class ships, a bad `ask:` value stops the engine loading too, as with `explain:`.
+
+Registering `/ask` (once per deploy, never at start; one guild, never global):
+
+```bash
+docker exec <console task> recommender ask-commands --list     # what the guild has
+docker exec <console task> recommender ask-commands --sync     # register /ask
+docker exec <console task> recommender ask-commands --remove   # take it away
+```
+
+A 403 means the bot lacks the `applications.commands` scope in the server: re-authorise it with `scope=bot applications.commands`.
+
+The owner's view is the console page **/ask**: weekly numbers (K2 titles matched, K4 Wrong? rate, K6 answer times, K7 people), the questions (text kept 30 days) and every request with its outcome. `/healthz` turns red when a request couldn't be filed as the asker's Seerr user (held 24 h, or until that user files again 15+ minutes later). Look at K2 and K4 on /ask 2 and 4 weeks after the deploy (dates in `docs/team/discord-ask/tasks.md` T14).
