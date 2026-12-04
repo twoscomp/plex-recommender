@@ -231,3 +231,32 @@ Fixes: the parse prompt asks for the full official title the question means ("be
 `uv run pytest -q`: **2671 passed, 1 xfailed** (240 s).
 
 T7 second re-check fixes (whitespace and emphasis in multi-word names; prompt wording; `list(names)`): model, injection and explainer-client tests 130 passed.
+
+
+## T8 (answer builder): first pass, 2026-12-03
+
+Task: T8    Date: 2026-12-03    Result: PASS (one source gap, pinned as a strict xfail)
+Suite: 2726 passed, 2 xfailed (command: uv run pytest -q, 242 s). The other xfail was already in the suite.
+
+The T8 named tests already existed and pass. Added to tests/test_ask_answer.py (13 tests):
+- test_seerr_partly_answering_is_unknown_not_here_and_no_controls: one of several Seerr pages 503s: SEERR_DOWN, every shown row status None ("unknown" in title_rows), no controls (A7.6).
+- test_header_status_when_seerr_down: header.seerr is None, not "not_here"; new-title warning still shown.
+- test_deadline_exhausted_in_resolution_drops_late_names_keeps_fast: a suggestion that blocks past the deadline is dropped and counted, the fast one is kept.
+- test_deadline_already_past_gives_retryable_not_crash: expired deadline gives no_model (retry) or an answer, never an exception.
+- test_list_with_no_target_and_no_franchise_is_a_recommendation, test_franchise_only_list (whole collection, no header, no target, no new warning), test_franchise_only_list_unknown_franchise_model_down (no_model, retry).
+- test_recommend_media_any_mixes_movies_and_shows (payload media "any"), test_recommend_empty_suggest_list_is_answered_without_crash (only history-sourced rows), test_list_empty_suggest_keeps_collection_rows (no model group, no model label).
+- test_my_requests_skips_titles_tmdb_does_not_know, test_my_requests_seerr_down_says_so, and the xfail below.
+
+Source gap (src/recommender/ask/answer.py `_my_requests`, not fixed by me; strict xfail `test_my_requests_all_unknown_titles_is_not_a_blank_answer`, remove the mark when fixed):
+1. When Seerr returns requests but TMDB knows none of the titles (`title_of` returns None for each), the answer has no rows, no text and no lines: an empty reply. Fall back to NO_REQUESTS or a line such as "couldn't look up your requests" when nothing was shown.
+
+Checked and fine: partial Seerr failure never produces "Not here" or controls; header.seerr stays None when Seerr is down; deadline expiry inside resolution drops late names without raising; franchise-only lists use the full collection; a list with neither target nor franchise falls to recommend; my-requests with Seerr down gives SEERR_DOWN.
+Observation (not a failure): a franchise-only list whose collection resolves to nothing and where the model is down returns no_model (retry), which is reasonable.
+
+### T8 re-check (main session, after review and tester findings)
+
+Fixes (answer.py rewritten): model costs kept in a meter across steps, also when TMDB fails mid-answer (`tmdb_down` with `model_calls` 2); NOT_FOUND on the parse path is generic (never the model's text); a list's target is the first row (source `target`, requestable, drawn as the header, never in the groups); the cut keeps the model's own order and only the shown model rows are drawn in release order; recommend groups "On Plex now" / "Not on Plex yet" keep the on-Plex-first order with per-row source labels; pending futures cancelled, late names counted as `unchecked` (own line), Seerr gets at least 3 s; the header status comes from the target row (one Seerr wait); Watch links cleared when Seerr is partly down; `too_long` handled; an unresolved list target says so (TMDB-free line); my-requests maps deleted/blocklisted media and never returns a blank answer (tester's strict xfail, mark removed); NEW_TITLE_TV for shows; the quota line per side with "no limit on …"; recommend respects `media`. Tests updated to the new design and the review's missing tests added (incl. the injection check that the quota is read for the asker's own Seerr id).
+
+`uv run pytest -q`: **2738 passed, 1 xfailed** (242 s).
+
+T8 second re-check fixes (A6.7 quota wording; new-show wording, groups order and selectable target tests): answer tests 59 passed.

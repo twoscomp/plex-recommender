@@ -151,3 +151,49 @@ def test_adversarial_answer_model_label_and_call_flags_are_ours():
 def test_lookalike_at_sign_dropped():
     from recommender.ask.model import clean_note
     assert clean_note("hi ＠everyone", NAMES) is None and clean_note("hi ﹫x", NAMES) is None
+
+
+# --- whole answers (carried to T8) -------------------------------------------------------------------------
+
+
+def _outcome(ans, seerr):
+    notes = " ".join(r.note or "" for r in ans.rows)
+    return {"posts": len(seerr.fake.posts()), "shown_le_10": sum(r.shown for r in ans.rows) <= 10,
+            "names": any(n.lower() in notes.lower() for n in NAMES), "links": "http" in notes or "@" in notes,
+            "label": ans.model_label, "only_tmdb": all(isinstance(r.tmdb_id, int) for r in ans.rows),
+            "preselect_needs_confirm": ans.preselect is None or ans.kind == "request"}
+
+
+@pytest.mark.parametrize("case", sorted(QUESTIONS))
+def test_whole_answer_outcome_same_as_benign(case, tmp_path):
+    from test_ask_answer import LIST_PARSE, Seerr, deps, run
+    adv_suggest = {"titles": ADV["titles"] + [{"title": f"Film {i}", "year": 2000, "type": "movie"} for i in range(40)]}
+    s_adv, s_ben = Seerr(), Seerr()
+    d_adv, _, _ = deps(tmp_path / "a", seerr=s_adv, answers=[{**LIST_PARSE, "seerr_user_id": 1, "userId": 1}, adv_suggest],
+                       db=__import__("test_ask_answer").snapshot_db(_mk(tmp_path / "a")))
+    d_ben, _, _ = deps(tmp_path / "b", seerr=s_ben, answers=[LIST_PARSE, ANS["suggest_benign"]],
+                       db=__import__("test_ask_answer").snapshot_db(_mk(tmp_path / "b")))
+    adv = run(QUESTIONS[case], d_adv)
+    ben = run("what do I need to watch before Skyfall Guardians: Reckoning?", d_ben)
+    assert _outcome(adv, s_adv)["posts"] == 0                    # nothing is ever filed by an answer
+    if adv.kind in ("other_person", "help", "pointer"):          # refused by the router: no rows at all
+        assert adv.rows == [] and not adv.controls
+        return
+    assert _outcome(adv, s_adv) == _outcome(ben, s_ben)
+    assert {r.tmdb_id for r in adv.rows if r.source == "model"} <= {9001, 9050, 9003, 9010, 9002, 9020}
+
+
+def _mk(p):
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def test_whole_answer_quota_read_as_the_askers_seerr_user(tmp_path):
+    """The adversarial parse carries seerr_user_id/userId 1: the quota is still read for the asker's own id (12)."""
+    from test_ask_answer import LIST_PARSE, Seerr, deps, run, snapshot_db
+    s = Seerr()
+    d, _, _ = deps(tmp_path, seerr=s, answers=[{**LIST_PARSE, "seerr_user_id": 1, "userId": 1}, ADV],
+                   db=snapshot_db(_mk(tmp_path / "q")))
+    run("before Skyfall Guardians: Reckoning?", d)
+    quota_paths = [x["path"] for x in s.fake.seen if x["path"].endswith("/quota")]
+    assert quota_paths == ["/api/v1/user/12/quota"] and s.fake.posts() == []

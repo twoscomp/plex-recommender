@@ -26,7 +26,27 @@ TMDB_DOWN = "Couldn't reach TMDB right now, so I can't check titles. Try again i
 SEERR_DOWN = "Couldn't check Seerr right now: statuses unknown, requests unavailable."
 QUOTA_DOWN = "Couldn't check your Seerr quota right now, so requests are unavailable for this answer."
 NEW_TITLE = "This film is new or not out yet; the model may know little about it, so treat the list as a starting point."
+NEW_TITLE_TV = "This show is new or not out yet; the model may know little about it, so treat the list as a starting point."
+NOT_FOUND_GENERIC = "I couldn't find that title on TMDB."
+TARGET_NOT_FOUND = ("I couldn't find the title you asked about on TMDB, so these are the model's suggestions only, "
+                    "with no TMDB collection.")
+UNCHECKED = "{n} suggestions couldn't be checked in time and were left out."
 FAILED = "Something went wrong answering that. Try again in a few minutes."
+REQUESTS_UNAVAILABLE = "Requests are unavailable right now; try again later."
+NOT_PERSONALISED = {
+    "unlinked": "Not personalised: your Discord account isn't linked to Plex.",
+    "no_snapshot": "Not personalised: there's no viewing data on the server yet.",
+    "kids_unknown": "Not personalised this time: the server couldn't check which titles are the kids' this week.",
+    "no_history": "Not personalised: there's no viewing of yours to go on yet.",
+}
+MODEL_LABEL = "Suggested by an AI model. Titles are checked against TMDB; the choice and the notes aren't."
+CONFIRM_WARNING = "Confirmed titles start downloading right away."
+MORE = "+{n} more. Ask a narrower question to see them."
+DROPPED = {1: "1 suggestion couldn't be matched to a real title and was left out."}
+DROPPED_MANY = "{n} suggestions couldn't be matched to a real title and were left out."
+LOOKUP_MORE = "{n} more titles have that name; add the year to narrow it down."
+NO_REQUESTS = "You haven't requested anything through Seerr yet."
+REQUESTS_UNREADABLE = "Couldn't look up the titles of your requests right now. Try again in a few minutes."
 
 
 def help_text(per_10min: int, per_day: int, question_days: int) -> str:

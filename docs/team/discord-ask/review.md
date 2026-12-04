@@ -92,3 +92,18 @@ Carried forward (tasks.md): T8 tries `Routed.alts` in order and uses the parse c
 **Re-check: PASS** with two minors (multi-word names split by whitespace or emphasis before the early check; "never invent a target the question doesn't name" contradicting the Doomsday rule). Fixed. **Second re-check: PASS** (note: `clean_note` takes `list(names)`, done).
 
 Carried forward (tasks.md): T8 owns the multi-viewer prompt test and whole-answer injection outcomes; retry a target lookup without the model's year when the asker gave none; `Call.made` counts toward `model_calls`.
+
+## T8: answer builder
+
+**First pass: CHANGES REQUESTED** (reviewer, Opus). No breach of the hard rules (unchecked titles never "Not here"; controls only after status and quota reads; the model gets only the asker's data).
+- [major] model calls were lost when TMDB failed after them (the daily cap would under-count). Fixed: a meter stamped on every answer.
+- [major] the parse path's NOT_FOUND showed model-written text. Fixed: generic line.
+- [major] the list target had a status but wasn't a row, so it couldn't be requested. Fixed: the first row, source `target`, drawn as the header.
+- [major] the 10-title cut followed release order, hiding the model's newest picks. Fixed: cut in the model's order, draw by release date.
+- [major] recommend groups broke on-Plex-first. Fixed: "On Plex now" / "Not on Plex yet".
+- [minor] futures not cancelled and late names called unmatched; two Seerr waits; Watch links kept on partial failure; `too_long`; unresolved list target unexplained; my-requests statuses; TV wording; quota line; `media` ignored. All fixed.
+- Tester: my-requests blank when TMDB knows none of the titles (strict xfail). Fixed; mark removed.
+
+**Re-check: PASS** with one minor (A6.7's exact quota wording) and three missing tests. Fixed; **second re-check: PASS.**
+
+Carried forward (tasks.md): T10 reserves model calls for router lookups that can fall through; `resolved = len(rows)`; T9 renders the target row as the header, and `declined`/`blocked`/`requested`.

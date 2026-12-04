@@ -227,6 +227,15 @@ class Resolver:
                       collection_id=int(coll["id"]) if coll.get("id") else None, collection_name=coll.get("name"),
                       new=self._is_new(title.release_date))
 
+    def title_of(self, media_type: str, tmdb_id: int) -> Title | None:
+        """TMDB's title and year for an id (memory-cached), e.g. for a Seerr request row that has no title."""
+        if media_type not in ("movie", "tv"):
+            return None
+        d = self._get(f"/{media_type}/{int(tmdb_id)}")
+        if not d or d.get("adult"):
+            return None
+        return _title(d, media_type)
+
     def _is_new(self, release_date: str | None) -> bool:
         if release_date is None:
             return True                                   # no date yet: not out
