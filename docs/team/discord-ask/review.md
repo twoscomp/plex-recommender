@@ -183,3 +183,25 @@ Carried forward (tasks.md): the T13 page labels the new reasons and counts rows 
 ## T21–T22: clicks edit in place; owner-only #ask-log (2026-12-04)
 
 **First pass: CHANGES REQUESTED** (reviewer, Opus). Majors: a busy DB after a send made #ask-log repost the same batch every retry; `capped` questions (a temporary state) were posted and passed by the cursor; prune could delete any of the bot's messages in a mis-set channel (no check the channel isn't the public digest one); no test exercised the real `LayoutView.from_message`. Minors: send failures swallowed (no health signal), URLs not broken, a `pytest.skip` that could hide the Wrong? test, a hand-patched `asyncio.sleep`, the rebuilt views kept by discord.py's view store (accepted, documented). Tester: PASS, 10 tests, no source bugs. All fixed (memory cursors, HELD includes capped, channel validators + prune only `**#` plain-text bot lines, real round-trip test, raising sends + `ask_log` loop age, `render.safe`). **Re-check: PASS**; its two minors (no write on quiet passes; strip the digest id) fixed and **confirmed PASS**. Full suite 3201 passed, 1 xfailed.
+
+## T23 feedback lines (2026-12-04)
+
+Verdict (first pass): CHANGES REQUESTED
+Task: T23 (discord-ask T22 follow-up: feedback answers in #ask-log)
+Findings (most severe first):
+- [major] asklog.py (scope/privacy): digest answers would name responders in Discord, which console-feedback M6.11 rules out ("No responder names appear on the post or anywhere else in Discord"). The owner asked only for post-watch feedback. Drop digest, and record the DM override of spec line 261 in the change log.
+- [major] asklog.py (cursor correctness): `updated_at` is captured before a write that can busy-wait 30 s or be queued, so rows don't commit in `updated_at` order and a late commit can fall behind the cursor and never be logged. Fix: settle window plus skip while `store.pending() > 0`.
+- [major] store.py `save_answer`: re-clicking the same answer bumps `updated_at`, which produces a false "changed to" line. Fix: CASE keeps the old time when the answer didn't change.
+- [minor] Non-pick titles fall back to "movie tmdb N": use `clients.tmdb.cached_details` first.
+- [minor] `candidate` has no (media_type, tmdb_id) index, so a backlog means up to 200 scans a minute: cap f rows per pass, drop the candidate lookup.
+Missing tests: late commit older than cursor; same-answer re-click; fractional timestamp tie; restart from kv f cursor; digest answers not posted.
+Notes: cursor mechanics otherwise sound (repr round-trip, ties, `_later`, upgrade path, contiguous prefixes); read kv F once on restart; no import cycle; privacy otherwise OK.
+
+Fixes applied (main session): DM answers only (`source = 'dm'`); `SETTLE_S = 120` plus wait while a feedback write is queued; `save_answer` keeps `updated_at` on an identical re-click; title from cached TMDB details before seed/ask_title, candidate lookup dropped; `F_MAX = 50` per pass; kv F cursor seeded into memory once.
+
+Re-check: PASS
+Task: T23
+Findings:
+- [minor] src/recommender/feedback/store.py: the CASE in `save_answer` is covered only through tests/test_ask_log.py. Needs a unit test in tests/test_feedback_store.py covering both cases: the same answer at a later time keeps updated_at and still updates plex_user_id; a different answer moves updated_at and keeps created_at. Fixed: `test_save_answer_identical_reclick_keeps_time_change_moves_it`.
+Verified: digest answers excluded (and tested); settle window plus pending() pause close the late-commit gap (each test fails without its guard); save_answer's upsert semantics (plex_user_id still updates; digest dirty count unaffected); titles from cached_details; F_MAX 50 and the burst test; restart, float round-trip, ties, ask.enabled off; no import cycle.
+Notes (non-blocking): SETTLE_S 120 assumes writes aren't delayed more than ~90 s past their 30 s busy wait; pending() > 0 also pauses answer lines during unrelated queued writes (delay only); explain.py's "at" now shows when the answer was first given (arguably more correct).

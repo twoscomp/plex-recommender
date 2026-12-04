@@ -590,3 +590,18 @@ def test_retry_loop_uses_short_busy_wait(tmp_path, monkeypatch):
     import asyncio
     assert asyncio.run(sup.run_pass("feedback_retry")) is True
     assert seen == [1000]
+
+
+def test_save_answer_identical_reclick_keeps_time_change_moves_it(tmp_path):
+    """T23: the same answer again is no change (updated_at stays, plex_user_id still updates); a different answer
+    moves updated_at and keeps created_at."""
+    d = DB(tmp_path / "e.db")
+    kw = dict(source="dm", ref_id=1, rec_id=None, discord_user_id="100000000000000001", media_type="movie",
+              tmdb_id=603, season=0)
+    st.save_answer(d.conn, plex_user_id=None, answer="loved", now=100.0, **kw)
+    st.save_answer(d.conn, plex_user_id=501, answer="loved", now=200.0, **kw)
+    assert tuple(d.conn.execute("SELECT answer, plex_user_id, created_at, updated_at FROM feedback").fetchone()) == (
+        "loved", 501, 100.0, 100.0)
+    st.save_answer(d.conn, plex_user_id=501, answer="ok", now=300.0, **kw)
+    assert tuple(d.conn.execute("SELECT answer, created_at, updated_at FROM feedback").fetchone()) == ("ok", 100.0, 300.0)
+    assert d.conn.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 1

@@ -537,3 +537,25 @@ Observations (not failures)
 T21–T22 after review fixes (memory cursors, capped held, log channel validated, prune limited to log lines, send failures raise + ask_log loop age, URLs broken, real from_message round trip): full suite **3199 passed, 1 xfailed**.
 
 T21–T22 final: **3201 passed, 1 xfailed**.
+
+
+## T23 feedback lines    Date: 2026-12-04    Result: FAIL (1 source bug)
+Suite: 3214 passed, 1 failed, 1 xfailed (command: uv run pytest -q)
+
+New tests (tests/test_ask_log.py, bottom; the six earlier T23 tests are unchanged)
+- test_float_timestamp_round_trips_through_kv: 1800000000.123456 survives _fstr/_fcur and kv; no repeat; same-instant next id posts.
+- test_burst_larger_than_max_messages_catches_up_without_loss_or_duplication: 60 questions + 60 requests + 60 answers, long text, over several passes; <=5 messages per pass, each <=2000 chars, every id exactly once per table, cursors at the top.
+- test_busy_db_on_cursor_save_does_not_repost_feedback: failing write_now, memory cursor holds, no repost; a quiet pass later catches kv up.
+- test_restart_resumes_from_saved_feedback_cursor: new AskLog resumes from the kv f cursor, no repost, new answer posts.
+- test_reclicking_the_same_answer_via_save_answer: FAILS (see below).
+- test_changed_answer_via_save_answer_is_one_changed_line: real upsert with a different answer gives exactly one "changed to" line.
+- test_unlinked_viewer_missing_title_and_no_discord_id: NULL plex id and unknown plex id show "anonymous (not linked)"; missing title falls back to "<type> tmdb N"; no Discord id in text or kwargs.
+- test_ask_disabled_posts_nothing_and_writes_no_cursor: ask.enabled false posts nothing, no f cursor written.
+
+Failures
+- tests/test_ask_log.py::test_reclicking_the_same_answer_via_save_answer: the real `save_answer` (feedback/store.py:260-266) upserts `updated_at = excluded.updated_at` even when the answer is identical, so a re-click of the same button yields a second line "#f1 ... changed to **Loved it**", which is misleading (nothing changed). Cause: asklog.py:103 treats `updated_at > created_at` as "changed", and the source cannot tell a same-answer re-click apart. Fix options: in save_answer only bump updated_at when answer differs (`DO UPDATE ... WHERE answer != excluded.answer`; check other readers of updated_at first), or accept and drop the "changed to" wording for equal answers (needs the previous answer, which is not stored). The test is left failing on purpose; adjust it if the owner accepts the extra line.
+
+Untested: live Discord behaviour (fakes only).
+
+### T23 re-run after review fixes (main session, 2026-12-04)
+`uv run pytest -q`: 3218 passed, 1 xfailed (4 min 17 s). tests/test_ask_log.py 44 passed. The `save_answer` unit test added after the reviewer's re-check (tests/test_feedback_store.py) passes on its own.

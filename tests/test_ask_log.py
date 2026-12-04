@@ -398,3 +398,285 @@ def test_digest_check_ignores_stray_spaces():
     with pytest.raises(ValueError):
         Config.model_validate({**base, "ask": {"log_channel_id": "5"}, "discord": {"digest_channel_id": " 5 "}})
 
+
+
+# --- post-watch and digest answers (owner request 2026-12-04) -----------------------------------------------------
+from recommender.ask.asklog import F_KEY, SETTLE_S, feedback_entry  # noqa: E402
+
+S = SETTLE_S                      # answers are posted once settled: test rows are dated that much earlier
+
+
+def fb_row(db, answer="loved", source="dm", plex=501, created=NOW - 20, updated=None, rec_id=None, media_type="movie",
+           tmdb_id=603, season=0, ref_id=None, settled=True):
+    if settled:
+        created -= S
+        updated = updated - S if updated is not None else None
+    cur = db.conn.execute(
+        "INSERT INTO feedback (source, ref_id, rec_id, media_type, tmdb_id, season, discord_user_id, plex_user_id, answer,"
+        " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (source, ref_id if ref_id is not None else int(created), rec_id, media_type, tmdb_id, season, DISCORD_ID, plex,
+         answer, created, updated if updated is not None else created))
+    db.conn.commit()
+    return cur.lastrowid
+
+
+def seed_title(db, title="The Matrix", year=1999, tmdb_id=603, media_type="movie"):
+    db.conn.execute("INSERT INTO seed (run_id, lane, media_type, tmdb_id, title, year) VALUES (1, 'movies', ?, ?, ?, ?)",
+                    (media_type, tmdb_id, title, year))
+    db.conn.commit()
+
+
+def test_feedback_first_pass_no_backlog_then_new_answers(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    fb_row(db, created=NOW - 500)
+    run(lg.post_pass())
+    assert ch.sent == [] and kv_get(db.conn, F_KEY).endswith("|1")
+    seed_title(db)
+    f = fb_row(db)
+    run(lg.post_pass())
+    t = ch.sent[0]
+    assert f"**#f{f}**" in t and "viewer one" in t and "post-watch DM" in t and "The Matrix (1999)" in t
+    assert "**Loved it**" in t and "changed" not in t and DISCORD_ID not in t
+    run(lg.post_pass())
+    assert len(ch.sent) == 1                                   # posted once
+
+
+def test_changed_answer_gets_its_own_line(tmp_path):
+    lg, db, ch, clock = make(tmp_path)
+    run(lg.post_pass())
+    f = fb_row(db, answer="loved")
+    run(lg.post_pass())
+    db.conn.execute("UPDATE feedback SET answer = 'not_for_me', updated_at = ? WHERE id = ?", (NOW - 5 - S, f))
+    db.conn.commit()
+    run(lg.post_pass())
+    assert len(ch.sent) == 2 and "changed to **Not for me**" in ch.sent[1] and f"**#f{f}**" in ch.sent[1]
+
+
+def test_same_timestamp_ties_are_not_skipped(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    a = fb_row(db, created=NOW - 10)
+    run(lg.post_pass())
+    b = fb_row(db, created=NOW - 10, tmdb_id=604, ref_id=99)
+    run(lg.post_pass())
+    assert f"**#f{a}**" in ch.sent[0] and f"**#f{b}**" in ch.sent[1]
+
+
+def test_digest_answers_are_never_posted_but_dm_pick_and_tv_season_are(tmp_path):
+    """console-feedback M6.11: no responder names anywhere in Discord, so digest answers stay in the console."""
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    db.conn.execute("INSERT INTO run (id, started_at, kind, status) VALUES (1, ?, 'run', 'ok')", (NOW,))
+    db.conn.execute("INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, year, score, sources,"
+                    " features, added_at, status) VALUES (7, 1, 'tv', 'tv', 1399, 'Show <@123456789012345678>', 2011, 1,"
+                    " '[]', '{}', ?, 'added')", (NOW,))
+    db.conn.commit()
+    d = fb_row(db, source="digest", answer="want", rec_id=7, media_type="tv", tmdb_id=1399, season=2)
+    fb_row(db, answer="loved", plex=None, rec_id=7, media_type="tv", tmdb_id=1399, season=2, ref_id=4)
+    fb_row(db, answer="ok", tmdb_id=999, ref_id=5)                 # no title anywhere in the DB
+    run(lg.post_pass())
+    t = "\n".join(ch.sent)
+    assert f"**#f{d}**" not in t and "digest" not in t and "Want it" not in t
+    assert "anonymous (not linked)" in t and "S2 · pick" in t and "**Loved it**" in t
+    assert "<@123456789012345678>" not in t and "movie tmdb 999" in t and "**It was OK**" in t
+
+
+def test_title_from_cached_tmdb_details(tmp_path):
+    from recommender.clients.tmdb import Tmdb
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    db.conn.execute("INSERT INTO http_cache (key, body, fetched_at) VALUES (?, ?, ?)",
+                    (Tmdb.details_key("movie", 77), json.dumps({"title": "Cached *Film*", "release_date": "2004-05-01"}),
+                     NOW))
+    db.conn.commit()
+    fb_row(db, tmdb_id=77)
+    run(lg.post_pass())
+    assert "Cached \\*Film\\* (2004)" in ch.sent[0]
+
+
+def test_unsettled_answer_waits_and_a_late_commit_is_not_skipped(tmp_path):
+    """updated_at is taken before a write that may wait on a busy DB: a row committed after a newer one, with the
+    older time, must still be posted (finding 2 of the T23 review)."""
+    lg, db, ch, clock = make(tmp_path)
+    run(lg.post_pass())
+    b = fb_row(db, created=NOW - 5, settled=False, tmdb_id=2, ref_id=2)   # B committed first, time T+0.2
+    run(lg.post_pass())
+    assert ch.sent == []                                                   # not settled yet
+    a = fb_row(db, created=NOW - 6, settled=False, tmdb_id=1, ref_id=1)   # A commits late with the older time
+    clock["now"] += S
+    run(lg.post_pass())
+    t = "\n".join(ch.sent)
+    assert f"**#f{a}**" in t and f"**#f{b}**" in t and t.index(f"**#f{a}**") < t.index(f"**#f{b}**")
+
+
+def test_a_queued_feedback_write_pauses_the_answer_lines(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    fb_row(db)
+    lg.store.pending = lambda: 1
+    run(lg.post_pass())
+    assert ch.sent == []
+    lg.store.pending = lambda: 0
+    run(lg.post_pass())
+    assert len(ch.sent) == 1
+
+
+def test_existing_log_gains_feedback_cursor_without_backlog(tmp_path):
+    """Live upgrade: q/r cursors already saved, no f cursor. Old answers are not posted; new ones are."""
+    lg, db, ch, _ = make(tmp_path)
+    db.conn.execute("INSERT INTO kv (key, value) VALUES (?, '0'), (?, '0')", (Q_KEY, R_KEY))
+    db.conn.commit()
+    fb_row(db, created=NOW - 900)
+    run(lg.post_pass())
+    assert ch.sent == []
+    run(lg.post_pass())
+    assert ch.sent == [] and kv_get(db.conn, F_KEY) is not None
+    f = fb_row(db)
+    run(lg.post_pass())
+    assert len(ch.sent) == 1 and f"**#f{f}**" in ch.sent[0]
+
+
+def test_feedback_line_is_prunable_log_entry():
+    from recommender.ask.asklog import is_log_entry
+    line = feedback_entry({"id": 3, "source": "dm", "answer": "loved", "media_type": "movie", "season": 0,
+                           "rec_id": None, "created_at": NOW, "updated_at": NOW, "plex_user_id": 501}, "v", "T")
+    assert is_log_entry(SimpleNamespace(author=SimpleNamespace(id=1), content=line, components=[], embeds=[]), 1)
+
+
+# --- T23 edge cases ------------------------------------------------------------------------------------------------
+import re  # noqa: E402
+
+from recommender.ask.asklog import MAX_MESSAGES, _fcur, _fstr  # noqa: E402
+from recommender.feedback.store import save_answer  # noqa: E402
+
+
+def test_float_timestamp_round_trips_through_kv(tmp_path):
+    ts = 1800000000.123456
+    assert _fcur(_fstr((ts, 7))) == (ts, 7)
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    a = fb_row(db, created=ts, settled=False)
+    lg.clock = lambda: ts + S
+    run(lg.post_pass())
+    assert len(ch.sent) == 1 and kv_get(db.conn, F_KEY) == f"{ts!r}|{a}"
+    run(lg.post_pass())
+    assert len(ch.sent) == 1                                   # exact float comparison: no repeat
+    b = fb_row(db, created=ts, tmdb_id=1, ref_id=77, settled=False)   # same instant, next id
+    run(lg.post_pass())
+    assert len(ch.sent) == 2 and f"**#f{b}**" in ch.sent[1] and f"**#f{a}**" not in ch.sent[1]
+
+
+def test_burst_larger_than_max_messages_catches_up_without_loss_or_duplication(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    n = 60
+    for i in range(n):
+        a = ask_row(db, question="q" * 280)
+        request_row(db, a, title="T" * 150)
+        fb_row(db, created=NOW - 100 + i * 0.5, tmdb_id=1000 + i, ref_id=1000 + i)
+    for _ in range(20):
+        before = len(ch.sent)
+        run(lg.post_pass())
+        assert len(ch.sent) - before <= MAX_MESSAGES
+        if len(ch.sent) == before:
+            break
+    text = "\n".join(ch.sent)
+    assert len(ch.sent) > MAX_MESSAGES                        # it really did take several passes
+    assert all(len(m) <= 2000 for m in ch.sent)
+    ids = re.findall(r"\*\*#(f?\d+)\*\*", text)
+    qs = [i for i in ids if not i.startswith("f")]
+    fs = [i for i in ids if i.startswith("f")]
+    assert len(fs) == n and len(set(fs)) == n
+    assert len(qs) == 2 * n                                    # n questions + n requests (same ask ids)
+    assert sorted(set(qs), key=int) == [str(i) for i in range(1, n + 1)]
+    assert all(qs.count(str(i)) == 2 for i in range(1, n + 1))
+    assert kv_get(db.conn, Q_KEY) == str(n) and kv_get(db.conn, R_KEY) == "60" and kv_get(db.conn, F_KEY).endswith(f"|{n}")
+
+
+def test_busy_db_on_cursor_save_does_not_repost_feedback(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    real = lg.store.write_now
+    lg.store.write_now = lambda fn, busy_ms=None: (_ for _ in ()).throw(RuntimeError("database is locked"))
+    f = fb_row(db)
+    run(lg.post_pass())
+    assert len(ch.sent) == 1 and f"**#f{f}**" in ch.sent[0]
+    run(lg.post_pass())
+    run(lg.post_pass())
+    assert len(ch.sent) == 1                                   # memory cursor holds
+    assert kv_get(db.conn, F_KEY).endswith("|0")               # kv still behind (the first-pass value)
+    lg.store.write_now = real
+    run(lg.post_pass())                                        # quiet pass catches kv up
+    assert len(ch.sent) == 1 and kv_get(db.conn, F_KEY).endswith(f"|{f}")
+    g = fb_row(db, tmdb_id=2, ref_id=2)
+    run(lg.post_pass())
+    assert len(ch.sent) == 2 and f"**#f{g}**" in ch.sent[1]
+
+
+def test_restart_resumes_from_saved_feedback_cursor(tmp_path):
+    lg, db, ch, clock = make(tmp_path)
+    run(lg.post_pass())
+    a = fb_row(db)
+    run(lg.post_pass())
+    assert len(ch.sent) == 1
+    lg2 = AskLog(db=db, store=FeedbackStore(db), cfg=lg.cfg, holder=lg.holder, clock=lambda: clock["now"])
+    run(lg2.post_pass())
+    assert len(ch.sent) == 1                                   # nothing reposted after a restart
+    b = fb_row(db, tmdb_id=2, ref_id=2, created=NOW - 3)
+    run(lg2.post_pass())
+    assert len(ch.sent) == 2 and f"**#f{b}**" in ch.sent[1] and f"**#f{a}**" not in ch.sent[1]
+
+
+def test_reclicking_the_same_answer_via_save_answer(tmp_path):
+    """An identical re-click keeps updated_at (save_answer), so the log posts nothing for it."""
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    kw = dict(source="dm", ref_id=9, rec_id=None, discord_user_id=DISCORD_ID, plex_user_id=501, answer="loved",
+              media_type="movie", tmdb_id=603, season=0)
+    save_answer(db.conn, now=NOW - 30 - S, **kw)
+    db.conn.commit()
+    run(lg.post_pass())
+    assert len(ch.sent) == 1 and "changed" not in ch.sent[0]
+    save_answer(db.conn, now=NOW - 20 - S, **kw)               # identical answer again
+    db.conn.commit()
+    assert db.conn.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 1
+    assert db.conn.execute("SELECT updated_at FROM feedback").fetchone()[0] == NOW - 30 - S
+    run(lg.post_pass())
+    # an unchanged re-click must not log a misleading "changed to" line
+    assert len(ch.sent) == 1, f"spurious line for an identical re-click: {ch.sent[1:]}"
+
+
+def test_changed_answer_via_save_answer_is_one_changed_line(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    kw = dict(source="dm", ref_id=9, rec_id=None, discord_user_id=DISCORD_ID, plex_user_id=501,
+              media_type="movie", tmdb_id=603, season=0)
+    save_answer(db.conn, now=NOW - 30 - S, answer="loved", **kw)
+    db.conn.commit()
+    run(lg.post_pass())
+    save_answer(db.conn, now=NOW - 20 - S, answer="ok", **kw)
+    db.conn.commit()
+    run(lg.post_pass())
+    run(lg.post_pass())
+    assert len(ch.sent) == 2 and "changed to **It was OK**" in ch.sent[1]
+
+
+def test_unlinked_viewer_missing_title_and_no_discord_id(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    fb_row(db, plex=None, tmdb_id=424242, media_type=None)
+    fb_row(db, plex=999, tmdb_id=4, ref_id=4)                  # plex id with no identity row
+    run(lg.post_pass())
+    t = ch.sent[0]
+    assert t.count("anonymous (not linked)") == 2
+    assert "title tmdb 424242" in t and "movie tmdb 4" in t
+    assert DISCORD_ID not in t and all(DISCORD_ID not in str(kw) for kw in ch.kw)
+
+
+def test_ask_disabled_posts_nothing_and_writes_no_cursor(tmp_path):
+    lg, db, ch, _ = make(tmp_path, enabled=False)
+    fb_row(db)
+    run(lg.post_pass())
+    fb_row(db, tmdb_id=2, ref_id=2)
+    run(lg.post_pass())
+    assert ch.sent == [] and kv_get(db.conn, F_KEY) is None

@@ -262,7 +262,9 @@ def save_answer(conn: sqlite3.Connection, *, source: str, ref_id: int, rec_id: i
         " plex_user_id, answer, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         " ON CONFLICT (source, ref_id, IFNULL(rec_id, 0), discord_user_id)"
         " DO UPDATE SET answer = excluded.answer, plex_user_id = excluded.plex_user_id,"
-        " updated_at = excluded.updated_at",
+        # the same answer clicked again is no change: its time stays (the owner log's "changed to", explain's "at")
+        " updated_at = CASE WHEN feedback.answer = excluded.answer THEN feedback.updated_at"
+        " ELSE excluded.updated_at END",
         (source, ref_id, rec_id, media_type, tmdb_id, season, discord_user_id, plex_user_id, answer, now, now))
 
 

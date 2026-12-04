@@ -80,6 +80,8 @@ when a new class of bug gets past the first review.
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.
 - [ ] Windows/cursors move only after success.
+- [ ] A cursor on a timestamp column assumes rows commit in timestamp order. Check where the time is taken: a value captured before a busy wait or a retry queue can commit later than a newer row. Read only rows older than a settle window, and pause while writes are queued (T23).
+- [ ] An upsert that sets `updated_at` unconditionally turns a no-op re-click into a "change". Keep the old time when nothing changed (`CASE WHEN old = new`) wherever `updated_at` drives a label or a cursor (T23).
 - [ ] Time: `now` injected; America/Chicago wall clock for quiet hours (DST); real clock where the code uses one (cache age).
 - [ ] Event loop: blocking SQLite/HTTP runs in worker threads, never in async handlers.
 - [ ] A new path that skips a wait (catch-up, retry, backfill) evaluates time-relative guards at the logical time it stands in for (the slot), not at now, and a guard's skip that leaves no row can't be mistaken for "missed". Lesson (T15): a catch-up ran a slot the 4-day guard had skipped.

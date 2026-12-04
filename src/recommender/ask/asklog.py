@@ -6,7 +6,12 @@ finished request to `ask.log_channel_id`, in id order, batched under Discord's 2
 restarts; a row still `started` / `filing` holds the queue for up to HOLD_S (then it is posted as it stands). The
 first pass starts at the newest rows: no backlog. Nobody is ever pinged (escaped text, allowed_mentions none) and no
 Discord id is ever written: people are shown by their Discord name and linked Plex viewer, as on the console's /ask
-page. `prune_pass` (daily) deletes the bot's own log messages older than `ask.question_days`, so the log keeps
+page. Post-watch DM answers (`feedback` rows with source 'dm') are logged too (owner request 2026-12-04, "post
+watch feedback"; digest answers never are: no responder names in Discord, console-feedback M6.11): one line per answer
+and one per changed answer, in (updated_at, id) order behind a third cursor (`ask_log:f`, "ts|id"). An answer is
+posted once it has settled (SETTLE_S old, and no feedback write queued), because `updated_at` is taken before a write
+that can wait on a busy DB or sit in the retry queue; a later commit with an earlier time would otherwise fall behind
+the cursor. A viewer is shown by their linked Plex name, or as anonymous. `prune_pass` (daily) deletes the bot's own log messages older than `ask.question_days`, so the log keeps
 question text no longer than the database does. No channel configured → both passes do nothing.
 """
 
@@ -18,17 +23,20 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import discord
 
+from ..clients.tmdb import cached_details
+from ..feedback.dm import ANSWERS as DM_LABEL
 from ..feedback.schedule import TZ
 from .render import safe
 from ..feedback.store import kv_get, kv_set
 
 log = logging.getLogger(__name__)
 
-Q_KEY, R_KEY = "ask_log:q", "ask_log:r"
+Q_KEY, R_KEY, F_KEY = "ask_log:q", "ask_log:r", "ask_log:f"
 HOLD_S = 900                      # a question still `started`/`capped` (or a request `filing`) waits this long
 HELD = ("started", "capped")      # capped: past the daily model cap, finished later with its no-model answer
 MAX_LEN = 1900                    # per message, under Discord's 2,000
@@ -36,6 +44,8 @@ MAX_MESSAGES = 5                  # per pass: a burst catches up over a few minu
 QUESTION_MAX = 300
 PRUNE_MAX = 200                   # deletions per daily pass
 VIA = {"dm": "DM", "slash": "/ask"}
+SETTLE_S = 120                    # an answer's write can wait 30 s on a busy DB after its time was taken
+F_MAX = 50                        # answers rendered per pass (each looks up a title)
 
 
 def _safe(text: str) -> str:
@@ -75,6 +85,56 @@ def request_entry(r: dict, viewer: str | None) -> str:
     return out + (f" ({_safe(r['reason'])})" if r["reason"] else "")
 
 
+def _title_of(c: Any, media_type: str | None, tmdb_id: int | None, rec_id: int | None) -> str:
+    """The best title the database has (a pick, TMDB details the DM already cached, a seed, an ask answer); TMDB is
+    never called here."""
+    if rec_id is not None:
+        row = c.execute("SELECT title, year FROM recommendation WHERE id = ?", (rec_id,)).fetchone()
+        if row:
+            return _safe(row[0]) + (f" ({row[1]})" if row[1] else "")
+    if media_type and tmdb_id is not None:
+        try:
+            d = cached_details(SimpleNamespace(conn=c), media_type, tmdb_id) or {}
+        except Exception:                               # noqa: BLE001 - a bad cache row: try the tables below
+            d = {}
+        name = d.get("title") or d.get("name")
+        if name:
+            year = str(d.get("release_date") or d.get("first_air_date") or "")[:4]
+            return _safe(name) + (f" ({year})" if year.isdigit() else "")
+    for sql in ("SELECT title, year FROM seed WHERE media_type = ? AND tmdb_id = ? AND title IS NOT NULL"
+                " ORDER BY run_id DESC LIMIT 1",
+                "SELECT title, year FROM ask_title WHERE media_type = ? AND tmdb_id = ? ORDER BY rowid DESC LIMIT 1"):
+        row = c.execute(sql, (media_type, tmdb_id)).fetchone()
+        if row:
+            return _safe(row[0]) + (f" ({row[1]})" if row[1] else "")
+    return f"{media_type or 'title'} tmdb {tmdb_id}"
+
+
+def feedback_entry(r: dict, viewer: str | None, title: str) -> str:
+    what = title + (f" S{r['season']}" if r["media_type"] == "tv" and r["season"] else "")
+    answer = _safe(DM_LABEL.get(r["answer"], r["answer"]))
+    changed = r["updated_at"] > r["created_at"]
+    parts = [f"**#f{r['id']}** {_hhmm(r['updated_at'])}", _safe(viewer) if viewer else "anonymous (not linked)",
+             "post-watch DM", what + (" · pick" if r["rec_id"] else ""),
+             ("changed to " if changed else "") + f"**{answer}**"]
+    return " · ".join(parts)
+
+
+def _fcur(v: str | None) -> tuple[float, int] | None:
+    if not v:
+        return None
+    ts, _, i = v.partition("|")
+    return float(ts), int(i or 0)
+
+
+def _later(a: Any, b: Any) -> bool:
+    return b is None or a > b
+
+
+def _fstr(v: tuple[float, int]) -> str:
+    return f"{v[0]!r}|{v[1]}"
+
+
 def is_log_entry(m: Any, bot_id: int) -> bool:
     """A message this log wrote: the bot's own, plain text starting with an entry marker, no components or
     embeds. Anything else in the channel (a digest, an announcement, a person's message) is never pruned."""
@@ -109,7 +169,7 @@ class AskLog:
         r0 = max(int(r0 or 0), self._mem.get(R_KEY, 0))
         now = self.clock()
         viewers = {r[0]: r[1] for r in c.execute("SELECT plex_user_id, plex_name FROM identity")}
-        out: list[tuple[str, str, int]] = []
+        out: list[tuple[str, str, Any]] = []
         for r in c.execute("SELECT * FROM ask WHERE id > ? ORDER BY id LIMIT 200", (q0,)):
             r = dict(r)
             if r["outcome"] in HELD and now - r["at"] < HOLD_S:
@@ -120,15 +180,42 @@ class AskLog:
             if r["outcome"] == "filing" and now - r["at"] < HOLD_S:
                 break
             out.append(("r", request_entry(r, viewers.get(r["plex_user_id"])), r["id"]))
+        saved = _fcur(kv_get(c, F_KEY))
+        if self._mem.get(F_KEY) is None and saved is not None:
+            self._mem[F_KEY] = saved                    # restart: kv's cursor, read once
+        f0 = self._mem.get(F_KEY)
+        if f0 is not None and saved is not None and saved > f0:
+            f0 = saved
+        # None: started by post_pass from the newest answer. A queued feedback write: wait (its time is older).
+        if f0 is not None and self.store.pending() == 0:
+            for r in c.execute("SELECT * FROM feedback WHERE source = 'dm' AND updated_at <= ?"
+                               " AND (updated_at > ? OR (updated_at = ? AND id > ?))"
+                               " ORDER BY updated_at, id LIMIT ?", (now - SETTLE_S, f0[0], f0[0], f0[1], F_MAX)):
+                r = dict(r)
+                title = _title_of(c, r["media_type"], r["tmdb_id"], r["rec_id"])
+                out.append(("f", feedback_entry(r, viewers.get(r["plex_user_id"]), title), (r["updated_at"], r["id"])))
         return out, q0, r0
+
+    def _newest_feedback(self) -> tuple[float, int]:
+        row = self.db.conn.execute("SELECT updated_at, id FROM feedback WHERE source = 'dm'"
+                                   " ORDER BY updated_at DESC, id DESC LIMIT 1").fetchone()
+        return (float(row[0]), int(row[1])) if row else (0.0, 0)
 
     def _start_cursors(self) -> None:
         c = self.db.conn
         q = c.execute("SELECT COALESCE(MAX(id), 0) FROM ask").fetchone()[0]
         r = c.execute("SELECT COALESCE(MAX(id), 0) FROM ask_request").fetchone()[0]
-        self._mem.update({Q_KEY: q, R_KEY: r})
-        self.store.write_now(lambda w: (kv_set(w, Q_KEY, str(q)), kv_set(w, R_KEY, str(r))), 5000)
+        f = self._newest_feedback()
+        self._mem.update({Q_KEY: q, R_KEY: r, F_KEY: f})
+        self.store.write_now(lambda w: (kv_set(w, Q_KEY, str(q)), kv_set(w, R_KEY, str(r)),
+                                        kv_set(w, F_KEY, _fstr(f))), 5000)
         self._saved = dict(self._mem)
+
+    def _start_feedback_cursor(self) -> None:
+        """A log that predates feedback lines: its question and request cursors stand; answers start from now."""
+        if self._mem.get(F_KEY) is not None or _fcur(kv_get(self.db.conn, F_KEY)) is not None:
+            return
+        self._mem[F_KEY] = self._newest_feedback()      # saved by the next _save
 
     async def _channel(self, client: Any, cid: int) -> Any:
         return client.get_channel(cid) or await client.fetch_channel(cid)
@@ -142,6 +229,8 @@ class AskLog:
         if q0 is None:
             await asyncio.to_thread(self._start_cursors)
             return 0
+        if self._mem.get(F_KEY) is None:
+            await asyncio.to_thread(self._start_feedback_cursor)
         if not items:
             await self._save()                          # an unsaved memory cursor catches up on a quiet pass
             return 0
@@ -151,8 +240,8 @@ class AskLog:
         channel = await self._channel(client, cid)
         # entries are batched in order; a batch's last ids become the cursors once it is sent
         sent = 0
-        group: list[tuple[str, str, int]] = []
-        groups: list[list[tuple[str, str, int]]] = []
+        group: list[tuple[str, str, Any]] = []
+        groups: list[list[tuple[str, str, Any]]] = []
         for it in items:
             if group and len("\n".join(e for _, e, _ in group)) + 1 + len(it[1]) > MAX_LEN:
                 groups.append(group)
@@ -164,10 +253,10 @@ class AskLog:
             text = "\n".join(_cut(e, MAX_LEN) for _, e, _ in g)
             # a failed send raises: not advanced, the supervisor backs off and /healthz sees the loop's age
             await channel.send(text, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
-            for k, key in (("q", Q_KEY), ("r", R_KEY)):
+            for k, key in (("q", Q_KEY), ("r", R_KEY), ("f", F_KEY)):
                 top = max([i for kk, _, i in g if kk == k], default=None)
-                if top is not None:
-                    self._mem[key] = max(self._mem.get(key, 0), top)
+                if top is not None and _later(top, self._mem.get(key)):
+                    self._mem[key] = top
             sent += 1
         await self._save()
         return sent
@@ -179,7 +268,10 @@ class AskLog:
 
         def save(w: Any) -> None:
             for key, v in mem.items():
-                if int(kv_get(w, key) or 0) < v:
+                if key == F_KEY:
+                    if _later(v, _fcur(kv_get(w, F_KEY))):
+                        kv_set(w, key, _fstr(v))
+                elif int(kv_get(w, key) or 0) < v:
                     kv_set(w, key, str(v))
         try:
             await asyncio.to_thread(self.store.write_now, save, 5000)
