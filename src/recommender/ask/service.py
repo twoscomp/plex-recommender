@@ -180,6 +180,8 @@ class AskService:
         ans = await self._answer(text, routed, asker, deadline, model_state, hint_due)
         answer_ms = int((self.mono() - started) * 1000)
         kind = routed.kind if routed is not None else (ans.kind if ans.kind in QUESTION_KINDS else None)
+        if not ans.wrong and kind in ("list", "recommend", "status", "request"):
+            kind = ans.kind                            # no Wrong? button (not found, no answer, …): not in K4's base
         finished = await asyncio.to_thread(self.store.write_now, lambda c: self._finish(
             c, claim.ask_id, ans, kind, answer_ms, channel_id, message_id, hint_due))
         if not finished:                               # finished elsewhere (a stale sweep): this answer is too late
@@ -213,7 +215,7 @@ class AskService:
         The controls expire `answer_minutes` after the answer is shown, not after the question arrived."""
         fields = dict(kind=kind, model_calls=ans.model_calls, model_ms=ans.model_ms or None, answer_ms=answer_ms,
                       model_label=ans.model_name, target_type=ans.target_key[0] if ans.target_key else None,
-                      target_tmdb=ans.target_key[1] if ans.target_key else None, resolved=len(ans.rows),
+                      target_tmdb=ans.target_key[1] if ans.target_key else None, resolved=ans.model_resolved,
                       dropped=len(ans.dropped), dropped_names=ans.dropped or None, channel_id=channel_id,
                       message_id=message_id, expires_at=self.clock() + self.ask.answer_minutes * 60)
         if ans.error:

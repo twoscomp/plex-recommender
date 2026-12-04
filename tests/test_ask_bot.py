@@ -206,7 +206,7 @@ def test_answer_saved_with_titles_and_finished(tmp_path):
     svc, db, _, _ = service(tmp_path)
     run(svc.on_dm(message("is Paper Lanterns on Plex?")))
     a = asks(db)[0]
-    assert a["outcome"] == "answered" and a["kind"] == "status" and a["resolved"] == 1 and a["expires_at"]
+    assert a["outcome"] == "answered" and a["kind"] == "status" and a["resolved"] is None and a["expires_at"]   # no model titles
     assert a["channel_id"] == "800" and a["message_id"]
     assert db.conn.execute("SELECT COUNT(*) FROM ask_title WHERE ask_id = ?", (a["id"],)).fetchone()[0] == 1
 
@@ -969,7 +969,7 @@ def test_question_kind_recorded_not_answer_shape(tmp_path):
     run(svc.on_dm(message("something cosy for tonight")))
     assert asks(db)[0]["kind"] is None                                   # no model: the kind isn't known
     run(svc.on_dm(message("is There Will Be Blood on Plex?")))
-    assert asks(db)[1]["kind"] == "status"                              # not "not_found"
+    assert asks(db)[1]["kind"] == "not_found"                           # no Wrong? button: kept out of K4's base
 
 
 

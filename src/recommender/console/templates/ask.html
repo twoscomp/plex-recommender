@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Ask the bot{% endblock %}
+{% block content %}
+<h1>Ask the bot</h1>
+<p class="muted">Questions people asked the Discord bot (by DM or <code>/ask</code>) and the Seerr requests it filed for them. Question text is kept 30 days; requests are kept. The bot's help tells people you can see this.</p>
+
+<h2>By week</h2>
+<p class="muted">Weeks start Monday (Chicago). Matched = the model's titles that matched a real TMDB title (review below {{ k2_review|int }}%, from 20 titles). Wrong? = answers with a Wrong? button that were flagged (consider narrowing above {{ k4_narrow|int }}%). Answer time = model answers, from the question to the answer. Past the cap = questions after the day's model limit (answered without the model). Watch rate of bot requests: not tracked yet.</p>
+<div class="cols"><table>
+  <thead><tr><th>Week</th><th>Questions</th><th>People</th><th>Linked</th><th>Unlinked</th><th>Not you</th><th>Matched</th><th>Wrong?</th><th>Answer time (median / 90%)</th><th>No answer</th><th>Past the cap</th><th>Requests</th></tr></thead>
+  <tbody>
+  {% for w in weeks %}
+    <tr><td>{{ w.label }}</td><td>{{ w.questions }}</td><td>{{ w.askers }}</td><td>{{ w.linked }}</td><td>{{ w.unlinked }}</td><td>{{ w.not_owner }}</td>
+      <td>{% if w.k2 is not none %}{{ w.k2 }}%{% if w.k2_review %} <strong>review</strong>{% endif %}{% else %}<span class="muted">none</span>{% endif %}</td>
+      <td>{% if w.k4 is not none %}{{ w.k4 }}%{% if w.k4_narrow %} <strong>consider narrowing</strong>{% endif %}{% else %}<span class="muted">none</span>{% endif %}</td>
+      <td>{% if w.median_s is not none %}{{ w.median_s }} s / {{ w.p90_s }} s{% else %}<span class="muted">none</span>{% endif %}</td>
+      <td>{{ w.no_answer }}</td><td>{{ w.capped }}</td>
+      <td>{% for o, n in w.requests %}{{ o }} {{ n }}{% if not loop.last %} · {% endif %}{% else %}0{% endfor %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+
+<h2 id="requests">Requests</h2>
+{% if stalled %}<p><a href="{{ link('#requests', req_outcome='stalled', req_person=None, req_page=0) }}"><strong>{{ stalled }}</strong> request{{ "s" if stalled != 1 else "" }}</a> still unresolved a day later: Seerr couldn't be checked, or never showed them. Look in Seerr.{% if abandoned %} {{ abandoned }} of them are over 120 days old and are no longer checked.{% endif %}</p>{% endif %}
+{% if people %}<p>By person: {% for p in people %}<a href="{{ link('#requests', req_person=p.pid, req_page=0) }}">{{ p.viewer }}</a> {{ p.filed }} of {{ p.total }}{% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+<form method="get" action="/ask#requests" class="filters">
+  <label>Outcome <select name="req_outcome"><option value="">any</option>{% for o in request_outcomes %}<option value="{{ o }}"{% if o == req_outcome %} selected{% endif %}>{{ o }}</option>{% endfor %}</select></label>
+  {% for k in ("req_person", "page", "person", "outcome") %}{% if state[k] %}<input type="hidden" name="{{ k }}" value="{{ state[k] }}">{% endif %}{% endfor %}
+  <button>Filter</button> <a href="{{ link('#requests', req_person=None, req_outcome=None, req_page=0) }}">clear</a>
+</form>
+{% if not requests %}<p>No requests{% if req_person or req_outcome %} for this filter{% endif %}.</p>{% else %}
+<div class="cols"><table>
+  <thead><tr><th>When</th><th>Discord name</th><th>Plex viewer</th><th>Seerr user</th><th>Title</th><th>TMDB</th><th>Type</th><th>Seasons</th><th>Question</th><th>From</th><th>Outcome</th><th>Why</th></tr></thead>
+  <tbody>
+  {% for r in requests %}
+    <tr><td>{{ r.when }}</td><td>{{ r.discord_name }}</td><td>{{ r.viewer }}</td><td>{{ r.seerr_user }}</td>
+      <td>{{ r.title }}{% if r.year %} ({{ r.year }}){% endif %}</td><td>{{ r.tmdb }}</td><td>{{ r.type }}</td><td>{{ r.seasons }}</td>
+      <td><a href="{{ link('#q' ~ r.ask_id, page=r.q_page, person=None, outcome=None) }}">#{{ r.ask_id }}</a></td><td>{{ r.source }}</td><td>{{ r.outcome }}</td><td>{{ r.reason }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% endif %}
+<p>{% if req_page > 0 %}<a href="{{ link('#requests', req_page=req_page - 1) }}">newer</a>{% endif %}
+{% if r_more %} <a href="{{ link('#requests', req_page=req_page + 1) }}">older</a>{% endif %}</p>
+
+<h2 id="questions">Questions</h2>
+<form method="get" action="/ask#questions" class="filters">
+  <label>Outcome <select name="outcome"><option value="">any</option>{% for o in outcomes %}<option value="{{ o }}"{% if o == outcome %} selected{% endif %}>{{ o }}</option>{% endfor %}</select></label>
+  {% for k in ("person", "req_page", "req_person", "req_outcome") %}{% if state[k] %}<input type="hidden" name="{{ k }}" value="{{ state[k] }}">{% endif %}{% endfor %}
+  <button>Filter</button> <a href="{{ link('#questions', person=None, outcome=None, page=0) }}">clear</a>
+</form>
+{% if not questions %}<p>No questions{% if person or outcome %} for this filter{% endif %}.</p>{% else %}
+<div class="cols"><table>
+  <thead><tr><th>#</th><th>When</th><th>Who</th><th>Via</th><th>Kind</th><th>Matched / dropped</th><th>Model time</th><th>Outcome</th><th>Wrong?</th><th>Question</th></tr></thead>
+  <tbody>
+  {% for q in questions %}
+    <tr id="q{{ q.id }}"><td>{{ q.id }}</td><td>{{ q.when }}</td><td>{% if q.pid %}<a href="{{ link('#questions', person=q.pid, page=0) }}">{{ q.asker }}</a>{% else %}{{ q.asker }}{% endif %}</td><td>{{ q.via }}</td><td>{{ q.kind }}</td>
+      <td>{% if q.resolved is not none %}{{ q.resolved }} / {{ q.dropped or 0 }}{% if q.dropped_names %} <span class="muted">({{ q.dropped_names|join(", ") }})</span>{% endif %}{% endif %}</td>
+      <td>{% if q.model_s is not none %}{{ q.model_s }} s{% endif %}</td><td>{{ q.outcome }}</td><td>{{ "yes" if q.wrong else "" }}</td>
+      <td>{% if q.text %}{{ q.text }}{% else %}<span class="muted">removed after 30 days</span>{% endif %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% endif %}
+<p>{% if page > 0 %}<a href="{{ link('#questions', page=page - 1) }}">newer</a>{% endif %}
+{% if q_more %} <a href="{{ link('#questions', page=page + 1) }}">older</a>{% endif %}</p>
+{% endblock %}

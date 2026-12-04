@@ -155,3 +155,13 @@ Carried forward (tasks.md): T12's `seerr_problem` sticky and reconcile of old `f
 **Re-check: PASS** with minors (missing Seerr dates gave up instead of stalling; naive timestamps; a docstring; a vacuous assertion; a misnamed test). Fixed. **Second re-check: PASS** with one test minor (date tests that couldn't fail). Fixed; **third re-check: PASS.**
 
 Carried forward (tasks.md): the T13 page labels the new reasons and counts rows still `unknown`.
+
+## T13: console page /ask
+
+**First pass: CHANGES REQUESTED** (reviewer, Opus). Verified: no POST routes, bounded params, paged `id DESC`, enum filters allow-listed, no Discord ids, labels with fallbacks.
+- [major] K2 compared all resolved rows (target, collection, history fills) with dropped model names: the wrong population, overstating the model's accuracy. Fixed: `ask.resolved` holds the model's own matched titles.
+- [major] K4's denominator counted answers with no Wrong? button. Fixed: only answer kinds that show it.
+- [minor] capped counting/filtering, question links across pages, filters resetting each other, the weekly link state order, the stalled line. All fixed.
+- Tester: no source bugs; 26 tests added.
+
+**Re-check: PASS** with two small gaps (not-found lookups in K4's base; the stalled link vs its count). Fixed; **second re-check: PASS** (the stalled link also clears the person filter).

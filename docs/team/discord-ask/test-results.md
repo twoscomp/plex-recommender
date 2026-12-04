@@ -389,3 +389,46 @@ Fixes: reconcile matches only a request created at or after the attempt (2 min s
 `uv run pytest -q`: **3004 passed, 1 xfailed** (264 s).
 
 T12 re-check fixes (stall on missing Seerr dates; naive dates as UTC; literal date asserts): full suite **3007 passed, 1 xfailed** (258 s).
+
+
+## T13 (console page /ask) -- tester first pass, 2026-12-04
+
+Result: FAIL (3 tests fail, all caused by source/test drift while the main session was editing src during the run; no new bug in the code paths I added tests for)
+Suite: 3043 passed, 3 failed, 1 xfailed (uv run pytest -q, 257 s). Run against the tree as of ~01:30, after the views_ask.py / ask.html / answer.py / service.py edits that landed during my run (an earlier full run caught a mid-edit tree and is discarded).
+
+Tests added to tests/test_web_ask.py (all pass):
+- test_html_escapes_question_and_names, test_html_escapes_title_and_friendly_name: question text, Discord name, dropped names, unknown reason, title and Plex friendly name containing script/markup render escaped (A9.2).
+- test_filters_kept_in_paging_links (parses hrefs, order and &amp; independent): older/newer links for questions and requests keep all four filters and the other table's page.
+- test_filter_forms_keep_other_filter_selected, test_unknown_filter_outcome_is_ignored, test_empty_filter_message.
+- test_empty_database: 200, "No questions." / "No requests.", 8 empty weeks, no K2/K4/times, high page numbers fine.
+- test_weeks_across_dst_change: 1 Nov 2026 fall back and 8 Mar spring forward; eight distinct Monday labels; Sunday 23:30 and Monday 00:10 land in different weeks.
+- test_question_whose_plex_user_has_no_display_name: "Plex viewer 777", link works.
+- test_request_with_unknown_ask_row_still_renders (LEFT JOIN, ask row gone).
+- test_every_request_outcome_and_reason_labelled: every REQUEST_OUTCOMES x REASON combination maps to fixed words, none left as a raw code; every outcome filter selects and shows its label.
+- test_carried_reason_labels_required_by_t12 (the seven T12 reasons), test_null_reason_renders_blank_and_unknown_outcome_falls_back.
+- test_owner_excluded_from_not_you (owner set, both ids, empty set, owner-only week).
+- test_capped_counted_from_error_while_outcome_answered; test_capped_filter_matches_error_and_outcome (carried from T10).
+- test_rows_still_unknown_counted_after_a_day, test_abandoned_over_120_days_noted (carried from T12).
+- test_weekly_requests_by_outcome_use_labels.
+- test_page_with_ask_disabled_still_renders_history, test_page_with_ask_disabled_config (enabled/requests_enabled false: page still 200).
+- test_nav_link_present_on_other_pages; test_head_allowed_post_rejected (POST /ask never served: 403 from the origin guard or 404/405).
+
+Failures (existing tests, not changed by me):
+- tests/test_web_ask.py::test_weekly_numbers_k2_k4_k6_k7: k2 is now 68.4 (the test expects 67.6). views_ask.weekly now counts resolved/dropped over all rows, not only model_calls rows (comment at views_ask.py:~88 says the model's own titles only). The test's expectation (23 of 34, the capped row excluded) is from the old rule; the K4 line also changed (denominator = answers with kind in list/recommend/status/request; the test's fixture rows are kind 'list', check it still gives 3 of 12). Either the test is stale or the source change is wrong; the main session decides.
+- tests/test_web_ask.py::test_rendered_html_fields: the question link is now `href="/ask#q1"` (link() with filters kept), the test expects `href="#q1"`. Test is stale.
+- tests/test_ask_bot.py::test_answer_saved_with_titles_and_finished: `a["resolved"]` is None, test expects 1 (the diff touches src/recommender/ask/answer.py and service.py, uncommitted, outside T13's file list). Likely a regression from that edit, or the test needs the new meaning of resolved for status answers.
+
+Source observations (not fixed):
+- None of the added tests exposed a defect in views_ask.py or ask.html: escaping is by Jinja autoescape, DST weeks are right, empty DB and missing display names are handled.
+- Minor: views_ask.py `q_page` is computed with one COUNT query per request row (up to 50 per page); fine at this size.
+- Minor: the filter forms (GET) carry only their own table's filters as hidden fields for person; the other table's filters and pages are dropped when you press Filter (the links keep them). Cosmetic.
+
+Untested: K8 (deferred by owner); the CSS (static/console.css is in T13's file list but nothing to assert).
+
+### T13 re-check (main session, after review and tester findings)
+
+Fixes: `ask.resolved` now holds the model's own titles that matched TMDB (`Answer.model_resolved`, before dedup and filters; NULL when no model titles), so K2 compares like with like (collection parts, the target and history fills no longer count; the T8 carry note updated); K4's denominator is answers that show Wrong? (list, recommend, status, request), compared on the raw ratio; capped counted and filtered as `error = 'capped' OR outcome = 'capped'`; a request's question link goes to the page that holds it; every link and form keeps the other section's filters (`link()`), and askers link to the person filter; weekly rows `ORDER BY id`; the stalled line links to the unknown requests and says which are over 120 days and no longer checked; years shown on old rows. Stale tests updated (K2 now over model titles; links with their page; `resolved` NULL for a lookup); the review's missing tests added.
+
+`uv run pytest -q`: **3053 passed, 1 xfailed** (261 s).
+
+T13 second re-check fixes (no-button answers stored under their answer kind; the stalled filter): full suite **3055 passed, 1 xfailed** (263 s).

@@ -93,6 +93,7 @@ class Answer:
     more: int = 0
     dropped: list[str] = field(default_factory=list)    # model names that didn't resolve (stored, not shown)
     unchecked: int = 0                   # model names not checked before the deadline
+    model_resolved: int | None = None    # model names that matched TMDB (before dedup and filters): K2 = this / +dropped
     lines: list[str] = field(default_factory=list)
     quota: Quota | None = None
     controls: bool = False               # the select is offered
@@ -441,6 +442,7 @@ def _list_answer(question: str, parsed: Parsed, asker: Asker, deps: Deps, deadli
             return _no_answer(call.kind)
         sugg = []                                      # the collection alone still answers a list question
     resolved, ans.dropped, ans.unchecked = _resolve_suggestions(sugg, deps, deadline)
+    ans.model_resolved = len(resolved)
     seen = {(p.media_type, p.tmdb_id) for p in coll}
     if ans.target_key:
         seen.add(ans.target_key)
@@ -502,6 +504,7 @@ def _recommend_answer(question: str, parsed: Parsed, asker: Asker, deps: Deps, d
     if sugg is None:
         return _no_answer(call.kind)
     resolved, ans.dropped, ans.unchecked = _resolve_suggestions(sugg, deps, deadline)
+    ans.model_resolved = len(resolved)
     rows, seen = [], set()
     for t, s in resolved:
         k = (t.media_type, t.tmdb_id)

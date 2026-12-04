@@ -220,6 +220,8 @@ def create_app(cfg: Config, db: DB, health: Health, tokens: CsrfTokens | None = 
     register_rules(app, templates, db, cfg)
     from .views_explain import register as register_explain
     register_explain(app, templates, db, time.time)
+    from .views_ask import register as register_ask
+    register_ask(app, templates, db, cfg, time.time)
 
     # Starlette: the last middleware added runs first. Host check, then headers, then CSRF.
     app.add_middleware(CsrfMiddleware, tokens=tokens)

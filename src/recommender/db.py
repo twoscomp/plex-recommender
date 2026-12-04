@@ -384,8 +384,8 @@ SCHEMA = [
         model_label     TEXT,                   -- who answered (LiteLLM's model or api-base)
         target_type     TEXT,
         target_tmdb     INT,
-        resolved        INT,
-        dropped         INT,
+        resolved        INT,                    -- model-named titles that matched TMDB (K2); NULL: no model titles
+        dropped         INT,                    -- model-named titles that didn't (names in dropped_names)
         dropped_names   TEXT,                   -- JSON; NULL after 30 days with the question
         link_hint       INT  NOT NULL DEFAULT 0,  -- the link line was shown (once per Chicago day per person)
         channel_id      TEXT,                   -- the DM answer (edited in place); NULL for /ask
