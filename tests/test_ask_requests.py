@@ -106,6 +106,12 @@ def capture_followups(monkeypatch):
             self.log.append(("followup", ephemeral))
             self.followed.append(view if view is not None else content)
         self.followup.send = follow
+
+        async def edit(view=None, **kw):              # T21: Confirm/Cancel replace the confirm message in place
+            self.log.append(("edit_original",))
+            self.edits.append(view)
+            self.followed.append(view)
+        self.edit_original_response = edit
     monkeypatch.setattr(Interaction, "__init__", init)
 
 
@@ -187,7 +193,7 @@ def test_cancel(tmp_path):
     cid = confirm_id_of(select(svc, a["id"], ["m9001"]))
     it = Interaction()
     run(svc.on_component(it, f"{a['id']}:no:{cid}"))
-    assert it.log[0] == ("defer", True) and "nothing was requested" in it.followed[-1]
+    assert it.log[0] == ("defer", False) and "nothing was requested" in text_of(it.followed[-1])   # T21: in place
     assert "already confirmed or cancelled" in text_of(it_view(confirm(svc, a["id"], cid))) and posts(s) == []
 
 
@@ -817,7 +823,7 @@ def test_cancel_with_db_busy_answers_first(tmp_path):
     it = Interaction()
     run(svc.on_component(it, f"{a['id']}:no:{cid}"))
     svc.store.write_now = real
-    assert it.log[0] == ("defer", True) and "Nothing was requested" in it.followed[-1]
+    assert it.log[0] == ("defer", False) and "Nothing was requested" in text_of(it.followed[-1])
 
 
 def test_link_changed_at_confirm_makes_no_seerr_reads(tmp_path):

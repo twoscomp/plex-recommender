@@ -67,3 +67,4 @@ ask:                        # console only: questions to the bot by DM and /ask,
   new_title_days: 365       # warn that the model may know little about a film this new
   question_days: 30         # question text kept for the owner's /ask page (at most 30)
   dm_hint: false            # a one-line pointer to the bot on each linked viewer's next post-watch DM (once each)
+  log_channel_id: ""        # an OWNER-ONLY channel: one line per question (DM and /ask) and per request; deleted after question_days

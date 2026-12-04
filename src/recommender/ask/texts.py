@@ -127,3 +127,8 @@ def help_text(per_10min: int, per_day: int, question_days: int) -> str:
         f"Limits: {per_10min} questions per 10 minutes and {per_day} a day.",
         f"The server owner can see the questions you ask (kept {question_days} days) and the requests you make.",
     ])
+
+# T21: a click's feedback on its own button (the answer is edited in place; no new message)
+SHARED_LABEL = "Shared ✓"
+FLAGGED_LABEL = "Flagged, thanks"
+

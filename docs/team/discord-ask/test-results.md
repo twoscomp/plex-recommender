@@ -512,3 +512,28 @@ Observations (not failures, owner/reviewer to judge)
 - Untested: live Discord behavior (thread pin permissions); only fakes were used.
 
 T18-T20 fixes (review minors; wait line dropped per owner): full suite **3155 passed, 1 xfailed**.
+
+
+## T21-T22    Date: 2026-12-04    Result: PASS
+Suite: 3190 passed, 1 xfailed (command: uv run pytest -q)
+
+New tests (tester pass; tests/test_ask_inplace.py, tests/test_ask_log.py only)
+- test_ask_inplace.py::test_wrong_with_a_busy_db_gets_its_own_message_and_no_edit: busy DB on Wrong? gives a private "try again" follow-up, no edit, flag unset, button stays enabled, no raw error text.
+- ::test_share_from_a_dm_answer_is_refused_with_its_own_message: Share on a DM answer is refused with SHARE_NO_CHANNEL, no defer, no edit, nothing posted.
+- ::test_requests_off_at_confirm_is_a_private_message_not_an_edit: REQUESTS_OFF at Confirm is answered privately, no edit, no follow-up.
+- ::test_expired_click_is_answered_privately_without_edit: expired click gets EXPIRED privately, no edit, nothing shared.
+- ::test_cancel_edit_failure_falls_back_to_a_followup: failed Cancel edit sends the cancel note as a follow-up.
+- test_ask_log.py::test_question_with_null_text_still_logs_a_line: NULL question (pruned after 30 days) still logs a line, no quote line.
+- ::test_unknown_request_outcome_is_posted: `unknown` request outcome is posted.
+- ::test_interleaved_rows_post_in_id_order_per_table: interleaved question/request rows post in id order per table; both cursors reach the last ids.
+- ::test_fetch_channel_failure_does_not_advance_cursors: get_channel None plus fetch_channel raising leaves both cursors unchanged; the next good pass posts the rows.
+- ::test_no_discord_id_even_without_a_discord_name: NULL discord_name shows "someone"; the Discord id is not in the text or kwargs (question, DM and request entries).
+
+Source bugs: none found.
+Observations (not failures)
+- asklog.py:133 `_channel()`: when fetch_channel raises, post_pass raises (uncaught) instead of logging and returning 0. Cursors stay put, so nothing is lost, and the supervisor loop is expected to catch it (not checked). prune_pass has the same exposure. A try/except with a warning log would be tidier.
+- Untested: live Discord behavior (real LayoutView.from_message round-trip, real edit_original_response on component messages); tests use a patched from_message and fakes.
+
+T21–T22 after review fixes (memory cursors, capped held, log channel validated, prune limited to log lines, send failures raise + ask_log loop age, URLs broken, real from_message round trip): full suite **3199 passed, 1 xfailed**.
+
+T21–T22 final: **3201 passed, 1 xfailed**.

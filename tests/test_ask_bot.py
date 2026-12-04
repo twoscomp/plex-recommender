@@ -282,7 +282,8 @@ def test_wrong_flag_only_asker(tmp_path):
     assert other.response.sent[0][0] == texts.NOT_YOURS and asks(db)[0]["wrong_at"] is None
     me = Interaction()
     run(svc.on_component(me, f"{aid}:wrong"))
-    assert me.log[0] == ("defer", True) and ("followup", True) in me.log and asks(db)[0]["wrong_at"] is not None
+    # T21: a deferred update (no new "thinking" message); no message to edit in this fake → the old line follows
+    assert me.log[0] == ("defer", False) and ("followup", True) in me.log and asks(db)[0]["wrong_at"] is not None
 
 
 def test_component_checks(tmp_path):
@@ -864,7 +865,7 @@ def test_wrong_answered_first_even_when_db_busy_and_expires_after_7_days(tmp_pat
     svc.store = AlwaysBusy(db, log)
     it = Interaction()
     run(svc.on_component(it, f"{aid}:wrong"))
-    assert it.log[0] == ("defer", True) and ("followup", True) in it.log and asks(db)[0]["wrong_at"] is None
+    assert it.log[0] == ("defer", False) and ("followup", True) in it.log and asks(db)[0]["wrong_at"] is None
     old = svc.clock
     svc.clock = lambda: old() + 8 * 86400
     it2 = Interaction()

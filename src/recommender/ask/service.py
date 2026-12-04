@@ -285,7 +285,7 @@ class AskService:
                                       else perms.send_messages):
             await interaction.response.send_message(texts.SHARE_FORBIDDEN, ephemeral=True)
             return
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.response.defer()               # T21: a deferred update: the answer itself shows the result
         key = f"ask_shared:{row['id']}"
 
         def mark(c: Any) -> bool:
@@ -300,7 +300,8 @@ class AskService:
             await interaction.followup.send(texts.SHARE_FAILED, ephemeral=True)
             return
         if not first:
-            await interaction.followup.send(texts.SHARE_AGAIN, ephemeral=True)
+            if not await self._mark(interaction, row["id"], "share", texts.SHARED_LABEL):
+                await interaction.followup.send(texts.SHARE_AGAIN, ephemeral=True)
             return
         rows = await asyncio.to_thread(lambda: st.titles(self.db.conn, row["id"]))
         name = getattr(interaction.user, "display_name", None) or str(interaction.user)
@@ -320,7 +321,35 @@ class AskService:
             log.warning("ask %d: share outcome unknown (%s)", row["id"], type(e).__name__)
             await interaction.followup.send(texts.SHARE_UNSURE, ephemeral=True)
             return
-        await interaction.followup.send(texts.SHARE_DONE, ephemeral=True)
+        if not await self._mark(interaction, row["id"], "share", texts.SHARED_LABEL):
+            await interaction.followup.send(texts.SHARE_DONE, ephemeral=True)
+
+    async def _mark(self, interaction: discord.Interaction, ask_id: int, action: str, label: str) -> bool:
+        """T21: turn the clicked button on the answer into a disabled `label`, editing the message in place. False
+        (the caller then sends its old follow-up line) when the message can't be rebuilt or edited."""
+        msg = getattr(interaction, "message", None)
+        if msg is None:
+            return False
+        try:
+            view = discord.ui.LayoutView.from_message(msg, timeout=None)
+            if not render.restyle(view, f"ak:{ask_id}:{action}", label):
+                return False
+            # discord.py keeps the rebuilt view in its view store (one small view per click, never dispatched: the
+            # ak: DynamicItems answer first). Accepted: clicks are rare and the console restarts with each deploy.
+            await interaction.edit_original_response(view=view)
+            return True
+        except Exception as e:                         # noqa: BLE001 - the follow-up line still tells the asker
+            log.warning("ask %d: %s button not updated (%s)", ask_id, action, type(e).__name__)
+            return False
+
+    async def _in_place(self, interaction: discord.Interaction, ask_id: int, view: discord.ui.LayoutView,
+                        private: bool) -> None:
+        """T21: the confirm message becomes `view` (results, or the cancel note); a follow-up if that edit fails."""
+        try:
+            await interaction.edit_original_response(view=view)
+        except Exception as e:                         # noqa: BLE001 - never lose a result: send it as a message
+            log.warning("ask %d: confirm message not edited (%s)", ask_id, type(e).__name__)
+            await interaction.followup.send(view=view, ephemeral=private)
 
     async def _unshare(self, key: str, ask_id: int) -> None:
         try:
@@ -333,14 +362,16 @@ class AskService:
         if now > row["at"] + WRONG_DAYS * 86400:
             await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
             return
-        await interaction.response.defer(ephemeral=True, thinking=True)   # answered first: the write may wait
+        await interaction.response.defer()               # answered first (the write may wait); T21: in place
         try:
             await asyncio.to_thread(self.store.write_now, lambda c: st.flag_wrong(c, row["id"], now), CLICK_BUSY_MS)
-            note = "Thanks: marked as wrong for the server owner to look at."
         except Exception as e:                         # noqa: BLE001 - DB busy: say so, the asker can try later
             log.warning("ask %d: Wrong? not saved (%s)", row["id"], type(e).__name__)
-            note = "Couldn't save that right now. Please try again in a few minutes."
-        await interaction.followup.send(note, ephemeral=True)
+            await interaction.followup.send("Couldn't save that right now. Please try again in a few minutes.",
+                                            ephemeral=True)
+            return
+        if not await self._mark(interaction, row["id"], "wrong", texts.FLAGGED_LABEL):
+            await interaction.followup.send("Thanks: marked as wrong for the server owner to look at.", ephemeral=True)
 
     async def request_action(self, interaction: discord.Interaction, row: dict, action: str, args: list[str]) -> None:
         """Select → the confirm step; Confirm → re-check and file; Cancel. Each click is answered first (defer)."""
@@ -361,7 +392,7 @@ class AskService:
             await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
             return
         if action == "no":
-            await interaction.response.defer(ephemeral=True, thinking=True)   # answered first: the write may wait
+            await interaction.response.defer()           # answered first (the write may wait); T21: in place
             try:
                 ok = await asyncio.to_thread(self.store.write_now,
                                              lambda c: st.cancel_confirm(c, confirm_id, row["id"]), CLICK_BUSY_MS)
@@ -369,12 +400,12 @@ class AskService:
             except Exception as e:                     # noqa: BLE001 - nothing is filed without Confirm anyway
                 log.warning("ask %d: cancel not saved (%s)", row["id"], type(e).__name__)
                 note = "Nothing was requested. (Couldn't save the cancel; the request expires on its own.)"
-            await interaction.followup.send(note, ephemeral=True)
+            await self._in_place(interaction, row["id"], render.text_view(note), private)
             return
         if action == "ok":
-            await interaction.response.defer(ephemeral=private, thinking=True)
+            await interaction.response.defer()           # T21: the confirm message becomes the results
             view = await asyncio.to_thread(self._confirm_and_file, row, confirm_id)
-            await interaction.followup.send(view=view, ephemeral=private)
+            await self._in_place(interaction, row["id"], view, private)
             return
         await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
 

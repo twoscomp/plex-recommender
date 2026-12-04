@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class Urls(BaseModel):
@@ -235,6 +235,15 @@ class Ask(BaseModel):
     new_title_days: int = Field(365, ge=0, le=3650)          # "new or not out yet" warning (A3.6)
     question_days: int = Field(30, ge=1, le=30)              # question text kept (A9.2)
     dm_hint: bool = False                                    # T19: the one-line ask-bot pointer on post-watch DMs
+    log_channel_id: str = ""                                 # T22: an OWNER-ONLY channel id; "" = no log
+
+    @field_validator("log_channel_id", mode="before")
+    @classmethod
+    def _log_channel_digits(cls, v: object) -> str:
+        v = "" if v is None else str(v).strip()
+        if v and not v.isdigit():
+            raise ValueError("ask.log_channel_id must be a channel id (digits) or empty")
+        return v
     # The stale sweep (ask.store.STALE_S, 600 s) counts from the claim. A question's deadline is timeout_s from receipt,
     # including the wait for a concurrency slot, so claim to finish stays under 600 s as long as the DB waits around
     # it (at most 30 s each) do: timeout_s is capped at 180 s for that margin.
@@ -299,6 +308,13 @@ class Config(BaseModel):
 
     def sections(self, *roles: str) -> list[str]:
         return [sid for sid, role in self.plex_sections.items() if role in roles]
+
+    @model_validator(mode="after")
+    def _ask_log_not_public(self) -> "Config":
+        """T22: the ask log carries question text and names; it must never be the (public) digest channel."""
+        if self.ask.log_channel_id and self.ask.log_channel_id == str(self.discord.digest_channel_id or "").strip():
+            raise ValueError("ask.log_channel_id is the digest channel: the ask log must be an owner-only channel")
+        return self
 
 
 def load_config(path: str | os.PathLike | None = None) -> Config:

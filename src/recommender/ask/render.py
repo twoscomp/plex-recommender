@@ -264,6 +264,16 @@ def _buttons(view: discord.ui.LayoutView, a: Answer, ask_id: int, share: bool = 
         view.add_item(discord.ui.ActionRow(*buttons))
 
 
+def restyle(view: discord.ui.LayoutView, custom_id: str, label: str) -> bool:
+    """T21: the button `custom_id` on an answer becomes a disabled, grey `label` ("Shared ✓"): the click's own
+    feedback, on the message itself instead of a new one. False when the view has no such button."""
+    for item in view.walk_children():
+        if isinstance(item, discord.ui.Button) and item.custom_id == custom_id:
+            item.label, item.disabled, item.style = label, True, discord.ButtonStyle.secondary
+            return True
+    return False
+
+
 SHARE_GROUPS = (("target", None), ("collection", "TMDB collection"), ("lookup", "TMDB matches"),
                 ("model", "Model's suggestion"))
 STORED_STATUS = {**STATUS, "partial": "On Plex: some seasons"}

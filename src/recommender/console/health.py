@@ -49,7 +49,8 @@ LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a p
                 "digest_status": 3 * 3600,   # Plex unreachable for hours: statuses and links go stale
                 # the explainer's batch never calls the model, so a lasting failure is ours, not a model being down
                 "explain_batch": 30 * 60,
-                "ask_followup": 26 * 3600}  # discord-ask: reconciling requests whose outcome isn't known
+                "ask_followup": 26 * 3600,  # discord-ask: reconciling requests whose outcome isn't known
+                "ask_log": 30 * 60}         # T22: log lines stuck (a pass with nothing to post is a success)
 EXPLAIN_WORK_MAX_FAILURES = 3   # explain_work raises only after units fail on our side; an age can't work (one
                                 # pass may drain for hours), so its repeated failures are the signal
 
