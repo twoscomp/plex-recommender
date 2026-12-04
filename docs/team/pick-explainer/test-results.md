@@ -50,3 +50,14 @@ Untested criteria (and why):
 `uv run pytest -q`: 2091 passed, 1 xfailed (4m13s). New: tests/test_explain_t15_review.py (predicate tokens only after {pick}/it with no other title in the sentence, fields ending on a title's full stop, no doubled full stop, the conditional {sources} rule, about_person, the About label).
 
 After the reviewer's minors (main session): `uv run pytest -q`: 2096 passed, 1 xfailed (4m09s).
+
+## names fix (`_names` lists all names at NAMES_SHOWN + 1) - 2026-12-04
+
+Result: PASS. `uv run pytest -q`: 3156 passed, 1 xfailed (4m21s).
+- Existing: tests/test_explain_facts.py::test_names_never_say_and_1_others (unit, 1-11 names).
+- Added: tests/test_explain_facts.py::test_four_finishers_listed_in_full_end_to_end_and_check_still_guards_all_four - build_facts with one seed finished by exactly 4 viewers gives "finished by Bo, Cy, Di, Ed)" and no "others". The checker takes viewer names from the payload (not the shortened line), so all four, including the formerly hidden 4th, are still barred from free model text (`viewer_free`), and clean text passes.
+- Note: the checker never "accepts" model text naming viewers (names appear only via code-rendered viewer segments), so the test asserts the guard, not acceptance. The 5-name case ("and 2 others") is still covered by test_seeds_engaged_only_and_finishers.
+
+Names fix re-run (after review: shared formatter in facts.names_text, used by render.viewer_lines and the Based on list): full suite **3157 passed, 1 xfailed**.
+
+Names fix final (review notes applied): **3157 passed, 1 xfailed**.

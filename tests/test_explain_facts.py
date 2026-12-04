@@ -429,3 +429,44 @@ def test_llm_note_is_capped_and_one_line(env):
     f = _with_llm(d, run, c, "word " * 200 + "\nsecond line")
     note = next(s["llm_note"] for s in f["payload"]["sources"] if "llm_note" in s)
     assert len(note) <= 300 and "\n" not in note and note.endswith("…")
+
+
+def test_names_never_say_and_1_others():
+    from recommender.explainer.facts import names_text as _names
+    assert _names([]) == ""
+    assert _names(["Bo"]) == "Bo"
+    assert _names(["Bo", "Cy"]) == "Bo and Cy"
+    assert _names(["Bo", "Cy", "Di"]) == "Bo, Cy and Di"
+    assert _names(["Bo", "Cy", "Di", "Ed"]) == "Bo, Cy, Di and Ed"       # not "Bo, Cy, Di and 1 others"
+    assert _names(["Bo", "Cy", "Di", "Ed", "Flo"]) == "Bo, Cy, Di and 2 others"
+    for n in range(1, 12):
+        assert " 1 others" not in _names([f"P{i}" for i in range(n)])
+
+
+def test_four_finishers_listed_in_full_end_to_end_and_check_still_guards_all_four(env):
+    from recommender.explainer import check
+    d, run, live, c = env
+    x = _x(d, run, c)
+    four = ["Bo", "Cy", "Di", "Ed"]
+    x["seeds"] = [{"tmdb_id": 1, "title": "A", "weight": 0.5, "forward": 0.5, "reverse": None,
+                   "finished_by": list(four), "engaged_by": []}]
+    f = build_facts(d, x)
+    line = f["based_on"][0]
+    assert "finished by Bo, Cy, Di and Ed)" in line and "others" not in line
+    # the check takes viewer names from the payload, not from the shortened display: all four stay barred
+    # from free model text (even the 4th, which the old "and 1 others" wording hid), and clean text passes.
+    ok = {"main": "{pick} {sources}.", "lineage": None, "selection": None, "gaps": None}
+    assert "viewer_free" not in check.check_why(ok, f["payload"], set())
+    for n in four:
+        bad = {"main": f"{{pick}} is liked by {n}.", "lineage": None, "selection": None, "gaps": None}
+        assert "viewer_free" in check.check_why(bad, f["payload"], set()), n
+
+
+
+def test_viewer_lines_never_say_and_1_others():
+    """The viewer sentence under each why paragraph (render.viewer_lines) shares facts.names_text."""
+    from recommender.explainer import render
+    from recommender.explainer.facts import names_text
+    assert render.names_text is names_text
+    assert render.names_text(["A", "B", "C", "D"]) == "A, B, C and D"
+    assert render.names_text(["A", "B", "C", "D", "E"]) == "A, B, C and 2 others"

@@ -29,3 +29,7 @@ Deploy notes from the review: every v1 row turns stale with the version bump; "W
 `about_person` caught character jobs ("a struggling writer") and "under the stars": narrowed to who-made-it phrases. The comparison label counted untitled seeds and labelled unknown-film rows: fixed. Reviewer confirmed both.
 
 Tester first pass: PASS (2072 + 1 xfail), no source bugs (regex-special titles, overlap, seeded fuzz that adoption never changes the rendered words, retry path, About payload privacy, service passes the payload).
+
+## Follow-up: "and 1 others" (2026-12-04)
+
+First pass: **CHANGES REQUESTED** (reviewer, Opus): the fix went into facts.py `_names` (the Based on list) while the string the owner saw comes from render.py `names_text` (the viewer lines under each why paragraph). Fixed with one formatter, `facts.names_text` (4 names in full with a final "and"; 5 or more: 3, then "and N others"), which render.py now uses. Tester: PASS (added a 4-finisher end-to-end test and a check that free model text naming any of the four is still flagged). **Re-check: PASS**; its notes (empty list returns "", comments, drop the alias) applied. Full suite 3157 passed, 1 xfailed.

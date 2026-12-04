@@ -82,7 +82,7 @@ LINK_WORDS = {"forward": "recommended from it on TMDB", "reverse": "its TMDB rec
               "both": "recommended from it on TMDB, and its TMDB recommendations include it"}
 UNTITLED = "an untitled title"                  # never a TMDB id in the payload (plan §2.3.1)
 LLM_NOTE_MAX = 300
-NAMES_SHOWN = 3                                 # Based on: 3 names, then "and N others" (E3.2 compact)
+NAMES_SHOWN = 3                                 # up to 4 names in full; 5 or more: 3, then "and N others" (E3.2)
 # NOTE: every word map above (and explain's FEATURE/SLOT/SOURCE words, rules.effect_words) is in the engine part,
 # so a wording edit changes every facts_hash: every stored explanation is marked older and requeued (plan §2.3.2).
 
@@ -211,17 +211,22 @@ def facts_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(engine_part(payload), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _names(names: list[str]) -> str:
-    if len(names) <= NAMES_SHOWN:
-        return ", ".join(names)
+def names_text(names: list[str]) -> str:
+    """'A', 'A and B', 'A, B, C and D', then 'A, B, C and N others' (N >= 2: "and 1 other" reads worse than the
+    name itself). The one formatter for viewer names in explanations: the Based on list and the viewer lines."""
+    if not names:
+        return ""
+    if len(names) <= NAMES_SHOWN + 1:
+        return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
     return ", ".join(names[:NAMES_SHOWN]) + f" and {len(names) - NAMES_SHOWN} others"
+
 
 
 def based_on(payload: dict[str, Any]) -> list[str]:
     """The compact "Based on" list shown beside the why part (E3.2)."""
     out = []
     for s in payload["seeds"]:
-        who = f"finished by {_names(s['finished_by'])}" if s["finished_by"] else "no one recorded as finishing it"
+        who = f"finished by {names_text(s['finished_by'])}" if s["finished_by"] else "no one recorded as finishing it"
         out.append(f"{s['ref']} {s['title']} (weight {s['weight']}; {who})")
     if payload["seeds_others"]:
         out.append(f"and {payload['seeds_others']} more seed titles")

@@ -25,12 +25,12 @@ from typing import Any
 
 from ..explain import SOURCE_WORDS
 from .facts import LINK_WORDS, UNTITLED
+from .facts import names_text as facts_names_text
 
 TOKEN = re.compile(r"\{([A-Za-z0-9_]*)\}")
 FIELDS = ("main", "lineage", "selection", "gaps")
 NO_SEED_SENTENCE = "It wasn't picked because of anything people here watched."
 ABOUT_UNKNOWN = "The model has no description of this title."
-NAMES_SHOWN = 3
 _SEED = re.compile(r"seed([1-9])(?:_(finished|engaged|link|shared))?")
 _RUNNER = re.compile(r"runner([1-9])")
 _RULE = re.compile(r"rule([1-9])")
@@ -59,11 +59,7 @@ def join_words(items: list[str]) -> str:
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
-def names_text(names: list[str]) -> str:
-    """At most 3 names, then "and N others" (the count is code's, so it always matches the facts)."""
-    if len(names) <= NAMES_SHOWN:
-        return join_words(names)
-    return ", ".join(names[:NAMES_SHOWN]) + f" and {len(names) - NAMES_SHOWN} others"
+names_text = facts_names_text                    # one formatter (facts.py): never "and 1 others"
 
 
 def _day(iso: str | None) -> str:
@@ -168,8 +164,8 @@ def token(name: str, payload: dict[str, Any]) -> list[Segment] | None | object:
 
 
 def viewer_lines(payload: dict[str, Any]) -> list[Segment]:
-    """Who finished, and who started or requested, each listed seed: one sentence each, from the records (at
-    most 3 names, then "and N others")."""
+    """Who finished, and who started or requested, each listed seed: one sentence each, from the records (up
+    to 4 names in full; 5 or more: 3, then "and N others")."""
     out: list[Segment] = []
     for s in payload["seeds"]:
         for names, verb in ((s["finished_by"], " finished "), (s["engaged_by"], " started or requested ")):
