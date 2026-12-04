@@ -308,6 +308,7 @@ RESULT = {
     ("skipped", "nothing_left"): "Skipped: nothing left to request",
     ("skipped", "already_requested"): "Skipped: already requested",
     ("skipped", "already_here"): "Skipped: already on Plex or requested by now",
+    ("skipped", "unchecked"): "Skipped: couldn't check it in Seerr just now",
     ("refused", "quota"): "Not requested: quota reached",
     ("refused", "permission"): "Not requested: your Seerr account can't request this",
     ("refused", "blocked"): "Not requested: blocked in Seerr",

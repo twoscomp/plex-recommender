@@ -622,16 +622,6 @@ def test_wrong_stays_open_seven_days_but_not_longer(tmp_path):
     assert it.response.sent[0][0] == texts.EXPIRED and asks(db)[0]["wrong_at"] is None
 
 
-def test_select_confirm_cancel_are_stubbed_private(tmp_path):
-    svc, db, _, _ = service(tmp_path)
-    run(svc.on_dm(message("is Paper Lanterns on Plex?")))
-    aid = asks(db)[0]["id"]
-    for act in ("sel", "ok:5", "no:5"):
-        it = Interaction()
-        run(svc.on_component(it, f"{aid}:{act}"))
-        assert it.response.sent[0][0] == texts.REQUESTS_UNAVAILABLE and it.response.sent[0][2] is True
-
-
 def test_logs_carry_no_question_text(tmp_path, monkeypatch, caplog):
     import logging
     import recommender.ask.service as S

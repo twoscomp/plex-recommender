@@ -230,11 +230,12 @@ def start_request(conn: sqlite3.Connection, *, ask_id: int, confirm_id: int, now
 
 def finish_request(conn: sqlite3.Connection, request_id: int, outcome: str, reason: str | None = None,
                    seerr_request_id: int | None = None) -> None:
-    """Idempotent by id: safe through `save_or_queue`."""
+    """Idempotent by id: safe through `save_or_queue`. Only a `filing` or `unknown` row changes, so a replayed write
+    can't overwrite an outcome already reconciled (T1 review)."""
     if outcome not in REQUEST_OUTCOMES:
         raise ValueError(f"not a request outcome: {outcome}")
-    conn.execute("UPDATE ask_request SET outcome = ?, reason = ?, seerr_request_id = ? WHERE id = ?",
-                 (outcome, reason, seerr_request_id, request_id))
+    conn.execute("UPDATE ask_request SET outcome = ?, reason = ?, seerr_request_id = ? WHERE id = ?"
+                 " AND outcome IN ('filing', 'unknown')", (outcome, reason, seerr_request_id, request_id))
 
 
 def prune(conn: sqlite3.Connection, now: float, question_days: int = 30) -> dict[str, int]:

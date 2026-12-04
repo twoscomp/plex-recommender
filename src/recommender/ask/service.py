@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import logging
+import re
 import time
 from typing import Any, Awaitable, Callable
 
@@ -30,9 +32,10 @@ import discord
 
 from . import render, texts
 from . import store as st
-from .answer import SEERR_MIN_S, Answer, Deps, build_answer
+from .answer import SEERR_MIN_S, Answer, Deps, Row, build_answer
 from .people import Asker, Membership, People, allowed
 from .router import MAX_CHARS, Routed, clean, route
+from .status import Quota, TitleStatus, title_status
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +44,21 @@ CLICK_BUSY_MS = 1000                  # a click's write waits at most this long 
 QUESTION_KINDS = {"help", "off_topic", "other_person", "recommend", "list", "status", "request", "my_requests",
                   "pointer"}
 Edit = Callable[[discord.ui.LayoutView], Awaitable[Any]]
+
+
+SELECT_AGAIN = "Nothing was requested; select the titles again in a minute."
+LINK_CHANGED = "Couldn't request: your account link changed since the answer. Ask again."
+
+
+def _picks(values: list[str]) -> list[tuple[str, int]]:
+    """Select values "m<tmdb>" / "t<tmdb>"; anything else is dropped (a forged value can't name a title)."""
+    out: list[tuple[str, int]] = []
+    for v in values:
+        if isinstance(v, str) and re.fullmatch(r"[mt][0-9]{1,19}", v):
+            k = ("movie" if v[0] == "m" else "tv", int(v[1:]))
+            if k not in out:
+                out.append(k)
+    return out
 
 
 def chicago_today() -> dt.date:
@@ -84,8 +102,11 @@ class AskService:
 
         async def edit(view: discord.ui.LayoutView) -> None:
             await ack.edit(view=view)
+
+        async def extra(view: discord.ui.LayoutView) -> None:
+            await message.channel.send(view=view)
         await self.question(str(message.author.id), str(message.author), "dm", text, edit, member_check=True,
-                            channel_id=str(ack.channel.id), message_id=str(ack.id))
+                            channel_id=str(ack.channel.id), message_id=str(ack.id), extra=extra)
 
     async def on_slash(self, interaction: discord.Interaction, question: str) -> None:
         text = clean(question or "")
@@ -99,18 +120,22 @@ class AskService:
 
         async def edit(view: discord.ui.LayoutView) -> None:
             await interaction.edit_original_response(view=view)
-        await self.question(str(interaction.user.id), str(interaction.user), "slash", text, edit, member_check=False)
+
+        async def extra(view: discord.ui.LayoutView) -> None:
+            await interaction.followup.send(view=view, ephemeral=True)
+        await self.question(str(interaction.user.id), str(interaction.user), "slash", text, edit, member_check=False,
+                            extra=extra)
 
     # --- one question -------------------------------------------------------------------------------------
     async def question(self, uid: str, name: str | None, via: str, text: str, edit: Edit, *, member_check: bool,
                        channel_id: str | None = None, message_id: str | None = None,
-                       retry_of: int | None = None) -> int | None:
+                       retry_of: int | None = None, extra: Edit | None = None) -> int | None:
         """Never raises after the acknowledgement: any failure is edited into it (FAILED, with Try again once a
         question row exists)."""
         state: dict[str, Any] = {"ask_id": None}
         try:
             return await self._question(uid, name, via, text, edit, member_check, channel_id, message_id, retry_of,
-                                        state)
+                                        state, extra)
         except Exception as e:                         # noqa: BLE001 - DB busy, Seerr/Discord errors: one line
             log.warning("ask %s: question failed (%s)", state["ask_id"] or "-", type(e).__name__)
             try:
@@ -121,7 +146,7 @@ class AskService:
 
     async def _question(self, uid: str, name: str | None, via: str, text: str, edit: Edit, member_check: bool,
                         channel_id: str | None, message_id: str | None, retry_of: int | None,
-                        state: dict[str, Any]) -> int | None:
+                        state: dict[str, Any], extra: Edit | None = None) -> int | None:
         started = self.mono()
         deadline = started + float(self.ask.timeout_s)
         now = self.clock()
@@ -162,8 +187,11 @@ class AskService:
             await edit(render.text_view(texts.NO_MODEL, claim.ask_id, retry=True))
             return claim.ask_id
         await edit(render.answer_view(ans, claim.ask_id, self.today()))
-        if ans.preselect is not None:
-            await self.preselected(claim.ask_id, asker, ans, edit)
+        if ans.preselect is not None and extra is not None:
+            try:
+                await self.preselected(claim.ask_id, asker, ans, extra)
+            except Exception as e:                     # noqa: BLE001 - the answer stays; its select still works
+                log.warning("ask %d: straight-to-confirm failed (%s)", claim.ask_id, type(e).__name__)
         return claim.ask_id
 
     async def _answer(self, text: str, routed: Routed | None, asker: Asker, deadline: float, model_state: str,
@@ -198,9 +226,13 @@ class AskService:
             st.mark_link_hint(c, ask_id)
         return True
 
-    async def preselected(self, ask_id: int, asker: Asker, ans: Answer, edit: Edit) -> None:
-        """"request X" with one requestable match: straight to the confirm step (A6.11). The request flow (T11)."""
-        return None
+    async def preselected(self, ask_id: int, asker: Asker, ans: Answer, send: Edit) -> None:
+        """"request X" with one requestable match: straight to the confirm step (A6.11), never filed from the
+        message."""
+        mt, tid = ans.preselect
+        view = await asyncio.to_thread(self._confirm_view, ask_id, [(mt, tid)], asker.discord_user_id,
+                                       asker.plex_user_id)
+        await send(view)
 
     # --- the answer's buttons -------------------------------------------------------------------------------
     async def on_component(self, interaction: discord.Interaction, rest: str) -> None:
@@ -249,8 +281,178 @@ class AskService:
         await interaction.followup.send(note, ephemeral=True)
 
     async def request_action(self, interaction: discord.Interaction, row: dict, action: str, args: list[str]) -> None:
-        """Select, Confirm and Cancel: the request flow (T11)."""
-        await interaction.response.send_message(texts.REQUESTS_UNAVAILABLE, ephemeral=True)
+        """Select → the confirm step; Confirm → re-check and file; Cancel. Each click is answered first (defer)."""
+        if not self.ask.requests_enabled:
+            await interaction.response.send_message(texts.REQUESTS_OFF, ephemeral=True)
+            return
+        private = row["via"] != "dm"                    # in DMs the confirm and results stay as messages (plan §2.3)
+        if action == "sel":
+            values = list((getattr(interaction, "data", None) or {}).get("values") or [])
+            await interaction.response.defer(ephemeral=private, thinking=True)
+            view = await asyncio.to_thread(self._confirm_view, row["id"], _picks(values), row["discord_user_id"],
+                                           row["plex_user_id"])
+            await interaction.followup.send(view=view, ephemeral=private)
+            return
+        try:
+            confirm_id = int(args[0])
+        except (IndexError, ValueError):
+            await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
+            return
+        if action == "no":
+            await interaction.response.defer(ephemeral=True, thinking=True)   # answered first: the write may wait
+            try:
+                ok = await asyncio.to_thread(self.store.write_now,
+                                             lambda c: st.cancel_confirm(c, confirm_id, row["id"]), CLICK_BUSY_MS)
+                note = "Cancelled: nothing was requested." if ok else "That was already confirmed or cancelled."
+            except Exception as e:                     # noqa: BLE001 - nothing is filed without Confirm anyway
+                log.warning("ask %d: cancel not saved (%s)", row["id"], type(e).__name__)
+                note = "Nothing was requested. (Couldn't save the cancel; the request expires on its own.)"
+            await interaction.followup.send(note, ephemeral=True)
+            return
+        if action == "ok":
+            await interaction.response.defer(ephemeral=private, thinking=True)
+            view = await asyncio.to_thread(self._confirm_and_file, row, confirm_id)
+            await interaction.followup.send(view=view, ephemeral=private)
+            return
+        await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
+
+    # --- the request flow, in worker threads (plan §2.6) ------------------------------------------------------
+    def _rows(self, ask_id: int, picks: list[tuple[str, int]]) -> list[Row]:
+        stored = {(t["media_type"], t["tmdb_id"]): t for t in st.titles(self.db.conn, ask_id)}
+        out = []
+        for k in picks:
+            t = stored.get(k)
+            if t is None:
+                continue
+            seasons = tuple(json.loads(t["seasons"])) if t["seasons"] else ()
+            out.append(Row(k[0], k[1], t["title"], t["year"], None, t["source"],
+                           status=TitleStatus(t["status"], seasons=seasons, media_type=k[0]), shown=True,
+                           requestable=bool(t["requestable"])))
+        return out
+
+    def _confirm_view(self, ask_id: int, picks: list[tuple[str, int]], uid: str,
+                      answer_plex_id: int | None) -> discord.ui.LayoutView:
+        """Open the confirm (only requestable titles of this answer, A3.8), with the quota read now (A6.7)."""
+        asker = self.people.asker(uid, fresh=True)
+        if asker.can_request and asker.plex_user_id != answer_plex_id:
+            return render.text_view(LINK_CHANGED)
+        if not asker.can_request:
+            return render.text_view(texts.NO_SEERR if asker.state in ("no_seerr", "ambiguous_seerr")
+                                    else texts.REQUESTS_UNAVAILABLE if asker.state == "seerr_unknown"
+                                    else texts.LINK_HINT)
+        cid = self.store.write_now(lambda c: st.open_confirm(c, ask_id, picks, self.clock()), CLICK_BUSY_MS)
+        if cid is None:
+            return render.text_view("Those titles can't be requested from this answer.")
+        rows = self._rows(ask_id, picks)
+        try:
+            quota = Quota.from_seerr(self.deps.seerr.quota(asker.seerr_user_id))
+        except Exception as e:                         # noqa: BLE001 - fail closed: no Confirm
+            log.warning("ask %d: quota unreadable at select (%s)", ask_id, type(e).__name__)
+            quota = None
+        return render.confirm_view(ask_id, cid, rows, asker.seerr_name, quota)
+
+    def _confirm_and_file(self, row: dict, confirm_id: int) -> discord.ui.LayoutView:
+        """Confirm (A6.5): claim the confirm once, re-check switches, link, quota and every status, then file title
+        by title as the asker, each with its audit row written before anything is sent."""
+        ask_id = row["id"]
+        if not self.store.write_now(lambda c: st.take_confirm(c, confirm_id, ask_id), CLICK_BUSY_MS):
+            return render.text_view("That was already confirmed or cancelled.")
+        conf = st.get_confirm(self.db.conn, confirm_id)
+        if not (self.ask.enabled and self.ask.requests_enabled):
+            return render.text_view(texts.REQUESTS_OFF)
+        asker = self.people.asker(row["discord_user_id"], fresh=True)
+        if not asker.can_request or asker.plex_user_id != row["plex_user_id"]:
+            return render.text_view(texts.REQUESTS_UNAVAILABLE if asker.state == "seerr_unknown" else LINK_CHANGED)
+        try:
+            quota = Quota.from_seerr(self.deps.seerr.quota(asker.seerr_user_id))
+        except Exception as e:                         # noqa: BLE001
+            log.warning("ask %d: quota unreadable at confirm (%s)", ask_id, type(e).__name__)
+            return render.text_view(f"{texts.QUOTA_DOWN} {SELECT_AGAIN}")
+        rows = self._rows(ask_id, conf["titles"])
+        today = self.today()
+        results: list[tuple[Row, str, str | None]] = []
+        to_file: list[Row] = []
+        for r in rows:                                 # each title's status again: never requested twice
+            confirmed = set(r.status.seasons) if r.status else set()
+            try:
+                fresh = title_status(self.deps.seerr.media(r.media_type, r.tmdb_id), r.media_type, today)
+            except Exception as e:                     # noqa: BLE001 - unchecked: not filed
+                log.warning("ask %d: status unreadable at confirm (%s)", ask_id, type(e).__name__)
+                return render.text_view(f"{texts.SEERR_DOWN} {SELECT_AGAIN}")
+            if r.media_type == "tv":
+                # never more seasons than the asker confirmed: a season that aired, or was freed, since the confirm
+                # step showed its count isn't added (A6.2, A6.9b)
+                fresh = TitleStatus(fresh.status, fresh.available_seasons, fresh.aired_seasons,
+                                    tuple(sorted(set(fresh.seasons) & confirmed)), fresh.rating_key, "tv")
+            r.status = fresh
+            if fresh.requestable:
+                to_file.append(r)
+            elif fresh.status == "blocked":
+                results.append((r, "refused", "blocked"))
+            elif fresh.status == "unknown":
+                results.append((r, "skipped", "unchecked"))
+            else:
+                results.append((r, "skipped", "already_here"))
+        movies = sum(r.cost[0] for r in to_file)
+        seasons = sum(r.cost[1] for r in to_file)
+        if not quota.fits(movies, seasons):
+            return render.text_view("Your Seerr quota no longer covers that selection, so nothing was requested. "
+                                    "Ask again to choose.")
+        now = self.clock()
+        for r, outcome, reason in list(results):       # skipped titles get their audit rows too
+            self._audit(row, confirm_id, asker, r, now, outcome, reason)
+        for r in to_file:
+            results.append(self._file(row, confirm_id, asker, r, now))
+        try:
+            after = Quota.from_seerr(self.deps.seerr.quota(asker.seerr_user_id))
+        except Exception:                              # noqa: BLE001 - the results matter more than the line
+            after = None
+        order = {r.key: i for i, r in enumerate(rows)}
+        results.sort(key=lambda x: order.get(x[0].key, 0))
+        return render.results_view(results, after)
+
+    def _audit(self, row: dict, confirm_id: int, asker: Asker, r: Row, now: float, outcome: str,
+               reason: str | None) -> None:
+        def write(c: Any) -> None:
+            rid = st.start_request(c, ask_id=row["id"], confirm_id=confirm_id, now=now,
+                                   discord_user_id=asker.discord_user_id, plex_user_id=asker.plex_user_id,
+                                   seerr_user_id=asker.seerr_user_id, media_type=r.media_type, tmdb_id=r.tmdb_id,
+                                   title=r.title, year=r.year, seasons=None, source=r.source)
+            if rid is not None:
+                st.finish_request(c, rid, outcome, reason)
+        try:
+            self.store.write_now(write, CLICK_BUSY_MS)
+        except Exception as e:                         # noqa: BLE001 - nothing was sent for a skipped title
+            log.warning("ask %d: audit row for a skipped title not written (%s)", row["id"], type(e).__name__)
+
+    def _file(self, row: dict, confirm_id: int, asker: Asker, r: Row, now: float) -> tuple[Row, str, str | None]:
+        seasons = list(r.status.seasons) if r.media_type == "tv" else None
+        try:
+            rid = self.store.write_now(lambda c: st.start_request(
+                c, ask_id=row["id"], confirm_id=confirm_id, now=now, discord_user_id=asker.discord_user_id,
+                plex_user_id=asker.plex_user_id, seerr_user_id=asker.seerr_user_id, media_type=r.media_type,
+                tmdb_id=r.tmdb_id, title=r.title, year=r.year, seasons=seasons, source=r.source), CLICK_BUSY_MS)
+        except Exception as e:                         # noqa: BLE001 - no audit row: nothing is sent
+            log.warning("ask %d: request not started (%s)", row["id"], type(e).__name__)
+            return r, "failed", "db"
+        if rid is None:
+            return r, "skipped", "already_requested"
+        out = self.deps.seerr.create_request(asker.seerr_user_id, r.media_type, r.tmdb_id, seasons)
+        log.info("ask %d: request %s %s (HTTP %s)", row["id"], r.media_type, out.outcome, out.status or "-")
+        res = self.store.save_or_queue(f"ask request {rid}", lambda c: st.finish_request(
+            c, rid, out.outcome, out.reason, out.request_id))
+        if res.queued:
+            log.warning("ask %d: request outcome queued (the DB is busy)", row["id"])
+        elif not res.written:
+            log.error("ask %d: request outcome NOT saved (the row stays 'filing')", row["id"])
+        if out.reason in ("user_unusable", "wrong_user", "permission"):
+            self.seerr_problem(out.reason)
+        return r, out.outcome, out.reason
+
+    def seerr_problem(self, reason: str) -> None:
+        """A request couldn't be filed as the asker (401, a different requester, a permission refusal): the owner is
+        told through /healthz (T12)."""
+        return None
 
     async def _retry(self, interaction: discord.Interaction, row: dict) -> None:
         text = row["question"]
@@ -262,7 +464,10 @@ class AskService:
 
         async def edit(view: discord.ui.LayoutView) -> None:
             await interaction.edit_original_response(view=view)
-        await self.question(row["discord_user_id"], row["discord_name"], row["via"], text, edit,
+
+        async def extra(view: discord.ui.LayoutView) -> None:
+            await interaction.followup.send(view=view, ephemeral=row["via"] != "dm")   # a DM keeps its messages
+        await self.question(row["discord_user_id"], row["discord_name"], row["via"], text, edit, extra=extra,
                             member_check=row["via"] == "dm", retry_of=row["id"],
                             channel_id=row["channel_id"] or (str(msg.channel.id) if msg is not None else None),
                             message_id=row["message_id"] or (str(msg.id) if msg is not None else None))

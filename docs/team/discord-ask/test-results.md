@@ -319,3 +319,38 @@ Fixes (service.py rewritten): a capped question is finished like any other (`fin
 `uv run pytest -q`: **2890 passed, 1 xfailed** (249 s).
 
 T10 second re-check fixes (Try again after a failed finish; slash retry keeps NULL ids): full suite **2892 passed, 1 xfailed** (254 s).
+
+
+## T11 (request flow): first pass, 2026-12-03
+
+Task: T11    Date: 2026-12-03    Result: FAIL on 2 source bugs, both low severity (pinned as strict xfails; nothing else found)
+Suite: 2946 passed, 5 xfailed (command: uv run pytest -q, 253 s). 4 of the 5 xfails are new (3 parametrized from one bug, 1 from the other); the fifth was already in the suite.
+
+The 20 named T11 tests existed and pass. Added 37 cases to tests/test_ask_requests.py:
+- Concurrency: two threads confirming the same confirm (one POST, one row, one "already confirmed"); confirm racing cancel (exactly one wins).
+- Mixed movie and show in one confirm (movie body has no `seasons`, show sends `[1, 2, 3]`, `is4k` false); season count rising between select and confirm (fresh list sent and stored; if the fresh cost exceeds the quota nothing is filed); partly available show sends only the missing seasons.
+- Select edge cases: empty list; 26 values with forged extras; non-string, huge, empty, "m", "m-1", whitespace values; `data` None; unlinked asker; flagged asker; `not_me` opt-out asker (no confirm row, nothing sent).
+- Switches: requests off between select and confirm (refused, the confirm stays open and files once if turned back on); requests off blocks select; the whole bot off refuses confirm.
+- Link: re-linked asker (different plex id) at confirm refused; Seerr user gone at confirm files nothing.
+- Seerr outcomes: 201 with wrong requester and with no requester (failed/wrong_user, owner told, never "on its way", no "try again"); 409 and 202 as skipped with the right reason and no body text in the result; 403 reason mapping (series quota, permission, other); one title's timeout doesn't stop the next title; status unreadable at confirm files nothing.
+- Audit and DB: DB busy after the POST (reply still says "Requested", one POST, row finished by `flush()` afterwards); replayed `finish_request` can't overwrite a reconciled outcome (store guard); logs carry no body, key or Discord id.
+- Preselect: slash question gets a private confirm; DM preselect never files and leaves the confirm open; flagged asker gets no confirm.
+
+Source bugs (not fixed; strict xfails in tests/test_ask_requests.py):
+1. `_picks` (src/recommender/ask/service.py:48-55) tests values with `str.isdigit()`. Full-width digits ("m９００１") pass and `int()` reads them as 9001, so a non-canonical value is accepted as a title. Superscripts ("m²", "m9²") pass `isdigit()` and `int()` raises ValueError, which escapes `_picks` and leaves the click without a reply (the interaction was already deferred, so the asker sees "thinking" until Discord times out). Discord's own select can't send these values, so this is a forged-payload case only. Fix: `v[1:].isascii() and v[1:].isdigit()`, or a regex `[mt][0-9]{1,18}`. Tests: `test_select_unicode_digits_are_not_a_valid_title_value[...]` (3 cases).
+2. `_confirm_view` passes the undeduplicated picks to `_rows` (service.py:_confirm_view/_rows). `open_confirm` dedupes, but the confirm message lists each duplicate and the over-quota check counts it each time (26 copies of one movie: "21 movies more than you have left", no Confirm button). Filing itself is safe (one POST, one row, tested). Discord can't send duplicate option values, so also forged-only. Fix: `picks = list(dict.fromkeys(picks))` at the top. Test: `test_select_26_copies_of_one_value_listed_once`.
+
+Design notes (not failures):
+- `take_confirm` burns the confirm before the link, quota and status re-checks, so a "quota no longer covers" or "Seerr down" at confirm leaves the confirm `confirmed` with no requests; the asker must select again (message says "Ask again to choose" for quota, but SEERR_DOWN/QUOTA_DOWN texts don't say so). Matches plan §2.6 order; mentioned only for the message wording.
+- `seerr_problem` is a stub until T12 (tests replace it and check it is called with user_unusable / wrong_user).
+- A POST that goes out while the outcome write is busy is queued; the row stays `filing` until the queue flushes. Tested to finish correctly; a process restart in that window would leave a `filing` row for T12's reconcile.
+
+Not tested: `permission`/`blocked` 403 reasons beyond the three mapped phrases (blocklist text depends on Seerr's wording); a real Discord 25-option select limit (T9 covers the option cap).
+
+### T11 re-check (main session, after review and tester findings)
+
+Fixes: at Confirm a show is filed with only the seasons both confirmed and still requestable (never a season that aired or was freed after the confirm step showed its count), and the quota check uses that list; `_picks` takes ASCII digits only and drops duplicates (tester's two strict xfails, marks removed); a failure in the straight-to-confirm step keeps the answer; Cancel defers before its write; a blocked title at Confirm reads "blocked in Seerr" and an unknown status "couldn't check it" (not "already on Plex"); a lost outcome write is logged as an error (a queued one as a warning), and T12 reconciles old `filing` rows (carried); the select refuses a relinked asker without naming the other account; in DMs the confirm and results are messages, in `/ask` ephemeral; Seerr/quota unreadable at Confirm says to select again. `test_typed_user_never_used` made non-vacuous (an injected parse names user 1; one POST as user 12). The season test now asserts the fix; the review's missing tests added.
+
+`uv run pytest -q`: **2957 passed, 1 xfailed** (246 s).
+
+T11 second re-check fix (a retried DM confirm is a message): full suite **2958 passed, 1 xfailed** (256 s).

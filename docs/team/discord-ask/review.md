@@ -131,3 +131,15 @@ Carried forward (tasks.md): T10 reserves model calls for router lookups that can
 **Re-check: PASS** with two minors (Try again on rows closed without an answer; slash retry message ids). Fixed; **second re-check: PASS.**
 
 Carried forward (tasks.md): T11 keeps `open_confirm`'s refusal of picks without `ask_title` rows; T13 counts capped questions from `error`.
+
+## T11: the request flow
+
+**First pass: CHANGES REQUESTED** (reviewer, Opus). Verified: `take_confirm` before the re-checks; the re-check order; the Seerr user from the identity row only, `X-Api-User`, never `userId`; `open_confirm` refuses unrequestable picks; the `finish_request` guard; the audit row before every POST.
+- [major] the seasons sent were the list re-read at Confirm, not the confirmed one: a season that aired between the confirm step and Confirm would be filed without consent. Fixed: confirmed ∩ fresh.
+- [major] `test_typed_user_never_used` was vacuous. Fixed: an injected parse names user 1; exactly one POST as user 12.
+- [minor] a straight-to-confirm failure overwrote the answer; Cancel wrote before answering; duplicate and non-ASCII picks; blocked/unknown statuses reported as "already here"; a lost outcome logged as queued; a relinked asker's select named another account; DM confirms and results were ephemeral. All fixed.
+- Tester: the duplicate and non-ASCII picks (strict xfails). Fixed; marks removed.
+
+**Re-check: PASS** with one minor (a retried DM's confirm was private). Fixed; **second re-check: PASS.**
+
+Carried forward (tasks.md): T12's `seerr_problem` sticky and reconcile of old `filing` rows must land before the T14 deploy.
