@@ -432,3 +432,38 @@ Fixes: `ask.resolved` now holds the model's own titles that matched TMDB (`Answe
 `uv run pytest -q`: **3053 passed, 1 xfailed** (261 s).
 
 T13 second re-check fixes (no-button answers stored under their answer kind; the stalled filter): full suite **3055 passed, 1 xfailed** (263 s).
+
+
+## T16 first pass (tester, 2026-12-04)
+
+Task: T16    Date: 2026-12-04    Result: FAIL
+Suite: 3082 passed, 1 failed, 1 xfailed  (command: uv run pytest -q, 255 s)
+
+New tests in tests/test_ask_share.py (20 added to the 8 already there):
+- test_shared_copy_of_a_lookup_answer: lookup copy has title and question, no links, no quota (A2.2b).
+- test_each_stored_status_reads_in_the_copy (8 params: pending, approved, blocked, partial, available, not_here, None, unknown code) and test_target_line_status_in_copy (A4.3, "Not here" gone).
+- test_markup_and_mentions_escaped_in_question_name_titles_notes: user mentions, role, everyone/here, markdown, links in question, display name, title and note.
+- test_long_share_stays_within_discord_limits (90 long rows, huge name and question: each TextDisplay <= 3800, total <= 4000), test_long_question_and_name_are_cut, test_empty_or_all_hidden_rows_do_not_crash.
+- test_retried_slash_answer_offers_share_and_shares.
+- test_share_on_a_dm_row_is_refused (no kv mark left), test_share_without_a_channel_is_refused.
+- test_share_when_the_db_is_busy_posts_nothing_and_a_retry_works (kv mark busy: private "Couldn't share", nothing posted, retry works).
+- test_two_concurrent_share_clicks_post_once (3 clicks via asyncio.gather: one post, one "Shared.", two "already shared").
+- Already present and passing: recommend copy with private parts absent, history/hidden rows, once/other user/expired, can't post, feature off, button routing.
+
+Failures:
+- tests/test_ask_share.py::test_busy_db_while_undoing_the_mark_still_tells_the_asker: sqlite3.OperationalError "database is locked" escapes AskService._share. Cause (source bug): src/recommender/ask/service.py ~line 303-306, the `except Exception` branch for a failed post calls `store.write_now(DELETE FROM kv ...)` unguarded. If the DB is busy right then, the exception propagates out of on_component: the deferred ("thinking") click never gets a reply, and the mark stays, so the asker can't share again ("already shared") although nothing was posted. Fix: wrap the undo in try/except (log it) and still send "I can't post in this channel."; decide whether a stuck mark is acceptable.
+
+Source observations (not fixed):
+- A failed-post undo that is itself busy leaves a mark with nothing posted (same root cause as above).
+- Retried answers: share works on the new ask row (checked); the old row can still be shared as well, one share per row, not per question. Probably fine.
+- No other defects found: escaping holds (mentions get a zero-width space, `[x](` is escaped, `://` broken), long shares fit Discord's limits, concurrent clicks are atomic (the mark is one write transaction).
+
+Untested: a real second SQLite connection holding the lock (busy simulated by raising OperationalError from write_now, as other ask tests do); the live Discord allowed_mentions setting (client config, not reachable from tests).
+
+### T16 re-check (main session, after review and tester findings)
+
+Fixes: the share button needs a row that the copy will show (not only history rows); the click re-checks the stored kind (a forged share on "my requests" is refused); a missing Send Messages permission is caught before any write; only `Forbidden` reads "can't post here", other HTTP errors "try again" (both undo the mark), an unknown outcome keeps the mark (it may have posted); the undo is guarded (tester's failing test, now passing); a "Statuses as of HH:MM (Chicago)" footer; no notes on shared recommendations; the copy's model rows in release order for lists; share marks pruned with their question; the replies in texts.py; README notes the bot's channel permissions. My edit also dropped the Wrong? handler (three bot tests caught it): restored. The review's missing tests added.
+
+`uv run pytest -q`: **3092 passed, 1 xfailed** (255 s).
+
+T16 final: an unknown send outcome reads "it may have been posted"; share and bot tests pass.

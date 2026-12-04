@@ -76,6 +76,6 @@ docker exec <console task> recommender ask-commands --sync     # register /ask
 docker exec <console task> recommender ask-commands --remove   # take it away
 ```
 
-A 403 means the bot lacks the `applications.commands` scope in the server: re-authorise it with `scope=bot applications.commands`.
+A 403 means the bot lacks the `applications.commands` scope in the server: re-authorise it with `scope=bot applications.commands`. **Share to channel** posts as the bot, so it works only in channels where the bot has View Channel and Send Messages (Send Messages in Threads for threads); elsewhere the asker gets "I can't post in this channel".
 
 The owner's view is the console page **/ask**: weekly numbers (K2 titles matched, K4 Wrong? rate, K6 answer times, K7 people), the questions (text kept 30 days) and every request with its outcome. `/healthz` turns red when a request couldn't be filed as the asker's Seerr user (held 24 h, or until that user files again 15+ minutes later). Look at K2 and K4 on /ask 2 and 4 weeks after the deploy (dates in `docs/team/discord-ask/tasks.md` T14).

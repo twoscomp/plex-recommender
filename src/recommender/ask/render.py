@@ -38,7 +38,7 @@ SOURCE = {"target": "", "collection": "TMDB collection", "model": "Model's pick"
           "lookup": "TMDB match"}
 STATUS = {"available": "On Plex", "approved": "Requested: on its way", "pending": "Requested: waiting for approval",
           "requested": "Requested in Seerr", "declined": "Request declined", "blocked": "Not requestable (blocked in Seerr)",
-          "not_here": "Not here"}
+          "not_here": "Not on Plex"}
 UNKNOWN_STATUS = "Status unknown"
 TOP_LINES = {texts.NEW_TITLE, texts.NEW_TITLE_TV, texts.TARGET_NOT_FOUND, texts.SEERR_DOWN,
              *texts.NOT_PERSONALISED.values()}
@@ -220,7 +220,11 @@ def _option(r: Row) -> discord.SelectOption:
     return discord.SelectOption(label=label, value=value, description=f"{_kind(r.media_type)} · {cost_text(r)}"[:100])
 
 
-def answer_view(a: Answer, ask_id: int, today: dt.date) -> discord.ui.LayoutView:
+SHARE_KINDS = ("list", "recommend", "status", "request")
+
+
+def answer_view(a: Answer, ask_id: int, today: dt.date, share: bool = False) -> discord.ui.LayoutView:
+    """`share`: offer Share to channel (a `/ask` answer of a shareable kind with titles, A2.2b)."""
     view = discord.ui.LayoutView(timeout=None)
     if a.text and not a.rows:
         # fixed texts are ours (help uses markdown); NOT_FOUND carries what the asker typed: escaped whole
@@ -243,18 +247,72 @@ def answer_view(a: Answer, ask_id: int, today: dt.date) -> discord.ui.LayoutView
         view.add_item(discord.ui.ActionRow(discord.ui.Select(
             custom_id=f"ak:{ask_id}:sel", placeholder="Select titles to request", min_values=1,
             max_values=len(options), options=options)))
-    _buttons(view, a, ask_id)
+    _buttons(view, a, ask_id, share)
     return view
 
 
-def _buttons(view: discord.ui.LayoutView, a: Answer, ask_id: int) -> None:
+def _buttons(view: discord.ui.LayoutView, a: Answer, ask_id: int, share: bool = False) -> None:
     buttons = []
+    if share and a.kind in SHARE_KINDS and any(r.shown and r.source != "history" for r in a.rows):
+        buttons.append(discord.ui.Button(label="Share to channel", style=discord.ButtonStyle.secondary,
+                                         custom_id=f"ak:{ask_id}:share"))
     if a.retry:
         buttons.append(discord.ui.Button(label="Try again", style=discord.ButtonStyle.primary, custom_id=f"ak:{ask_id}:retry"))
     if a.wrong:
         buttons.append(discord.ui.Button(label="Wrong?", style=discord.ButtonStyle.secondary, custom_id=f"ak:{ask_id}:wrong"))
     if buttons:
         view.add_item(discord.ui.ActionRow(*buttons))
+
+
+SHARE_GROUPS = (("target", None), ("collection", "TMDB collection"), ("lookup", "TMDB matches"),
+                ("model", "Model's suggestion"))
+STORED_STATUS = {**STATUS, "partial": "On Plex: some seasons"}
+
+
+def share_view(sharer: str, question: str | None, rows: list[dict], *, kind: str = "list",
+               as_of: str | None = None) -> discord.ui.LayoutView:
+    """The public copy of an answer (A2.2b), from its stored title set: who shared it, the question, the target line,
+    the titles with their statuses and the AI label. Never the quota, controls, the Seerr account, rows from the
+    asker's own viewing or Watch links; no notes on recommendations (the model saw the asker's viewing when it wrote
+    them). Statuses are as of the answer (`as_of`), said in a footer."""
+    from types import SimpleNamespace
+    notes = kind != "recommend"
+    shown = [SimpleNamespace(**{**r, "note": r.get("note") if notes else None})
+             for r in rows if r.get("shown") and r.get("source") != "history"]
+    lines = [f"**{safe_cut(sharer, 60)}** shared an answer from `/ask`:"]
+    if question:
+        lines.append(f"> {safe_cut(question, 300)}")
+    target = [r for r in shown if r.source == "target"]
+    if target:
+        t = target[0]
+        lines.append(f"Catching up for **{_title(t)}** · {STORED_STATUS.get(t.status, UNKNOWN_STATUS)}")
+    if any(r.source == "model" or r.note for r in shown):
+        lines.append(texts.MODEL_LABEL)
+    parts = ["\n".join(lines)]
+    for source, heading in SHARE_GROUPS[1:]:
+        group = [r for r in shown if r.source == source]
+        if source == "model" and kind == "list":
+            group.sort(key=lambda r: (r.year is None, r.year or 0, r.tmdb_id))   # drawn in release order (A4.4)
+        if not group:
+            continue
+        body = [f"**{heading}**"]
+        for r in group:
+            line = f"**{_title(r)}** · {_kind(r.media_type)} · {STORED_STATUS.get(r.status, UNKNOWN_STATUS)}"
+            if r.note:
+                line += f"\n  “{safe_cut(r.note, NOTE_MAX)}”"
+            body.append(line)
+        parts.append("\n".join(body))
+    if as_of:
+        parts.append(f"-# Statuses as of {as_of} (Chicago).")
+    view = discord.ui.LayoutView(timeout=None)
+    total = 0
+    for p in parts:
+        p = _clip(p, min(TEXT_MAX, TOTAL_MAX - total))
+        if len(p) < 2:
+            break
+        view.add_item(discord.ui.TextDisplay(p))
+        total += len(p)
+    return view
 
 
 def text_view(text: str, ask_id: int | None = None, retry: bool = False) -> discord.ui.LayoutView:

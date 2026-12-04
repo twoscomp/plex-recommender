@@ -188,7 +188,7 @@ class AskService:
             log.info("ask %d: answer came after the question was closed; discarded", claim.ask_id)
             await edit(render.text_view(texts.NO_MODEL, claim.ask_id, retry=True))
             return claim.ask_id
-        await edit(render.answer_view(ans, claim.ask_id, self.today()))
+        await edit(render.answer_view(ans, claim.ask_id, self.today(), share=via == "slash"))
         if ans.preselect is not None and extra is not None:
             try:
                 await self.preselected(claim.ask_id, asker, ans, extra)
@@ -267,7 +267,67 @@ class AskService:
         if action == "retry":
             await self._retry(interaction, row)
             return
+        if action == "share":
+            await self._share(interaction, row)
+            return
         await self.request_action(interaction, row, action, parts[2:])
+
+    async def _share(self, interaction: discord.Interaction, row: dict) -> None:
+        """Share to channel (A2.2b): a public copy of a `/ask` answer, once, posted with no mentions possible."""
+        if row["via"] != "slash" or getattr(interaction, "channel", None) is None:
+            await interaction.response.send_message(texts.SHARE_NO_CHANNEL, ephemeral=True)
+            return
+        if row["kind"] not in render.SHARE_KINDS:      # e.g. "my requests": never public, even from a forged click
+            await interaction.response.send_message(texts.SHARE_NOT_THIS, ephemeral=True)
+            return
+        perms = getattr(interaction, "app_permissions", None)
+        if perms is not None and not (perms.send_messages_in_threads if isinstance(interaction.channel, discord.Thread)
+                                      else perms.send_messages):
+            await interaction.response.send_message(texts.SHARE_FORBIDDEN, ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        key = f"ask_shared:{row['id']}"
+
+        def mark(c: Any) -> bool:
+            if c.execute("SELECT 1 FROM kv WHERE key = ?", (key,)).fetchone():
+                return False
+            c.execute("INSERT INTO kv (key, value) VALUES (?, ?)", (key, str(self.clock())))
+            return True
+        try:
+            first = await asyncio.to_thread(self.store.write_now, mark, CLICK_BUSY_MS)
+        except Exception as e:                         # noqa: BLE001
+            log.warning("ask %d: share not recorded (%s)", row["id"], type(e).__name__)
+            await interaction.followup.send(texts.SHARE_FAILED, ephemeral=True)
+            return
+        if not first:
+            await interaction.followup.send(texts.SHARE_AGAIN, ephemeral=True)
+            return
+        rows = await asyncio.to_thread(lambda: st.titles(self.db.conn, row["id"]))
+        name = getattr(interaction.user, "display_name", None) or str(interaction.user)
+        view = render.share_view(name, row["question"], rows, kind=row["kind"], as_of=_hhmm(row["at"]))
+        try:
+            await interaction.channel.send(view=view)    # the client's allowed_mentions is none: nobody is pinged
+        except discord.Forbidden:
+            await self._unshare(key, row["id"])
+            await interaction.followup.send(texts.SHARE_FORBIDDEN, ephemeral=True)
+            return
+        except discord.HTTPException as e:             # Discord answered with an error: nothing was posted
+            log.warning("ask %d: share not posted (HTTP %s)", row["id"], getattr(e, "status", "-"))
+            await self._unshare(key, row["id"])
+            await interaction.followup.send(texts.SHARE_FAILED, ephemeral=True)
+            return
+        except Exception as e:                         # noqa: BLE001 - e.g. a timeout: it may have been posted; keep the mark
+            log.warning("ask %d: share outcome unknown (%s)", row["id"], type(e).__name__)
+            await interaction.followup.send(texts.SHARE_UNSURE, ephemeral=True)
+            return
+        await interaction.followup.send(texts.SHARE_DONE, ephemeral=True)
+
+    async def _unshare(self, key: str, ask_id: int) -> None:
+        try:
+            await asyncio.to_thread(self.store.write_now,
+                                    lambda c: c.execute("DELETE FROM kv WHERE key = ?", (key,)), CLICK_BUSY_MS)
+        except Exception as e:                         # noqa: BLE001 - the asker still gets their line
+            log.warning("ask %d: share mark not undone (%s)", ask_id, type(e).__name__)
 
     async def _wrong(self, interaction: discord.Interaction, row: dict, now: float) -> None:
         if now > row["at"] + WRONG_DAYS * 86400:

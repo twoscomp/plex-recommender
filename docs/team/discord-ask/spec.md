@@ -115,6 +115,7 @@ General:
 
 - **A2.1 DM.** A DM to the bot of up to 500 characters is treated as one question. Longer messages get "Please keep questions under 500 characters." The bot replies in the DM.
 - **A2.2 `/ask`.** `/ask` takes the question as text (same limit). The acknowledgement, the answer and every later message about it (confirm, results) are visible only to the asker. Nothing appears in the channel for anyone else.
+- **A2.2b Share to channel** (owner decision 2026-12-04). A `/ask` answer has a **Share to channel** button for the asker. It posts a public copy in the channel: who shared it, the question, the target line and the titles with their statuses and the AI label. It never includes the quota line, request controls, the Seerr account, rows taken from the asker's own viewing ("From your viewing"), or Watch links. One share per answer; only while the answer's controls work (A6.10). Not on "my requests" answers or DM answers (a DM has no channel). Nothing is shared unless the asker presses it.
 - **A2.3 Standalone.** Each question is answered on its own; the bot keeps no memory of earlier messages (decided, section 6 Q4). The only follow-up is acting on the answer's own controls (select, confirm, Wrong?, Try again), which is how "request those" works. A typed "request those" is treated as a new question with no context and gets a one-line pointer to the answer's buttons.
 - **A2.4 Help.** "help" (DM) or `/ask help` returns a short description: what it can do, the 5 kinds of question (P2 a-e) with one example each, that suggestions come from an AI model and titles are checked against TMDB, who can request and how to get linked, the limits, and what the owner can see (A9.2).
 - **A2.5 Off-topic.** Questions outside P2 get one line saying what the bot can help with. No model-generated chat.
@@ -138,13 +139,13 @@ General:
 
 - **A4.1 One message.** An answer is a single message: header (the question's target if any, the A3.4 label), at most 10 titles, then the dropped-count line and the controls. More than 10 resolved titles: the 10 most relevant, then "+N more. Ask a narrower question to see them."
 - **A4.2 Per-title row.** **Title (year)** · Movie or Show · status · source label · the model's note (if any). Readable on a phone without expanding anything.
-- **A4.3 Status values.** "On Plex" (with a Watch on Plex link where one can be built), "On Plex: seasons 1-2 of 4" for partly available shows, "Requested: waiting for approval", "Requested: on its way" (approved, not yet playable), "Not here". The status never says who requested a title.
+- **A4.3 Status values.** "On Plex" (with a Watch on Plex link where one can be built), "On Plex: seasons 1-2 of 4" for partly available shows, "Requested: waiting for approval", "Requested: on its way" (approved, not yet playable), "Not on Plex". The status never says who requested a title.
 - **A4.4 Order.** For franchise and catch-up lists: release order. For recommendations: titles already on Plex first, then the rest (they can be watched tonight and cost no disk).
 - **A4.5 Mockup** (illustrative; statuses, notes and the collection are invented):
 
 ```
 (only you can see this)
-Catching up for Avengers: Doomsday (2026) · out 16 Dec 2026 · Not here
+Catching up for Avengers: Doomsday (2026) · out 16 Dec 2026 · Not on Plex
 This film is new or not out yet; the model may know little about it,
 so treat the list as a starting point.
 Suggested by an AI model. Titles are checked against TMDB; the choice
@@ -154,9 +155,9 @@ TMDB collection: The Avengers Collection
   The Avengers (2012) · Movie · On Plex
   Avengers: Age of Ultron (2015) · Movie · On Plex
   Avengers: Infinity War (2018) · Movie · Requested: on its way
-  Avengers: Endgame (2019) · Movie · Not here
+  Avengers: Endgame (2019) · Movie · Not on Plex
 Model's suggestion
-  The Fantastic Four: First Steps (2025) · Movie · Not here
+  The Fantastic Four: First Steps (2025) · Movie · Not on Plex
       "introduces the Fantastic Four before they join the Avengers"
   Thunderbolts* (2025) · Movie · On Plex
       "sets up the newest team in the lineup"
@@ -181,7 +182,7 @@ Model's suggestion
 
 *As a linked viewer, I request missing titles as myself, after seeing exactly what will be requested.*
 
-- **A6.1 Selection.** A linked asker can select titles from the answer whose status is "Not here" (A4.3). On-Plex and already-requested titles can't be selected.
+- **A6.1 Selection.** A linked asker can select titles from the answer whose status is "Not on Plex" (A4.3). On-Plex and already-requested titles can't be selected.
 - **A6.2 Explicit confirm.** After selecting, the asker sees a confirm step listing each title (title, year, type, and for shows the number of seasons that will be requested), the Seerr account it'll be requested as ("Request as <Seerr display name>"), the quota line (A6.7), a plain warning that confirmed titles start downloading right away, and one **Confirm** button plus **Cancel**. Nothing is requested before **Confirm**.
 - **A6.3 Own user only.** Each request is filed as the asker's own Seerr user, using the existing admin API key with the asker's Seerr user attached (owner decision 1), so Seerr shows the asker as the requester and applies that user's permissions, quota and auto-approve setting. A request is **never** filed as the admin without a user attached. If the user can't be attached, nothing is filed and the asker sees "Couldn't request: your Seerr account couldn't be used. The owner has been told." (This counts toward G3, not one alert per attempt.)
 - **A6.4 Only the asker can confirm.** Controls on an answer act only for the person who asked. In `/ask` the reply is private anyway. A confirm from anyone else is refused.
@@ -204,7 +205,7 @@ Model's suggestion
 - **A7.3** If `home-ai` hasn't answered in about 3 minutes, or fails, the asker gets "No answer from the model right now. Try again in a few minutes." with **Try again**. Try again counts toward the rate limit (A8.1).
 - **A7.4 Without the model.** Status questions about a named title ("is X on Plex?"), "request X" and "my requests" still work when `home-ai` is down, as long as the title can be resolved from TMDB without the model. Only list and recommendation questions need the model.
 - **A7.5** Only complete, checked answers are shown. A half-written answer is never shown, and a late answer after the "no answer" message is discarded, not posted.
-- **A7.6** If TMDB or Seerr is unreachable, the answer says which part is missing ("Couldn't check Seerr right now: statuses unknown, requests unavailable") and shows no request controls. It never shows "Not here" for a title it couldn't check.
+- **A7.6** If TMDB or Seerr is unreachable, the answer says which part is missing ("Couldn't check Seerr right now: statuses unknown, requests unavailable") and shows no request controls. It never shows "Not on Plex" for a title it couldn't check.
 
 ### A8 Limits and abuse
 
@@ -271,3 +272,4 @@ No disagreement with the owner's decisions. Two points for the record (informati
 - 2026-12-03: First version, from the owner's request and decisions of 2026-12-03 and the main session's concerns. Grounding: every title resolved to TMDB, collections first, model choices and notes labelled, unresolved titles dropped and counted, only resolved titles requestable. Privacy stricter than the digest (no names, counts of 3 or more, the model gets only the asker's data). DM caps, quiet hours and the allowlist don't apply to replies. Two kill switches and an access list; rollout owner-first. 5 open questions.
 - 2026-12-03: Owner answered Q1-Q5, and the main session added live Seerr facts (all non-admin users auto-approve; 37 with 7 movies and 7 seasons per 7 days, 2 unlimited). Changes: TV requests are all aired seasons with the count at confirm (A6.9b). The bot's own weekly and per-confirm caps are removed, so Seerr quotas are the only request limit, owner included (A1.5, A6.9, P5, P8, K10). New A6.7 and A6.8: the selection and confirm read and show the asker's remaining Seerr quota, titles or selections that would exceed it aren't offered, and if the quota can't be read there are no request controls. A6.6: partial results list exactly what was filed and what Seerr refused, with the reason. Confirm warns that downloads start right away (A6.2), and wording that leaned on Seerr approval was removed. Whole server at launch, access list kept as a brake. Question text kept 30 days, no DM memory (A2.3). Section 6 marked decided. "Decisions for the owner" records that grounding, the exact-title confirm and the quota are the only guards before a download.
 - 2026-12-04: wording from plan §8 applied (main session, T15): five kinds of question in A2.4; A6.9b defines "aired"; K8 deferred and its comparison group; A4.5 mockup uses TMDB's date; A9.5 without K8. Also confirmed: no Discord limit forces a batch (A6.9); a non-member DM gets the acknowledgement edited into the one line (A1.1); Seerr outages alert through Seerr's own Kuma monitor, `home-ai` never (G3, decision 2).
+- 2026-12-04: owner decisions after the live smoke test: the status "Not here" reads as "Not on Plex" (A4.3, A6.1, mockup); a **Share to channel** button posts a clean public copy of a `/ask` answer (A2.2b). Built as T16.

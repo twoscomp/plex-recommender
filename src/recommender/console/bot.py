@@ -145,7 +145,7 @@ class AskSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"ak:(?P<res
 
 
 class AskButton(discord.ui.DynamicItem[discord.ui.Button],
-                template=r"ak:(?P<rest>\d{1,19}:(?:wrong|retry|ok:\d{1,19}|no:\d{1,19}))\Z"):
+                template=r"ak:(?P<rest>\d{1,19}:(?:wrong|retry|share|ok:\d{1,19}|no:\d{1,19}))\Z"):
     def __init__(self, rest: str, label: str = "-", style: discord.ButtonStyle = discord.ButtonStyle.secondary):
         super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"ak:{rest}"))
         self.rest = rest

@@ -165,3 +165,8 @@ Carried forward (tasks.md): the T13 page labels the new reasons and counts rows 
 - Tester: no source bugs; 26 tests added.
 
 **Re-check: PASS** with two small gaps (not-found lookups in K4's base; the stalled link vs its count). Fixed; **second re-check: PASS** (the stalled link also clears the person filter).
+
+## T16: "Not on Plex" and Share to channel (owner decisions 2026-12-04, after the live smoke test)
+
+**First pass: PASS** (reviewer, Opus) with minors: statuses in the copy could be stale (footer "as of"); the button on history-only answers; an unguarded undo; every send error read "can't post here" (and a timeout undid the mark); no server-side kind check (a forged share on "my requests"); notes on shared recommendations could reveal viewing; replies outside texts.py. All fixed. Tester: the unguarded undo (failing test). Fixed. My edit dropped the Wrong? handler; the suite caught it; restored.
+**Re-check: PASS** (note: an unknown send outcome now says it may have posted).

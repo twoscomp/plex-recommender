@@ -55,7 +55,7 @@ def buttons_of(view):
 def test_mockup_shape():
     v = R.answer_view(mockup_answer(), 42, TODAY)
     t = "\n".join(texts_of(v))
-    assert t.startswith("Catching up for **Avengers: Doomsday (2026)** · out 16 Dec 2026 · Not here · 1 movie")
+    assert t.startswith("Catching up for **Avengers: Doomsday (2026)** · out 16 Dec 2026 · Not on Plex · 1 movie")
     assert texts.MODEL_LABEL in t and texts.NEW_TITLE in t
     assert "**TMDB collection: The Avengers Collection**" in t and "**Model's suggestion**" in t
     assert "**The Avengers (2012)** · Movie · On Plex · [Watch on Plex](" in t

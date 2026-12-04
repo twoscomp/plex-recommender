@@ -248,4 +248,5 @@ def prune(conn: sqlite3.Connection, now: float, question_days: int = 30) -> dict
     gone = "SELECT id FROM ask WHERE at < ?"
     t = conn.execute(f"DELETE FROM ask_title WHERE ask_id IN ({gone})", (old,)).rowcount
     c = conn.execute(f"DELETE FROM ask_confirm WHERE ask_id IN ({gone})", (old,)).rowcount
+    conn.execute(f"DELETE FROM kv WHERE key LIKE 'ask_shared:%' AND CAST(substr(key, 12) AS INT) IN ({gone})", (old,))
     return {"questions": text, "titles": t, "confirms": c}
