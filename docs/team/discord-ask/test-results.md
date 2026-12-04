@@ -203,3 +203,31 @@ Fixes: open questions captured as a "title" ("anything good", "any recommendatio
 T6 second re-check fixes (open hint instead of None, every status capture in `Routed.alts`, "request X for <name>" filed as the asker, repeated request suffixes): full suite **2586 passed, 1 xfailed**.
 
 T6 third re-check fix ("is it available on Plex?" → pointer): router tests 117 passed.
+
+
+## T7 (model step): first pass, 2026-12-03
+
+Task: T7    Date: 2026-12-03    Result: PASS (with source gaps below, pinned as strict xfails)
+Suite: 2653 passed, 7 xfailed (command: uv run pytest -q, 241 s)
+
+The T7 named tests already existed and pass. Added to tests/test_ask_model.py: unhashable/loose `kind` values (list, dict, "LIST", " list") go to off_topic; odd field types never raise; year validation table (float, NaN, bool, out of range, strings); franchise/wants whitespace and caps; a non-object model answer is `bad_json`; suggest with empty or wrongly typed `titles`; the 15 cap applies after invalid entries are dropped; non-string notes drop the note but keep the title; name matching (case, NBSP, word boundary, empty/1-char names); Discord tokens and mentions; markdown link forms; zero-width in a URL scheme.
+Added to tests/test_ask_injection.py: extra ids/actions in parse output don't reach `Parsed`; markup in titles; injected JSON/role text in every suggest payload field stays inside the JSON value; unicode/RTL/zero-width question round-trips as one string; call flags.
+
+Source gaps (src/recommender/ask/model.py `clean_note`; not fixed by me; each has a strict xfail, remove the mark when fixed):
+1. Zero-width char inside a viewer name ("Pri​ya") defeats the name check; the note is shown. Strip zero-width/format chars (Cf) before matching. Also drop them from shown text.
+2. Underscore usernames never match: `_EMPH` strips "_" before the name check, so "viewer_two" becomes "viewertwo" and the note is shown. Check names against the text before emphasis stripping (or also against the stripped form). Plex usernames with "_" are common. Most important of the gaps (A10.2 name leak).
+3. Nested markdown link and angle-bracket URLs leave fragments: "[a [b](http://x)](http://evil.example)" gives "a [b](", "<https://evil.example> nice" gives "< nice". No live link remains, but markup debris is shown.
+4. Scheme-less links are kept ("discord.gg/abc", "example.com/x", "www." is handled only with the https? form); Discord autolinks them. A3.5/"no links" is not met for these.
+5. No character cap: a 500-character single "word" passes the 15-word cap whole. Add a note length cap (e.g. 150 chars).
+6. Low: fullwidth "＠" and small "﹫" pass the "@" check (Discord doesn't ping on them; test_lookalike_at_sign_dropped in test_ask_injection.py).
+
+Checked and fine: non-dict model JSON is `bad_json` (client layer), unhashable kind values don't raise, the deadline/no_time logic, key never logged, question and payload only as JSON data.
+Untested (T8's by the task note): multi-viewer `test_prompt_has_only_asker_data`, whole-answer injection outcomes.
+
+### T7 re-check (main session, after review and tester findings)
+
+Fixes: the parse prompt asks for the full official title the question means ("before Doomsday" about the Avengers → "Avengers: Doomsday") and limits `media` to an explicit restriction; kinds rendered as double-quoted JSON; "released" titles only; recommendations avoid `your_history`; example notes. `_year` accepts only four ASCII digits (no crash on "²"); a parse answer without a `kind` string and a suggest answer without a `titles` list are `bad_json` no-answers (Try again), not off-topic or "nothing"; a separate 15 s floor for the suggest call; dropped entries and notes counted in the log. Note cleaner (tester's six strict-xfail gaps): NFKC and zero-width removal first (lookalike "@", "Pri​ya"), viewer names checked before any stripping and with underscores as spaces ("viewer_two"), scheme-less links and `<url>` removed, nested links unwrapped and bracket debris removed, a 120-character cap. Marks removed; tests that pinned the old behaviour updated.
+
+`uv run pytest -q`: **2671 passed, 1 xfailed** (240 s).
+
+T7 second re-check fixes (whitespace and emphasis in multi-word names; prompt wording; `list(names)`): model, injection and explainer-client tests 130 passed.

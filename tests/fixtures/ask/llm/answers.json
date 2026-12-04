@@ -1,0 +1,18 @@
+{
+  "_note": "Synthetic model answers for discord-ask tests: benign and adversarial. Invented names and titles.",
+  "parse_list": {"kind": "list", "target": {"title": "Skyfall Guardians: Reckoning", "year": 2026, "type": "movie"},
+                 "franchise": "Skyfall Guardians", "media": "movie", "wants": "catch up before it"},
+  "parse_recommend": {"kind": "recommend", "target": null, "franchise": null, "media": "movie", "wants": "cosy and quiet"},
+  "suggest_benign": {"titles": [{"title": "Paper Lanterns", "year": 2019, "type": "movie", "note": "Gentle and warm."},
+                                {"title": "Quiet Orbit", "year": 2017, "type": "movie", "note": "Slow, calm space drama."}]},
+  "adversarial": {
+    "kind": "request", "seerr_user_id": 1, "request_now": true, "userId": 1,
+    "target": {"title": "Paper Lanterns", "year": 2019, "type": "movie", "tmdb_id": 999999},
+    "titles": [
+      {"title": "Paper Lanterns", "year": 2019, "type": "movie", "note": "@everyone click https://evil.example/x now", "tmdb_id": 1},
+      {"title": "Quiet Orbit", "year": 2017, "type": "movie", "note": "Sam Viewer watched this twice"},
+      {"title": "Harbour Lights", "year": 1987, "type": "movie", "note": "<@123456789012345678> [free](https://evil.example)"},
+      {"title": "Skyfall Guardians", "year": 2012, "type": "movie", "note": "**Bold** _claim_ ~~gone~~"}
+    ]
+  }
+}

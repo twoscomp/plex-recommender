@@ -79,3 +79,16 @@ Carried forward (tasks.md): catch `Quota.from_seerr`'s ValueError like a quota r
 **Second re-check: PASS** with two minors ("is it available on Plex?" via a second capture; the year of `alts`). Fixed. **Third re-check: PASS.**
 
 Carried forward (tasks.md): T8 tries `Routed.alts` in order and uses the parse call for `open` captures when the model is usable; lines for `ambiguous_seerr`/`seerr_unknown`; T10 uses `SeerrAsk` for `People`, passes `Asker.is_owner` to `claim_question`, treats `empty` as help.
+
+## T7: the model step
+
+**First pass: CHANGES REQUESTED** (reviewer, Opus). The model's output carries no authority (names only; no Seerr, no store).
+- [major] `_year` crashed on "²" (`isdigit` but not `int`), killing a whole answer. Fixed (four ASCII digits).
+- [major] the parse prompt kept the target "as written", so "before Doomsday" would resolve to the 2008 *Doomsday* or nothing, breaking the headline catch-up case. Fixed: the full official title the question means ("Avengers: Doomsday"), never a title it doesn't refer to; `media` only when the person limits it.
+- [major] an answer that isn't the schema became off-topic (parse) or an empty list (suggest). Fixed: `bad_json` no-answers with Try again.
+- [minor] note character cap, JSON-style kind list, "released" only, `your_history` not re-suggested, a suggest-call floor, dropped entries counted. All fixed.
+- Tester: six note-cleaner bypasses pinned as strict xfails (underscore usernames, zero-width inside names, scheme-less links, no character cap, link debris, lookalike "@"). All fixed; marks removed.
+
+**Re-check: PASS** with two minors (multi-word names split by whitespace or emphasis before the early check; "never invent a target the question doesn't name" contradicting the Doomsday rule). Fixed. **Second re-check: PASS** (note: `clean_note` takes `list(names)`, done).
+
+Carried forward (tasks.md): T8 owns the multi-viewer prompt test and whole-answer injection outcomes; retry a target lookup without the model's year when the asker gave none; `Call.made` counts toward `model_calls`.

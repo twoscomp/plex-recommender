@@ -75,8 +75,10 @@ def parse_object(content: str) -> dict[str, Any]:
 
 
 class LiteLlm:
-    def __init__(self, base_url: str, api_key: str, model: str = "home-ai", transport: httpx.BaseTransport | None = None):
+    def __init__(self, base_url: str, api_key: str, model: str = "home-ai", transport: httpx.BaseTransport | None = None,
+                 label: str = "explainer"):
         self.url = base_url.rstrip("/") + "/chat/completions"
+        self.log_label = label                      # the log prefix only (discord-ask uses "ask")
         self._key = api_key.strip()
         self.model = model
         self._http = httpx.Client(transport=transport)
@@ -137,9 +139,8 @@ class LiteLlm:
                     raise _Deadline
             return r.status_code, b"".join(chunks).decode("utf-8", "replace"), r.headers
 
-    @staticmethod
-    def _no(kind: str, status: int | None = None) -> Answer:
-        log.warning("explainer: no answer from LiteLLM (%s%s)", kind, f", HTTP {status}" if status else "")
+    def _no(self, kind: str, status: int | None = None) -> Answer:
+        log.warning("%s: no answer from LiteLLM (%s%s)", self.log_label, kind, f", HTTP {status}" if status else "")
         return Answer(kind, status=status)
 
 
