@@ -260,3 +260,31 @@ Fixes (answer.py rewritten): model costs kept in a meter across steps, also when
 `uv run pytest -q`: **2738 passed, 1 xfailed** (242 s).
 
 T8 second re-check fixes (A6.7 quota wording; new-show wording, groups order and selectable target tests): answer tests 59 passed.
+
+
+## T9 (Discord rendering): first pass, 2026-12-03
+
+Task: T9    Date: 2026-12-03    Result: PASS (two source gaps, pinned as strict xfails)
+Suite: 2801 passed, 3 xfailed (command: uv run pytest -q, 241 s). One xfail was already in the suite.
+
+The T9 named tests already existed and pass. Added 29 test cases to tests/test_ask_render.py (real discord.py 2.7.1 objects):
+- Budgets: safe_cut with doubling escapes (no split escape), escape-heavy titles and notes, a row that alone exceeds a budget, many rows cut with the right "+N more" and every select option still on screen, select labels/descriptions/values <= 100 (and a non-empty label for an empty title), select <= 25 with unique values, no select without controls.
+- custom_id length with a 10**40 ask id (answer, confirm, text views); component count with every control (select, Try again, Wrong?, header row selectable although not in groups).
+- Watch link only for available/partial (parametrised over 10 statuses incl. None and an unknown one); declined/blocked/requested in header and rows; unknown header status falls back; header out/released wording.
+- Confirm: over-quota math for movies (plural/singular), mixed movies and seasons, exact fit keeps Confirm, unlimited or unread quota keeps Confirm, escaped text with 25 long rows keeps the warning.
+- Results: pending never "on its way", no quota line when unknown, empty gives "Nothing was requested.", every RESULT pair gives a line.
+
+Source gaps (src/recommender/ask/render.py, not fixed by me; strict xfails, remove the mark when fixed):
+1. `_fit`: `a.lines` are never cut. With a very long line (6,000 chars) and no cuttable rows left, it returns the oversized text, so a TextDisplay of 6,046 characters (limit 3,800; Discord rejects it). The fixed-text path in `answer_view` also sends `"\n".join(a.lines)[:TEXT_MAX]` after a TEXT_MAX-long text, so the total can exceed 4,000. Bot-built lines are short today, so low severity; cap each line (or the lines block) in `_fit`. Test: test_overlong_lines_stay_within_budget.
+2. `answer_view` adds one TextDisplay per group with no cap: 59 groups raises ValueError (discord.py's 40-child limit) instead of cutting. The builder makes at most 3 groups today, so low severity; merge or cut groups in `_fit`. Test: test_many_groups_stay_within_component_limit.
+
+Checked and fine: escaping never splits, row and note cuts hold, select labels/descriptions capped, custom ids under 100 even with huge ids, quota math and button sets right, the confirm warning survives a long list (25 rows).
+Not tested: the fixed-text path total when text itself is near TEXT_MAX plus lines (covered by gap 1); the length of a very long `seerr_name` beyond the 80-character cut (cut verified via the escaped-name case only).
+
+### T9 re-check (main session, after review and tester findings)
+
+Fixes (render.py rewritten): header-level lines (new title, target not found, Seerr down, not personalised) drawn under the target line before the label and the groups; "+N more" right after the dropped/unchecked counts, then link/request lines, then the quota; `confirm_view` with no quota shows QUOTA_DOWN and Cancel only; `safe()` breaks every `scheme://` so outside text never links; over-quota rows say what's left ("6 seasons, 3 left this week"); the target's over reason in the header; the budget removes the least relevant row (relevance order, never the target); unknown outcomes read "couldn't confirm"; an empty answer gets NOTHING; group names cut; `today` required; empty Seerr name → "your Seerr account"; per-row source labels only for recommend answers; the select follows screen order and offers only drawn titles. Tester's two strict xfails fixed (lines clipped to their budgets; at most 8 groups): marks removed. Tests that pinned the old behaviour updated; the review's missing tests added.
+
+`uv run pytest -q`: **2818 passed, 1 xfailed** (242 s).
+
+T9 re-check fixes (NOTHING only for suggestion answers; every "://" broken; clip edge; count lines by their texts): render tests 85 passed.

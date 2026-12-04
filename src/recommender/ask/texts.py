@@ -31,6 +31,7 @@ NOT_FOUND_GENERIC = "I couldn't find that title on TMDB."
 TARGET_NOT_FOUND = ("I couldn't find the title you asked about on TMDB, so these are the model's suggestions only, "
                     "with no TMDB collection.")
 UNCHECKED = "{n} suggestions couldn't be checked in time and were left out."
+NOTHING = "I couldn't find titles to suggest for that. Try asking in a different way."
 FAILED = "Something went wrong answering that. Try again in a few minutes."
 REQUESTS_UNAVAILABLE = "Requests are unavailable right now; try again later."
 NOT_PERSONALISED = {

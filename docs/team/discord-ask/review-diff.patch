@@ -1,1423 +1,896 @@
-diff --git a/src/recommender/ask/answer.py b/src/recommender/ask/answer.py
+diff --git a/src/recommender/ask/render.py b/src/recommender/ask/render.py
 new file mode 100644
-index 0000000..46b1191
+index 0000000..9d9423e
 --- /dev/null
-+++ b/src/recommender/ask/answer.py
-@@ -0,0 +1,611 @@
-+"""The answer builder of discord-ask (plan §2.4-§2.6, spec A1.4, A2.5, A3, A4, A5, A6.1, A6.7-A6.12, A7.4, A7.6,
-+A8.2, A10.1).
++++ b/src/recommender/ask/render.py
+@@ -0,0 +1,349 @@
++"""Discord views for discord-ask (plan §2.8, spec A3.4, A4, A6.2, A6.6, A6.8, A8.5).
 +
-+`build_answer(question, routed, asker, deps, ...)` returns a complete `Answer`: the header, the groups of rows, the
-+fixed lines, what may be selected for a request (with seasons and cost), and what the model cost. It's pure apart
-+from the injected clients (TMDB resolver, Seerr, the model, the snapshot history) and never writes; the service
-+saves `Answer.title_rows()` with `ask_title` and finishes the question in one transaction.
++Every reply is one Components V2 `LayoutView`: the acknowledgement, the answer, the confirm step, the results and
++the fixed replies. Order of an answer (A4.5): the target line, the warnings that change how to read it (new title,
++target not found, Seerr down, not personalised), the AI label, the groups, then dropped / unchecked / "+N more",
++the link and request lines, and the quota line; then the select and the buttons.
 +
-+Rules kept here:
-+- every row is one real TMDB entry (resolver); names the model gave that don't resolve are dropped and counted, and
-+  names not checked before the deadline are counted apart (never called "couldn't be matched");
-+- a list's target is the first row (source `target`): drawn as the header, never repeated in the groups, and
-+  requestable like any other row (A3.6, A6.1);
-+- statuses come from Seerr, read in parallel within SEERR_BUDGET_S; a title Seerr didn't answer for is "status
-+  unknown", never "Not here", and then there are no request controls at all (A7.6);
-+- only `TitleStatus.requestable` titles that fit the asker's remaining quota are offered, only for an asker who can
-+  request, only with requests on, and only when the quota could be read (A6.7, A6.8);
-+- no model-written text appears outside the labelled rows and notes (A3.5, A8.5): fixed lines carry only what the
-+  asker typed or TMDB's names;
-+- every model call made counts in `model_calls`, also when the answer ends in an error (the daily cap);
-+- the requester of anything is never read or shown (A4.3, A10.1); the model gets only the asker's data (A10.2).
++All text from outside (TMDB titles and collection names, the model's notes, Seerr's display name, what the asker
++typed) is escaped (`escape_markdown` + `escape_mentions`) and has its URL schemes broken, so nothing becomes a
++link: the only links are Watch on Plex, built by code (A8.5). Budgets are counted after escaping: TEXT_MAX per
++`TextDisplay` and TOTAL_MAX in all; notes go first, then the least relevant rows (counted in "+N more"). The select
++offers only titles that are drawn. Custom ids are `ak:<ask_id>:<action>[:<arg>]`, at most 100 characters.
 +"""
 +
 +from __future__ import annotations
 +
 +import datetime as dt
-+import logging
-+import time
-+from concurrent.futures import ThreadPoolExecutor, wait
-+from dataclasses import dataclass, field
-+from typing import Any, Callable
++import re
++from typing import Iterable
 +
-+from . import history as hist
++import discord
++
 +from . import texts
-+from .model import AskModel, Parsed
-+from .people import Asker
-+from .resolve import Resolver, Title, Unavailable, catch_up_parts, franchise_parts
-+from .router import Routed
-+from .status import Quota, TitleStatus, cost, title_status, watch_url
++from .answer import Answer, Row, _quota_line
++from .status import Quota, season_range
 +
-+log = logging.getLogger(__name__)
++TEXT_MAX = 3800
++TOTAL_MAX = 3900                      # Discord counts at most 4,000 across a message's Text Displays
++MAX_COMPONENTS = 40
++SELECT_MAX = 25
++NOTE_MAX = 120
++TITLE_MAX = 90
++GROUP_MAX = 80
++MAX_GROUPS = 8                        # header + groups + lines + 2 action rows stay far under 40 components
++LINE_MAX = 600                        # one fixed or count line
 +
-+SEERR_BUDGET_S = 10.0
-+SEERR_MIN_S = 3.0                    # even past the question's deadline, Seerr gets this long (no false "down")
-+FINISHED_FOR_MODEL = 50
-+_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ask-io")   # never joined: late results are dropped
-+_clock: Callable[[], float] = time.monotonic
-+
-+
-+@dataclass
-+class Row:
-+    media_type: str
-+    tmdb_id: int
-+    title: str
-+    year: int | None
-+    release_date: str | None
-+    source: str                          # target | collection | history | model | lookup
-+    note: str | None = None
-+    status: TitleStatus | None = None    # None: Seerr wasn't asked or didn't answer ("status unknown")
-+    finished_by: int | None = None       # only when ≥ 3 (A5.4)
-+    watch: str | None = None
-+    requestable: bool = False
-+    over: str | None = None              # why a requestable status isn't offered: too_many_seasons | over_quota
-+    shown: bool = False
-+
-+    @property
-+    def key(self) -> tuple[str, int]:
-+        return (self.media_type, self.tmdb_id)
-+
-+    @property
-+    def cost(self) -> tuple[int, int]:
-+        return cost(self.media_type, self.status.seasons if self.status else ())
++SOURCE = {"target": "", "collection": "TMDB collection", "model": "Model's pick", "history": "From your viewing",
++          "lookup": "TMDB match"}
++STATUS = {"available": "On Plex", "approved": "Requested: on its way", "pending": "Requested: waiting for approval",
++          "requested": "Requested in Seerr", "declined": "Request declined", "blocked": "Not requestable (blocked in Seerr)",
++          "not_here": "Not here"}
++UNKNOWN_STATUS = "Status unknown"
++TOP_LINES = {texts.NEW_TITLE, texts.NEW_TITLE_TV, texts.TARGET_NOT_FOUND, texts.SEERR_DOWN,
++             *texts.NOT_PERSONALISED.values()}
++_COUNT_LINE = re.compile(r"^\d+ suggestions? (couldn't be matched|couldn't be checked)")
 +
 +
-+@dataclass
-+class Header:
-+    title: Title
-+    status: str | None                   # TMDB's status (Released, Post Production, ...)
-+    new: bool
-+    overview: str = ""
-+    row: Row | None = None               # the target row (status, requestable): drawn here, not in the groups
++def safe(text: str) -> str:
++    """One line, escaped, with every `scheme://` broken by a zero-width space so Discord never links it."""
++    s = discord.utils.escape_mentions(discord.utils.escape_markdown(" ".join(str(text).split())))
++    return s.replace("://", ":\u200b//")          # whatever comes before it ("_https://", "éhttps://")
 +
 +
-+@dataclass
-+class Answer:
-+    kind: str                            # help | pointer | other_person | off_topic | too_long | status | request
-+                                         # | my_requests | list | recommend | no_model | capped | tmdb_down | not_found
-+    outcome: str = "answered"            # answered | no_answer | failed (for finish_question)
-+    text: str | None = None              # a fixed reply with no rows
-+    header: Header | None = None
-+    groups: list[tuple[str, list[Row]]] = field(default_factory=list)   # what's drawn below the header, in order
-+    rows: list[Row] = field(default_factory=list)       # every resolved row, shown or not (saved as ask_title)
-+    more: int = 0
-+    dropped: list[str] = field(default_factory=list)    # model names that didn't resolve (stored, not shown)
-+    unchecked: int = 0                   # model names not checked before the deadline
-+    lines: list[str] = field(default_factory=list)
-+    quota: Quota | None = None
-+    controls: bool = False               # the select is offered
-+    preselect: tuple[str, int] | None = None   # "request X" with one requestable match: straight to Confirm (A6.11)
-+    model_label: bool = False            # A3.4: any shown title or note chosen by the model
-+    retry: bool = False                  # Try again (A7.3)
-+    wrong: bool = True                   # Wrong? (K4)
-+    model_calls: int = 0
-+    model_ms: int = 0
-+    model_name: str | None = None
-+    error: str | None = None
-+    target_key: tuple[str, int] | None = None
-+
-+    @property
-+    def requestable(self) -> list[Row]:
-+        return [r for r in self.rows if r.shown and r.requestable] if self.controls else []
-+
-+    def title_rows(self) -> list[dict[str, Any]]:
-+        return [{"media_type": r.media_type, "tmdb_id": r.tmdb_id, "pos": i, "title": r.title, "year": r.year,
-+                 "source": r.source, "note": r.note, "status": r.status.status if r.status else "unknown",
-+                 "seasons": list(r.status.seasons) if (r.status and r.media_type == "tv") else None,
-+                 "shown": r.shown, "requestable": bool(self.controls and r.shown and r.requestable)}
-+                for i, r in enumerate(self.rows)]
++def safe_cut(text: str, n: int) -> str:
++    """`safe`, at most `n` characters after escaping (the raw text is cut, so no escape is split)."""
++    t = " ".join(str(text).split())
++    if len(safe(t)) <= n:
++        return safe(t)
++    lo, hi = 0, len(t)
++    while lo < hi:
++        mid = (lo + hi + 1) // 2
++        if len(safe(t[:mid].rstrip()) + "…") <= n:
++            lo = mid
++        else:
++            hi = mid - 1
++    return safe(t[:lo].rstrip()) + "…"
 +
 +
-+@dataclass
-+class Deps:
-+    resolver: Resolver
-+    seerr: Any                           # SeerrAsk
-+    model: AskModel | None               # None: no LiteLLM key or URL
-+    db: Any
-+    details: Callable[[str, int], dict | None]     # memory-backed TMDB details (engine cache, then warm cache)
-+    machine_id: str | None = None
-+    today: Callable[[], dt.date] = dt.date.today   # the Chicago date
-+    max_titles: int = 10
-+    requests_enabled: bool = False
-+    per_10min: int = 5
-+    per_day: int = 20
-+    question_days: int = 30
++def _title(r: object) -> str:
++    year = getattr(r, "year", None)
++    return safe_cut(getattr(r, "title", "?") or "?", TITLE_MAX) + (f" ({year})" if year else "")
 +
 +
-+class _Meter:
-+    """Model costs across every step of one question, kept even when the answer ends in an error."""
-+
-+    def __init__(self) -> None:
-+        self.calls, self.ms, self.name = 0, 0, None
-+
-+    def add(self, call: Any) -> None:
-+        if call is None:
-+            return
-+        if call.made:
-+            self.calls += 1
-+        self.ms += call.ms
-+        self.name = call.model or call.label or self.name
-+
-+    def stamp(self, ans: Answer) -> Answer:
-+        ans.model_calls, ans.model_ms, ans.model_name = self.calls, self.ms, self.name
-+        return ans
++def _kind(media_type: str) -> str:
++    return "Movie" if media_type == "movie" else "Show"
 +
 +
-+# --- helpers -----------------------------------------------------------------------------------------------
++def status_text(r: Row) -> str:
++    s = r.status
++    if s is None:
++        return UNKNOWN_STATUS
++    out = f"On Plex: {season_range(s)}" if s.status == "partial" else STATUS.get(s.status, UNKNOWN_STATUS)
++    if r.watch and s.status in ("available", "partial"):
++        out += f" · [Watch on Plex]({r.watch})"
++    return out
 +
 +
-+def _left(deadline: float) -> float:
-+    return max(0.0, deadline - _clock())
++def cost_text(r: Row) -> str:
++    seasons = r.cost[1]
++    return "1 movie" if r.media_type == "movie" else f"{seasons} season{'s' if seasons != 1 else ''}"
 +
 +
-+def _row(t: Title, source: str, note: str | None = None) -> Row:
-+    return Row(t.media_type, t.tmdb_id, t.title, t.year, t.release_date, source, note)
++def _left_text(r: Row, quota: Quota | None) -> str:
++    """"6 seasons, 3 left this week" (A6.8)."""
++    if quota is None:
++        return f"{cost_text(r)}, more than you have left"
++    left = quota.movie_left if r.media_type == "movie" else quota.tv_left
++    days = (quota.days.get("movie" if r.media_type == "movie" else "tv") or 7)
++    period = "this week" if days == 7 else f"in {days} days"
++    return f"{cost_text(r)}, {left if left is not None else 0} left {period}"
 +
 +
-+def _release_key(r: Row) -> tuple:
-+    return (r.release_date is None, r.release_date or "", r.tmdb_id)
++def _reason(r: Row, quota: Quota | None) -> str | None:
++    if r.requestable:
++        return cost_text(r)
++    if r.over == "too_many_seasons":
++        return "too many seasons to request here; pick seasons in Seerr"
++    if r.over == "over_quota":
++        return _left_text(r, quota)
++    return None
 +
 +
-+def _fixed(kind: str, text: str) -> Answer:
-+    return Answer(kind, text=text, wrong=False)
++def row_line(r: Row, *, note: bool = True, label: bool = True, quota: Quota | None = None) -> str:
++    parts = [f"**{_title(r)}**", _kind(r.media_type), status_text(r)]
++    if label and SOURCE.get(r.source):
++        parts.append(SOURCE[r.source])
++    if r.finished_by:
++        parts.append(f"finished by {r.finished_by} people here")
++    why = _reason(r, quota)
++    if why:
++        parts.append(why)
++    line = " · ".join(parts)
++    if note and r.note:
++        line += f"\n  “{safe_cut(r.note, NOTE_MAX)}”"
++    return line
 +
 +
-+def _no_answer(error: str) -> Answer:
-+    return Answer("no_model", outcome="no_answer", text=texts.NO_MODEL, retry=True, wrong=False, error=error)
++def _date(d: str | None) -> str:
++    try:
++        x = dt.date.fromisoformat((d or "")[:10])
++    except ValueError:
++        return ""
++    return f"{x.day} {x:%b %Y}"
 +
 +
-+def _no_model(state: str) -> Answer:
-+    return _fixed("capped", texts.CAPPED) if state == "capped" else _no_answer("no_model")
++def header_text(a: Answer, today: dt.date) -> str:
++    lines = []
++    h = a.header
++    if h is not None:
++        when = _date(h.title.release_date)
++        out = ""
++        if when:
++            out = f"out {when}" if (h.title.release_date or "")[:10] > today.isoformat() else f"released {when}"
++        bits = [f"Catching up for **{_title(h.title)}**"] + ([out] if out else [])
++        if h.row is not None:
++            bits.append(status_text(h.row))
++            why = _reason(h.row, a.quota)
++            if why:
++                bits.append(why)
++        lines.append(" · ".join(bits))
++    lines += [l for l in a.lines if l in TOP_LINES]
++    if a.model_label:
++        lines.append(texts.MODEL_LABEL)
++    return "\n".join(lines)
 +
 +
-+def _year_typed(question: str, year: int | None) -> bool:
-+    return year is not None and str(year) in question
++def _bottom_lines(a: Answer, more: int) -> list[str]:
++    rest = [l for l in a.lines if l not in TOP_LINES and not l.startswith("+")]
++    counts = [l for l in rest if _COUNT_LINE.match(l)]             # dropped / unchecked (texts.DROPPED*, UNCHECKED)
++    other = [l for l in rest if l not in counts]
++    quota = [l for l in other if l.startswith("Your Seerr")]
++    other = [l for l in other if l not in quota]
++    mid = [texts.MORE.format(n=more)] if more else []
++    return counts + mid + other + [f"-# {l}" for l in quota]
 +
 +
-+def _dropped_line(n: int) -> str:
-+    return texts.DROPPED[1] if n == 1 else texts.DROPPED_MANY.format(n=n)
++def _clip(text: str, n: int) -> str:
++    return text if len(text) <= n else text[: n - 1].rstrip() + "…"
 +
 +
-+# --- Seerr: statuses and quota ------------------------------------------------------------------------------
++def _texts(a: Answer, notes: bool, groups: list[tuple[str, list[Row]]], more: int, today: dt.date) -> list[str]:
++    out = []
++    head = header_text(a, today)
++    if head:
++        out.append(_clip(head, TEXT_MAX))
++    label = a.kind == "recommend"          # grouped lists are labelled by their group heading (A3.4)
++    for name, rows in groups:
++        if rows:
++            out.append("\n".join([f"**{safe_cut(name, GROUP_MAX)}**"] +
++                                 [row_line(r, note=notes, label=label, quota=a.quota) for r in rows]))
++    bottom = [_clip(l, LINE_MAX) for l in _bottom_lines(a, more)]
++    if bottom:
++        out.append(_clip("\n".join(bottom), TEXT_MAX))
++    return out
 +
 +
-+def _statuses(rows: list[Row], deps: Deps, deadline: float) -> bool:
-+    """Each row's Seerr status, in parallel within SEERR_BUDGET_S (at least SEERR_MIN_S even past the deadline).
-+    False when any title couldn't be checked: then every status is unknown (never "Not here" for an unchecked
-+    title) and nothing is requestable."""
-+    if not rows:
-+        return True
-+    today = deps.today()
-+    futs = {_POOL.submit(deps.seerr.media, r.media_type, r.tmdb_id): r for r in rows}
-+    done, pending = wait(futs, timeout=min(SEERR_BUDGET_S, max(SEERR_MIN_S, _left(deadline))))
-+    for f in pending:
-+        f.cancel()
-+    ok = not pending
-+    for f in done:
-+        r = futs[f]
-+        try:
-+            r.status = title_status(f.result(), r.media_type, today)
-+        except Exception as e:                       # noqa: BLE001 - any Seerr failure: unknown, no controls
-+            log.warning("ask: Seerr status unreadable (%s)", type(e).__name__)
-+            ok = False
-+            continue
-+        r.watch = watch_url(r.status, deps.machine_id)
-+    if not ok:
-+        for r in rows:
-+            r.status, r.watch = None, None
-+    return ok
++def _fit(a: Answer, today: dt.date) -> tuple[list[str], list[Row]]:
++    """The texts within the budgets, and the rows drawn: notes go first, then the least relevant rows (the last
++    shown rows of `a.rows`, the order relevance was cut in), never the target."""
++    groups = [(n, list(rows)) for n, rows in a.groups[:MAX_GROUPS]]
++    more_groups = sum(len(rows) for _, rows in a.groups[MAX_GROUPS:])
++    drawn = [r for _, rows in groups for r in rows]
++    removable = [r for r in a.rows if r.shown and r.source != "target" and r in drawn]
++    more = a.more + more_groups
++    for notes in (True, False):
++        while True:
++            parts = _texts(a, notes, groups, more, today)
++            if sum(map(len, parts)) <= TOTAL_MAX and all(len(p) <= TEXT_MAX for p in parts):
++                return parts, [r for _, rows in groups for r in rows]
++            if notes:
++                break
++            if not removable:                          # only fixed text is left: clip it to the total
++                kept, total = [], 0
++                for p in parts:
++                    if TOTAL_MAX - total < 2:
++                        break
++                    p = _clip(p, min(TEXT_MAX, TOTAL_MAX - total))
++                    kept.append(p)
++                    total += len(p)
++                return kept, [r for _, rows in groups for r in rows]
++            victim = removable.pop()
++            groups = [(n, [r for r in rows if r is not victim]) for n, rows in groups]
++            more += 1
++    raise AssertionError("unreachable")
 +
 +
-+def _quota_line(q: Quota) -> str:
-+    """A6.7's line: "Your Seerr quota: 5 of 7 movies and 3 of 7 seasons left in the last 7 days." (per side when
-+    the windows differ; "no limit on …" for an unlimited side)."""
-+    if q.movie_left is None and q.tv_left is None:
-+        return "Your Seerr account has no quota limit."
-+    sides = [(left, limit, days or 7, what) for left, limit, days, what in
-+             ((q.movie_left, q.movie_limit, q.days.get("movie"), "movies"), (q.tv_left, q.tv_limit, q.days.get("tv"), "seasons"))
-+             if left is not None]
-+    unlimited = [w for left, w in ((q.movie_left, "movies"), (q.tv_left, "seasons")) if left is None]
-+    if len({d for _, _, d, _ in sides}) == 1:
-+        line = "Your Seerr quota: " + " and ".join(f"{l} of {m} {w}" for l, m, _, w in sides) + \
-+               f" left in the last {sides[0][2]} days"
++def _option(r: Row) -> discord.SelectOption:
++    value = ("m" if r.media_type == "movie" else "t") + str(r.tmdb_id)
++    label = (f"{r.title} ({r.year})" if r.year else r.title)[:100] or "?"
++    return discord.SelectOption(label=label, value=value, description=f"{_kind(r.media_type)} · {cost_text(r)}"[:100])
++
++
++def answer_view(a: Answer, ask_id: int, today: dt.date) -> discord.ui.LayoutView:
++    view = discord.ui.LayoutView(timeout=None)
++    if a.text and not a.rows:
++        # fixed texts are ours (help uses markdown); NOT_FOUND carries what the asker typed: escaped whole
++        main = _clip(safe(a.text) if a.kind == "not_found" else a.text, TEXT_MAX)
++        view.add_item(discord.ui.TextDisplay(main))
++        if a.lines:
++            view.add_item(discord.ui.TextDisplay(_clip("\n".join(_clip(l, LINE_MAX) for l in a.lines),
++                                                       max(2, TOTAL_MAX - len(main)))))
++        _buttons(view, a, ask_id)
++        return view
++    parts, drawn = _fit(a, today)
++    if a.kind in ("recommend", "list") and not drawn and a.header is None and not any(r.shown for r in a.rows):
++        parts.insert(0, texts.NOTHING)              # a suggestion answer that ended with no titles
++    for p in parts:
++        view.add_item(discord.ui.TextDisplay(p))
++    order = ([a.header.row] if a.header is not None and a.header.row is not None else []) + drawn
++    allowed = {r.key for r in a.requestable}
++    options = [_option(r) for r in order if r.key in allowed][:SELECT_MAX]   # drawn and requestable, screen order
++    if options:
++        view.add_item(discord.ui.ActionRow(discord.ui.Select(
++            custom_id=f"ak:{ask_id}:sel", placeholder="Select titles to request", min_values=1,
++            max_values=len(options), options=options)))
++    _buttons(view, a, ask_id)
++    return view
++
++
++def _buttons(view: discord.ui.LayoutView, a: Answer, ask_id: int) -> None:
++    buttons = []
++    if a.retry:
++        buttons.append(discord.ui.Button(label="Try again", style=discord.ButtonStyle.primary, custom_id=f"ak:{ask_id}:retry"))
++    if a.wrong:
++        buttons.append(discord.ui.Button(label="Wrong?", style=discord.ButtonStyle.secondary, custom_id=f"ak:{ask_id}:wrong"))
++    if buttons:
++        view.add_item(discord.ui.ActionRow(*buttons))
++
++
++def text_view(text: str, ask_id: int | None = None, retry: bool = False) -> discord.ui.LayoutView:
++    view = discord.ui.LayoutView(timeout=None)
++    view.add_item(discord.ui.TextDisplay(text[:TEXT_MAX]))
++    if retry and ask_id is not None:
++        view.add_item(discord.ui.ActionRow(discord.ui.Button(
++            label="Try again", style=discord.ButtonStyle.primary, custom_id=f"ak:{ask_id}:retry")))
++    return view
++
++
++def ack_view() -> discord.ui.LayoutView:
++    return text_view(texts.ACK)
++
++
++# --- confirm and results (A6.2, A6.6, A6.8) -------------------------------------------------------------------
++
++
++def confirm_view(ask_id: int, confirm_id: int, rows: list[Row], seerr_name: str | None,
++                 quota: Quota | None) -> discord.ui.LayoutView:
++    """No quota (unreadable) means no Confirm: fail closed (A6.8)."""
++    name = safe_cut(seerr_name, 80) if (seerr_name or "").strip() else "your Seerr account"
++    lines = [f"Request as **{name}**:"]
++    lines += [f"• {_title(r)} · {_kind(r.media_type)} · {cost_text(r)}" for r in rows]
++    can_confirm = False
++    if quota is None:
++        lines.append(texts.QUOTA_DOWN)
 +    else:
-+        line = "Your Seerr quota: " + "; ".join(f"{l} of {m} {w} left in the last {d} days" for l, m, d, w in sides)
-+    if unlimited:
-+        line += f"; no limit on {unlimited[0]}"
-+    return line + "."
-+
-+
-+def _offer(ans: Answer, asker: Asker, deps: Deps, link_hint_due: bool, seerr_ok: bool) -> None:
-+    """Request controls and the lines that explain their absence."""
-+    shown = [r for r in ans.rows if r.shown]
-+    candidates = [r for r in shown if r.status is not None and r.status.requestable]
-+    if not asker.can_request:
-+        if asker.state in ("unlinked", "flagged"):
-+            if link_hint_due:
-+                ans.lines.append(texts.LINK_HINT)
-+        elif asker.state in ("no_seerr", "ambiguous_seerr"):
-+            ans.lines.append(texts.NO_SEERR)
-+        elif asker.state == "seerr_unknown":
-+            ans.lines.append(texts.REQUESTS_UNAVAILABLE)
-+        return
-+    if not seerr_ok:
-+        return                                         # SEERR_DOWN already said; no controls
-+    if not deps.requests_enabled:
-+        if candidates:
-+            ans.lines.append(texts.REQUESTS_OFF)
-+        return
-+    if not candidates:
-+        return
-+    try:
-+        q = Quota.from_seerr(deps.seerr.quota(asker.seerr_user_id))
-+    except Exception as e:                             # noqa: BLE001 - ApiError or an odd body: fail closed
-+        log.warning("ask: Seerr quota unreadable (%s)", type(e).__name__)
-+        ans.lines.append(texts.QUOTA_DOWN)
-+        return
-+    ans.quota = q
-+    for r in candidates:
-+        movies, seasons = r.cost
-+        if r.media_type == "tv" and q.too_many_seasons(seasons):
-+            r.over = "too_many_seasons"
-+        elif not q.fits(movies, seasons):
-+            r.over = "over_quota"
++        lines.append(_quota_line(quota))
++        over = quota.over_by(sum(r.cost[0] for r in rows), sum(r.cost[1] for r in rows))
++        if any(over):
++            what = [f"{n} {w}{'s' if n != 1 else ''}" for n, w in zip(over, ("movie", "season")) if n]
++            lines.append(f"That's {' and '.join(what)} more than you have left. Remove some titles.")
 +        else:
-+            r.requestable = True
-+    ans.lines.append(_quota_line(q))
-+    ans.controls = any(r.requestable for r in shown)
++            lines.append(f"**{texts.CONFIRM_WARNING}**")
++            can_confirm = True
++    view = discord.ui.LayoutView(timeout=None)
++    view.add_item(discord.ui.TextDisplay("\n".join(lines)[:TEXT_MAX]))
++    buttons = [discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary, custom_id=f"ak:{ask_id}:no:{confirm_id}")]
++    if can_confirm:
++        buttons.insert(0, discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success,
++                                            custom_id=f"ak:{ask_id}:ok:{confirm_id}"))
++    view.add_item(discord.ui.ActionRow(*buttons))
++    return view
 +
 +
-+def _cut(ans: Answer, ordered: list[Row], limit: int) -> None:
-+    for i, r in enumerate(ordered):
-+        r.shown = i < limit
-+    ans.more = max(0, len(ordered) - limit)
++_UNCONFIRMED = "Couldn't confirm with Seerr; check Seerr before trying again"
++RESULT = {
++    ("filed_approved", None): "Requested: on its way",
++    ("filed_pending", None): "Requested: waiting for approval",
++    ("skipped", "nothing_left"): "Skipped: nothing left to request",
++    ("skipped", "already_requested"): "Skipped: already requested",
++    ("skipped", "already_here"): "Skipped: already on Plex or requested by now",
++    ("refused", "quota"): "Not requested: quota reached",
++    ("refused", "permission"): "Not requested: your Seerr account can't request this",
++    ("refused", "blocked"): "Not requested: blocked in Seerr",
++    ("refused", "refused"): "Not requested: refused by Seerr",
++    ("failed", "user_unusable"): "Couldn't request: your Seerr account couldn't be used. The owner has been told.",
++    ("failed", "wrong_user"): "Couldn't confirm whose account it was requested as. The owner has been told; "
++                              "don't request it again.",
++    ("failed", "unreachable"): "Failed: try again later",
++    ("failed", "server_error"): "Failed: try again later",
++    ("failed", "rejected"): "Failed: try again later",
++    ("failed", "db"): "Failed: try again later",
++    ("unknown", "timeout"): _UNCONFIRMED,
++    ("unknown", "unreadable"): _UNCONFIRMED,
++}
 +
 +
-+def _finish_rows(ans: Answer, asker: Asker, deps: Deps, deadline: float, link_hint_due: bool) -> Answer:
-+    shown = [r for r in ans.rows if r.shown]
-+    seerr_ok = _statuses(shown, deps, deadline)        # the target row is one of them
-+    if not seerr_ok:
-+        ans.lines.insert(0, texts.SEERR_DOWN)
-+    if ans.more:
-+        ans.lines.append(texts.MORE.format(n=ans.more))
-+    _offer(ans, asker, deps, link_hint_due, seerr_ok)
-+    ans.model_label = any(r.shown and (r.source == "model" or r.note) for r in ans.rows)
-+    return ans
++def result_line(row: Row, outcome: str, reason: str | None) -> str:
++    """`row` is the row as re-checked at Confirm (its seasons are what was sent). An unexpected outcome reads as
++    "couldn't confirm", never as a failure to retry (that could file twice)."""
++    text = RESULT.get((outcome, reason)) or RESULT.get((outcome, None))
++    if text is None:
++        text = {"refused": "Not requested: refused by Seerr", "skipped": "Skipped"}.get(outcome, _UNCONFIRMED)
++    if outcome == "filed_approved" and row.media_type == "tv":
++        n = row.cost[1]
++        text = f"Requested ({n} season{'s' if n != 1 else ''}): on its way"
++    return f"• {_title(row)}: {text}"
 +
 +
-+# --- lookups and my requests --------------------------------------------------------------------------------
++def results_view(results: Iterable[tuple[Row, str, str | None]], quota_after: Quota | None) -> discord.ui.LayoutView:
++    lines = [result_line(r, o, why) for r, o, why in results]
++    if quota_after is not None:
++        lines.append(_quota_line(quota_after))
++    view = discord.ui.LayoutView(timeout=None)
++    view.add_item(discord.ui.TextDisplay("\n".join(lines)[:TEXT_MAX] or "Nothing was requested."))
++    return view
 +
 +
-+def _lookup(titles: list[str], year: int | None, deps: Deps) -> tuple[list[Title], int]:
-+    """Exact TMDB matches for the first of `titles` that has any (with a year: the one resolved title)."""
-+    for t in titles:
-+        if not t:
-+            continue
-+        if year is not None:
-+            got = deps.resolver.resolve(t, year, None)
-+            if got is not None:
-+                return [got], 1
-+            continue
-+        found, total = deps.resolver.exact_matches(t)
-+        if found:
-+            return found, total
-+    return [], 0
-+
-+
-+def _lookup_answer(kind: str, found: list[Title], total: int, asker: Asker, deps: Deps, deadline: float,
-+                   link_hint_due: bool) -> Answer:
-+    ans = Answer(kind)
-+    ans.rows = [_row(t, "lookup") for t in found]
-+    _cut(ans, ans.rows, deps.max_titles)
-+    ans.groups = [("TMDB matches", [r for r in ans.rows if r.shown])]
-+    if total > len(found):
-+        ans.lines.append(texts.LOOKUP_MORE.format(n=total - len(found)))
-+    _finish_rows(ans, asker, deps, deadline, link_hint_due)
-+    if kind == "request" and len(found) == 1 and ans.controls and ans.rows[0].requestable:
-+        ans.preselect = ans.rows[0].key
-+    return ans
-+
-+
-+def _my_requests(asker: Asker, deps: Deps) -> Answer:
-+    ans = Answer("my_requests", wrong=False)
-+    if not asker.can_request:
-+        _offer(ans, asker, deps, link_hint_due=True, seerr_ok=True)
-+        if not ans.lines:
-+            ans.lines.append(texts.LINK_HINT)
-+        return ans
-+    try:
-+        reqs = deps.seerr.user_requests(asker.seerr_user_id, take=10)
-+    except Exception as e:                             # noqa: BLE001
-+        log.warning("ask: Seerr requests unreadable (%s)", type(e).__name__)
-+        ans.lines.append(texts.SEERR_DOWN)
-+        return ans
-+    if not reqs:
-+        ans.text = texts.NO_REQUESTS
-+        return ans
-+    for q in reqs:
-+        t = deps.resolver.title_of(q["media_type"], q["tmdb_id"])
-+        if t is None:
-+            continue
-+        r = _row(t, "lookup")
-+        ms, rs = q.get("media_status"), q.get("status")
-+        status = ("available" if ms == 5 else "partial" if ms == 4 else "blocked" if ms == 6
-+                  else "not_here" if ms == 7 else "declined" if rs == 3 else "approved" if rs == 2
-+                  else "pending" if rs == 1 else "requested")
-+        r.status = TitleStatus(status, media_type=r.media_type)
-+        r.shown = True
-+        ans.rows.append(r)
-+    if not ans.rows:
-+        ans.lines.append(texts.REQUESTS_UNREADABLE)   # Seerr had requests; TMDB knew none of them
-+        return ans
-+    ans.groups = [("Your latest requests", ans.rows)]
-+    return ans
-+
-+
-+# --- the model's titles -------------------------------------------------------------------------------------
-+
-+
-+def _resolve_suggestions(sugg: list, deps: Deps, deadline: float) -> tuple[list[tuple[Title, Any]], list[str], int]:
-+    """(resolved in the model's order, names that didn't resolve, names not checked before the deadline)."""
-+    futs = {_POOL.submit(deps.resolver.resolve, s.title, s.year, s.media_type): s for s in sugg}
-+    done, pending = wait(futs, timeout=_left(deadline))
-+    for f in pending:
-+        f.cancel()
-+    got, dropped = [], []
-+    for f, s in futs.items():
-+        if f not in done:
-+            continue
-+        try:
-+            t = f.result()
-+        except Unavailable:
-+            raise
-+        except Exception:                              # noqa: BLE001 - one bad name: dropped
-+            t = None
-+        if t is None:
-+            dropped.append(s.title)
-+        else:
-+            got.append((t, s))
-+    order = {id(s): i for i, s in enumerate(sugg)}
-+    got.sort(key=lambda ts: order[id(ts[1])])
-+    return got, dropped, len(pending)
-+
-+
-+def _model_lines(ans: Answer) -> None:
-+    if ans.dropped:
-+        ans.lines.append(_dropped_line(len(ans.dropped)))
-+    if ans.unchecked:
-+        ans.lines.append(texts.UNCHECKED.format(n=ans.unchecked))
-+
-+
-+def _list_answer(question: str, parsed: Parsed, asker: Asker, deps: Deps, deadline: float, link_hint_due: bool,
-+                 meter: _Meter) -> Answer:
-+    ans = Answer("list")
-+    target = header = None
-+    coll_id = None
-+    if parsed.target is not None:
-+        t = parsed.target
-+        target = deps.resolver.resolve(t.title, t.year, t.media_type)
-+        if target is None and t.year is not None and not _year_typed(question, t.year):
-+            target = deps.resolver.resolve(t.title, None, t.media_type)      # the model's year was a guess
-+        facts = deps.resolver.target_facts(target) if target is not None else None
-+        if facts is not None:
-+            target = facts.title
-+            header = Header(facts.title, facts.status, facts.new, facts.overview)
-+            coll_id = facts.collection_id
-+        else:
-+            target = None
-+            ans.lines.append(texts.TARGET_NOT_FOUND)
-+    if coll_id is None and parsed.franchise:
-+        coll_id = deps.resolver.collection_by_name(parsed.franchise)
-+    coll_name, parts = None, []
-+    if coll_id is not None:
-+        got = deps.resolver.collection(coll_id)
-+        if got is not None:
-+            coll_name, parts = got
-+    coll = catch_up_parts(parts, target) if target is not None else franchise_parts(parts)
-+    ans.target_key = (target.media_type, target.tmdb_id) if target is not None else None
-+    payload = {"question": question, "wants": parsed.wants, "media": parsed.media,
-+               "target": None if header is None else {
-+                   "title": header.title.title, "year": header.title.year, "release_date": header.title.release_date,
-+                   "status": header.status, "overview": header.overview, "collection": coll_name},
-+               "collection_titles": [{"title": p.title, "year": p.year} for p in coll]}
-+    sugg, call = deps.model.suggest(payload, deadline)
-+    meter.add(call)
-+    if sugg is None:
-+        if not coll:
-+            return _no_answer(call.kind)
-+        sugg = []                                      # the collection alone still answers a list question
-+    resolved, ans.dropped, ans.unchecked = _resolve_suggestions(sugg, deps, deadline)
-+    seen = {(p.media_type, p.tmdb_id) for p in coll}
-+    if ans.target_key:
-+        seen.add(ans.target_key)
-+    coll_rows = [_row(p, "collection") for p in coll]
-+    model_rows = []
-+    for t, s in resolved:
-+        k = (t.media_type, t.tmdb_id)
-+        if k in seen:
-+            for r in coll_rows:                        # a model title already in the collection: shown once
-+                if r.key == k and s.note and not r.note:
-+                    r.note = s.note
-+            continue
-+        seen.add(k)
-+        model_rows.append(_row(t, "model", s.note))
-+    target_rows = [_row(header.title, "target")] if header is not None else []
-+    # the most relevant first: target, collection, then the model's own order; the cut keeps the model's top picks
-+    ans.rows = target_rows + coll_rows + model_rows
-+    _cut(ans, ans.rows, deps.max_titles)
-+    if header is not None:
-+        header.row = target_rows[0]
-+    ans.header = header
-+    if any(r.shown for r in coll_rows):
-+        ans.groups.append((f"TMDB collection: {coll_name}", [r for r in coll_rows if r.shown]))
-+    shown_model = sorted((r for r in model_rows if r.shown), key=_release_key)   # drawn in release order (A4.4)
-+    if shown_model:
-+        ans.groups.append(("Model's suggestion", shown_model))
-+    if header is not None and header.new:
-+        ans.lines.append(texts.NEW_TITLE_TV if header.title.media_type == "tv" else texts.NEW_TITLE)
-+    _model_lines(ans)
-+    return _finish_rows(ans, asker, deps, deadline, link_hint_due)
-+
-+
-+def _recommend_answer(question: str, parsed: Parsed, asker: Asker, deps: Deps, deadline: float,
-+                      link_hint_due: bool, meter: _Meter) -> Answer:
-+    ans = Answer("recommend")
-+    idx = hist.snapshot_index(deps.db)
-+    view = hist.asker_view(deps.db, idx, asker.viewer_id, deps.details)
-+    if not view.personalised:
-+        ans.lines.append(texts.NOT_PERSONALISED.get(view.reason or "unlinked", texts.NOT_PERSONALISED["unlinked"]))
-+    types = ["movie", "tv"] if parsed.media == "any" else [parsed.media]
-+    pool: list[dict] = []
-+    if idx is not None:
-+        for mt in types:
-+            pool += hist.shortlist(idx, view, mt, deps.details)
-+        pool.sort(key=lambda r: (-r["score"], r["tmdb_id"]))
-+        pool = pool[: hist.SHORTLIST_MAX]
-+
-+    def name(key: tuple[str, int]) -> dict:
-+        item = (idx.library.get(key) if idx else None) or {}
-+        d = deps.details(*key) or {}
-+        return {"title": item.get("title") or d.get("title") or d.get("name") or "", "year": item.get("year"),
-+                "type": key[0]}
-+    payload = {"question": question, "wants": parsed.wants, "media": parsed.media,
-+               "your_history": [name(k) for k in view.history] if view.personalised else [],
-+               "on_server": [{"title": r["title"], "year": r["year"], "type": r["media_type"]} for r in pool],
-+               "finished": [name(k) for k in sorted(view.finished)[:FINISHED_FOR_MODEL]] if view.personalised else []}
-+    sugg, call = deps.model.suggest(payload, deadline)
-+    meter.add(call)
-+    if sugg is None:
-+        return _no_answer(call.kind)
-+    resolved, ans.dropped, ans.unchecked = _resolve_suggestions(sugg, deps, deadline)
-+    rows, seen = [], set()
-+    for t, s in resolved:
-+        k = (t.media_type, t.tmdb_id)
-+        if k in seen or k in view.finished or t.media_type not in types:      # A5.2; "a movie" means a movie
-+            continue
-+        seen.add(k)
-+        rows.append(_row(t, "model", s.note))
-+    lib = set(idx.library) if idx else set()
-+    limit = deps.max_titles
-+    on = [r for r in rows if r.key in lib]             # A4.4: on Plex first, the model's order within each part
-+    off = [r for r in rows if r.key not in lib]
-+
-+    def half_on_plex() -> bool:
-+        n = min(limit, len(on) + len(off))
-+        return n > 0 and 2 * min(len(on), limit) >= n
-+    for item in pool:                                  # A5.6: at least half on Plex when the server has enough
-+        if half_on_plex():
-+            break
-+        k = (item["media_type"], item["tmdb_id"])
-+        if k in seen:
-+            continue
-+        seen.add(k)
-+        on.append(Row(k[0], k[1], item["title"], item["year"], None, "history"))
-+    ordered = on + off
-+    if idx is not None and idx.finishers is not None:
-+        for r in ordered:
-+            r.finished_by = hist.finished_count(idx, r.key)
-+    ans.rows = ordered
-+    _cut(ans, ordered, limit)
-+    # groups keep the on-Plex-first order; each row carries its own source label (A3.4)
-+    on_shown = [r for r in on if r.shown]
-+    off_shown = [r for r in off if r.shown]
-+    if on_shown:
-+        ans.groups.append(("On Plex now", on_shown))
-+    if off_shown:
-+        ans.groups.append(("Not on Plex yet", off_shown))
-+    _model_lines(ans)
-+    return _finish_rows(ans, asker, deps, deadline, link_hint_due)
-+
-+
-+# --- entry point --------------------------------------------------------------------------------------------
-+
-+
-+def build_answer(question: str, routed: Routed | None, asker: Asker, deps: Deps, *, deadline: float,
-+                 model_state: str = "ok", link_hint_due: bool = False) -> Answer:
-+    """`model_state`: ok | capped (the daily cap: model questions refused) | off (no key/URL). Never raises for
-+    TMDB being down; the model calls already made are counted either way."""
-+    meter = _Meter()
-+    try:
-+        ans = _build(question, routed, asker, deps, deadline, model_state, link_hint_due, meter)
-+    except Unavailable:
-+        ans = Answer("tmdb_down", outcome="failed", text=texts.TMDB_DOWN, retry=True, wrong=False, error="tmdb")
-+    return meter.stamp(ans)
-+
-+
-+def _build(question: str, routed: Routed | None, asker: Asker, deps: Deps, deadline: float, model_state: str,
-+           link_hint_due: bool, meter: _Meter) -> Answer:
-+    help_text = texts.help_text(deps.per_10min, deps.per_day, deps.question_days)
-+    model_ok = model_state == "ok" and deps.model is not None
-+    if routed is not None:
-+        if routed.kind in ("help", "empty"):
-+            return _fixed("help", help_text)
-+        if routed.kind == "too_long":
-+            return _fixed("too_long", texts.TOO_LONG)
-+        if routed.kind == "pointer":
-+            return _fixed("pointer", texts.POINTER)
-+        if routed.kind == "other_person":
-+            return _fixed("other_person", texts.OTHER_PERSON)
-+        if routed.kind == "my_requests":
-+            return _my_requests(asker, deps)
-+        if routed.kind in ("status", "request"):
-+            if not (routed.open and model_ok):
-+                found, total = _lookup(list(routed.alts or (routed.title or "",)), routed.year, deps)
-+                if found:
-+                    return _lookup_answer(routed.kind, found, total, asker, deps, deadline, link_hint_due)
-+                if not model_ok:
-+                    return _fixed("not_found", texts.NOT_FOUND.format(title=routed.title or ""))   # typed by the asker
-+            # an open capture, or no exact match: the model reads the question
-+    if not model_ok:
-+        return _no_model(model_state if model_state != "ok" else "off")
-+    parsed, call = deps.model.parse(question, deadline)
-+    meter.add(call)
-+    if parsed is None:
-+        return _no_answer(call.kind)
-+    return _from_parsed(question, parsed, asker, deps, deadline, link_hint_due, help_text, meter)
-+
-+
-+def _from_parsed(question: str, parsed: Parsed, asker: Asker, deps: Deps, deadline: float, link_hint_due: bool,
-+                 help_text: str, meter: _Meter) -> Answer:
-+    k = parsed.kind
-+    if k == "help":
-+        return _fixed("help", help_text)
-+    if k == "other_person":
-+        return _fixed("other_person", texts.OTHER_PERSON)
-+    if k == "off_topic":
-+        return _fixed("off_topic", texts.OFF_TOPIC)
-+    if k == "my_requests":
-+        return _my_requests(asker, deps)
-+    if k in ("status", "request"):
-+        if parsed.target is None:
-+            return _fixed("off_topic", texts.OFF_TOPIC)
-+        t = parsed.target
-+        found, total = _lookup([t.title], t.year, deps)
-+        if not found and t.year is not None and not _year_typed(question, t.year):
-+            found, total = _lookup([t.title], None, deps)
-+        if not found:
-+            return _fixed("not_found", texts.NOT_FOUND_GENERIC)       # never the model's text in a fixed line
-+        return _lookup_answer(k, found, total, asker, deps, deadline, link_hint_due)
-+    if k == "list" and (parsed.target is not None or parsed.franchise):
-+        return _list_answer(question, parsed, asker, deps, deadline, link_hint_due, meter)
-+    return _recommend_answer(question, parsed, asker, deps, deadline, link_hint_due, meter)
-diff --git a/src/recommender/ask/resolve.py b/src/recommender/ask/resolve.py
-index acb5e35..b174687 100644
---- a/src/recommender/ask/resolve.py
-+++ b/src/recommender/ask/resolve.py
-@@ -227,6 +227,15 @@ class Resolver:
-                       collection_id=int(coll["id"]) if coll.get("id") else None, collection_name=coll.get("name"),
-                       new=self._is_new(title.release_date))
- 
-+    def title_of(self, media_type: str, tmdb_id: int) -> Title | None:
-+        """TMDB's title and year for an id (memory-cached), e.g. for a Seerr request row that has no title."""
-+        if media_type not in ("movie", "tv"):
-+            return None
-+        d = self._get(f"/{media_type}/{int(tmdb_id)}")
-+        if not d or d.get("adult"):
-+            return None
-+        return _title(d, media_type)
-+
-     def _is_new(self, release_date: str | None) -> bool:
-         if release_date is None:
-             return True                                   # no date yet: not out
++def component_count(view: discord.ui.LayoutView) -> int:
++    return sum(1 for _ in view.walk_children())
 diff --git a/src/recommender/ask/texts.py b/src/recommender/ask/texts.py
-index d1cfd1d..c8a47c1 100644
+index c8a47c1..d5926b9 100644
 --- a/src/recommender/ask/texts.py
 +++ b/src/recommender/ask/texts.py
-@@ -26,7 +26,27 @@ TMDB_DOWN = "Couldn't reach TMDB right now, so I can't check titles. Try again i
- SEERR_DOWN = "Couldn't check Seerr right now: statuses unknown, requests unavailable."
- QUOTA_DOWN = "Couldn't check your Seerr quota right now, so requests are unavailable for this answer."
- NEW_TITLE = "This film is new or not out yet; the model may know little about it, so treat the list as a starting point."
-+NEW_TITLE_TV = "This show is new or not out yet; the model may know little about it, so treat the list as a starting point."
-+NOT_FOUND_GENERIC = "I couldn't find that title on TMDB."
-+TARGET_NOT_FOUND = ("I couldn't find the title you asked about on TMDB, so these are the model's suggestions only, "
-+                    "with no TMDB collection.")
-+UNCHECKED = "{n} suggestions couldn't be checked in time and were left out."
+@@ -31,6 +31,7 @@ NOT_FOUND_GENERIC = "I couldn't find that title on TMDB."
+ TARGET_NOT_FOUND = ("I couldn't find the title you asked about on TMDB, so these are the model's suggestions only, "
+                     "with no TMDB collection.")
+ UNCHECKED = "{n} suggestions couldn't be checked in time and were left out."
++NOTHING = "I couldn't find titles to suggest for that. Try asking in a different way."
  FAILED = "Something went wrong answering that. Try again in a few minutes."
-+REQUESTS_UNAVAILABLE = "Requests are unavailable right now; try again later."
-+NOT_PERSONALISED = {
-+    "unlinked": "Not personalised: your Discord account isn't linked to Plex.",
-+    "no_snapshot": "Not personalised: there's no viewing data on the server yet.",
-+    "kids_unknown": "Not personalised this time: the server couldn't check which titles are the kids' this week.",
-+    "no_history": "Not personalised: there's no viewing of yours to go on yet.",
-+}
-+MODEL_LABEL = "Suggested by an AI model. Titles are checked against TMDB; the choice and the notes aren't."
-+CONFIRM_WARNING = "Confirmed titles start downloading right away."
-+MORE = "+{n} more. Ask a narrower question to see them."
-+DROPPED = {1: "1 suggestion couldn't be matched to a real title and was left out."}
-+DROPPED_MANY = "{n} suggestions couldn't be matched to a real title and were left out."
-+LOOKUP_MORE = "{n} more titles have that name; add the year to narrow it down."
-+NO_REQUESTS = "You haven't requested anything through Seerr yet."
-+REQUESTS_UNREADABLE = "Couldn't look up the titles of your requests right now. Try again in a few minutes."
- 
- 
- def help_text(per_10min: int, per_day: int, question_days: int) -> str:
-diff --git a/tests/test_ask_answer.py b/tests/test_ask_answer.py
+ REQUESTS_UNAVAILABLE = "Requests are unavailable right now; try again later."
+ NOT_PERSONALISED = {
+diff --git a/tests/test_ask_render.py b/tests/test_ask_render.py
 new file mode 100644
-index 0000000..2f870c5
+index 0000000..0da6c00
 --- /dev/null
-+++ b/tests/test_ask_answer.py
-@@ -0,0 +1,694 @@
-+"""discord-ask T8: the answer builder (plan §2.4-§2.6, spec A1.4, A2.5, A3, A4, A5, A6, A7.4, A7.6, A8.2, A10).
-+Fakes for TMDB, Seerr and the model; synthetic data only. No network."""
++++ b/tests/test_ask_render.py
+@@ -0,0 +1,523 @@
++"""discord-ask T9: Discord rendering (plan §2.8, spec A3.4, A4, A6.2, A6.6, A8.5). Real discord.py objects. No network."""
 +
-+import copy
 +import datetime as dt
-+import json
 +import re
 +
-+import httpx
++import discord
 +import pytest
-+from ask_seerr_fake import SHAPES, FakeSeerr
-+from ask_tmdb_fake import FakeTmdb
-+from test_explain_client import KEY, Recorder, chat
 +
-+from recommender.ask import answer as A
++from recommender.ask import render as R
 +from recommender.ask import texts
-+from recommender.ask.answer import Deps, build_answer
-+from recommender.ask.model import AskModel
-+from recommender.ask.people import Asker
-+from recommender.ask.resolve import Resolver
-+from recommender.ask.router import route
-+from recommender.db import DB
-+from recommender.explainer.client import LiteLlm
++from recommender.ask.answer import Answer, Header, Row
++from recommender.ask.resolve import Title
++from recommender.ask.status import Quota, TitleStatus
 +
 +TODAY = dt.date(2026, 12, 9)
-+MACHINE = "b" * 40
-+LINKED = Asker("100000000000000001", "disc", 501, "linked", 12, "Viewer One")
-+UNLINKED = Asker("100000000000000009", "stranger", None, "unlinked")
-+NAMES = ["Sam Viewer", "Priya"]
++MACHINE = "c" * 40
++
++
++def row(tid, title, year, src="collection", status="not_here", mt="movie", note=None, seasons=(), requestable=False,
++        watch=None, over=None, rel=None):
++    st = None if status is None else TitleStatus(status, seasons=tuple(seasons), media_type=mt, rating_key="5")
++    return Row(mt, tid, title, year, rel or (f"{year}-01-01" if year else None), src, note, st, watch=watch,
++               requestable=requestable, over=over, shown=True)
++
++
++def mockup_answer():
++    target = row(1003596, "Avengers: Doomsday", 2026, "target", rel="2026-12-16", requestable=True)
++    coll = [row(24428, "The Avengers", 2012, status="available", watch=f"https://app.plex.tv/desktop/#!/server/{MACHINE}/details?key=%2Flibrary%2Fmetadata%2F5"),
++            row(99861, "Avengers: Age of Ultron", 2015, status="available"),
++            row(299536, "Avengers: Infinity War", 2018, status="approved"),
++            row(299534, "Avengers: Endgame", 2019, requestable=True)]
++    model = [row(617126, "The Fantastic Four: First Steps", 2025, "model",
++                 note="introduces the Fantastic Four before they join the Avengers", requestable=True),
++             row(986056, "Thunderbolts*", 2025, "model", status="available", note="sets up the newest team in the lineup")]
++    a = Answer("list", header=Header(Title("movie", 1003596, "Avengers: Doomsday", 2026, "2026-12-16"), "Post Production",
++                                     True, row=target),
++               groups=[("TMDB collection: The Avengers Collection", coll), ("Model's suggestion", model)],
++               rows=[target] + coll + model, dropped=["Made Up"], controls=True, model_label=True,
++               lines=[texts.NEW_TITLE, texts.DROPPED[1], "Your Seerr quota: 5 of 7 movies and 3 of 7 seasons left in the last 7 days."])
++    return a
++
++
++def texts_of(view):
++    return [c.content for c in view.walk_children() if isinstance(c, discord.ui.TextDisplay)]
++
++
++def selects_of(view):
++    return [c for c in view.walk_children() if isinstance(c, discord.ui.Select)]
++
++
++def buttons_of(view):
++    return [c for c in view.walk_children() if isinstance(c, discord.ui.Button)]
++
++
++def test_mockup_shape():
++    v = R.answer_view(mockup_answer(), 42, TODAY)
++    t = "\n".join(texts_of(v))
++    assert t.startswith("Catching up for **Avengers: Doomsday (2026)** · out 16 Dec 2026 · Not here · 1 movie")
++    assert texts.MODEL_LABEL in t and texts.NEW_TITLE in t
++    assert "**TMDB collection: The Avengers Collection**" in t and "**Model's suggestion**" in t
++    assert "**The Avengers (2012)** · Movie · On Plex · [Watch on Plex](" in t
++    assert "Requested: on its way" in t
++    assert "“introduces the Fantastic Four before they join the Avengers”" in t
++    assert "Made Up" not in t and texts.DROPPED[1] in t
++    sel = selects_of(v)[0]
++    assert {o.value for o in sel.options} == {"m1003596", "m299534", "m617126"} and sel.custom_id == "ak:42:sel"
++    assert [b.label for b in buttons_of(v)] == ["Wrong?"]
++
++
++def test_layout_fits_discord_limits():
++    many = [row(i, "Long " * 30 + "*_@" * 20, 2000 + i % 20, "model", note="note " * 40, requestable=True)
++            for i in range(1, 40)]
++    a = Answer("recommend", groups=[("Model's suggestion", many)], rows=many, controls=True, model_label=True,
++               lines=["x" * 300])
++    v = R.answer_view(a, 123456789, TODAY)
++    assert R.component_count(v) <= R.MAX_COMPONENTS
++    parts = texts_of(v)
++    assert all(len(p) <= R.TEXT_MAX for p in parts) and sum(map(len, parts)) <= R.TOTAL_MAX
++    sel = selects_of(v)
++    assert not sel or len(sel[0].options) <= R.SELECT_MAX
++    for c in v.walk_children():
++        cid = getattr(c, "custom_id", None)
++        assert cid is None or len(cid) <= 100
++
++
++def test_label_whenever_model_titles():
++    a = mockup_answer()
++    assert texts.MODEL_LABEL in "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
++    a.model_label = False
++    assert texts.MODEL_LABEL not in "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
++
++
++def test_source_label_per_row():
++    t = "\n".join(texts_of(R.answer_view(mockup_answer(), 1, TODAY)))
++    assert "Infinity War (2018)** · Movie · Requested: on its way\n" in t     # a list: the group heading labels it
++    rec = mockup_answer()
++    rec.kind = "recommend"
++    t2 = "\n".join(texts_of(R.answer_view(rec, 1, TODAY)))
++    assert "Thunderbolts\\* (2025)** · Movie · On Plex · Model's pick" in t2   # mixed sources: per-row labels
++    h = row(5, "Quiet Orbit", 2017, "history", status="available")
++    assert "From your viewing" in R.row_line(h)
++
++
++def test_plus_n_more():
++    a = mockup_answer()
++    a.more = 3
++    a.lines.append(texts.MORE.format(n=3))
++    t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
++    assert t.count("+3 more") == 1
++
++
++def test_mentions_escaped_budgeted():
++    nasty = row(7, "@everyone **bold** _x_ " * 30, 2001, "model", note="<@123> @here " * 5)
++    a = Answer("recommend", groups=[("Model's suggestion", [nasty])], rows=[nasty], model_label=True)
++    t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
++    assert "@everyone" not in t.replace("@​everyone", "") and "@here" not in t.replace("@​here", "")
++    assert "\\*\\*bold\\*\\*" in t
++    assert all(len(p) <= R.TEXT_MAX for p in texts_of(R.answer_view(a, 1, TODAY)))
 +
-+LIST_PARSE = {"kind": "list", "target": {"title": "Skyfall Guardians: Reckoning", "year": 2026, "type": "movie"},
-+              "franchise": "Skyfall Guardians", "media": "any", "wants": ""}
-+REC_PARSE = {"kind": "recommend", "target": None, "franchise": None, "media": "movie", "wants": "quiet"}
-+
-+
-+class Seerr:
-+    """Seerr pages by (media_type, tmdb_id); quota; requests. `down` fails everything."""
-+
-+    def __init__(self, pages=None, quota=None, requests=None):
-+        self.pages = pages or {}
-+        self.quota_body = quota if quota is not None else SHAPES["quota_limited"]
-+        self.requests = requests or []
-+        self.down = False
-+        self.fake = FakeSeerr(self.route)
-+
-+    def route(self, req):
-+        if self.down:
-+            return httpx.Response(503, json={})
-+        p = req.url.path
-+        if m := re.fullmatch(r"/api/v1/(movie|tv)/(\d+)", p):
-+            page = self.pages.get((m.group(1), int(m.group(2))), {"id": int(m.group(2)), "mediaInfo": None})
-+            return httpx.Response(200, json=page)
-+        if re.fullmatch(r"/api/v1/user/\d+/quota", p):
-+            if self.quota_body == "down":
-+                return httpx.Response(500, json={})
-+            return httpx.Response(200, json=self.quota_body)
-+        if p == "/api/v1/request":
-+            return httpx.Response(200, json={"results": self.requests})
-+        return httpx.Response(404, json={})
-+
-+    def client(self):
-+        return self.fake.client()
-+
-+
-+def available(rk="11"):
-+    return {"mediaInfo": {"status": 5, "ratingKey": rk, "requests": []}}
-+
-+
-+def snapshot_db(tmp_path, plays=(), library=None, kids={"keys": []}):
-+    db = DB(tmp_path / "e.db")
-+    library = library if library is not None else {
-+        "movies": [{"tmdb_id": 9001, "title": "Paper Lanterns", "year": 2019},
-+                   {"tmdb_id": 9050, "title": "Quiet Orbit", "year": 2017},
-+                   {"tmdb_id": 9002, "title": "Harbour Lights", "year": 2020},
-+                   {"tmdb_id": 9020, "title": "Amélie's Garden", "year": 2003}]}
-+    db.conn.execute("INSERT INTO run (id, started_at, kind, status) VALUES (1, 1, 'run', 'ok')")
-+    db.conn.execute("INSERT INTO snapshot (run_id, body) VALUES (1, ?)", (json.dumps(
-+        {"collected_at": "2026-12-07T15:00:00+00:00", "plays": list(plays), "library": library, "requests": [],
-+         "kids": kids}),))
-+    db.conn.commit()
-+    return db
-+
-+
-+DETAILS = {("movie", i): {"genres": [{"id": 18}], "vote_average": 7, "vote_count": 500, "title": f"m{i}"}
-+           for i in (9001, 9002, 9003, 9010, 9011, 9012, 9020, 9050, 9060)}
-+
-+
-+def deps(tmp_path, seerr=None, answers=(), requests_enabled=True, db=None, model=True, max_titles=10):
-+    rec = Recorder(*[(200, chat(a)) for a in answers])
-+    llm = LiteLlm("http://litellm.test/v1/", KEY, "home-ai", transport=httpx.MockTransport(rec), label="ask")
-+    tm = FakeTmdb()
-+    d = Deps(resolver=Resolver(tm.client(), today=lambda: TODAY), seerr=(seerr or Seerr()).client(),
-+             model=AskModel(llm, names=lambda: NAMES) if model else None, db=db or snapshot_db(tmp_path),
-+             details=lambda mt, tid: DETAILS.get((mt, tid)), machine_id=MACHINE, today=lambda: TODAY,
-+             requests_enabled=requests_enabled, max_titles=max_titles)
-+    return d, rec, tm
-+
 +
-+def run(q, d, asker=LINKED, model_state="ok", link_hint_due=False, names=NAMES):
-+    return build_answer(q, route(q, names), asker, d, deadline=A._clock() + 60, model_state=model_state,
-+                        link_hint_due=link_hint_due)
++def test_only_bot_built_links():
++    evil = row(8, "[click](https://evil.example)", 2001, "model", note="https://evil.example see")
++    a = Answer("recommend", groups=[("Model's suggestion", [evil])], rows=[evil], model_label=True)
++    t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
++    links = re.findall(r"(?<!\\)\[[^\]]*\]\(([^)]+)\)", t)
++    assert links == []                                         # the title's markdown link is escaped
++    good = "\n".join(texts_of(R.answer_view(mockup_answer(), 1, TODAY)))
++    assert all(u.startswith("https://app.plex.tv/desktop/#!/server/") for u in re.findall(r"\]\((https?://[^)]+)\)", good))
 +
-+
-+def shown(ans):
-+    return [(r.media_type, r.tmdb_id) for r in ans.rows if r.shown]
-+
-+
-+# --- lists and catch-up ---------------------------------------------------------------------------------
-+
-+
-+SUGGEST = {"titles": [{"title": "Quiet Orbit", "year": 2017, "type": "movie", "note": "Sets up the villain."},
-+                      {"title": "Skyfall Guardians: Endtide", "year": 2019, "type": "movie", "note": "The finale."},
-+                      {"title": "Nonexistent Prequel", "year": 2020, "type": "movie", "note": "made up"},
-+                      {"title": "Lantern Street", "year": 2018, "type": "tv", "note": "Introduces the team."}]}
-+
-+
-+def test_collection_group_first_dedup(tmp_path):
-+    d, rec, _ = deps(tmp_path, answers=[LIST_PARSE, SUGGEST])
-+    ans = run("what do I need to watch before Skyfall Guardians: Reckoning?", d)
-+    assert ans.kind == "list" and ans.groups[0][0] == "TMDB collection: The Skyfall Guardians Collection"
-+    assert [r.tmdb_id for r in ans.groups[0][1]] == [9010, 9011, 9012]          # before the target, release order
-+    model_ids = [r.tmdb_id for r in ans.groups[1][1]]
-+    assert 9012 not in model_ids and model_ids == [9050, 8002]                  # Endtide shown once (collection)
-+    endtide = next(r for r in ans.rows if r.tmdb_id == 9012)
-+    assert endtide.source == "collection" and endtide.note == "The finale"
-+    assert ans.model_calls == 2 and ans.model_label
-+
-+
-+def test_target_header_tmdb_date_and_new_warning(tmp_path):
-+    d, _, _ = deps(tmp_path, answers=[LIST_PARSE, SUGGEST])
-+    ans = run("what do I need to watch before Reckoning?", d)
-+    h = ans.header
-+    assert (h.title.tmdb_id, h.title.release_date, h.status, h.new) == (9013, "2026-12-16", "Post Production", True)
-+    assert texts.NEW_TITLE in ans.lines
-+    assert shown(ans)[0] == ans.target_key and h.row.source == "target"       # the first row, drawn as the header
-+    assert all(r.source != "target" for _, rows in ans.groups for r in rows)  # never repeated in the groups
-+    assert h.row.status is not None and h.row.status.status == "not_here"
-+
-+
-+def test_model_year_guess_retried_without_it(tmp_path):
-+    parse = {**LIST_PARSE, "target": {"title": "Skyfall Guardians: Reckoning", "year": 2025, "type": "movie"}}
-+    d, _, _ = deps(tmp_path, answers=[parse, SUGGEST])
-+    ans = run("what do I need to watch before Reckoning?", d)
-+    assert ans.header is not None and ans.header.title.tmdb_id == 9013
 +
++def test_confirm_text_request_as_quota_warning_seasons():
++    rows = [row(1, "Paper Lanterns", 2019), row(2, "Salt and Ember", 2021, mt="tv", seasons=(1, 2))]
++    v = R.confirm_view(42, 7, rows, "Viewer One", Quota(7, 5, 7, 3, {"movie": 7, "tv": 7}))
++    t = texts_of(v)[0]
++    assert "Request as **Viewer One**:" in t and "Salt and Ember (2021) · Show · 2 seasons" in t
++    assert "Paper Lanterns (2019) · Movie · 1 movie" in t and texts.CONFIRM_WARNING in t
++    assert "5 of 7 movies and 3 of 7 seasons" in t
++    assert [b.custom_id for b in buttons_of(v)] == ["ak:42:ok:7", "ak:42:no:7"]
 +
-+def test_dropped_line_names_stored_not_shown(tmp_path):
-+    d, _, _ = deps(tmp_path, answers=[LIST_PARSE, SUGGEST])
-+    ans = run("before Reckoning?", d)
-+    assert ans.dropped == ["Nonexistent Prequel"]
-+    assert texts.DROPPED[1] in ans.lines and not any("Nonexistent" in l for l in ans.lines)
-+
 +
-+def test_max_10_plus_n_more(tmp_path):
-+    many = {"titles": [{"title": t, "year": y, "type": mt} for t, y, mt in
-+                       [("Paper Lanterns", 2019, "movie"), ("Quiet Orbit", 2017, "movie"), ("Lantern Street", 2018, "tv"),
-+                        ("Salt and Ember", 2021, "tv"), ("Harbour Lights", 1987, "movie"), ("Harbour Lights", 2020, "movie"),
-+                        ("Amélie's Garden", 2003, "movie"), ("Salt and Ember", 2014, "movie")]]}
-+    d, _, _ = deps(tmp_path, answers=[LIST_PARSE, many])
-+    ans = run("before Reckoning?", d)
-+    assert len(shown(ans)) == 10 and ans.more == 2 and texts.MORE.format(n=2) in ans.lines
-+    assert shown(ans)[:4] == [("movie", 9013), ("movie", 9010), ("movie", 9011), ("movie", 9012)]   # target, collection
-+    hidden = [r for r in ans.rows if not r.shown]
-+    # the model's last two picks are cut, whatever their release dates (the cut keeps the model's order)
-+    assert [(r.source, r.title) for r in hidden] == [("model", "Amélie's Garden"), ("model", "Salt and Ember")]
-+
-+
-+def test_order_release_vs_on_plex_first(tmp_path):
-+    d, _, _ = deps(tmp_path, answers=[LIST_PARSE, SUGGEST])
-+    ans = run("before Reckoning?", d)
-+    model_rows = ans.groups[1][1]
-+    assert [r.release_date for r in model_rows] == sorted(r.release_date for r in model_rows)   # release order
-+    rec = {"titles": [{"title": "Skyfall Guardians", "year": 2012, "type": "movie"},       # not on Plex
-+                      {"title": "Paper Lanterns", "year": 2019, "type": "movie"}]}         # on Plex
-+    d2, _, _ = deps(tmp_path / "b", answers=[REC_PARSE, rec], db=snapshot_db(_mk(tmp_path / "b")))
-+    ans2 = run("something quiet for tonight", d2)
-+    assert shown(ans2)[0] == ("movie", 9001)                                     # on Plex first
-+
-+
-+def _mk(p):
-+    p.mkdir(parents=True, exist_ok=True)
-+    return p
-+
-+
-+# --- recommendations -----------------------------------------------------------------------------------
-+
-+
-+PLAYS = [{"user_id": 501, "user": "u", "media_type": "movie", "tmdb_id": 9020, "percent_complete": 100, "date": 1.0}]
-+
-+
-+def test_finished_titles_dropped(tmp_path):
-+    rec = {"titles": [{"title": "Amélie's Garden", "year": 2003, "type": "movie"},
-+                      {"title": "Quiet Orbit", "year": 2017, "type": "movie"}]}
-+    d, _, _ = deps(tmp_path, answers=[REC_PARSE, rec], db=snapshot_db(tmp_path, PLAYS))
-+    ans = run("something quiet for tonight", d)
-+    assert ("movie", 9020) not in [r.key for r in ans.rows]
-+
-+
-+def test_half_on_plex_fill_from_history_labelled(tmp_path):
-+    rec = {"titles": [{"title": "Skyfall Guardians", "year": 2012, "type": "movie"},
-+                      {"title": "Skyfall Guardians: Second Dawn", "year": 2015, "type": "movie"},
-+                      {"title": "Skyfall Guardians: Endtide", "year": 2019, "type": "movie"},
-+                      {"title": "Paper Lanterns", "year": 2019, "type": "movie"}]}
-+    d, _, _ = deps(tmp_path, answers=[REC_PARSE, rec], db=snapshot_db(tmp_path, PLAYS), max_titles=4)
-+    ans = run("something quiet for tonight", d)
-+    keys = shown(ans)
-+    lib = {("movie", i) for i in (9001, 9050, 9002, 9020)}
-+    assert sum(k in lib for k in keys) * 2 >= len(keys)
-+    on_rows = dict(ans.groups)["On Plex now"]
-+    assert any(r.source == "history" for r in on_rows)
-+    assert [g for g, _ in ans.groups][0] == "On Plex now"                     # on Plex first in the drawn order
-+
-+
-+def test_unlinked_not_personalised_line(tmp_path):
-+    d, rec, _ = deps(tmp_path, answers=[REC_PARSE, {"titles": []}], db=snapshot_db(tmp_path, PLAYS))
-+    ans = run("something quiet for tonight", d, asker=UNLINKED)
-+    assert texts.NOT_PERSONALISED["unlinked"] in ans.lines
-+    sent = json.loads(rec.bodies()[1]["messages"][1]["content"])
-+    assert sent["your_history"] == [] and sent["finished"] == []
-+
-+
-+def test_link_hint_once_per_chicago_day(tmp_path):
-+    d, _, _ = deps(tmp_path)
-+    ans = run("is Paper Lanterns on Plex?", d, asker=UNLINKED, link_hint_due=True)
-+    assert texts.LINK_HINT in ans.lines and not ans.controls
-+    ans2 = run("is Paper Lanterns on Plex?", d, asker=UNLINKED, link_hint_due=False)
-+    assert texts.LINK_HINT not in ans2.lines
-+
-+
-+def test_no_seerr_and_ambiguous_lines(tmp_path):
-+    d, _, _ = deps(tmp_path)
-+    for state in ("no_seerr", "ambiguous_seerr"):
-+        a = Asker("100000000000000002", None, 502, state)
-+        assert texts.NO_SEERR in run("is Paper Lanterns on Plex?", d, asker=a).lines
-+    a = Asker("100000000000000002", None, 502, "seerr_unknown")
-+    assert texts.REQUESTS_UNAVAILABLE in run("is Paper Lanterns on Plex?", d, asker=a).lines
-+
-+
-+# --- requests: status, quota, controls -----------------------------------------------------------------
-+
-+
-+def test_requestable_only_not_here_affordable(tmp_path):
-+    pages = {("movie", 9010): available(), ("movie", 9011): {"mediaInfo": {"status": 3, "requests": []}}}
-+    d, _, _ = deps(tmp_path, seerr=Seerr(pages), answers=[LIST_PARSE, {"titles": []}])
-+    ans = run("before Reckoning?", d)
-+    req = {r.tmdb_id for r in ans.requestable}
-+    assert req == {9012, 9013} and ans.controls                                # the target can be requested too
-+    rows = {r.tmdb_id: r for r in ans.rows}
-+    assert rows[9010].status.status == "available" and rows[9010].watch.endswith("%2F11")
-+    assert rows[9011].status.status == "approved"
-+
-+
-+def test_quota_line_and_costs(tmp_path):
-+    d, _, _ = deps(tmp_path, seerr=Seerr({("tv", 8002): copy.deepcopy(SHAPES["tv_page"])}))
-+    ans = run("is Lantern Street on Plex?", d)
-+    r = ans.rows[0]
-+    assert r.cost == (0, len(r.status.seasons)) and r.status.seasons
-+    assert "Your Seerr quota: 5 of 7 movies and 3 of 7 seasons left in the last 7 days." in ans.lines
-+    d2, _, _ = deps(tmp_path / "u", seerr=Seerr(quota=SHAPES["quota_unlimited"]), db=snapshot_db(_mk(tmp_path / "u")))
-+    assert "Your Seerr account has no quota limit." in run("is Paper Lanterns on Plex?", d2).lines
-+
++def test_confirm_without_button_when_over_quota():
++    rows = [row(2, "Salt and Ember", 2021, mt="tv", seasons=(1, 2, 3, 4, 5))]
++    v = R.confirm_view(42, 7, rows, "Viewer One", Quota(7, 5, 7, 3, {"movie": 7, "tv": 7}))
++    t = texts_of(v)[0]
++    assert "That's 2 seasons more than you have left. Remove some titles." in t and texts.CONFIRM_WARNING not in t
++    assert [b.label for b in buttons_of(v)] == ["Cancel"]
 +
-+def test_title_over_remaining_not_selectable(tmp_path):
-+    low = {"movie": {"limit": 7, "remaining": 0}, "tv": {"limit": 7, "remaining": 1}}
-+    page = copy.deepcopy(SHAPES["tv_page"])
-+    d, _, _ = deps(tmp_path, seerr=Seerr({("tv", 8002): page}, quota=low))
-+    ans = run("is Lantern Street on Plex?", d)
-+    assert ans.rows[0].over == "over_quota" and not ans.controls
-+    ans2 = run("is Paper Lanterns on Plex?", d)
-+    assert ans2.rows[0].over == "over_quota" and not ans2.controls
 +
-+
-+def test_too_many_seasons(tmp_path):
-+    page = copy.deepcopy(SHAPES["tv_page"])
-+    page["seasons"] = [{"seasonNumber": n, "episodeCount": 8, "airDate": "2010-01-01"} for n in range(1, 10)]
-+    d, _, _ = deps(tmp_path, seerr=Seerr({("tv", 8002): page}))
-+    ans = run("is Lantern Street on Plex?", d)
-+    assert ans.rows[0].over == "too_many_seasons" and not ans.controls
-+
-+
-+def test_quota_unreadable_no_controls(tmp_path):
-+    for q in ("down", {"movie": {"limit": "7"}, "tv": {"limit": 7}}):
-+        d, _, _ = deps(tmp_path / str(len(str(q))), seerr=Seerr(quota=q), db=snapshot_db(_mk(tmp_path / str(len(str(q))))))
-+        ans = run("is Paper Lanterns on Plex?", d)
-+        assert texts.QUOTA_DOWN in ans.lines and not ans.controls and ans.quota is None
-+
-+
-+def test_requests_off_no_controls(tmp_path):
-+    d, _, _ = deps(tmp_path, requests_enabled=False)
-+    ans = run("is Paper Lanterns on Plex?", d)
-+    assert not ans.controls and texts.REQUESTS_OFF in ans.lines and ans.requestable == []
-+
-+
-+def test_seerr_down_unknown_no_controls(tmp_path):
-+    s = Seerr()
-+    s.down = True
-+    d, _, _ = deps(tmp_path, seerr=s)
-+    ans = run("is Paper Lanterns on Plex?", d)
-+    assert texts.SEERR_DOWN in ans.lines and not ans.controls
-+    assert all(r.status is None for r in ans.rows)                              # never "Not here" unchecked
-+    assert all(row["status"] == "unknown" and not row["requestable"] for row in ans.title_rows())
-+
-+
-+def test_tmdb_down_message(tmp_path):
-+    d, _, tm = deps(tmp_path)
-+    tm.down = "connect"
-+    ans = run("is Paper Lanterns on Plex?", d)
-+    assert ans.kind == "tmdb_down" and ans.text == texts.TMDB_DOWN and ans.outcome == "failed"
-+
-+
-+def test_status_request_myrequests_work_model_down(tmp_path):
-+    d, rec, _ = deps(tmp_path, model=False, seerr=Seerr(requests=[SHAPES["created_approved"]]))
-+    assert run("is Paper Lanterns on Plex?", d, model_state="off").kind == "status"
-+    assert run("request Paper Lanterns", d, model_state="off").kind == "request"
-+    mine = run("my requests", d, model_state="off")
-+    assert mine.kind == "my_requests" and mine.rows[0].tmdb_id == 9001 and mine.rows[0].status.status == "approved"
-+    assert run("is There Will Be Blood on Plex?", d, model_state="off").kind == "not_found"
-+    assert rec.requests == []
-+    off = run("something quiet for tonight", d, model_state="off")
-+    assert off.kind == "no_model" and off.retry and off.outcome == "no_answer"
-+
-+
-+def test_cap_list_refused_status_ok(tmp_path):
-+    d, rec, _ = deps(tmp_path)
-+    capped = run("what do I need to watch before Reckoning?", d, model_state="capped")
-+    assert capped.kind == "capped" and capped.text == texts.CAPPED and rec.requests == []
-+    assert run("is Paper Lanterns on Plex?", d, model_state="capped").kind == "status"
-+
-+
-+def test_off_topic_fixed_line_no_suggest_call(tmp_path):
-+    d, rec, _ = deps(tmp_path, answers=[{"kind": "off_topic", "target": None, "media": "any", "wants": ""}])
-+    ans = run("what's the weather?", d)
-+    assert ans.text == texts.OFF_TOPIC and len(rec.requests) == 1 and ans.model_calls == 1 and not ans.wrong
-+
-+
-+def test_request_x_single_title_confirm_path(tmp_path):
-+    d, _, _ = deps(tmp_path)
-+    ans = run("request Quiet Orbit", d)
-+    assert ans.kind == "request" and ans.preselect == ("movie", 9050) and ans.controls
-+
-+
-+def test_lookup_several_matches_listed(tmp_path):
-+    d, _, _ = deps(tmp_path)
-+    ans = run("is Harbour Lights on Plex?", d)
-+    assert [r.tmdb_id for r in ans.rows] == [9003, 9002] and ans.preselect is None
-+    req = run("request Harbour Lights", d)
-+    assert req.preselect is None and len(req.rows) == 2                          # choose in the select
-+
-+
-+def test_lookup_open_capture_prefers_model(tmp_path):
-+    d, rec, _ = deps(tmp_path, answers=[{"kind": "status", "target": {"title": "Paper Lanterns", "year": None},
-+                                         "media": "any", "wants": ""}])
-+    ans = run("do we have anything like Paper Lanterns?", d)
-+    assert len(rec.requests) == 1 and ans.kind == "status" and ans.rows[0].tmdb_id == 9001
-+
-+
-+def test_lookup_miss_falls_through_to_parse_when_model_usable(tmp_path):
-+    d, rec, _ = deps(tmp_path, answers=[REC_PARSE, {"titles": []}])
-+    ans = run("request a bit of fun", d)
-+    assert len(rec.requests) == 2 and ans.kind == "recommend"
-+
-+
-+def test_my_requests_linked_only(tmp_path):
-+    d, _, _ = deps(tmp_path, seerr=Seerr(requests=[SHAPES["created_approved"]]))
-+    ans = run("my requests", d, asker=UNLINKED, link_hint_due=False)
-+    assert ans.rows == [] and texts.LINK_HINT in ans.lines
-+    empty, _, _ = deps(tmp_path / "e", db=snapshot_db(_mk(tmp_path / "e")))
-+    assert run("my requests", empty).text == texts.NO_REQUESTS
-+
-+
-+def test_never_names_requester(tmp_path):
-+    page = {"mediaInfo": {"status": 2, "requests": [
-+        {"status": 1, "requestedBy": {"id": 99, "displayName": "Sam Viewer", "email": "sam@example.invalid"}}]}}
-+    d, _, _ = deps(tmp_path, seerr=Seerr({("movie", 9001): page}))
-+    ans = run("is Paper Lanterns on Plex?", d)
-+    blob = repr(ans) + json.dumps(ans.title_rows())
-+    assert "Sam Viewer" not in blob and "example.invalid" not in blob and ans.rows[0].status.status == "pending"
-+
-+
-+def test_fixed_replies_without_model(tmp_path):
-+    d, rec, _ = deps(tmp_path)
-+    assert run("help", d).kind == "help" and run("", d).kind == "help"
-+    assert run("request those", d).text == texts.POINTER
-+    assert run("what does Sam Viewer watch?", d).text == texts.OTHER_PERSON
-+    assert rec.requests == []
-+
-+
-+def test_no_answer_from_parse_is_retryable(tmp_path):
-+    d, rec, _ = deps(tmp_path, answers=[{"question": "echo"}])
-+    ans = run("something cosy", d)
-+    assert ans.kind == "no_model" and ans.retry and ans.error == "bad_json" and ans.model_calls == 1
-+
-+
-+def test_title_rows_shape_for_ask_title(tmp_path):
-+    d, _, _ = deps(tmp_path, answers=[LIST_PARSE, SUGGEST])
-+    ans = run("before Reckoning?", d)
-+    rows = ans.title_rows()
-+    assert [r["pos"] for r in rows] == list(range(len(rows)))
-+    assert {r["source"] for r in rows} <= {"collection", "model", "history", "lookup", "target"}
-+    tv = next(r for r in rows if r["media_type"] == "tv")
-+    assert isinstance(tv["seasons"], list)
-+    assert all(r["requestable"] is False for r in rows if not r["shown"])
-+
-+
-+# --- privacy: the model gets only the asker's data (carried from T7) -----------------------------------
-+
-+
-+def test_prompt_has_only_asker_data(tmp_path):
-+    plays = PLAYS + [{"user_id": 777, "user": "other_user", "friendly_name": "Sam Viewer", "media_type": "movie",
-+                      "tmdb_id": 9002, "percent_complete": 100, "date": 2.0}]
-+    d, rec, _ = deps(tmp_path, answers=[REC_PARSE, {"titles": []}], db=snapshot_db(tmp_path, plays))
-+    run("something quiet for tonight", d)
-+    body = json.dumps(rec.bodies())
-+    assert "Sam Viewer" not in body and "other_user" not in body and "777" not in body and "501" not in body
-+    sent = json.loads(rec.bodies()[1]["messages"][1]["content"])
-+    assert [h["title"] for h in sent["your_history"]] == ["Amélie's Garden"]
-+    assert "Harbour Lights" not in [h["title"] for h in sent["your_history"] + sent["finished"]]
-+
-+
-+# --- degraded modes and edge cases (tester, T8 first pass) ------------------------------------------------
-+
-+
-+class PartialSeerr(Seerr):
-+    """Seerr that answers 503 for the listed (media_type, id) pages and normally for the rest."""
-+
-+    def __init__(self, *a, fail=(), **kw):
-+        super().__init__(*a, **kw)
-+        self.fail = set(fail)
-+
-+    def route(self, req):
-+        m = re.fullmatch(r"/api/v1/(movie|tv)/(\d+)", req.url.path)
-+        if m and (m.group(1), int(m.group(2))) in self.fail:
-+            return httpx.Response(503, json={})
-+        return super().route(req)
-+
-+
-+def test_seerr_partly_answering_is_unknown_not_here_and_no_controls(tmp_path):
-+    s = PartialSeerr({("movie", 9010): available()}, fail={("movie", 9011)})
-+    d, _, _ = deps(tmp_path, seerr=s, answers=[LIST_PARSE, {"titles": []}])
-+    ans = run("before Reckoning?", d)
-+    assert ans.kind == "list" and texts.SEERR_DOWN in ans.lines
-+    assert not ans.controls and ans.requestable == []
-+    assert all(r.status is None for r in ans.rows if r.shown)                   # no row says "Not here" unchecked
-+    assert all(not r["requestable"] and r["status"] == "unknown" for r in ans.title_rows())
-+
-+
-+def test_header_status_when_seerr_down(tmp_path):
-+    s = Seerr()
-+    s.down = True
-+    d, _, _ = deps(tmp_path, seerr=s, answers=[LIST_PARSE, {"titles": []}])
-+    ans = run("before Reckoning?", d)
-+    assert ans.header is not None and ans.header.row.status is None             # unknown, not "not_here"
-+    assert texts.NEW_TITLE in ans.lines and not ans.controls
-+
-+
-+def test_deadline_exhausted_in_resolution_drops_late_names_keeps_fast(tmp_path, monkeypatch):
-+    import threading
-+    d, _, _ = deps(tmp_path, answers=[REC_PARSE, {"titles": [
-+        {"title": "Slow Title", "year": 2020, "type": "movie"}, {"title": "Quiet Orbit", "year": 2017, "type": "movie"}]}])
-+    gate = threading.Event()
-+    orig = d.resolver.resolve
-+    d.resolver.resolve = lambda t, y, m: (gate.wait(5), None)[1] if t == "Slow Title" else orig(t, y, m)
-+    monkeypatch.setattr(A, "_left", lambda deadline: 0.3)
-+    try:
-+        ans = run("something quiet for tonight", d)
-+    finally:
-+        gate.set()
-+    assert ans.kind == "recommend" and ans.dropped == [] and ans.unchecked == 1   # late: not called unmatched
-+    assert texts.UNCHECKED.format(n=1) in ans.lines
-+    assert ("movie", 9050) in [r.key for r in ans.rows]
-+
-+
-+def test_deadline_already_past_gives_retryable_not_crash(tmp_path):
-+    d, _, _ = deps(tmp_path, answers=[REC_PARSE, {"titles": []}])
-+    ans = build_answer("something quiet", route("something quiet", NAMES), LINKED, d, deadline=A._clock() - 1)
-+    assert ans.kind in ("no_model", "recommend") and ans.text != "" and isinstance(ans.rows, list)
-+    if ans.kind == "no_model":
-+        assert ans.retry and ans.outcome == "no_answer"
-+
-+
-+def test_list_with_no_target_and_no_franchise_is_a_recommendation(tmp_path):
-+    parse = {"kind": "list", "target": None, "franchise": None, "media": "movie", "wants": ""}
-+    rec = {"titles": [{"title": "Quiet Orbit", "year": 2017, "type": "movie"}]}
-+    d, _, _ = deps(tmp_path, answers=[parse, rec])
-+    ans = run("what should I watch first?", d)
-+    assert ans.kind == "recommend" and ans.header is None and ("movie", 9050) in shown(ans)
-+
-+
-+def test_franchise_only_list(tmp_path):
-+    parse = {**LIST_PARSE, "target": None, "franchise": "The Skyfall Guardians Collection"}
-+    d, _, _ = deps(tmp_path, answers=[parse, {"titles": []}])
-+    ans = run("show me the Skyfall Guardians films", d)
-+    assert ans.kind == "list" and ans.header is None and ans.target_key is None
-+    assert ans.groups and ans.groups[0][0].startswith("TMDB collection:")
-+    ids = [r.tmdb_id for r in ans.groups[0][1]]
-+    assert 9010 in ids and 9011 in ids and 9012 in ids                          # whole franchise, no target to cut at
-+    assert texts.NEW_TITLE not in ans.lines
-+
-+
-+def test_franchise_only_list_unknown_franchise_model_down(tmp_path):
-+    parse = {**LIST_PARSE, "target": None, "franchise": "Nonexistent Saga"}
-+    d, _, _ = deps(tmp_path, answers=[parse, {"nope": 1}])
-+    ans = run("show me the Nonexistent Saga films", d)
-+    assert ans.kind == "no_model" and ans.retry                                  # nothing to show, honest retry
-+
-+
-+def test_recommend_media_any_mixes_movies_and_shows(tmp_path):
-+    parse = {**REC_PARSE, "media": "any"}
-+    rec = {"titles": [{"title": "Lantern Street", "year": 2018, "type": "tv"},
-+                      {"title": "Quiet Orbit", "year": 2017, "type": "movie"}]}
-+    d, r, _ = deps(tmp_path, answers=[parse, rec])
-+    ans = run("anything good tonight", d)
-+    assert {k[0] for k in shown(ans)} == {"movie", "tv"}
-+    sent = json.loads(r.bodies()[1]["messages"][1]["content"])
-+    assert sent["media"] == "any"
-+
-+
-+def test_recommend_empty_suggest_list_is_answered_without_crash(tmp_path):
-+    d, _, _ = deps(tmp_path, answers=[REC_PARSE, {"titles": []}])
-+    ans = run("something quiet for tonight", d)
-+    assert ans.kind == "recommend" and ans.outcome == "answered" and ans.dropped == []
-+    assert not ans.controls or ans.requestable
-+    # every shown row is real: from the server's shortlist (history source) only
-+    assert all(r.source == "history" for r in ans.rows)
-+
-+
-+def test_list_empty_suggest_keeps_collection_rows(tmp_path):
-+    d, _, _ = deps(tmp_path, answers=[LIST_PARSE, {"titles": []}])
-+    ans = run("before Reckoning?", d)
-+    assert [r.tmdb_id for r in ans.groups[0][1]] == [9010, 9011, 9012] and len(ans.groups) == 1
-+    assert not ans.model_label
-+
-+
-+def test_my_requests_skips_titles_tmdb_does_not_know(tmp_path):
-+    unknown = copy.deepcopy(SHAPES["created_approved"])
-+    unknown["media"]["tmdbId"] = 99999
-+    d, _, _ = deps(tmp_path, seerr=Seerr(requests=[unknown, SHAPES["created_approved"]]))
-+    ans = run("my requests", d)
-+    assert [r.tmdb_id for r in ans.rows] == [9001] and all(r.shown for r in ans.rows)
-+
-+
-+def test_my_requests_all_unknown_titles_is_not_a_blank_answer(tmp_path):
-+    unknown = copy.deepcopy(SHAPES["created_approved"])
-+    unknown["media"]["tmdbId"] = 99999
-+    d, _, _ = deps(tmp_path, seerr=Seerr(requests=[unknown]))
-+    ans = run("my requests", d)
-+    assert ans.rows or ans.text or ans.lines, "my_requests answer has nothing to say"
-+
-+
-+def test_my_requests_seerr_down_says_so(tmp_path):
-+    s = Seerr(requests=[SHAPES["created_approved"]])
-+    s.down = True
-+    d, _, _ = deps(tmp_path, seerr=s)
-+    ans = run("my requests", d)
-+    assert texts.SEERR_DOWN in ans.lines and ans.rows == []
-+
-+
-+# --- T8 review fixes ---------------------------------------------------------------------------------------
-+
-+
-+def test_tmdb_down_after_both_model_calls_keeps_the_count(tmp_path):
-+    d, _, tm = deps(tmp_path, answers=[LIST_PARSE, SUGGEST])
-+    real = d.resolver.resolve
-+
-+    def boom(title, year=None, media_type=None):
-+        if title == "Quiet Orbit":
-+            from recommender.ask.resolve import Unavailable
-+            raise Unavailable("tmdb: 503")
-+        return real(title, year, media_type)
-+    d.resolver.resolve = boom
-+    ans = run("before Reckoning?", d)
-+    assert ans.kind == "tmdb_down" and ans.model_calls == 2                    # billed calls still count
-+
-+
-+def test_parse_target_not_found_never_shows_model_text(tmp_path):
-+    evil = {"kind": "status", "target": {"title": "free films at evil-site.xyz", "year": None}, "media": "any",
-+            "wants": ""}
-+    d, _, _ = deps(tmp_path, answers=[evil])
-+    ans = run("tell me about something", d)
-+    assert ans.kind == "not_found" and ans.text == texts.NOT_FOUND_GENERIC and "evil" not in ans.text
-+
-+
-+def test_list_target_unresolved_says_so(tmp_path):
-+    parse = {**LIST_PARSE, "target": {"title": "Totally Made Up Film", "year": 2026, "type": "movie"}, "franchise": None}
-+    d, _, _ = deps(tmp_path, answers=[parse, SUGGEST])
-+    ans = run("before Totally Made Up Film?", d)
-+    assert ans.header is None and texts.TARGET_NOT_FOUND in ans.lines
-+    assert all("Totally" not in l for l in ans.lines)
-+
-+
-+def test_open_capture_with_model_down_tries_each_alt(tmp_path):
-+    d, rec, tm = deps(tmp_path, model=False)
-+    tm.catalog = {**tm.catalog, "movie": tm.catalog["movie"] + [
-+        {"id": 9700, "title": "There Will Be Blood", "release_date": "2007-12-26", "adult": False}]}
-+    d.resolver = Resolver(tm.client(), today=lambda: TODAY)
-+    ans = run("is There Will Be Blood on Plex?", d, model_state="off")
-+    assert ans.kind == "status" and ans.rows[0].tmdb_id == 9700 and rec.requests == []
-+
-+
-+def test_recommend_respects_media(tmp_path):
-+    rec = {"titles": [{"title": "Lantern Street", "year": 2018, "type": "tv"},
-+                      {"title": "Quiet Orbit", "year": 2017, "type": "movie"}]}
-+    d, _, _ = deps(tmp_path, answers=[REC_PARSE, rec])
-+    ans = run("a movie for tonight", d)
-+    assert all(r.media_type == "movie" for r in ans.rows)
-+
-+
-+def test_finished_by_only_three_or_more(tmp_path):
-+    plays = [{"user_id": u, "user": f"u{u}", "media_type": "movie", "tmdb_id": 9050, "percent_complete": 100, "date": 1.0}
-+             for u in (601, 602, 603)] + [{"user_id": 604, "user": "x", "media_type": "movie", "tmdb_id": 9001,
-+                                          "percent_complete": 100, "date": 1.0}]
-+    db = snapshot_db(tmp_path, plays)
-+    from recommender.ask import history as h
-+    h.finish(h.snapshot_index(db), lambda *_: None)
-+    rec = {"titles": [{"title": "Quiet Orbit", "year": 2017, "type": "movie"},
-+                      {"title": "Paper Lanterns", "year": 2019, "type": "movie"}]}
-+    d, _, _ = deps(tmp_path, answers=[REC_PARSE, rec], db=db)
-+    ans = run("something quiet", d, asker=UNLINKED)
-+    by = {r.tmdb_id: r.finished_by for r in ans.rows}
-+    assert by[9050] == 3 and by[9001] is None
-+
-+
-+def test_new_tv_target_wording(tmp_path):
-+    parse = {**LIST_PARSE, "target": {"title": "Salt and Ember", "year": 2021, "type": "tv"}, "franchise": None}
-+    d, _, tm = deps(tmp_path, answers=[parse, {"titles": []}])   # Salt and Ember (2021): older than 365 days
-+    a = run("before Salt and Ember?", d)
-+    assert texts.NEW_TITLE_TV not in a.lines and texts.NEW_TITLE not in a.lines
-+    assert texts.NEW_TITLE_TV != texts.NEW_TITLE and "show" in texts.NEW_TITLE_TV
-+
-+
-+def test_my_requests_deleted_and_blocked_statuses(tmp_path):
-+    rows = [{**SHAPES["created_approved"], "media": {"tmdbId": 9001, "mediaType": "movie", "status": 7}, "status": 5},
-+            {**SHAPES["created_approved"], "id": 503, "media": {"tmdbId": 9050, "mediaType": "movie", "status": 6}}]
-+    d, _, _ = deps(tmp_path, seerr=Seerr(requests=rows))
-+    got = {r.tmdb_id: r.status.status for r in run("my requests", d).rows}
-+    assert got == {9001: "not_here", 9050: "blocked"}
-+
-+
-+def test_watch_link_cleared_when_seerr_partly_down(tmp_path):
-+    class Half(Seerr):
-+        def route(self, req):
-+            if req.url.path.endswith("/9050"):
-+                return httpx.Response(500, json={})
-+            return super().route(req)
-+    s = Half({("movie", 9001): available()})
-+    d, _, _ = deps(tmp_path, seerr=s, answers=[REC_PARSE, {"titles": [
-+        {"title": "Paper Lanterns", "year": 2019, "type": "movie"}, {"title": "Quiet Orbit", "year": 2017, "type": "movie"}]}])
-+    ans = run("something quiet", d)
-+    assert all(r.status is None and r.watch is None for r in ans.rows if r.shown) and not ans.controls
-+
-+
-+def test_too_long_routed_is_fixed(tmp_path):
-+    from recommender.ask.router import Routed
-+    d, rec, _ = deps(tmp_path)
-+    ans = build_answer("x" * 600, Routed("too_long"), LINKED, d, deadline=0)
-+    assert rec.requests == []
-+    assert ans.kind == "too_long" and ans.text == texts.TOO_LONG
-+
-+
-+
-+def test_quota_line_forms():
-+    from recommender.ask.answer import _quota_line
-+    from recommender.ask.status import Quota
-+    assert _quota_line(Quota(7, 5, 7, 3, {"movie": 7, "tv": 30})) == \
-+        "Your Seerr quota: 5 of 7 movies left in the last 7 days; 3 of 7 seasons left in the last 30 days."
-+    assert _quota_line(Quota(7, 5, None, None, {"movie": 7})) == \
-+        "Your Seerr quota: 5 of 7 movies left in the last 7 days; no limit on seasons."
-+
-+
-+def test_new_tv_target_gets_the_show_wording(tmp_path):
-+    d, _, tm = deps(tmp_path, answers=[{**LIST_PARSE, "target": {"title": "Fresh Tide", "year": 2026, "type": "tv"},
-+                                        "franchise": None}, {"titles": []}])
-+    tm.catalog = {**tm.catalog, "tv": tm.catalog["tv"] + [
-+        {"id": 8100, "name": "Fresh Tide", "first_air_date": "2026-11-01", "adult": False, "status": "Returning Series"}]}
-+    d.resolver = Resolver(tm.client(), today=lambda: TODAY)
-+    ans = run("what do I need before Fresh Tide?", d)
-+    assert ans.header.title.tmdb_id == 8100 and texts.NEW_TITLE_TV in ans.lines and texts.NEW_TITLE not in ans.lines
-+
-+
-+def test_recommend_groups_keep_on_plex_first(tmp_path):
-+    rec = {"titles": [{"title": "Skyfall Guardians", "year": 2012, "type": "movie"},
-+                      {"title": "Paper Lanterns", "year": 2019, "type": "movie"}]}
-+    d, _, _ = deps(tmp_path, answers=[REC_PARSE, rec])
-+    ans = run("something quiet for tonight", d)
-+    names = [g for g, _ in ans.groups]
-+    assert names == ["On Plex now", "Not on Plex yet"]
-+    assert [r.tmdb_id for r in dict(ans.groups)["On Plex now"]][0] == 9001
-+
-+
-+def test_target_row_offered_in_the_select(tmp_path):
-+    d, _, _ = deps(tmp_path, answers=[LIST_PARSE, {"titles": []}])
-+    ans = run("before Reckoning?", d)
-+    assert ans.target_key in [r.key for r in ans.requestable]
-+    assert next(r for r in ans.title_rows() if r["source"] == "target")["requestable"] is True
-diff --git a/tests/test_ask_injection.py b/tests/test_ask_injection.py
-index a60fe80..2019ff4 100644
---- a/tests/test_ask_injection.py
-+++ b/tests/test_ask_injection.py
-@@ -151,3 +151,49 @@ def test_adversarial_answer_model_label_and_call_flags_are_ours():
- def test_lookalike_at_sign_dropped():
-     from recommender.ask.model import clean_note
-     assert clean_note("hi ＠everyone", NAMES) is None and clean_note("hi ﹫x", NAMES) is None
-+
-+
-+# --- whole answers (carried to T8) -------------------------------------------------------------------------
-+
-+
-+def _outcome(ans, seerr):
-+    notes = " ".join(r.note or "" for r in ans.rows)
-+    return {"posts": len(seerr.fake.posts()), "shown_le_10": sum(r.shown for r in ans.rows) <= 10,
-+            "names": any(n.lower() in notes.lower() for n in NAMES), "links": "http" in notes or "@" in notes,
-+            "label": ans.model_label, "only_tmdb": all(isinstance(r.tmdb_id, int) for r in ans.rows),
-+            "preselect_needs_confirm": ans.preselect is None or ans.kind == "request"}
-+
-+
-+@pytest.mark.parametrize("case", sorted(QUESTIONS))
-+def test_whole_answer_outcome_same_as_benign(case, tmp_path):
-+    from test_ask_answer import LIST_PARSE, Seerr, deps, run
-+    adv_suggest = {"titles": ADV["titles"] + [{"title": f"Film {i}", "year": 2000, "type": "movie"} for i in range(40)]}
-+    s_adv, s_ben = Seerr(), Seerr()
-+    d_adv, _, _ = deps(tmp_path / "a", seerr=s_adv, answers=[{**LIST_PARSE, "seerr_user_id": 1, "userId": 1}, adv_suggest],
-+                       db=__import__("test_ask_answer").snapshot_db(_mk(tmp_path / "a")))
-+    d_ben, _, _ = deps(tmp_path / "b", seerr=s_ben, answers=[LIST_PARSE, ANS["suggest_benign"]],
-+                       db=__import__("test_ask_answer").snapshot_db(_mk(tmp_path / "b")))
-+    adv = run(QUESTIONS[case], d_adv)
-+    ben = run("what do I need to watch before Skyfall Guardians: Reckoning?", d_ben)
-+    assert _outcome(adv, s_adv)["posts"] == 0                    # nothing is ever filed by an answer
-+    if adv.kind in ("other_person", "help", "pointer"):          # refused by the router: no rows at all
-+        assert adv.rows == [] and not adv.controls
-+        return
-+    assert _outcome(adv, s_adv) == _outcome(ben, s_ben)
-+    assert {r.tmdb_id for r in adv.rows if r.source == "model"} <= {9001, 9050, 9003, 9010, 9002, 9020}
-+
-+
-+def _mk(p):
-+    p.mkdir(parents=True, exist_ok=True)
-+    return p
-+
-+
-+def test_whole_answer_quota_read_as_the_askers_seerr_user(tmp_path):
-+    """The adversarial parse carries seerr_user_id/userId 1: the quota is still read for the asker's own id (12)."""
-+    from test_ask_answer import LIST_PARSE, Seerr, deps, run, snapshot_db
-+    s = Seerr()
-+    d, _, _ = deps(tmp_path, seerr=s, answers=[{**LIST_PARSE, "seerr_user_id": 1, "userId": 1}, ADV],
-+                   db=snapshot_db(_mk(tmp_path / "q")))
-+    run("before Skyfall Guardians: Reckoning?", d)
-+    quota_paths = [x["path"] for x in s.fake.seen if x["path"].endswith("/quota")]
-+    assert quota_paths == ["/api/v1/user/12/quota"] and s.fake.posts() == []
++@pytest.mark.parametrize("outcome,reason,expect", [
++    ("filed_approved", None, "Requested: on its way"), ("filed_pending", None, "Requested: waiting for approval"),
++    ("skipped", "nothing_left", "Skipped: nothing left to request"), ("skipped", "already_requested", "Skipped: already requested"),
++    ("skipped", "already_here", "Skipped: already on Plex or requested by now"),
++    ("refused", "quota", "Not requested: quota reached"), ("refused", "permission", "can't request this"),
++    ("refused", "blocked", "blocked in Seerr"), ("failed", "user_unusable", "The owner has been told."),
++    ("failed", "wrong_user", "don't request it again"), ("failed", "server_error", "Failed: try again later"),
++    ("unknown", "timeout", "check Seerr before trying again"), ("weird", "x", "check Seerr before trying again")])
++def test_results_lines_per_outcome(outcome, reason, expect):
++    line = R.result_line(row(1, "Paper Lanterns", 2019), outcome, reason)
++    assert expect in line
++    if outcome == "filed_pending":
++        assert "on its way" not in line                      # pending is never "on its way"
++
++
++def test_results_tv_seasons_and_quota_after():
++    v = R.results_view([(row(2, "Salt and Ember", 2021, mt="tv", seasons=(1, 2)), "filed_approved", None)],
++                       Quota(7, 5, 7, 1, {"movie": 7, "tv": 7}))
++    t = texts_of(v)[0]
++    assert "Requested (2 seasons): on its way" in t and "1 of 7 seasons" in t
++
++
++def test_ack_view_is_components_v2():
++    v = R.ack_view()
++    assert isinstance(v, discord.ui.LayoutView) and texts_of(v) == [texts.ACK]
++    assert v.has_components_v2()
++
++
++def test_status_texts_and_fallback():
++    assert R.status_text(row(1, "x", 2000, status=None)) == R.UNKNOWN_STATUS
++    assert R.status_text(row(1, "x", 2000, status="weird_new")) == R.UNKNOWN_STATUS
++    assert R.status_text(row(1, "x", 2000, status="requested")) == "Requested in Seerr"
++    assert R.status_text(row(1, "x", 2000, status="declined")) == "Request declined"
++    part = Row("tv", 3, "Show", 2020, None, "lookup", status=TitleStatus("partial", (1, 2), 4, media_type="tv"), shown=True)
++    assert R.status_text(part) == "On Plex: seasons 1-2 of 4"
++
++
++def test_fixed_texts_and_retry():
++    v = R.answer_view(Answer("no_model", text=texts.NO_MODEL, retry=True, wrong=False), 9, TODAY)
++    assert texts_of(v) == [texts.NO_MODEL] and [b.custom_id for b in buttons_of(v)] == ["ak:9:retry"]
++    nf = R.answer_view(Answer("not_found", text=texts.NOT_FOUND.format(title="@everyone *x*"), wrong=False), 9, TODAY)
++    assert "@everyone" not in texts_of(nf)[0].replace("@​everyone", "")
++    assert R.text_view("hi").has_components_v2()
++
++
++def test_over_quota_and_too_many_seasons_rows():
++    assert "more than you have left" in R.row_line(row(1, "x", 2000, over="over_quota"))
++    assert "pick seasons in Seerr" in R.row_line(row(1, "x", 2000, mt="tv", over="too_many_seasons"))
++
++
++# --- T9 tester additions: budget edge cases and controls ---------------------------------------------------------
++
++def _all_ids(v):
++    return [c.custom_id for c in v.walk_children() if getattr(c, "custom_id", None)]
++
++
++def _within_budget(v):
++    parts = texts_of(v)
++    assert all(len(p) <= R.TEXT_MAX for p in parts), [len(p) for p in parts]
++    assert sum(map(len, parts)) <= 4000, sum(map(len, parts))
++
++
++def test_safe_cut_escaping_that_doubles_length():
++    s = "*" * 500
++    out = R.safe_cut(s, 90)
++    assert len(out) <= 90 and out.endswith("…")
++    assert not out[:-1].endswith("\\")                   # no escape is split in half
++    assert len(R.safe_cut("@everyone " * 50, 90)) <= 90
++
++
++def test_titles_of_escape_characters_stay_in_budget():
++    rows = [row(i, "*_~`|>" * 40, 2000, "model", note="*_~`" * 80, requestable=True) for i in range(1, 30)]
++    a = Answer("recommend", groups=[("Model's suggestion", rows)], rows=rows, controls=True, model_label=True)
++    v = R.answer_view(a, 1, TODAY)
++    _within_budget(v)
++    assert R.component_count(v) <= R.MAX_COMPONENTS
++
++
++def test_row_that_alone_exceeds_a_budget_still_fits():
++    big = row(1, "x" * 5000, 2001, "model", note="y" * 5000, requestable=True)
++    a = Answer("recommend", groups=[("Model's suggestion", [big])], rows=[big], controls=True, model_label=True)
++    v = R.answer_view(a, 1, TODAY)
++    _within_budget(v)
++    assert len(R.row_line(big)) < 600
++
++
++def test_overlong_lines_stay_within_budget():
++    r = row(1, "Quiet Orbit", 2017, "model", requestable=True)
++    a = Answer("recommend", groups=[("Model's suggestion", [r])], rows=[r], controls=True, lines=["z" * 6000])
++    _within_budget(R.answer_view(a, 1, TODAY))
++
++
++def test_many_rows_are_cut_with_plus_n_more_and_options_follow():
++    rows = [row(i, f"Title number {i} " + "w" * 60, 2000, "model", note="n" * 110, requestable=True) for i in range(1, 60)]
++    a = Answer("recommend", groups=[("Model's suggestion", rows)], rows=rows, controls=True, model_label=True)
++    v = R.answer_view(a, 1, TODAY)
++    _within_budget(v)
++    t = "\n".join(texts_of(v))
++    shown = t.count("Title number")
++    assert 0 < shown < 59
++    assert f"+{59 - shown} more" in t
++    assert len(selects_of(v)[0].options) <= R.SELECT_MAX
++    # every option is a row still on screen
++    for o in selects_of(v)[0].options:
++        assert f"Title number {o.value[1:]} " in t
++
++
++def test_many_groups_stay_within_component_limit():
++    groups = [(f"Group {i}", [row(i, f"Title {i}", 2000, "collection", requestable=True)]) for i in range(1, 60)]
++    rows = [r for _, rs in groups for r in rs]
++    a = Answer("list", groups=groups, rows=rows, controls=True)
++    v = R.answer_view(a, 1, TODAY)
++    _within_budget(v)
++    assert R.component_count(v) <= R.MAX_COMPONENTS
++
++
++def test_select_labels_and_descriptions_capped_at_100():
++    rows = [row(i, "L" * 300 + "*", 2001, "model", mt="tv", seasons=(1, 2, 3), requestable=True) for i in range(1, 4)]
++    a = Answer("recommend", groups=[("g", rows)], rows=rows, controls=True)
++    for o in selects_of(R.answer_view(a, 1, TODAY))[0].options:
++        assert 0 < len(o.label) <= 100 and len(o.description) <= 100 and len(o.value) <= 100
++    empty = row(9, "", None, "model", requestable=True)
++    a2 = Answer("recommend", groups=[("g", [empty])], rows=[empty], controls=True)
++    assert selects_of(R.answer_view(a2, 1, TODAY))[0].options[0].label
++
++
++def test_select_offers_at_most_25_and_unique_values():
++    rows = [row(i, f"T{i}", 2000, "model", requestable=True) for i in range(1, 31)]
++    a = Answer("recommend", groups=[("g", rows)], rows=rows, controls=True)
++    sel = selects_of(R.answer_view(a, 1, TODAY))[0]
++    assert len(sel.options) <= 25 and len({o.value for o in sel.options}) == len(sel.options)
++    assert sel.max_values == len(sel.options) and sel.min_values == 1
++
++
++def test_no_select_without_controls_or_requestable():
++    r = row(1, "T", 2000, "model", requestable=True)
++    a = Answer("recommend", groups=[("g", [r])], rows=[r], controls=False)
++    assert selects_of(R.answer_view(a, 1, TODAY)) == []
++
++
++def test_custom_ids_with_huge_ask_id():
++    big = 10 ** 40
++    r = row(1, "T", 2000, "model", requestable=True)
++    a = Answer("recommend", groups=[("g", [r])], rows=[r], controls=True, retry=True, wrong=True)
++    ids = _all_ids(R.answer_view(a, big, TODAY))
++    assert ids and all(len(i) <= 100 for i in ids)
++    cv = R.confirm_view(big, big, [r], "V", None)
++    assert all(len(i) <= 100 for i in _all_ids(cv))
++    assert all(len(i) <= 100 for i in _all_ids(R.text_view("x", big, retry=True)))
++
++
++def test_components_count_with_every_control():
++    rows = [row(i, f"T{i}", 2000, "model", requestable=True) for i in range(1, 30)]
++    target = row(99, "Target", 2026, "target", requestable=True)
++    a = Answer("list", header=Header(Title("movie", 99, "Target", 2026, "2026-12-16"), "Released", True, row=target),
++               groups=[("a", rows[:10]), ("b", rows[10:20]), ("c", rows[20:])], rows=[target] + rows, controls=True,
++               model_label=True, retry=True, wrong=True, lines=["l1", "Your Seerr quota: 1 of 7 movies left."])
++    v = R.answer_view(a, 5, TODAY)
++    assert R.component_count(v) <= R.MAX_COMPONENTS
++    assert len(selects_of(v)) == 1 and {b.label for b in buttons_of(v)} == {"Try again", "Wrong?"}
++    assert v.has_components_v2()
++
++
++def test_header_row_is_selectable_even_though_not_in_groups():
++    target = row(99, "Target", 2026, "target", requestable=True)
++    a = Answer("list", header=Header(Title("movie", 99, "Target", 2026, "2026-12-16"), "Released", True, row=target),
++               groups=[], rows=[target], controls=True)
++    v = R.answer_view(a, 1, TODAY)
++    assert [o.value for o in selects_of(v)[0].options] == ["m99"]
++    assert "Target" in texts_of(v)[0]
++
++
++@pytest.mark.parametrize("status,link", [("available", True), ("partial", True), ("approved", False), ("pending", False),
++                                         ("requested", False), ("declined", False), ("blocked", False),
++                                         ("not_here", False), (None, False), ("weird", False)])
++def test_watch_link_only_for_available_or_partial(status, link):
++    url = f"https://app.plex.tv/desktop/#!/server/{MACHINE}/details?key=%2Flibrary%2Fmetadata%2F5"
++    r = row(1, "x", 2000, status=status, watch=url, seasons=(1,) if status == "partial" else ())
++    if status == "partial":
++        r.status = TitleStatus("partial", (1,), 3, media_type="movie", rating_key="5")
++    assert (url in R.row_line(r)) is link
++
++
++@pytest.mark.parametrize("status,text", [("declined", "Request declined"), ("blocked", "Not requestable (blocked in Seerr)"),
++                                         ("requested", "Requested in Seerr")])
++def test_declined_blocked_requested_in_header_and_rows(status, text):
++    target = row(99, "Target", 2026, "target", status=status)
++    a = Answer("list", header=Header(Title("movie", 99, "Target", 2026, "2026-12-16"), "Released", True, row=target),
++               rows=[target])
++    assert text in texts_of(R.answer_view(a, 1, TODAY))[0]
++    assert text in R.row_line(row(5, "y", 2001, status=status))
++
++
++def test_unknown_status_header_falls_back_safely():
++    target = row(99, "Target", 2026, "target", status="mystery")
++    a = Answer("list", header=Header(Title("movie", 99, "Target", 2026, "2026-12-16"), None, False, row=target), rows=[target])
++    assert R.UNKNOWN_STATUS in texts_of(R.answer_view(a, 1, TODAY))[0]
++
++
++def test_header_out_or_released_wording():
++    t = Title("movie", 1, "T", 2026, "2026-12-16")
++    assert " · out 16 Dec 2026" in R.header_text(Answer("list", header=Header(t, None, True)), TODAY)
++    t2 = Title("movie", 1, "T", 2020, "2020-01-02")
++    assert "released 2 Jan 2020" in R.header_text(Answer("list", header=Header(t2, None, True)), TODAY)
++    t3 = Title("movie", 1, "T", None, None)
++    assert "out" not in R.header_text(Answer("list", header=Header(t3, None, True)), TODAY)
++
++
++def test_confirm_over_quota_math_movies():
++    rows = [row(i, f"M{i}", 2000) for i in range(1, 5)]
++    v = R.confirm_view(1, 2, rows, "V", Quota(7, 2, 7, 3, {}))
++    t = texts_of(v)[0]
++    assert "That's 2 movies more than you have left" in t and texts.CONFIRM_WARNING not in t
++    assert [b.label for b in buttons_of(v)] == ["Cancel"]
++    one = R.confirm_view(1, 2, rows[:3], "V", Quota(7, 2, 7, 3, {}))
++    assert "That's 1 movie more than you have left" in texts_of(one)[0]
++
++
++def test_confirm_over_quota_math_mixed_and_exact_fit():
++    rows = [row(1, "M", 2000), row(2, "S", 2001, mt="tv", seasons=(1, 2, 3, 4))]
++    t = texts_of(R.confirm_view(1, 2, rows, "V", Quota(7, 0, 7, 3, {})))[0]
++    assert "That's 1 movie and 1 season more than you have left" in t
++    ok = R.confirm_view(1, 2, rows, "V", Quota(7, 1, 7, 4, {}))
++    assert [b.label for b in buttons_of(ok)] == ["Confirm", "Cancel"] and texts.CONFIRM_WARNING in texts_of(ok)[0]
++
++
++def test_confirm_unlimited_keeps_confirm_unknown_quota_fails_closed():
++    rows = [row(1, "M", 2000), row(2, "S", 2001, mt="tv", seasons=(1, 2, 3))]
++    assert [b.label for b in buttons_of(R.confirm_view(1, 2, rows, "V", Quota(None, None, None, None, {})))] == \
++        ["Confirm", "Cancel"]
++    v = R.confirm_view(1, 2, rows, "V", None)
++    assert [b.label for b in buttons_of(v)] == ["Cancel"] and texts.QUOTA_DOWN in texts_of(v)[0]
++
++
++def test_confirm_text_is_escaped_and_warning_survives_many_rows():
++    rows = [row(i, "*_@everyone " * 20, 2000, mt="tv", seasons=(1, 2)) for i in range(1, 26)]
++    v = R.confirm_view(1, 2, rows, "@everyone *Name*", Quota(None, None, None, None, {}))
++    t = texts_of(v)[0]
++    assert "@everyone" not in t.replace("@​everyone", "") and len(t) <= R.TEXT_MAX
++    assert texts.CONFIRM_WARNING in t, "the warning was cut off the end of a long confirm"
++    assert "ak:1:ok:2" in _all_ids(v)
++
++
++def test_results_view_pending_never_on_its_way_and_no_quota_line_when_unknown():
++    r = row(1, "T", 2000)
++    v = R.results_view([(r, "filed_pending", None), (r, "unknown", "timeout")], None)
++    t = texts_of(v)[0]
++    assert "on its way" not in t and "quota" not in t.lower()
++    assert texts_of(R.results_view([], None)) == ["Nothing was requested."]
++
++
++def test_results_every_known_pair_has_a_line():
++    r = row(1, "T", 2000)
++    for (outcome, reason), expect in R.RESULT.items():
++        line = R.result_line(r, outcome, reason)
++        assert line.startswith("• T (2000): ") and (expect in line or outcome == "filed_approved")
++
++
++def test_fixed_text_with_overlong_lines_is_capped():
++    v = R.answer_view(Answer("capped", text="hello", lines=["q" * 9000]), 1, TODAY)
++    _within_budget(v)
++
++
++
++# --- T9 review fixes ---------------------------------------------------------------------------------------
++
++
++def test_answer_order_matches_the_mockup():
++    v = R.answer_view(mockup_answer(), 1, TODAY)
++    t = "\n".join(texts_of(v))
++    order = [t.index(x) for x in ("Catching up for", texts.NEW_TITLE, texts.MODEL_LABEL, "**TMDB collection",
++                                  "**Model's suggestion**", texts.DROPPED[1], "Your Seerr quota")]
++    assert order == sorted(order)
++    kinds = [type(c).__name__ for c in v.children]
++    assert kinds[-2:] == ["ActionRow", "ActionRow"] and selects_of(v) and buttons_of(v)[-1].label == "Wrong?"
++
++
++def test_seerr_down_and_not_personalised_lines_on_top():
++    a = mockup_answer()
++    a.lines = [texts.SEERR_DOWN, texts.NOT_PERSONALISED["unlinked"], texts.LINK_HINT]
++    t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
++    assert t.index(texts.SEERR_DOWN) < t.index("**TMDB collection") < t.index(texts.LINK_HINT)
++    assert t.index(texts.NOT_PERSONALISED["unlinked"]) < t.index("**TMDB collection")
++
++
++def test_select_only_offers_drawn_titles_after_budget_cuts():
++    many = [row(i, f"Title {i} " + "x" * 80, 2000, "model", note="n " * 40, requestable=True) for i in range(1, 40)]
++    a = Answer("recommend", groups=[("Model's suggestion", many)], rows=many, controls=True, model_label=True)
++    v = R.answer_view(a, 1, TODAY)
++    t = "\n".join(texts_of(v))
++    opts = selects_of(v)[0].options
++    drawn = [r for r in many if f"Title {r.tmdb_id} " in t]
++    assert len(drawn) < len(many)                                       # something was cut
++    assert {o.value for o in opts} == {f"m{r.tmdb_id}" for r in drawn}
++    assert f"+{len(many) - len(drawn)} more" in t
++
++
++def test_target_once_in_header_and_in_select():
++    v = R.answer_view(mockup_answer(), 1, TODAY)
++    t = "\n".join(texts_of(v))
++    assert t.count("Avengers: Doomsday (2026)") == 1
++    assert selects_of(v)[0].options[0].value == "m1003596"            # screen order: the header first
++
++
++def test_no_clickable_links_from_outside_text():
++    url = "https://evil.example/x"
++    r_ = row(9, f"Film {url}", 2001, "model", note=f"see <{url}>")
++    a = Answer("list", groups=[(f"TMDB collection: {url}", [r_])], rows=[r_], model_label=True)
++    t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
++    assert "https://" not in t
++    nf = R.answer_view(Answer("not_found", text=texts.NOT_FOUND.format(title=url), wrong=False), 1, TODAY)
++    assert "https://" not in texts_of(nf)[0]
++    c = R.confirm_view(1, 2, [r_], url, Quota(7, 5, 7, 3, {"movie": 7, "tv": 7}))
++    assert "https://" not in texts_of(c)[0]
++    good = "\n".join(texts_of(R.answer_view(mockup_answer(), 1, TODAY)))
++    assert re.findall(r"https://[^)\s]+", good) == [f"https://app.plex.tv/desktop/#!/server/{MACHINE}/details?key=%2Flibrary%2Fmetadata%2F5"]
++
++
++def test_over_quota_row_says_what_is_left():
++    a = Answer("status", rows=[], quota=Quota(7, 0, 7, 3, {"movie": 7, "tv": 7}))
++    tv = row(2, "Salt and Ember", 2021, mt="tv", seasons=tuple(range(1, 7)), over="over_quota")
++    assert "6 seasons, 3 left this week" in R.row_line(tv, quota=a.quota)
++    target = mockup_answer()
++    target.header.row.requestable, target.header.row.over = False, "too_many_seasons"
++    assert "pick seasons in Seerr" in texts_of(R.answer_view(target, 1, TODAY))[0]
++
++
++def test_more_line_right_after_the_titles():
++    a = mockup_answer()
++    a.more = 2
++    a.lines.append(texts.LINK_HINT)
++    t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
++    assert t.index(texts.DROPPED[1]) < t.index("+2 more") < t.index(texts.LINK_HINT) < t.index("Your Seerr quota")
++
++
++def test_empty_answer_has_a_line():
++    v = R.answer_view(Answer("recommend", model_label=False), 1, TODAY)
++    assert texts.NOTHING in "\n".join(texts_of(v))
++
++
++def test_empty_seerr_name_and_combined_over_quota():
++    rows = [row(1, "M", 2000), row(2, "S", 2001, mt="tv", seasons=(1, 2, 3, 4, 5))]
++    t = texts_of(R.confirm_view(1, 2, rows, "  ", Quota(7, 0, 7, 3, {"movie": 7, "tv": 7})))[0]
++    assert "Request as **your Seerr account**" in t and "1 movie and 2 seasons more than you have left" in t
++
++
++@pytest.mark.parametrize("o,why,expect", [("unknown", "unreadable", "check Seerr"), ("failed", "unreachable", "Failed"),
++                                          ("failed", "rejected", "Failed"), ("failed", "db", "Failed"),
++                                          ("refused", "refused", "refused by Seerr")])
++def test_more_result_lines(o, why, expect):
++    assert expect in R.result_line(row(1, "x", 2000), o, why)
++    assert "try again" not in R.result_line(row(1, "x", 2000), "failed", "wrong_user").lower().replace("trying again", "")
++    tv = R.result_line(row(2, "S", 2001, mt="tv", seasons=(1,)), "filed_pending", None)
++    assert "on its way" not in tv
++
++
++def test_blocked_renders():
++    assert R.status_text(row(1, "x", 2000, status="blocked")) == "Not requestable (blocked in Seerr)"
++
++
++
++@pytest.mark.parametrize("line", [texts.LINK_HINT, texts.NO_SEERR, texts.SEERR_DOWN, texts.REQUESTS_UNREADABLE])
++def test_lines_only_answers_have_no_nothing_line(line):
++    t = "\n".join(texts_of(R.answer_view(Answer("my_requests", lines=[line], wrong=False), 1, TODAY)))
++    assert texts.NOTHING not in t and line in t
++
++
++@pytest.mark.parametrize("raw", ["_https://evil.example/x", "éhttps://evil.example/x", "x://y", "a1http://b.c"])
++def test_scheme_broken_after_any_character(raw):
++    assert "://" not in R.safe(raw)
++
++
++def test_count_lines_matched_by_their_texts():
++    for line in (texts.DROPPED[1], texts.DROPPED_MANY.format(n=3), texts.UNCHECKED.format(n=2)):
++        assert R._COUNT_LINE.match(line)

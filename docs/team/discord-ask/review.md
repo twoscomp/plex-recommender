@@ -107,3 +107,14 @@ Carried forward (tasks.md): T8 owns the multi-viewer prompt test and whole-answe
 **Re-check: PASS** with one minor (A6.7's exact quota wording) and three missing tests. Fixed; **second re-check: PASS.**
 
 Carried forward (tasks.md): T10 reserves model calls for router lookups that can fall through; `resolved = len(rows)`; T9 renders the target row as the header, and `declined`/`blocked`/`requested`.
+
+## T9: Discord rendering
+
+**First pass: CHANGES REQUESTED** (reviewer, Opus)
+- [major] header-level warnings (new title, target not found, Seerr down, not personalised) were drawn after the whole list. Fixed: under the target line, before the label.
+- [major] `confirm_view` with no quota offered Confirm with no check. Fixed: fails closed (QUOTA_DOWN, Cancel only).
+- [major] `escape_markdown` left bare URLs from TMDB, the asker or Seerr clickable. Fixed: every `://` broken.
+- [minor] over-quota wording, the target's over reason, "+N more" placement, budget cuts in relevance order, unknown outcomes, an empty answer, group names, `today` required, empty Seerr name, labels only where sources mix, select in screen order. All fixed.
+- Tester: overlong lines and unbounded groups could break Discord's limits (strict xfails). Fixed; marks removed.
+
+**Re-check: CHANGES REQUESTED**: the new empty-answer line fired on lines-only "my requests" replies (major); URLs after `_` or a non-ASCII letter weren't broken; a clip edge. Fixed (the first attempt hadn't been written to disk; the reviewer caught it). **Third re-check: PASS.**
