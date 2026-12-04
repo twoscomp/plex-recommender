@@ -325,7 +325,7 @@ def text_view(text: str, ask_id: int | None = None, retry: bool = False) -> disc
 
 
 def ack_view() -> discord.ui.LayoutView:
-    return text_view(texts.ACK)
+    return text_view(f"🎬 {texts.ack_text()}")      # fun lines only (owner, 2026-12-04): answers come fast
 
 
 # --- confirm and results (A6.2, A6.6, A6.8) -------------------------------------------------------------------

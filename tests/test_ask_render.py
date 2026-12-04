@@ -170,7 +170,7 @@ def test_results_tv_seasons_and_quota_after():
 
 def test_ack_view_is_components_v2():
     v = R.ack_view()
-    assert isinstance(v, discord.ui.LayoutView) and texts_of(v) == [texts.ACK]
+    assert isinstance(v, discord.ui.LayoutView) and texts_of(v)[0].removeprefix("🎬 ").split("\n")[0] in texts.LOADING
     assert v.has_components_v2()
 
 

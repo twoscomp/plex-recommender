@@ -146,7 +146,7 @@ def test_ack_is_first_call(tmp_path):
     msg = message("help", log=log)
     run(svc.on_dm(msg))
     assert log[0] == "send" and log.index("send") < log.index("member") < log.index("db")
-    assert text_of(msg.channel.sent[0].views[0]) == texts.ACK
+    assert text_of(msg.channel.sent[0].views[0]).removeprefix("🎬 ").split("\n")[0] in texts.LOADING
     assert "**Ask me about films and shows" in text_of(msg.channel.sent[0].views[-1])
     assert len(msg.channel.sent) == 1                                   # one message, edited in place
     svc2, _, _, log2 = service(tmp_path / "s")
@@ -488,7 +488,7 @@ def test_dm_ack_edited_for_every_refusal_kind(tmp_path):
     cases["daily"] = (m, texts.LIMITED_TOMORROW, ["answered", "limited"], db)
     for name, (m, expect, outcomes, db) in cases.items():
         assert len(m.channel.sent) == 1, name                                  # no second message
-        assert text_of(m.channel.sent[0].views[0]) == texts.ACK, name          # first the acknowledgement
+        assert text_of(m.channel.sent[0].views[0]).removeprefix("🎬 ").split("\n")[0] in texts.LOADING, name          # first the acknowledgement
         assert len(m.channel.sent[0].views) == 2, name                         # edited exactly once
         assert text_of(m.channel.sent[0].views[-1]).startswith(expect), name
         assert [a["outcome"] for a in asks(db)] == outcomes, name

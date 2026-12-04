@@ -496,3 +496,19 @@ Untested: NaN through the full HTTP path (httpx refuses to serialise NaN in the 
 Fixes: non-finite popularity (NaN, inf) counts as none (`math.isfinite`), so the order can't become arbitrary (the tester's failing test; its expectation now treats inf as none too); plan §2.4.1 says lookups rank by popularity; the Severance test decouples popularity from the year (rules out "newest first").
 
 T17 final: full suite **3111 passed, 1 xfailed**.
+
+## T18-T20    Date: 2026-12-04    Result: PASS
+Suite: 3150 passed, 1 xfailed (command: uv run pytest -q, 4m15s). The three task files alone: 39 passed.
+
+New tests
+- tests/test_ask_announce.py: thread channel posted and pinned; 2000 characters posts and 2001 refused (exit 2, length reported); whitespace-only is empty; non-numeric channel refused; token never in stdout/stderr on 403 channel, 404, 403 on send, pin refused, a refused post, a dry run, and the over-length path; send 403 reports "403".
+- tests/test_ask_dm_hint.py: first-contact DM order (intro, prompt, hint last, once); re-render after an answer (no duplicate, mark kept); hint mark queued when the DB is busy after a delivered DM and written on flush (DM still counted, no loss); two DMs to the same person in one pass (hint on exactly one, single mark); opted-out person gets no DM and no mark.
+- tests/test_ask_loading.py: no duplicates after normalizing case and punctuation; every line at most 45 characters, ends with an ellipsis (no double), no stray whitespace; ACK constant is a list member.
+
+Source bugs: none found.
+Observations (not failures, owner/reviewer to judge)
+- feedback/dm.py:367 (the Content built when re-rendering after an answer) leaves `ask_hint` False, so the hint line disappears from the DM once the person taps an answer, while the kv mark stays. They have seen it once, but it vanishes from the message. If it should persist, the re-render needs the hint (test_rerender_after_an_answer only asserts at most one copy).
+- The hint is decided per DM before the mark is written (dm.py:240 vs 277). Two DMs to one person are handled in the existing flow so that only one hint appeared in my test, but a second DM decided before the first mark lands would duplicate it. The queued-mark case (DB busy) also means the next pass can show a second hint until the queue flushes. Low risk.
+- Untested: live Discord behavior (thread pin permissions); only fakes were used.
+
+T18-T20 fixes (review minors; wait line dropped per owner): full suite **3155 passed, 1 xfailed**.

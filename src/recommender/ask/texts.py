@@ -2,11 +2,62 @@
 
 from __future__ import annotations
 
+import random
+
 OFF = "The ask feature is off right now."
 TOO_LONG = "Please keep questions under 500 characters."
 NOT_MEMBER = "This bot only answers members of the twosclub server."
 NOT_AVAILABLE = "Not available yet."
-ACK = "Looking that up… This can take a minute or two if the model has to wake up."
+# The acknowledgement: a random loading-screen line (T20, owner request 2026-12-04): fun, no implementation detail.
+# Written once (by Claude) and kept here; deep enough that repeats are rare.
+LOADING = (
+    "Picks are percolating…", "Voxelating pixels…", "Let me think on that…", "Rewinding the tapes…",
+    "Buttering the popcorn…", "Dimming the house lights…", "Consulting the film reels…", "Shuffling the projector slides…",
+    "Untangling the film strip…", "Polishing the silver screen…", "Asking the usher…", "Counting the credits…",
+    "Warming up the projector bulb…", "Sorting the VHS shelf…", "Defrosting the snack bar…", "Fluffing the theater seats…",
+    "Reticulating storylines…", "Calibrating the plot twists…", "Splicing the trailers…", "Tuning the surround sound…",
+    "Herding the extras…", "Recasting the villain…", "Reading the fine print in the credits…", "Checking under the seats…",
+    "Rolling the opening crawl…", "Adjusting the aspect ratio…", "Opening the drive-in gates…", "Rummaging through the bargain bin…",
+    "Feeding the film cat…", "Quietly shushing the audience…", "Lining up the dominoes of fate…", "Brewing a plot…",
+    "Simmering the subplots…", "Marinating the montages…", "Seasoning the soundtrack…", "Folding the paper tickets…",
+    "Stacking the DVD towers…", "Dusting off the director's cut…", "Spinning the reel of destiny…", "Unboxing the box office…",
+    "Consulting the critics' couch…", "Interviewing the popcorn kernels…", "Negotiating with the snack machine…",
+    "Following the clapperboard…", "Chasing the boom mic…", "Coaxing the fog machine…", "Untying the cliffhanger…",
+    "Alphabetizing the genres…", "Measuring the suspense…", "Topping up the slushie…", "Polishing the Oscars (unofficially)…",
+    "Reloading the confetti cannon…", "Rehearsing the twist ending…", "Taming the jump scares…", "Ironing the red carpet…",
+    "Tuning the theremin…", "Teaching the robot to laugh…", "Bribing the projectionist…", "Lassoing a sequel…",
+    "Hunting for hidden Easter eggs…", "Cross-referencing cameos…", "Rewiring the marquee lights…", "Inflating the plot holes…",
+    "Deflating the plot holes…", "Sharpening the focus puller…", "Stirring the cauldron of cinema…", "Cueing the overture…",
+    "Defragmenting the daydreams…", "Spooling the spools…", "Vacuuming the sticky floors…", "Fetching the 3D glasses…",
+    "Recalibrating the vibes…", "Grading the colors…", "Mixing the foley footsteps…", "Thawing the frozen frames…",
+    "Upscaling the imagination…", "Refilling the popcorn…", "Debugging the dragon…", "Synchronizing the lip-sync…",
+    "Rotating the turntable of taste…", "Charting the hero's journey…", "Packing the road trip snacks…",
+    "Polling the theater ghosts…", "Petting the studio dog…", "Assembling the heist crew…", "Cracking the case…",
+    "Dialing up the drama…", "Turning the volume to eleven…", "Rolling for initiative…", "Loading the montage music…",
+    "Hiding the spoilers…", "Unspoiling the spoilers…", "Sweeping up stray plot threads…", "Knitting the narrative…",
+    "Tightening the pacing…", "Finding the remote…", "Finding the other remote…", "Fluffing the couch cushions…",
+    "Pre-heating the snack oven…", "Checking the weather on Arrakis…", "Asking the magic 8-ball…", "Flipping through the program…",
+    "Gathering the ensemble cast…", "Squinting at the fine credits…", "Toasting the marshmallows…", "Popping the corn…",
+    "Shaking the snow globe of stories…", "Wrangling the space whales…", "Translating the subtitles…", "Rewatching the good bits…",
+    "Skipping the intro…", "Picking up the lost remote batteries…", "Summoning the night owls…", "Untangling headphone cables…",
+    "Bending the timeline…", "Unbending the timeline…", "Polishing the time machine…", "Consulting the archive owls…",
+    "Opening the vault…", "Shuffling the deck of genres…", "Fetching the good blanket…", "Lighting the candles…",
+    "Choreographing the chase scene…", "Stunt-doubling the stunt double…", "Clearing the green room…", "Painting the backdrops…",
+    "Re-threading the projector…", "Holding for applause…", "Queueing the encore…", "Sampling the flavors of film…",
+    "Reading tea leaves in the popcorn…", "Making a shortlist of the shortlist…", "Double-checking the cast list…",
+    "Flossing the film grain…", "Dodging the plot armor…", "Inventing a new genre…", "Uninventing it again…",
+    "Adjusting the laugh track…", "Tracking down the director's commentary…", "Setting the mood lighting…",
+    "Fishing in the stream…", "Fetching snacks from the lobby…", "Asking the projector nicely…", "Sprinkling some movie magic…",
+    "Shaking out the beanbags…", "Rounding up the usual suspects…", "Loading the bonus features…", "Combing the back catalog…",
+    "Navigating the menu screens…", "Peeking behind the curtain…", "Getting the good seats…", "Counting down from ten…",
+)
+
+
+def ack_text(rng=None) -> str:
+    """A random loading line for the acknowledgement."""
+    return (rng or random).choice(LOADING)
+
+
 OTHER_PERSON = "I can only use your own viewing."
 POINTER = "I don't remember earlier messages. Use the buttons under an answer to request its titles."
 OFF_TOPIC = ("I can suggest films and shows, list what to watch before a title, check whether something is on Plex, "

@@ -1,686 +1,523 @@
+diff --git a/config.example.yaml b/config.example.yaml
+index d70be25..a8ae22e 100644
+--- a/config.example.yaml
++++ b/config.example.yaml
+@@ -66,3 +66,4 @@ ask:                        # console only: questions to the bot by DM and /ask,
+   max_titles: 10            # titles shown per answer (at most 10)
+   new_title_days: 365       # warn that the model may know little about a film this new
+   question_days: 30         # question text kept for the owner's /ask page (at most 30)
++  dm_hint: false            # a one-line pointer to the bot on each linked viewer's next post-watch DM (once each)
+diff --git a/docs/team/discord-ask/announcement.md b/docs/team/discord-ask/announcement.md
+new file mode 100644
+index 0000000..8c9b5a3
+--- /dev/null
++++ b/docs/team/discord-ask/announcement.md
+@@ -0,0 +1,13 @@
++🎬 **Meet twospick: ask me about films and shows on the server**
++
++DM me, or type `/ask` in any channel (only you see my answer). Things you can ask:
++• `/ask something like Arrival for tonight`
++• `/ask what do I need to watch before Avengers: Doomsday?`
++• `/ask is Severance on Plex?`
++• `/ask request Paddington 2`
++• `/ask my requests`
++
++Want something that isn't here? If your Discord is linked to your Plex account, you can request it right from my answer. It goes to Seerr as *you*, with your usual quota, and starts downloading once you press Confirm.
++**Not linked yet?** Save your Discord ID in Seerr (your profile → Settings → Notifications → Discord), or ask the server owner.
++
++My suggestions come from an AI model. Every title is checked against TMDB, but the picks and notes are its opinion: tap **Wrong?** if one's off. Liked an answer? **Share to channel** posts it for everyone. Type `help` any time.
 diff --git a/src/recommender/ask/render.py b/src/recommender/ask/render.py
-index 30d5016..0db54e3 100644
+index 0db54e3..520e34f 100644
 --- a/src/recommender/ask/render.py
 +++ b/src/recommender/ask/render.py
-@@ -38,7 +38,7 @@ SOURCE = {"target": "", "collection": "TMDB collection", "model": "Model's pick"
-           "lookup": "TMDB match"}
- STATUS = {"available": "On Plex", "approved": "Requested: on its way", "pending": "Requested: waiting for approval",
-           "requested": "Requested in Seerr", "declined": "Request declined", "blocked": "Not requestable (blocked in Seerr)",
--          "not_here": "Not here"}
-+          "not_here": "Not on Plex"}
- UNKNOWN_STATUS = "Status unknown"
- TOP_LINES = {texts.NEW_TITLE, texts.NEW_TITLE_TV, texts.TARGET_NOT_FOUND, texts.SEERR_DOWN,
-              *texts.NOT_PERSONALISED.values()}
-@@ -220,7 +220,11 @@ def _option(r: Row) -> discord.SelectOption:
-     return discord.SelectOption(label=label, value=value, description=f"{_kind(r.media_type)} · {cost_text(r)}"[:100])
+@@ -325,7 +325,7 @@ def text_view(text: str, ask_id: int | None = None, retry: bool = False) -> disc
  
  
--def answer_view(a: Answer, ask_id: int, today: dt.date) -> discord.ui.LayoutView:
-+SHARE_KINDS = ("list", "recommend", "status", "request")
-+
-+
-+def answer_view(a: Answer, ask_id: int, today: dt.date, share: bool = False) -> discord.ui.LayoutView:
-+    """`share`: offer Share to channel (a `/ask` answer of a shareable kind with titles, A2.2b)."""
-     view = discord.ui.LayoutView(timeout=None)
-     if a.text and not a.rows:
-         # fixed texts are ours (help uses markdown); NOT_FOUND carries what the asker typed: escaped whole
-@@ -243,12 +247,15 @@ def answer_view(a: Answer, ask_id: int, today: dt.date) -> discord.ui.LayoutView
-         view.add_item(discord.ui.ActionRow(discord.ui.Select(
-             custom_id=f"ak:{ask_id}:sel", placeholder="Select titles to request", min_values=1,
-             max_values=len(options), options=options)))
--    _buttons(view, a, ask_id)
-+    _buttons(view, a, ask_id, share)
-     return view
+ def ack_view() -> discord.ui.LayoutView:
+-    return text_view(texts.ACK)
++    return text_view(f"🎬 {texts.ack_text()}")
  
  
--def _buttons(view: discord.ui.LayoutView, a: Answer, ask_id: int) -> None:
-+def _buttons(view: discord.ui.LayoutView, a: Answer, ask_id: int, share: bool = False) -> None:
-     buttons = []
-+    if share and a.kind in SHARE_KINDS and any(r.shown and r.source != "history" for r in a.rows):
-+        buttons.append(discord.ui.Button(label="Share to channel", style=discord.ButtonStyle.secondary,
-+                                         custom_id=f"ak:{ask_id}:share"))
-     if a.retry:
-         buttons.append(discord.ui.Button(label="Try again", style=discord.ButtonStyle.primary, custom_id=f"ak:{ask_id}:retry"))
-     if a.wrong:
-@@ -257,6 +264,57 @@ def _buttons(view: discord.ui.LayoutView, a: Answer, ask_id: int) -> None:
-         view.add_item(discord.ui.ActionRow(*buttons))
- 
- 
-+SHARE_GROUPS = (("target", None), ("collection", "TMDB collection"), ("lookup", "TMDB matches"),
-+                ("model", "Model's suggestion"))
-+STORED_STATUS = {**STATUS, "partial": "On Plex: some seasons"}
-+
-+
-+def share_view(sharer: str, question: str | None, rows: list[dict], *, kind: str = "list",
-+               as_of: str | None = None) -> discord.ui.LayoutView:
-+    """The public copy of an answer (A2.2b), from its stored title set: who shared it, the question, the target line,
-+    the titles with their statuses and the AI label. Never the quota, controls, the Seerr account, rows from the
-+    asker's own viewing or Watch links; no notes on recommendations (the model saw the asker's viewing when it wrote
-+    them). Statuses are as of the answer (`as_of`), said in a footer."""
-+    from types import SimpleNamespace
-+    notes = kind != "recommend"
-+    shown = [SimpleNamespace(**{**r, "note": r.get("note") if notes else None})
-+             for r in rows if r.get("shown") and r.get("source") != "history"]
-+    lines = [f"**{safe_cut(sharer, 60)}** shared an answer from `/ask`:"]
-+    if question:
-+        lines.append(f"> {safe_cut(question, 300)}")
-+    target = [r for r in shown if r.source == "target"]
-+    if target:
-+        t = target[0]
-+        lines.append(f"Catching up for **{_title(t)}** · {STORED_STATUS.get(t.status, UNKNOWN_STATUS)}")
-+    if any(r.source == "model" or r.note for r in shown):
-+        lines.append(texts.MODEL_LABEL)
-+    parts = ["\n".join(lines)]
-+    for source, heading in SHARE_GROUPS[1:]:
-+        group = [r for r in shown if r.source == source]
-+        if source == "model" and kind == "list":
-+            group.sort(key=lambda r: (r.year is None, r.year or 0, r.tmdb_id))   # drawn in release order (A4.4)
-+        if not group:
-+            continue
-+        body = [f"**{heading}**"]
-+        for r in group:
-+            line = f"**{_title(r)}** · {_kind(r.media_type)} · {STORED_STATUS.get(r.status, UNKNOWN_STATUS)}"
-+            if r.note:
-+                line += f"\n  “{safe_cut(r.note, NOTE_MAX)}”"
-+            body.append(line)
-+        parts.append("\n".join(body))
-+    if as_of:
-+        parts.append(f"-# Statuses as of {as_of} (Chicago).")
-+    view = discord.ui.LayoutView(timeout=None)
-+    total = 0
-+    for p in parts:
-+        p = _clip(p, min(TEXT_MAX, TOTAL_MAX - total))
-+        if len(p) < 2:
-+            break
-+        view.add_item(discord.ui.TextDisplay(p))
-+        total += len(p)
-+    return view
-+
-+
- def text_view(text: str, ask_id: int | None = None, retry: bool = False) -> discord.ui.LayoutView:
-     view = discord.ui.LayoutView(timeout=None)
-     view.add_item(discord.ui.TextDisplay(text[:TEXT_MAX]))
-diff --git a/src/recommender/ask/resolve.py b/src/recommender/ask/resolve.py
-index b174687..35d6faa 100644
---- a/src/recommender/ask/resolve.py
-+++ b/src/recommender/ask/resolve.py
-@@ -8,7 +8,7 @@
-   "closest" result: an invented title is never corrected into a real, similar one (A3.1). Adult entries are
-   dropped (A3.7).
- - `exact_matches(query)`: a typed title looked up with no model (status and "request X" questions): the exact
--  normalised matches across movies and shows, at most 5, in release order.
-+  normalised matches across movies and shows, at most 5, the most popular on TMDB first.
- - `target_facts`, `collection`, `collection_by_name`, `catch_up_parts`, `franchise_parts`: the target title's TMDB
-   facts and its collection (A3.3, A3.6).
- 
-@@ -202,19 +202,22 @@ class Resolver:
-             return list(pool.map(lambda i: self.resolve(*i), items))
- 
-     def exact_matches(self, query: str, media_type: str | None = None) -> tuple[list[Title], int]:
--        """(the first MAX_LOOKUP exact matches in release order, how many there were in all), so an answer can say
--        how many it left out."""
-+        """(the MAX_LOOKUP most popular exact matches, most popular first; how many there were in all), so an answer
-+        can say how many it left out. Popularity is TMDB's own (the order its search uses): "Severance" means the
-+        2022 show, not the five older films of that name (T17, found in the live smoke test)."""
-         name = norm(query)
-         if not name:
-             return [], 0
--        out: dict[tuple[str, int], Title] = {}
-+        out: dict[tuple[str, int], tuple[float, Title]] = {}
-         for mt in ([media_type] if media_type in ("movie", "tv") else ["movie", "tv"]):
-             for r in self._search(mt, query, None):
-                 if name in _names(r):
-                     t = _title(r, mt)
--                    out[(mt, t.tmdb_id)] = t
--        found = sorted(out.values(), key=_release_key)
--        return found[:MAX_LOOKUP], len(found)
-+                    pop = r.get("popularity")
-+                    out[(mt, t.tmdb_id)] = (float(pop) if isinstance(pop, (int, float)) and not isinstance(pop, bool)
-+                                            else 0.0, t)
-+        ranked = sorted(out.values(), key=lambda pt: (-pt[0], _release_key(pt[1])))
-+        return [t for _, t in ranked[:MAX_LOOKUP]], len(ranked)
- 
-     # --- targets and collections ------------------------------------------------------------------------
-     def target_facts(self, t: Title) -> Target | None:
-diff --git a/src/recommender/ask/service.py b/src/recommender/ask/service.py
-index 2fda82e..efdc080 100644
---- a/src/recommender/ask/service.py
-+++ b/src/recommender/ask/service.py
-@@ -188,7 +188,7 @@ class AskService:
-             log.info("ask %d: answer came after the question was closed; discarded", claim.ask_id)
-             await edit(render.text_view(texts.NO_MODEL, claim.ask_id, retry=True))
-             return claim.ask_id
--        await edit(render.answer_view(ans, claim.ask_id, self.today()))
-+        await edit(render.answer_view(ans, claim.ask_id, self.today(), share=via == "slash"))
-         if ans.preselect is not None and extra is not None:
-             try:
-                 await self.preselected(claim.ask_id, asker, ans, extra)
-@@ -267,8 +267,68 @@ class AskService:
-         if action == "retry":
-             await self._retry(interaction, row)
-             return
-+        if action == "share":
-+            await self._share(interaction, row)
-+            return
-         await self.request_action(interaction, row, action, parts[2:])
- 
-+    async def _share(self, interaction: discord.Interaction, row: dict) -> None:
-+        """Share to channel (A2.2b): a public copy of a `/ask` answer, once, posted with no mentions possible."""
-+        if row["via"] != "slash" or getattr(interaction, "channel", None) is None:
-+            await interaction.response.send_message(texts.SHARE_NO_CHANNEL, ephemeral=True)
-+            return
-+        if row["kind"] not in render.SHARE_KINDS:      # e.g. "my requests": never public, even from a forged click
-+            await interaction.response.send_message(texts.SHARE_NOT_THIS, ephemeral=True)
-+            return
-+        perms = getattr(interaction, "app_permissions", None)
-+        if perms is not None and not (perms.send_messages_in_threads if isinstance(interaction.channel, discord.Thread)
-+                                      else perms.send_messages):
-+            await interaction.response.send_message(texts.SHARE_FORBIDDEN, ephemeral=True)
-+            return
-+        await interaction.response.defer(ephemeral=True, thinking=True)
-+        key = f"ask_shared:{row['id']}"
-+
-+        def mark(c: Any) -> bool:
-+            if c.execute("SELECT 1 FROM kv WHERE key = ?", (key,)).fetchone():
-+                return False
-+            c.execute("INSERT INTO kv (key, value) VALUES (?, ?)", (key, str(self.clock())))
-+            return True
-+        try:
-+            first = await asyncio.to_thread(self.store.write_now, mark, CLICK_BUSY_MS)
-+        except Exception as e:                         # noqa: BLE001
-+            log.warning("ask %d: share not recorded (%s)", row["id"], type(e).__name__)
-+            await interaction.followup.send(texts.SHARE_FAILED, ephemeral=True)
-+            return
-+        if not first:
-+            await interaction.followup.send(texts.SHARE_AGAIN, ephemeral=True)
-+            return
-+        rows = await asyncio.to_thread(lambda: st.titles(self.db.conn, row["id"]))
-+        name = getattr(interaction.user, "display_name", None) or str(interaction.user)
-+        view = render.share_view(name, row["question"], rows, kind=row["kind"], as_of=_hhmm(row["at"]))
-+        try:
-+            await interaction.channel.send(view=view)    # the client's allowed_mentions is none: nobody is pinged
-+        except discord.Forbidden:
-+            await self._unshare(key, row["id"])
-+            await interaction.followup.send(texts.SHARE_FORBIDDEN, ephemeral=True)
-+            return
-+        except discord.HTTPException as e:             # Discord answered with an error: nothing was posted
-+            log.warning("ask %d: share not posted (HTTP %s)", row["id"], getattr(e, "status", "-"))
-+            await self._unshare(key, row["id"])
-+            await interaction.followup.send(texts.SHARE_FAILED, ephemeral=True)
-+            return
-+        except Exception as e:                         # noqa: BLE001 - e.g. a timeout: it may have been posted; keep the mark
-+            log.warning("ask %d: share outcome unknown (%s)", row["id"], type(e).__name__)
-+            await interaction.followup.send(texts.SHARE_FAILED, ephemeral=True)
-+            return
-+        await interaction.followup.send(texts.SHARE_DONE, ephemeral=True)
-+
-+    async def _unshare(self, key: str, ask_id: int) -> None:
-+        try:
-+            await asyncio.to_thread(self.store.write_now,
-+                                    lambda c: c.execute("DELETE FROM kv WHERE key = ?", (key,)), CLICK_BUSY_MS)
-+        except Exception as e:                         # noqa: BLE001 - the asker still gets their line
-+            log.warning("ask %d: share mark not undone (%s)", ask_id, type(e).__name__)
-+
-     async def _wrong(self, interaction: discord.Interaction, row: dict, now: float) -> None:
-         if now > row["at"] + WRONG_DAYS * 86400:
-             await interaction.response.send_message(texts.EXPIRED, ephemeral=True)
-diff --git a/src/recommender/ask/store.py b/src/recommender/ask/store.py
-index 155810b..3ad52be 100644
---- a/src/recommender/ask/store.py
-+++ b/src/recommender/ask/store.py
-@@ -248,4 +248,5 @@ def prune(conn: sqlite3.Connection, now: float, question_days: int = 30) -> dict
-     gone = "SELECT id FROM ask WHERE at < ?"
-     t = conn.execute(f"DELETE FROM ask_title WHERE ask_id IN ({gone})", (old,)).rowcount
-     c = conn.execute(f"DELETE FROM ask_confirm WHERE ask_id IN ({gone})", (old,)).rowcount
-+    conn.execute(f"DELETE FROM kv WHERE key LIKE 'ask_shared:%' AND CAST(substr(key, 12) AS INT) IN ({gone})", (old,))
-     return {"questions": text, "titles": t, "confirms": c}
+ # --- confirm and results (A6.2, A6.6, A6.8) -------------------------------------------------------------------
 diff --git a/src/recommender/ask/texts.py b/src/recommender/ask/texts.py
-index d5926b9..e088013 100644
+index 3917257..ec154eb 100644
 --- a/src/recommender/ask/texts.py
 +++ b/src/recommender/ask/texts.py
-@@ -31,6 +31,12 @@ NOT_FOUND_GENERIC = "I couldn't find that title on TMDB."
- TARGET_NOT_FOUND = ("I couldn't find the title you asked about on TMDB, so these are the model's suggestions only, "
-                     "with no TMDB collection.")
- UNCHECKED = "{n} suggestions couldn't be checked in time and were left out."
-+SHARE_NO_CHANNEL = "There's no channel to share this to."
-+SHARE_NOT_THIS = "This answer can't be shared."
-+SHARE_DONE = "Shared."
-+SHARE_AGAIN = "You've already shared this answer."
-+SHARE_FORBIDDEN = "I can't post in this channel."
-+SHARE_FAILED = "Couldn't share that right now. Try again in a minute."
- NOTHING = "I couldn't find titles to suggest for that. Try asking in a different way."
- FAILED = "Something went wrong answering that. Try again in a few minutes."
- REQUESTS_UNAVAILABLE = "Requests are unavailable right now; try again later."
-diff --git a/src/recommender/console/bot.py b/src/recommender/console/bot.py
-index 550869c..77a9fdc 100644
---- a/src/recommender/console/bot.py
-+++ b/src/recommender/console/bot.py
-@@ -145,7 +145,7 @@ class AskSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"ak:(?P<res
+@@ -6,7 +6,58 @@ OFF = "The ask feature is off right now."
+ TOO_LONG = "Please keep questions under 500 characters."
+ NOT_MEMBER = "This bot only answers members of the twosclub server."
+ NOT_AVAILABLE = "Not available yet."
+-ACK = "Looking that up… This can take a minute or two if the model has to wake up."
++# The acknowledgement: a random loading-screen line (T20, owner request 2026-12-04): fun, no implementation detail.
++# Written once (by Claude) and kept here; deep enough that repeats are rare.
++LOADING = (
++    "Picks are percolating…", "Voxelating pixels…", "Let me think on that…", "Rewinding the tapes…",
++    "Buttering the popcorn…", "Dimming the house lights…", "Consulting the film reels…", "Shuffling the projector slides…",
++    "Untangling the film strip…", "Polishing the silver screen…", "Asking the usher…", "Counting the credits…",
++    "Warming up the projector bulb…", "Sorting the VHS shelf…", "Defrosting the snack bar…", "Fluffing the theater seats…",
++    "Reticulating storylines…", "Calibrating the plot twists…", "Splicing the trailers…", "Tuning the surround sound…",
++    "Herding the extras…", "Recasting the villain…", "Reading the fine print in the credits…", "Checking under the seats…",
++    "Rolling the opening crawl…", "Adjusting the aspect ratio…", "Waking the drive-in…", "Rummaging through the bargain bin…",
++    "Feeding the film cat…", "Quietly shushing the audience…", "Lining up the dominoes of fate…", "Brewing a plot…",
++    "Simmering the subplots…", "Marinating the montages…", "Seasoning the soundtrack…", "Folding the paper tickets…",
++    "Stacking the DVD towers…", "Dusting off the director's cut…", "Spinning the reel of destiny…", "Unboxing the box office…",
++    "Consulting the critics' couch…", "Interviewing the popcorn kernels…", "Negotiating with the snack machine…",
++    "Following the clapperboard…", "Chasing the boom mic…", "Coaxing the fog machine…", "Untying the cliffhanger…",
++    "Alphabetizing the genres…", "Measuring the suspense…", "Topping up the slushie…", "Polishing the Oscars (unofficially)…",
++    "Reloading the confetti cannon…", "Rehearsing the twist ending…", "Taming the jump scares…", "Ironing the red carpet…",
++    "Tuning the theremin…", "Teaching the robot to laugh…", "Bribing the projectionist…", "Lassoing a sequel…",
++    "Hunting for hidden Easter eggs…", "Cross-referencing cameos…", "Rewiring the marquee lights…", "Inflating the plot holes…",
++    "Deflating the plot holes…", "Sharpening the focus puller…", "Stirring the cauldron of cinema…", "Turning it off and on again…",
++    "Defragmenting the daydreams…", "Spooling the spools…", "Vacuuming the sticky floors…", "Fetching the 3D glasses…",
++    "Recalibrating the vibes…", "Grading the colors…", "Mixing the foley footsteps…", "Thawing the frozen frames…",
++    "Upscaling the imagination…", "Downloading more popcorn…", "Debugging the dragon…", "Synchronizing the lip-sync…",
++    "Rotating the turntable of taste…", "Charting the hero's journey…", "Packing the road trip snacks…",
++    "Polling the theater ghosts…", "Petting the studio dog…", "Assembling the heist crew…", "Cracking the case…",
++    "Dialing up the drama…", "Turning the volume to eleven…", "Rolling for initiative…", "Loading the montage music…",
++    "Hiding the spoilers…", "Unspoiling the spoilers…", "Sweeping up stray plot threads…", "Knitting the narrative…",
++    "Tightening the pacing…", "Finding the remote…", "Finding the other remote…", "Fluffing the couch cushions…",
++    "Pre-heating the snack oven…", "Checking the weather on Arrakis…", "Asking the magic 8-ball…", "Flipping through the program…",
++    "Gathering the ensemble cast…", "Squinting at the fine credits…", "Toasting the marshmallows…", "Popping the corn…",
++    "Shaking the snow globe of stories…", "Wrangling the space whales…", "Translating the subtitles…", "Rewatching the good bits…",
++    "Skipping the intro…", "Picking up the lost remote batteries…", "Waking the night owls…", "Untangling headphone cables…",
++    "Bending the timeline…", "Unbending the timeline…", "Polishing the time machine…", "Consulting the archive owls…",
++    "Opening the vault…", "Shuffling the deck of genres…", "Fetching the good blanket…", "Lighting the candles…",
++    "Choreographing the chase scene…", "Stunt-doubling the stunt double…", "Clearing the green room…", "Painting the backdrops…",
++    "Re-threading the projector…", "Holding for applause…", "Queueing the encore…", "Sampling the flavors of film…",
++    "Reading tea leaves in the popcorn…", "Making a shortlist of the shortlist…", "Double-checking the cast list…",
++    "Flossing the film grain…", "Dodging the plot armor…", "Inventing a new genre…", "Uninventing it again…",
++    "Adjusting the laugh track…", "Tracking down the director's commentary…", "Setting the mood lighting…",
++    "Fishing in the stream…", "Fetching snacks from the lobby…", "Asking the projector nicely…", "Sprinkling some movie magic…",
++    "Shaking out the beanbags…", "Rounding up the usual suspects…", "Loading the bonus features…", "Combing the back catalog…",
++    "Navigating the menu screens…", "Peeking behind the curtain…", "Getting the good seats…", "Counting down from ten…",
++)
++
++
++def ack_text(rng=None) -> str:
++    """A random loading line for the acknowledgement."""
++    import random
++    return (rng or random).choice(LOADING)
++
++
++ACK = LOADING[0]                       # kept for callers that need a fixed line
+ OTHER_PERSON = "I can only use your own viewing."
+ POINTER = "I don't remember earlier messages. Use the buttons under an answer to request its titles."
+ OFF_TOPIC = ("I can suggest films and shows, list what to watch before a title, check whether something is on Plex, "
+diff --git a/src/recommender/cli.py b/src/recommender/cli.py
+index 42abe41..af51cbd 100644
+--- a/src/recommender/cli.py
++++ b/src/recommender/cli.py
+@@ -430,6 +430,57 @@ async def ask_commands(token: str, guild_id: str, action: str, client_factory=No
+         await client.close()
  
  
- class AskButton(discord.ui.DynamicItem[discord.ui.Button],
--                template=r"ak:(?P<rest>\d{1,19}:(?:wrong|retry|ok:\d{1,19}|no:\d{1,19}))\Z"):
-+                template=r"ak:(?P<rest>\d{1,19}:(?:wrong|retry|share|ok:\d{1,19}|no:\d{1,19}))\Z"):
-     def __init__(self, rest: str, label: str = "-", style: discord.ButtonStyle = discord.ButtonStyle.secondary):
-         super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"ak:{rest}"))
-         self.rest = rest
-diff --git a/tests/test_ask_render.py b/tests/test_ask_render.py
-index 0da6c00..9f26a30 100644
---- a/tests/test_ask_render.py
-+++ b/tests/test_ask_render.py
-@@ -55,7 +55,7 @@ def buttons_of(view):
- def test_mockup_shape():
-     v = R.answer_view(mockup_answer(), 42, TODAY)
-     t = "\n".join(texts_of(v))
--    assert t.startswith("Catching up for **Avengers: Doomsday (2026)** · out 16 Dec 2026 · Not here · 1 movie")
-+    assert t.startswith("Catching up for **Avengers: Doomsday (2026)** · out 16 Dec 2026 · Not on Plex · 1 movie")
-     assert texts.MODEL_LABEL in t and texts.NEW_TITLE in t
-     assert "**TMDB collection: The Avengers Collection**" in t and "**Model's suggestion**" in t
-     assert "**The Avengers (2012)** · Movie · On Plex · [Watch on Plex](" in t
-diff --git a/tests/test_ask_resolve.py b/tests/test_ask_resolve.py
-index e22d471..19b837d 100644
---- a/tests/test_ask_resolve.py
-+++ b/tests/test_ask_resolve.py
-@@ -112,7 +112,7 @@ def test_target_facts_new_or_unreleased(r):
-     assert r.target_facts(Title("movie", 123456, "Gone", None, None)) is None
++def cmd_announce(args) -> int:
++    """discord-ask T18: post a one-off message (stdin) as the bot in a channel, optionally pinned. The channel id is
++    given at run time and never stored. Nobody is mentioned (allowed_mentions none)."""
++    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
++    load_dotenv()
++    secrets = ConsoleSecrets.from_env()
++    text = sys.stdin.read().strip()
++    if not text:
++        print("nothing to post: give the message on stdin", file=sys.stderr)
++        return 2
++    if len(text) > 2000:
++        print(f"the message is {len(text)} characters; Discord's limit is 2000", file=sys.stderr)
++        return 2
++    if args.dry_run:
++        print(text)
++        print(f"\n({len(text)} characters; not posted)")
++        return 0
++    if not secrets.discord_bot_token or not str(args.channel).strip().isdigit():
++        print("needs DISCORD_BOT_TOKEN and --channel <id>", file=sys.stderr)
++        return 2
++    import asyncio
++    return asyncio.run(announce(secrets.discord_bot_token, args.channel, text, pin=args.pin))
++
++
++async def announce(token: str, channel_id: str, text: str, *, pin: bool = False, client_factory=None) -> int:
++    import discord
++    client = (client_factory or (lambda: discord.Client(intents=discord.Intents.default(),
++                                                        allowed_mentions=discord.AllowedMentions.none())))()
++    try:
++        await client.login(token)
++        channel = await client.fetch_channel(int(channel_id))
++        msg = await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
++        print("posted")
++        if pin:
++            try:
++                await msg.pin()
++                print("pinned")
++            except discord.Forbidden:
++                print("posted but not pinned: the bot needs Manage Messages (or Pin Messages) there", file=sys.stderr)
++                return 1
++        return 0
++    except discord.Forbidden:
++        print("Discord refused (403): the bot needs View Channel and Send Messages in that channel", file=sys.stderr)
++        return 1
++    except discord.NotFound:
++        print("no such channel (or the bot can't see it)", file=sys.stderr)
++        return 1
++    finally:
++        await client.close()
++
++
+ def cmd_archive_prune(args) -> int:
+     """Drop archived responses of runs older than N days (and bodies nothing references any more)."""
+     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+@@ -591,6 +642,11 @@ def main(argv=None) -> int:
+     g.add_argument("--sync", action="store_true", help="register /ask in the guild (once, at deploy)")
+     g.add_argument("--remove", action="store_true", help="remove /ask from the guild")
+     ac.set_defaults(fn=cmd_ask_commands)
++    an = sub.add_parser("announce", help="discord-ask: post stdin as the bot in a channel, e.g. --channel ID --pin")
++    an.add_argument("--channel", required=False, default="", help="the channel id (never stored)")
++    an.add_argument("--pin", action="store_true", help="pin the message after posting")
++    an.add_argument("--dry-run", action="store_true", help="print the message and its length, post nothing")
++    an.set_defaults(fn=cmd_announce)
+     t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
+     t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")
+     t.add_argument("--dry-run", action="store_true")
+diff --git a/src/recommender/config.py b/src/recommender/config.py
+index 1b8abbd..0edcd09 100644
+--- a/src/recommender/config.py
++++ b/src/recommender/config.py
+@@ -234,6 +234,7 @@ class Ask(BaseModel):
+     max_titles: int = Field(10, ge=1, le=10)                 # titles shown per answer (A4.1)
+     new_title_days: int = Field(365, ge=0, le=3650)          # "new or not out yet" warning (A3.6)
+     question_days: int = Field(30, ge=1, le=30)              # question text kept (A9.2)
++    dm_hint: bool = False                                    # T19: the one-line ask-bot pointer on post-watch DMs
+     # The stale sweep (ask.store.STALE_S, 600 s) counts from the claim. A question's deadline is timeout_s from receipt,
+     # including the wait for a concurrency slot, so claim to finish stays under 600 s as long as the DB waits around
+     # it (at most 30 s each) do: timeout_s is capped at 180 s for that margin.
+diff --git a/src/recommender/feedback/dm.py b/src/recommender/feedback/dm.py
+index 887c579..3850b03 100644
+--- a/src/recommender/feedback/dm.py
++++ b/src/recommender/feedback/dm.py
+@@ -51,6 +51,8 @@ from .watch import ROW_SPECIFIC_STATUS
+ log = logging.getLogger(__name__)
+ 
+ ANSWERS = {"loved": "Loved it", "ok": "It was OK", "not_for_me": "Not for me"}
++ASK_HINT = "-# You can also ask me about films and shows: DM me `help`, or use `/ask` in the server."
++ASK_HINT_KEY = "ask_dm_hint:"          # + Discord id: the hint was shown to this person
+ POSTER_BASE = "https://image.tmdb.org/t/p/w342"
+ NOT_YOURS = "This message isn't for you."
+ 
+@@ -72,6 +74,7 @@ class Content:
+     plex_name: str | None
+     first_contact: bool
+     poster_url: str | None = None
++    ask_hint: bool = False             # discord-ask T19: a one-line pointer to the ask bot, once per person
  
  
--def test_exact_matches_lookup_max_5_release_order(r, fake):
-+def test_exact_matches_lookup_max_5_order(r, fake):
-     assert ids(r.exact_matches("Harbour Lights")[0]) == [("movie", 9003), ("movie", 9002)]
-     assert ids(r.exact_matches("Salt and Ember")[0]) == [("movie", 9060), ("tv", 8001)]
-     assert r.exact_matches("Paper Lantern") == ([], 0)
-@@ -453,3 +453,25 @@ def test_collection_names_differing_only_by_the_are_ambiguous(fake):
-         {"id": 704, "name": "The Quiet Orbit Collection", "adult": False, "parts": []}]}
-     fake.catalog = two
-     assert Resolver(fake.client(), today=lambda: TODAY).collection_by_name("Quiet Orbit") is None
+ def _safe(text: str) -> str:
+@@ -86,7 +89,9 @@ def prompt_text(c: Content) -> str:
+     if c.first_contact:
+         intro = (f"Hi! This is the twosclub server's recommender. This message is about the Plex account "
+                  f"**{_safe(c.plex_name or '?')}**. If that isn't you, tap **Not me** and we'll stop.")
+-        return intro + "\n\n" + line
++        line = intro + "\n\n" + line
++    if c.ask_hint:
++        line += "\n\n" + ASK_HINT
+     return line
+ 
+ 
+@@ -232,6 +237,7 @@ class DmService:
+             return
+         prompt_id, first = claim
+         content.prompt_id, content.first_contact = prompt_id, first
++        content.ask_hint = await asyncio.to_thread(self._ask_hint_due, discord_id)
+         client = self.holder.ready_client()
+         try:
+             if client is None:
+@@ -267,8 +273,24 @@ class DmService:
+             " WHERE id = ? AND status = 'sending'", (sent_at, str(msg.channel.id), str(msg.id), expires, prompt_id)))
+         if not res.saved:
+             log.error("dm: prompt %d was delivered but couldn't be recorded as sent (stays 'sending')", prompt_id)
++        if content.ask_hint:
++            await asyncio.to_thread(self.store.save_or_queue, f"dm ask hint {prompt_id}", lambda c: c.execute(
++                "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING",
++                (ASK_HINT_KEY + str(discord_id), str(sent_at))))
+         rep.sent += 1
+ 
++    def _ask_hint_due(self, discord_id: str) -> bool:
++        """`ask.dm_hint` is on, the ask bot is on and open to everyone (an empty access list), and this person hasn't
++        seen the hint. Off by default, so the bot can open silently before it's announced."""
++        ask = getattr(self.cfg, "ask", None)
++        if ask is None or not ask.enabled or not ask.dm_hint or ask.allow_discord_ids or not self.cfg.discord.guild_id:
++            return False
++        try:
++            return self.db.conn.execute("SELECT 1 FROM kv WHERE key = ?",
++                                        (ASK_HINT_KEY + str(discord_id),)).fetchone() is None
++        except Exception:                      # noqa: BLE001 - a hint isn't worth a failed DM
++            return False
 +
-+
-+
-+# --- T17: lookups rank by popularity (live smoke test, 2026-12-04) --------------------------------------------
-+
-+
-+def test_exact_matches_most_popular_first_severance_case(fake):
-+    cat = {**fake.catalog,
-+           "movie": fake.catalog["movie"] + [{"id": 9800 + i, "title": "Severance", "release_date": f"{1988 + 6 * i}-01-01",
-+                                              "adult": False, "popularity": 2.0 + i} for i in range(7)],
-+           "tv": fake.catalog["tv"] + [{"id": 8800, "name": "Severance", "first_air_date": "2022-02-17", "adult": False,
-+                                        "popularity": 450.0}]}
-+    fake.catalog = cat
-+    got, total = Resolver(fake.client(), today=lambda: TODAY).exact_matches("Severance")
-+    assert total == 8 and len(got) == 5
-+    assert (got[0].media_type, got[0].tmdb_id) == ("tv", 8800)                 # the show everyone means comes first
-+    assert [t.tmdb_id for t in got[1:]] == [9806, 9805, 9804, 9803]            # then the most popular films
-+
-+
-+def test_exact_matches_without_popularity_fall_back_to_release_order(fake):
-+    got, total = Resolver(fake.client(), today=lambda: TODAY).exact_matches("Harbour Lights")
-+    assert [t.tmdb_id for t in got] == [9003, 9002] and total == 2
-diff --git a/tests/test_ask_share.py b/tests/test_ask_share.py
+     def _claim(self, c: sqlite3.Connection, ev: Event, discord_id: str, now: float,
+                has_name: bool = True) -> tuple[int, bool] | str | None:
+         cur = c.execute("UPDATE watch_event SET state = 'prompted' WHERE plex_user_id = ? AND media_type = ?"
+diff --git a/tests/test_ask_announce.py b/tests/test_ask_announce.py
 new file mode 100644
-index 0000000..3212b0b
+index 0000000..7d83c83
 --- /dev/null
-+++ b/tests/test_ask_share.py
-@@ -0,0 +1,362 @@
-+"""discord-ask T16: "Not on Plex" and Share to channel (spec A2.2b, A4.3). Fake Discord; real DB. No network."""
++++ b/tests/test_ask_announce.py
+@@ -0,0 +1,106 @@
++"""discord-ask T18: `recommender announce` posts stdin as the bot, with no mentions; optional pin. No network."""
 +
++import asyncio
++import io
++from pathlib import Path
 +from types import SimpleNamespace
 +
 +import discord
 +import pytest
-+from test_ask_bot import ASKER, OTHER, Interaction, asks, message, run, service, text_of
-+from test_ask_requests import capture_followups  # noqa: F401 - autouse: records follow-up views
-+from test_ask_requests import SEERR_USER, Seerr, setup
++
++from recommender import cli
++
++ROOT = Path(__file__).parent.parent
++
++
++class Msg:
++    def __init__(self, fail_pin=False):
++        self.pinned, self.fail_pin = False, fail_pin
++
++    async def pin(self):
++        if self.fail_pin:
++            raise discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no pin")
++        self.pinned = True
++
++
++def client_factory(log, *, channel_error=None, send_error=None, fail_pin=False):
++    class C:
++        async def login(self, token):
++            log.append(("login", token))
++
++        async def fetch_channel(self, cid):
++            log.append(("fetch", cid))
++            if channel_error:
++                raise channel_error
++
++            class Ch:
++                async def send(self, text, allowed_mentions=None):
++                    if send_error:
++                        raise send_error
++                    log.append(("send", text, allowed_mentions))
++                    m = Msg(fail_pin)
++                    log.append(("msg", m))
++                    return m
++            return Ch()
++
++        async def close(self):
++            log.append(("close",))
++    return C
++
++
++def test_posts_without_mentions_and_pins():
++    log = []
++    rc = asyncio.run(cli.announce("tok", "300000000000000001", "hello @everyone", pin=True,
++                                  client_factory=client_factory(log)))
++    assert rc == 0
++    send = next(x for x in log if x[0] == "send")
++    am = send[2]
++    assert send[1] == "hello @everyone" and not am.everyone and not am.users and not am.roles
++    assert next(x for x in log if x[0] == "msg")[1].pinned and ("close",) in log
++
++
++def test_pin_refused_reports_but_posted():
++    log = []
++    rc = asyncio.run(cli.announce("tok", "1", "hi", pin=True, client_factory=client_factory(log, fail_pin=True)))
++    assert rc == 1 and any(x[0] == "send" for x in log)
++
++
++@pytest.mark.parametrize("err", [discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no"),
++                                 discord.NotFound(SimpleNamespace(status=404, reason="x"), "gone")])
++def test_forbidden_or_missing_channel(err, capsys):
++    log = []
++    assert asyncio.run(cli.announce("tok", "1", "hi", client_factory=client_factory(log, channel_error=err))) == 1
++    assert ("close",) in log and "tok" not in capsys.readouterr().err
++
++
++def _run(argv, stdin, monkeypatch, capsys):
++    monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
++    monkeypatch.setenv("TMDB_API_KEY", "t")
++    monkeypatch.setenv("TAUTULLI_API_KEY", "t")
++    monkeypatch.setenv("PLEX_TOKEN", "t")
++    monkeypatch.setenv("SEERR_API_KEY", "t")
++    rc = cli.main(argv)
++    return rc, capsys.readouterr()
++
++
++def test_dry_run_prints_and_posts_nothing(monkeypatch, capsys):
++    text = (ROOT / "docs/team/discord-ask/announcement.md").read_text()
++    rc, out = _run(["announce", "--dry-run"], text, monkeypatch, capsys)
++    assert rc == 0 and "Meet twospick" in out.out and "not posted" in out.out
++
++
++def test_announcement_text_fits_and_names_no_one():
++    text = (ROOT / "docs/team/discord-ask/announcement.md").read_text().strip()
++    assert len(text) <= 2000 and "@" not in text and "server owner" in text
++
++
++@pytest.mark.parametrize("stdin,code", [("", 2), ("x" * 2001, 2)])
++def test_refuses_empty_or_too_long(stdin, code, monkeypatch, capsys):
++    rc, _ = _run(["announce", "--channel", "1"], stdin, monkeypatch, capsys)
++    assert rc == code
++
++
++def test_needs_channel_and_token(monkeypatch, capsys):
++    monkeypatch.delenv("DISCORD_BOT_TOKEN", raising=False)
++    rc, out = _run(["announce"], "hi", monkeypatch, capsys)
++    assert rc == 2 and "--channel" in out.err
+diff --git a/tests/test_ask_bot.py b/tests/test_ask_bot.py
+index 29d3811..0cd0836 100644
+--- a/tests/test_ask_bot.py
++++ b/tests/test_ask_bot.py
+@@ -146,7 +146,7 @@ def test_ack_is_first_call(tmp_path):
+     msg = message("help", log=log)
+     run(svc.on_dm(msg))
+     assert log[0] == "send" and log.index("send") < log.index("member") < log.index("db")
+-    assert text_of(msg.channel.sent[0].views[0]) == texts.ACK
++    assert text_of(msg.channel.sent[0].views[0]).removeprefix("🎬 ") in texts.LOADING
+     assert "**Ask me about films and shows" in text_of(msg.channel.sent[0].views[-1])
+     assert len(msg.channel.sent) == 1                                   # one message, edited in place
+     svc2, _, _, log2 = service(tmp_path / "s")
+@@ -488,7 +488,7 @@ def test_dm_ack_edited_for_every_refusal_kind(tmp_path):
+     cases["daily"] = (m, texts.LIMITED_TOMORROW, ["answered", "limited"], db)
+     for name, (m, expect, outcomes, db) in cases.items():
+         assert len(m.channel.sent) == 1, name                                  # no second message
+-        assert text_of(m.channel.sent[0].views[0]) == texts.ACK, name          # first the acknowledgement
++        assert text_of(m.channel.sent[0].views[0]).removeprefix("🎬 ") in texts.LOADING, name          # first the acknowledgement
+         assert len(m.channel.sent[0].views) == 2, name                         # edited exactly once
+         assert text_of(m.channel.sent[0].views[-1]).startswith(expect), name
+         assert [a["outcome"] for a in asks(db)] == outcomes, name
+diff --git a/tests/test_ask_dm_hint.py b/tests/test_ask_dm_hint.py
+new file mode 100644
+index 0000000..389a805
+--- /dev/null
++++ b/tests/test_ask_dm_hint.py
+@@ -0,0 +1,72 @@
++"""discord-ask T19: a one-line pointer to the ask bot on a linked viewer's next post-watch DM, once per person, only
++while the bot is open to everyone. No network."""
++
++import discord
++import pytest
++from test_dm import ALEX, SAM, World, _text
++
++from recommender.feedback.dm import ASK_HINT, ASK_HINT_KEY
++
++GUILD = "200000000000000001"
++
++
++def world(tmp_path, *, ask=True, allow=(), guild=GUILD, hint=True):
++    w = World(tmp_path)
++    w.cfg.ask.enabled = ask
++    w.cfg.ask.dm_hint = hint
++    w.cfg.ask.allow_discord_ids = list(allow)
++    w.cfg.discord.guild_id = guild
++    return w
++
++
++def test_hint_once_per_person(tmp_path):
++    w = world(tmp_path)
++    w.finish()
++    w.run(w.svc.send_pass())
++    assert ASK_HINT in _text(w.sent[0].view)
++    assert w.db.conn.execute("SELECT COUNT(*) FROM kv WHERE key = ?", (ASK_HINT_KEY + ALEX,)).fetchone()[0] == 1
++    w.now += 3 * 86400
++    w.finish(tmdb=101)
++    w.run(w.svc.send_pass())
++    assert len(w.sent) == 2 and ASK_HINT not in _text(w.sent[1].view)      # never again for Alex
++    w.finish(user=8, tmdb=102)
++    w.run(w.svc.send_pass())
++    assert ASK_HINT in _text(w.sent[-1].view)                             # Sam gets it once too
++
++
++@pytest.mark.parametrize("kw", [{"ask": False}, {"allow": ["100000000000000001"]}, {"guild": ""}, {"hint": False}])
++def test_no_hint_unless_the_bot_is_open_to_everyone(tmp_path, kw):
++    w = world(tmp_path, **kw)
++    w.finish()
++    w.run(w.svc.send_pass())
++    assert len(w.sent) == 1 and ASK_HINT not in _text(w.sent[0].view)
++    assert w.db.conn.execute("SELECT COUNT(*) FROM kv WHERE key LIKE ?", (ASK_HINT_KEY + "%",)).fetchone()[0] == 0
++
++
++def test_failed_dm_doesnt_use_up_the_hint(tmp_path):
++    w = world(tmp_path)
++    w.send_error = discord.Forbidden(type("R", (), {"status": 403, "reason": "x"})(), "blocked")
++    w.finish()
++    w.run(w.svc.send_pass())
++    assert w.db.conn.execute("SELECT COUNT(*) FROM kv WHERE key = ?", (ASK_HINT_KEY + ALEX,)).fetchone()[0] == 0
++
++
++def test_no_extra_dm_and_hint_is_small_print(tmp_path):
++    w = world(tmp_path)
++    w.finish()
++    w.run(w.svc.send_pass())
++    assert len(w.sent) == 1                                               # the hint rides on the post-watch DM
++    t = _text(w.sent[0].view)
++    assert t.index("How was it?") < t.index(ASK_HINT) and ASK_HINT.startswith("-# ")
++
++
++def test_db_error_in_the_check_means_no_hint(tmp_path):
++    w = world(tmp_path)
++
++    class Broken:
++        def execute(self, *a):
++            raise RuntimeError("db gone")
++    real = w.svc.db
++    w.svc.db = type("D", (), {"conn": Broken()})()
++    assert w.svc._ask_hint_due(ALEX) is False
++    w.svc.db = real
+diff --git a/tests/test_ask_loading.py b/tests/test_ask_loading.py
+new file mode 100644
+index 0000000..a70ca5b
+--- /dev/null
++++ b/tests/test_ask_loading.py
+@@ -0,0 +1,36 @@
++"""discord-ask T20: the acknowledgement is a random loading-screen line (owner request 2026-12-04). No network."""
++
++import random
++
++import discord
 +
 +from recommender.ask import render, texts
-+
-+
-+class Channel:
-+    def __init__(self, fail=False):
-+        self.sent, self.fail = [], fail
-+
-+    async def send(self, view=None, **kw):
-+        if self.fail:
-+            raise discord.Forbidden(SimpleNamespace(status=403, reason="x"), "missing access")
-+        self.sent.append(view)
-+
-+
-+def slash_answer(svc, db, q):
-+    it = Interaction()
-+    run(svc.on_slash(it, q))
-+    return asks(db)[-1], it
-+
-+
-+def share(svc, aid, channel, user=ASKER):
-+    it = Interaction(user)
-+    it.channel = channel
-+    it.user.display_name = "Viewer @everyone One"
-+    run(svc.on_component(it, f"{aid}:share"))
-+    return it
-+
-+
-+def buttons(view):
-+    return [c.custom_id for c in view.walk_children() if isinstance(c, discord.ui.Button)]
-+
-+
-+def test_status_reads_not_on_plex():
-+    assert render.STATUS["not_here"] == "Not on Plex"
-+
-+
-+def test_slash_answer_offers_share_dm_answer_does_not(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, it = slash_answer(svc, db, "is Paper Lanterns on Plex?")
-+    assert f"ak:{a['id']}:share" in buttons(it.edits[-1])
-+    msg = message("is Paper Lanterns on Plex?")
-+    run(svc.on_dm(msg))
-+    assert not any(b.endswith(":share") for b in buttons(msg.channel.sent[0].views[-1]))
-+    h, it2 = slash_answer(svc, db, "help")
-+    assert not any(b.endswith(":share") for b in buttons(it2.edits[-1]))          # nothing to share
-+
-+
-+def test_shared_copy_holds_only_public_parts(tmp_path):
-+    from test_ask_answer import LIST_PARSE, SUGGEST
-+    svc, db, rec, _ = service(tmp_path, answers=[LIST_PARSE, SUGGEST], users=[SEERR_USER])
-+    db.conn.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source) VALUES (501, 'o', ?, 'seerr')",
-+                    (ASKER,))
-+    db.conn.commit()
-+    a, _ = slash_answer(svc, db, "what do I need to watch before Reckoning?")
-+    ch = Channel()
-+    it = share(svc, a["id"], ch)
-+    assert it.followed[-1] == "Shared." and len(ch.sent) == 1
-+    t = text_of(ch.sent[0])
-+    assert "shared an answer from `/ask`" in t and "what do I need to watch before Reckoning?" in t
-+    assert "Catching up for **Skyfall Guardians: Reckoning (2026)**" in t and texts.MODEL_LABEL in t
-+    assert "Not on Plex" in t and "TMDB collection" in t
-+    for private in ("Seerr quota", "Request as", "Viewer One", "season", "Watch on Plex", "@everyone"):
-+        assert private not in t.replace("@​everyone", "x"), private
-+    assert not [c for c in ch.sent[0].walk_children() if isinstance(c, (discord.ui.Button, discord.ui.Select))]
-+
-+
-+def test_history_rows_never_shared(tmp_path):
-+    rows = [{"media_type": "movie", "tmdb_id": 1, "title": "Mine", "year": 2001, "source": "history", "status": "available",
-+             "note": None, "shown": 1},
-+            {"media_type": "movie", "tmdb_id": 2, "title": "Pick", "year": 2002, "source": "model", "status": "not_here",
-+             "note": "quiet", "shown": 1},
-+            {"media_type": "movie", "tmdb_id": 3, "title": "Hidden", "year": 2003, "source": "model", "status": "not_here",
-+             "note": None, "shown": 0}]
-+    t = text_of(render.share_view("V", "something for me", rows))
-+    assert "Pick (2002)" in t and "Mine" not in t and "Hidden" not in t
-+
-+
-+def test_share_once_only_by_asker_and_not_after_expiry(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = slash_answer(svc, db, "is Paper Lanterns on Plex?")
-+    ch = Channel()
-+    other = share(svc, a["id"], ch, user=OTHER)
-+    assert other.response.sent[0][0] == texts.NOT_YOURS and ch.sent == []
-+    share(svc, a["id"], ch)
-+    again = share(svc, a["id"], ch)
-+    assert len(ch.sent) == 1 and "already shared" in again.followed[-1]
-+    b, _ = slash_answer(svc, db, "is Quiet Orbit on Plex?")
-+    old = svc.clock
-+    svc.clock = lambda: old() + 31 * 60
-+    late = share(svc, b["id"], ch)
-+    assert late.response.sent[0][0] == texts.EXPIRED and len(ch.sent) == 1
-+
-+
-+def test_share_where_the_bot_cannot_post(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = slash_answer(svc, db, "is Paper Lanterns on Plex?")
-+    it = share(svc, a["id"], Channel(fail=True))
-+    assert it.followed[-1] == "I can't post in this channel."
-+    ch = Channel()
-+    share(svc, a["id"], ch)                                             # the mark was undone: a retry works
-+    assert len(ch.sent) == 1
-+
-+
-+def test_share_with_feature_off_refused(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = slash_answer(svc, db, "is Paper Lanterns on Plex?")
-+    svc.cfg.ask.enabled = False
-+    ch = Channel()
-+    it = share(svc, a["id"], ch)
-+    assert it.response.sent[0][0] == texts.OFF and ch.sent == []
-+
-+
-+def test_share_button_routes_through_the_dynamic_item():
-+    from recommender.console.bot import AskButton
-+    assert AskButton.__discord_ui_compiled_template__.match("ak:42:share")
-+
-+
-+# ---- first-pass additions (tester) ----------------------------------------------------------------------------
-+
-+def stored(title, source="model", status="not_here", note=None, n=1, media_type="movie", year=2020, shown=1):
-+    return {"media_type": media_type, "tmdb_id": n, "title": title, "year": year, "source": source, "status": status,
-+            "note": note, "shown": shown}
-+
-+
-+def test_shared_copy_of_a_lookup_answer(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = slash_answer(svc, db, "is Paper Lanterns on Plex?")
-+    ch = Channel()
-+    it = share(svc, a["id"], ch)
-+    assert it.followed[-1] == "Shared." and len(ch.sent) == 1
-+    t = text_of(ch.sent[0])
-+    assert "Paper Lanterns" in t and "is Paper Lanterns on Plex?" in t
-+    assert "Watch on Plex" not in t and "http" not in t and "Seerr quota" not in t
-+    assert ch.sent[0].timeout is None
-+
-+
-+@pytest.mark.parametrize("status,words", [("pending", "Requested: waiting for approval"), ("approved", "Requested: on its way"),
-+                                          ("blocked", "Not requestable"), ("partial", "On Plex: some seasons"),
-+                                          ("available", "On Plex"), ("not_here", "Not on Plex"),
-+                                          (None, "Status unknown"), ("brand_new_code", "Status unknown")])
-+def test_each_stored_status_reads_in_the_copy(status, words):
-+    t = text_of(render.share_view("V", "q", [stored("Pick", "collection", status), stored("Look", "lookup", status, n=2)]))
-+    assert t.count(words) >= 2 and "Not here" not in t
-+    assert "brand_new_code" not in t and "None" not in t
-+
-+
-+def test_target_line_status_in_copy():
-+    t = text_of(render.share_view("V", "q", [stored("Big One", "target", "pending")]))
-+    assert "Catching up for **Big One (2020)** · Requested: waiting for approval" in t
-+
-+
-+def test_markup_and_mentions_escaped_in_question_name_titles_notes():
-+    q = "<@123456789012345678> @everyone @here <#123456789012345678> **bold** [x](https://evil.example/p) `code` > quote\nline2"
-+    rows = [stored("**T** @everyone https://evil.example", "model", note="see <@123456789012345678> https://a.example/b _x_")]
-+    t = text_of(render.share_view("`Eve` **@here** <@&123456789012345678>", q, rows))
-+    assert "@everyone" not in t.replace("@​everyone", "") and "@here" not in t.replace("@​here", "")
-+    assert "<@1" not in t and "<@&1" not in t
-+    assert "://" not in t.replace(":​//", "")
-+    assert "\\[x](" in t and "\\*\\*bold\\*\\*" in t
-+    assert "line2" in t and "\n> " not in t.split("line2")[0].split("> ", 1)[1]    # one quoted line
-+
-+
-+def test_long_share_stays_within_discord_limits():
-+    long_title = "**" + "Ü_*~|`>" * 40
-+    rows = [stored(long_title, "collection", "available", n=i, note="n " * 300) for i in range(30)] + \
-+           [stored(long_title, "model", "not_here", n=100 + i, note="`" * 500) for i in range(30)] + \
-+           [stored(long_title, "lookup", "pending", n=200 + i) for i in range(30)]
-+    v = render.share_view("N" * 500 + "@everyone", "Q " * 2000 + "@everyone", rows)
-+    parts = [c.content for c in v.walk_children() if isinstance(c, discord.ui.TextDisplay)]
-+    assert parts and all(len(p) <= render.TEXT_MAX for p in parts)
-+    assert sum(map(len, parts)) <= 4000
-+    assert len(list(v.walk_children())) <= 40
-+    assert len(v) <= 40 if hasattr(v, "__len__") else True
-+
-+
-+def test_long_question_and_name_are_cut():
-+    t = text_of(render.share_view("N" * 500, "Q" * 5000, [stored("Pick")]))
-+    assert len(t) < 1000 and "…" in t
-+
-+
-+def test_empty_or_all_hidden_rows_do_not_crash():
-+    v = render.share_view("V", None, [stored("Hid", shown=0), stored("Mine", "history")])
-+    assert "shared an answer" in text_of(v)
-+
-+
-+def test_retried_slash_answer_offers_share_and_shares(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    svc.deps.model = None
-+    first, _ = slash_answer(svc, db, "is Paper Lanterns on Plex?")
-+    it = Interaction()
-+    run(svc.on_component(it, f"{first['id']}:retry"))
-+    second = asks(db)[-1]
-+    assert second["retry_of"] == first["id"] and second["via"] == "slash"
-+    assert f"ak:{second['id']}:share" in buttons(it.edits[-1])
-+    ch = Channel()
-+    assert share(svc, second["id"], ch).followed[-1] == "Shared."
-+    assert len(ch.sent) == 1
-+
-+
-+def test_share_on_a_dm_row_is_refused(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    msg = message("is Paper Lanterns on Plex?")
-+    run(svc.on_dm(msg))
-+    a = asks(db)[-1]
-+    assert a["via"] == "dm"
-+    ch = Channel()                                                      # even with a channel on the interaction
-+    it = share(svc, a["id"], ch)
-+    assert ch.sent == [] and "no channel" in it.response.sent[0][0]
-+    assert not db.conn.execute("SELECT 1 FROM kv WHERE key LIKE 'ask_shared:%'").fetchone()
-+
-+
-+def test_share_without_a_channel_is_refused(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = slash_answer(svc, db, "is Paper Lanterns on Plex?")
-+    it = share(svc, a["id"], None)
-+    assert "no channel" in it.response.sent[0][0]
-+
-+
-+def busy_store(svc, fail_on):
-+    import sqlite3
-+    real = svc.store.write_now
-+    state = {"n": 0}
-+
-+    def write_now(fn, busy_ms=None):
-+        state["n"] += 1
-+        if fail_on(state["n"]):
-+            raise sqlite3.OperationalError("database is locked")
-+        return real(fn, busy_ms)
-+    svc.store.write_now = write_now
-+    return real
-+
-+
-+def test_share_when_the_db_is_busy_posts_nothing_and_a_retry_works(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = slash_answer(svc, db, "is Paper Lanterns on Plex?")
-+    real = busy_store(svc, lambda n: True)
-+    ch = Channel()
-+    it = share(svc, a["id"], ch)
-+    assert ch.sent == [] and "Couldn't share" in it.followed[-1]
-+    assert "locked" not in it.followed[-1]
-+    svc.store.write_now = real
-+    assert share(svc, a["id"], ch).followed[-1] == "Shared." and len(ch.sent) == 1
-+
-+
-+def test_busy_db_while_undoing_the_mark_still_tells_the_asker(tmp_path):
-+    """The post failed and the mark can't be removed (DB busy): the deferred click still gets a reply."""
-+    svc, db, s = setup(tmp_path)
-+    a, _ = slash_answer(svc, db, "is Paper Lanterns on Plex?")
-+    n0 = {"n": 0}
-+    busy_store(svc, lambda n: n >= 2)                                   # 1: the mark; 2: the undo
-+    it = share(svc, a["id"], Channel(fail=True))
-+    assert it.followed, "no reply: the deferred click was left hanging"
-+
-+
-+def test_two_concurrent_share_clicks_post_once(tmp_path):
-+    import asyncio
-+    svc, db, s = setup(tmp_path)
-+    a, _ = slash_answer(svc, db, "is Paper Lanterns on Plex?")
-+    ch = Channel()
-+
-+    async def click():
-+        it = Interaction(ASKER)
-+        it.channel = ch
-+        it.user.display_name = "V"
-+        await svc.on_component(it, f"{a['id']}:share")
-+        return it
-+
-+    async def both():
-+        return await asyncio.gather(click(), click(), click())
-+    its = asyncio.run(both())
-+    assert len(ch.sent) == 1
-+    assert sorted(i.followed[-1] for i in its) == ["Shared.", "You've already shared this answer."] * 1 + \
-+        ["You've already shared this answer."]
-+
-+
-+# --- T16 review fixes ---------------------------------------------------------------------------------------
-+
-+
-+def test_history_only_answer_offers_no_share():
-+    from recommender.ask.answer import Answer, Row
-+    r = Row("movie", 1, "Mine", 2001, None, "history", shown=True)
-+    v = render.answer_view(Answer("recommend", rows=[r], groups=[("On Plex now", [r])]), 7, __import__("datetime").date(2026, 12, 9),
-+                           share=True)
-+    assert not any(b.endswith(":share") for b in buttons(v))
-+
-+
-+def test_forged_share_on_my_requests_refused(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    db.conn.execute("INSERT INTO ask (at, discord_user_id, via, question, kind, outcome, expires_at) VALUES (?, ?, 'slash',"
-+                    " 'my requests', 'my_requests', 'answered', ?)", (svc.clock(), ASKER, svc.clock() + 600))
-+    db.conn.commit()
-+    ch = Channel()
-+    it = share(svc, asks(db)[-1]["id"], ch)
-+    assert it.response.sent[0][0] == texts.SHARE_NOT_THIS and ch.sent == []
-+
-+
-+def test_question_markup_escaped_and_unlinked_in_copy():
-+    q = "@everyone <@123456789012345678> https://evil.example [x](https://evil.example) # big > quote"
-+    t = text_of(render.share_view("V", q, []))
-+    assert "://" not in t and "@everyone" not in t.replace("@​everyone", "") and "<@123" not in t.replace("<@​", "")
-+
-+
-+def test_server_error_says_try_again_and_keeps_retry_possible(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = slash_answer(svc, db, "is Paper Lanterns on Plex?")
-+
-+    class Boom:
-+        sent = []
-+
-+        async def send(self, view=None, **kw):
-+            raise discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
-+    it = share(svc, a["id"], Boom())
-+    assert it.followed[-1] == texts.SHARE_FAILED
-+    ch = Channel()
-+    share(svc, a["id"], ch)
-+    assert len(ch.sent) == 1
-+
-+
-+def test_missing_send_permission_checked_before_any_write(tmp_path):
-+    svc, db, s = setup(tmp_path)
-+    a, _ = slash_answer(svc, db, "is Paper Lanterns on Plex?")
-+    it = Interaction()
-+    it.channel = Channel()
-+    it.user.display_name = "V"
-+    it.app_permissions = SimpleNamespace(send_messages=False, send_messages_in_threads=False)
-+    run(svc.on_component(it, f"{a['id']}:share"))
-+    assert it.response.sent[0][0] == texts.SHARE_FORBIDDEN
-+    assert db.conn.execute("SELECT COUNT(*) FROM kv WHERE key LIKE 'ask_shared:%'").fetchone()[0] == 0
-+
-+
-+def test_copy_has_as_of_footer_and_no_recommend_notes():
-+    rows = [{"media_type": "movie", "tmdb_id": 2, "title": "Pick", "year": 2002, "source": "model", "status": "not_here",
-+             "note": "since you finished Mine", "shown": 1}]
-+    t = text_of(render.share_view("V", "q", rows, kind="recommend", as_of="21:05"))
-+    assert "since you finished" not in t and "Statuses as of 21:05 (Chicago)" in t
-+    t2 = text_of(render.share_view("V", "q", rows, kind="list"))
-+    assert "since you finished" in t2
-+
-+
-+def test_shared_marks_pruned_with_their_question(tmp_path):
-+    from recommender.ask import store as st
-+    from recommender.db import DB
-+    from recommender.feedback.store import FeedbackStore
-+    db = DB(tmp_path / "e.db")
-+    fs = FeedbackStore(db)
-+    import time
-+    old = time.time() - 40 * 86400
-+    aid = db.conn.execute("INSERT INTO ask (at, discord_user_id, via, outcome) VALUES (?, ?, 'slash', 'answered')",
-+                          (old, ASKER)).lastrowid
-+    db.conn.execute("INSERT INTO kv (key, value) VALUES (?, '1')", (f"ask_shared:{aid}",))
-+    db.conn.commit()
-+    fs.write_now(lambda c: st.prune(c, time.time()))
-+    assert db.conn.execute("SELECT COUNT(*) FROM kv WHERE key LIKE 'ask_shared:%'").fetchone()[0] == 0
++from recommender.config import Ask
++
++
++def test_list_is_deep_unique_short_and_free_of_internals():
++    L = texts.LOADING
++    assert len(L) >= 150 and len(set(L)) == len(L)
++    assert all(0 < len(x) <= 60 and x.endswith("…") for x in L)
++    for word in ("model", "wake", "llm", "gpu", "server is", "loading the model", "desktop"):
++        assert not any(word in x.lower() for x in L), word
++
++
++def test_repeats_are_rare():
++    rng = random.Random(7)
++    picks = [texts.ack_text(rng) for _ in range(20)]
++    assert len(set(picks)) >= 18                       # 20 questions in a row: at most a couple of repeats
++
++
++def test_ack_view_uses_a_loading_line():
++    seen = set()
++    for _ in range(30):
++        v = render.ack_view()
++        t = "\n".join(c.content for c in v.walk_children() if isinstance(c, discord.ui.TextDisplay))
++        assert t.startswith("🎬 ") and t.removeprefix("🎬 ") in texts.LOADING
++        seen.add(t)
++    assert len(seen) > 1
++
++
++def test_dm_hint_switch_defaults_off():
++    assert Ask().dm_hint is False
+diff --git a/tests/test_ask_render.py b/tests/test_ask_render.py
+index 9f26a30..62f5db9 100644
+--- a/tests/test_ask_render.py
++++ b/tests/test_ask_render.py
+@@ -170,7 +170,7 @@ def test_results_tv_seasons_and_quota_after():
+ 
+ def test_ack_view_is_components_v2():
+     v = R.ack_view()
+-    assert isinstance(v, discord.ui.LayoutView) and texts_of(v) == [texts.ACK]
++    assert isinstance(v, discord.ui.LayoutView) and texts_of(v)[0].removeprefix("🎬 ") in texts.LOADING
+     assert v.has_components_v2()
+ 
+ 

@@ -234,6 +234,7 @@ class Ask(BaseModel):
     max_titles: int = Field(10, ge=1, le=10)                 # titles shown per answer (A4.1)
     new_title_days: int = Field(365, ge=0, le=3650)          # "new or not out yet" warning (A3.6)
     question_days: int = Field(30, ge=1, le=30)              # question text kept (A9.2)
+    dm_hint: bool = False                                    # T19: the one-line ask-bot pointer on post-watch DMs
     # The stale sweep (ask.store.STALE_S, 600 s) counts from the claim. A question's deadline is timeout_s from receipt,
     # including the wait for a concurrency slot, so claim to finish stays under 600 s as long as the DB waits around
     # it (at most 30 s each) do: timeout_s is capped at 180 s for that margin.

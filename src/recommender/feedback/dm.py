@@ -51,6 +51,8 @@ from .watch import ROW_SPECIFIC_STATUS
 log = logging.getLogger(__name__)
 
 ANSWERS = {"loved": "Loved it", "ok": "It was OK", "not_for_me": "Not for me"}
+ASK_HINT = "-# You can also ask me about films and shows: DM me `help`, or use `/ask` in the server."
+ASK_HINT_KEY = "ask_dm_hint:"          # + Discord id: the hint was shown to this person
 POSTER_BASE = "https://image.tmdb.org/t/p/w342"
 NOT_YOURS = "This message isn't for you."
 
@@ -72,6 +74,7 @@ class Content:
     plex_name: str | None
     first_contact: bool
     poster_url: str | None = None
+    ask_hint: bool = False             # discord-ask T19: a one-line pointer to the ask bot, once per person
 
 
 def _safe(text: str) -> str:
@@ -86,7 +89,9 @@ def prompt_text(c: Content) -> str:
     if c.first_contact:
         intro = (f"Hi! This is the twosclub server's recommender. This message is about the Plex account "
                  f"**{_safe(c.plex_name or '?')}**. If that isn't you, tap **Not me** and we'll stop.")
-        return intro + "\n\n" + line
+        line = intro + "\n\n" + line
+    if c.ask_hint:
+        line += "\n\n" + ASK_HINT
     return line
 
 
@@ -232,6 +237,7 @@ class DmService:
             return
         prompt_id, first = claim
         content.prompt_id, content.first_contact = prompt_id, first
+        content.ask_hint = await asyncio.to_thread(self._ask_hint_due, discord_id)
         client = self.holder.ready_client()
         try:
             if client is None:
@@ -267,7 +273,26 @@ class DmService:
             " WHERE id = ? AND status = 'sending'", (sent_at, str(msg.channel.id), str(msg.id), expires, prompt_id)))
         if not res.saved:
             log.error("dm: prompt %d was delivered but couldn't be recorded as sent (stays 'sending')", prompt_id)
+        if content.ask_hint:                         # read back on the next DM: written now, never queued
+            try:
+                await asyncio.to_thread(self.store.write_now, lambda c: c.execute(
+                    "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING",
+                    (ASK_HINT_KEY + str(discord_id), str(sent_at))), 1000)
+            except Exception as e:                   # noqa: BLE001 - a hint may show twice; a DM pass never fails for it
+                log.warning("dm: prompt %d's ask hint not recorded (%s)", prompt_id, type(e).__name__)
         rep.sent += 1
+
+    def _ask_hint_due(self, discord_id: str) -> bool:
+        """`ask.dm_hint` is on, the ask bot is on and open to everyone (an empty access list), and this person hasn't
+        seen the hint. Off by default, so the bot can open silently before it's announced."""
+        ask = getattr(self.cfg, "ask", None)
+        if ask is None or not ask.enabled or not ask.dm_hint or ask.allow_discord_ids or not self.cfg.discord.guild_id:
+            return False
+        try:
+            return self.db.conn.execute("SELECT 1 FROM kv WHERE key = ?",
+                                        (ASK_HINT_KEY + str(discord_id),)).fetchone() is None
+        except Exception:                      # noqa: BLE001 - a hint isn't worth a failed DM
+            return False
 
     def _claim(self, c: sqlite3.Connection, ev: Event, discord_id: str, now: float,
                has_name: bool = True) -> tuple[int, bool] | str | None:

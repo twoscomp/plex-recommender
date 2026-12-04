@@ -430,6 +430,66 @@ async def ask_commands(token: str, guild_id: str, action: str, client_factory=No
         await client.close()
 
 
+def cmd_announce(args) -> int:
+    """discord-ask T18: post a one-off message (stdin) as the bot in a channel, optionally pinned. The channel id is
+    given at run time and never stored. Nobody is mentioned (allowed_mentions none)."""
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+    load_dotenv()
+    secrets = ConsoleSecrets.from_env()
+    text = sys.stdin.read().strip()
+    if not text:
+        print("nothing to post: give the message on stdin", file=sys.stderr)
+        return 2
+    if len(text) > 2000:
+        print(f"the message is {len(text)} characters; Discord's limit is 2000", file=sys.stderr)
+        return 2
+    if args.dry_run:
+        print(text)
+        print(f"\n({len(text)} characters; not posted)")
+        return 0
+    if not secrets.discord_bot_token or not str(args.channel).strip().isdigit():
+        print("needs DISCORD_BOT_TOKEN and --channel <id>", file=sys.stderr)
+        return 2
+    import asyncio
+    return asyncio.run(announce(secrets.discord_bot_token, args.channel, text, pin=args.pin))
+
+
+async def announce(token: str, channel_id: str, text: str, *, pin: bool = False, client_factory=None) -> int:
+    import discord
+    client = (client_factory or (lambda: discord.Client(intents=discord.Intents.default(),
+                                                        allowed_mentions=discord.AllowedMentions.none())))()
+    try:
+        await client.login(token)
+        channel = await client.fetch_channel(int(channel_id))
+        if not hasattr(channel, "send"):
+            print("that channel can't take messages (a category or forum?): pick a text channel", file=sys.stderr)
+            return 1
+        msg = await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+        print("posted")
+        if pin:
+            try:
+                await msg.pin()
+                print("pinned")
+            except discord.Forbidden:
+                print("posted but not pinned: the bot needs Manage Messages (or Pin Messages) there", file=sys.stderr)
+                return 1
+        return 0
+    except discord.Forbidden:
+        print("Discord refused (403): the bot needs View Channel and Send Messages in that channel", file=sys.stderr)
+        return 1
+    except discord.NotFound:
+        print("no such channel (or the bot can't see it)", file=sys.stderr)
+        return 1
+    except discord.LoginFailure:
+        print("Discord refused the bot token", file=sys.stderr)
+        return 1
+    except discord.HTTPException as e:
+        print(f"Discord error {getattr(e, 'status', '?')}: nothing was posted", file=sys.stderr)
+        return 1
+    finally:
+        await client.close()
+
+
 def cmd_archive_prune(args) -> int:
     """Drop archived responses of runs older than N days (and bodies nothing references any more)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
@@ -591,6 +651,11 @@ def main(argv=None) -> int:
     g.add_argument("--sync", action="store_true", help="register /ask in the guild (once, at deploy)")
     g.add_argument("--remove", action="store_true", help="remove /ask from the guild")
     ac.set_defaults(fn=cmd_ask_commands)
+    an = sub.add_parser("announce", help="discord-ask: post stdin as the bot in a channel, e.g. --channel ID --pin")
+    an.add_argument("--channel", required=False, default="", help="the channel id (never stored)")
+    an.add_argument("--pin", action="store_true", help="pin the message after posting")
+    an.add_argument("--dry-run", action="store_true", help="print the message and its length, post nothing")
+    an.set_defaults(fn=cmd_announce)
     t = sub.add_parser("topoff", help="one-time fill of each collection, e.g. --to movie=10 tv=10")
     t.add_argument("--to", nargs="+", required=True, metavar="LANE=N")
     t.add_argument("--dry-run", action="store_true")

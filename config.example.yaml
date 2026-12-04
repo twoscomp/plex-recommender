@@ -66,3 +66,4 @@ ask:                        # console only: questions to the bot by DM and /ask,
   max_titles: 10            # titles shown per answer (at most 10)
   new_title_days: 365       # warn that the model may know little about a film this new
   question_days: 30         # question text kept for the owner's /ask page (at most 30)
+  dm_hint: false            # a one-line pointer to the bot on each linked viewer's next post-watch DM (once each)

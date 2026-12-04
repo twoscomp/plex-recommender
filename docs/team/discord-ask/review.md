@@ -175,3 +175,7 @@ Carried forward (tasks.md): the T13 page labels the new reasons and counts rows 
 
 "is Severence on Plex?" showed five old films named Severance and cut the 2022 show: `exact_matches` kept the 5 oldest exact matches. Fixed: ranked by TMDB popularity (the 2022 show 47.6, films ≤ 3.0 live), the top 5 shown most popular first, the rest counted.
 **First pass: PASS** (reviewer, Opus) with minors: the test couldn't tell popularity from newest-first; NaN unguarded; the plan line. Fixed. Tester: the NaN case (failing test). Fixed. **Re-check: PASS.**
+
+## T18–T20: announcement command, DM pointer, loading lines (2026-12-04)
+
+**First pass: PASS** (reviewer, Opus) with minors: hint mark queued (read-back state belongs in write_now); the wait expectation dropped (owner then overruled: fun lines only); four loading lines swapped (sounded broken, "downloading" before Confirm, "waking" echo); announce tracebacks on LoginFailure/HTTPException/non-text channels. Tester: PASS, no source bugs; noted the hint is dropped on re-render (accepted as intended) and a possible duplicate hint when the mark is busy (accepted: the safe direction). All fixed. **Re-check: PASS**; its two minors (pin `== 0` on re-render; PEP 8 blank lines) and the duplicate announce test fixed.
