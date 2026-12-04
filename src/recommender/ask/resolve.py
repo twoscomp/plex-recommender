@@ -8,7 +8,7 @@
   "closest" result: an invented title is never corrected into a real, similar one (A3.1). Adult entries are
   dropped (A3.7).
 - `exact_matches(query)`: a typed title looked up with no model (status and "request X" questions): the exact
-  normalised matches across movies and shows, at most 5, in release order.
+  normalised matches across movies and shows, at most 5, the most popular on TMDB first.
 - `target_facts`, `collection`, `collection_by_name`, `catch_up_parts`, `franchise_parts`: the target title's TMDB
   facts and its collection (A3.3, A3.6).
 
@@ -20,6 +20,7 @@ JSON) raises `Unavailable` (A7.6), status-only. A 400/404/422 about one title dr
 from __future__ import annotations
 
 import datetime as dt
+import math
 import threading
 import time
 import unicodedata
@@ -202,19 +203,22 @@ class Resolver:
             return list(pool.map(lambda i: self.resolve(*i), items))
 
     def exact_matches(self, query: str, media_type: str | None = None) -> tuple[list[Title], int]:
-        """(the first MAX_LOOKUP exact matches in release order, how many there were in all), so an answer can say
-        how many it left out."""
+        """(the MAX_LOOKUP most popular exact matches, most popular first; how many there were in all), so an answer
+        can say how many it left out. Popularity is TMDB's own (the order its search uses): "Severance" means the
+        2022 show, not the five older films of that name (T17, found in the live smoke test)."""
         name = norm(query)
         if not name:
             return [], 0
-        out: dict[tuple[str, int], Title] = {}
+        out: dict[tuple[str, int], tuple[float, Title]] = {}
         for mt in ([media_type] if media_type in ("movie", "tv") else ["movie", "tv"]):
             for r in self._search(mt, query, None):
                 if name in _names(r):
                     t = _title(r, mt)
-                    out[(mt, t.tmdb_id)] = t
-        found = sorted(out.values(), key=_release_key)
-        return found[:MAX_LOOKUP], len(found)
+                    pop = r.get("popularity")
+                    ok = isinstance(pop, (int, float)) and not isinstance(pop, bool) and math.isfinite(pop)
+                    out[(mt, t.tmdb_id)] = (float(pop) if ok else 0.0, t)   # NaN would make the order arbitrary
+        ranked = sorted(out.values(), key=lambda pt: (-pt[0], _release_key(pt[1])))
+        return [t for _, t in ranked[:MAX_LOOKUP]], len(ranked)
 
     # --- targets and collections ------------------------------------------------------------------------
     def target_facts(self, t: Title) -> Target | None:

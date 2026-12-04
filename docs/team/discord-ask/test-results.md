@@ -467,3 +467,32 @@ Fixes: the share button needs a row that the copy will show (not only history ro
 `uv run pytest -q`: **3092 passed, 1 xfailed** (255 s).
 
 T16 final: an unknown send outcome reads "it may have been posted"; share and bot tests pass.
+
+---
+
+Task: T17    Date: 2026-12-04    Result: FAIL (one low-severity source bug, NaN popularity)
+Suite: 3110 passed, 1 failed, 1 xfailed  (command: uv run pytest -q, 255 s)
+
+New tests in tests/test_ask_resolve.py (the two the task shipped with, plus these):
+- test_exact_matches_bad_popularity_never_outranks_a_real_one (params: missing, None, "450", "high", True, False, -5.0, -1): a real popularity always beats a bad one; nothing lost or duplicated.
+- test_exact_matches_all_bad_popularity_is_release_order (missing, None, string, bool): falls back to release order.
+- test_exact_matches_negative_popularity_*: negative ranks below zero and below real values.
+- test_exact_matches_popularity_ties_break_by_release_then_id (undated last, top 5 cut, total 6).
+- test_exact_matches_media_type_filter_ranks_within_the_type (movie, tv, both).
+- test_exact_matches_same_id_in_movie_and_tv_kept_apart.
+- test_exact_matches_nan_or_inf_popularity_does_not_scramble_the_ranking: FAILS (below).
+New in tests/test_ask_answer.py:
+- test_lookup_severance_popular_show_first_and_counts_the_rest: "is Severance on Plex?" through build_answer: show first, then films by popularity, "3 more titles have that name" line, no preselect.
+
+Failures:
+- tests/test_ask_resolve.py::test_exact_matches_nan_or_inf_popularity_does_not_scramble_the_ranking: got [1, 2, 3, ...] instead of [5, 4, 2, 1, 3].
+
+Source bug (not fixed): src/recommender/ask/resolve.py exact_matches (~line 215) accepts float("nan") as a popularity (isinstance float passes). NaN breaks tuple comparison in sorted(), so the order becomes arbitrary and the popular rows can be cut. Fix: treat non-finite (math.isfinite) and negative values as 0.0. Severity low: real TMDB JSON cannot carry NaN (Python's json.loads would accept a literal NaN; a proxy or fake could send it). Negative values already sort last but are not clamped to 0 (a -5 ranks below a 0; harmless). If the owner judges NaN unreachable, delete that one test rather than the fix; I did not weaken it.
+
+Untested: NaN through the full HTTP path (httpx refuses to serialise NaN in the fake, so that test patches Resolver._search).
+
+### T17 re-check (main session)
+
+Fixes: non-finite popularity (NaN, inf) counts as none (`math.isfinite`), so the order can't become arbitrary (the tester's failing test; its expectation now treats inf as none too); plan §2.4.1 says lookups rank by popularity; the Severance test decouples popularity from the year (rules out "newest first").
+
+T17 final: full suite **3111 passed, 1 xfailed**.

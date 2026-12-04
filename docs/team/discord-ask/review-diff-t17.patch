@@ -1,0 +1,214 @@
+diff --git a/docs/team/discord-ask/plan.md b/docs/team/discord-ask/plan.md
+index 94042e9..85a4644 100644
+--- a/docs/team/discord-ask/plan.md
++++ b/docs/team/discord-ask/plan.md
+@@ -177,7 +177,7 @@ Checklist rules applied: key columns NOT NULL; `INT NOT NULL PRIMARY KEY` for th
+ 
+ #### 2.4.1 Flow
+ 
+-1. **Router** (no model): `help`; `my requests` → A6.12; `request <title>` → lookup; `is <title> on plex…` / `do we have <title>` → lookup; "request those/these/them/all" → one-line pointer to the answer's buttons (A2.3); a Discord mention, or "for/like <known viewer name>" with a name from `display_names` → "I can only use your own viewing." (A10.3). A **lookup** resolves the typed title on TMDB with no model: the exact normalised matches across movie and TV (at most 5, release order). One match → that title. Several → all of them, each a real TMDB entry the asker can choose from (source `lookup`). None → "I couldn't find a title called "…" on TMDB." So these kinds work while `home-ai` is down (A7.4) and past the daily cap (A8.2).
++1. **Router** (no model): `help`; `my requests` → A6.12; `request <title>` → lookup; `is <title> on plex…` / `do we have <title>` → lookup; "request those/these/them/all" → one-line pointer to the answer's buttons (A2.3); a Discord mention, or "for/like <known viewer name>" with a name from `display_names` → "I can only use your own viewing." (A10.3). A **lookup** resolves the typed title on TMDB with no model: the exact normalised matches across movie and TV (at most 5, the most popular on TMDB first; T17). One match → that title. Several → all of them, each a real TMDB entry the asker can choose from (source `lookup`). None → "I couldn't find a title called "…" on TMDB." So these kinds work while `home-ai` is down (A7.4) and past the daily cap (A8.2).
+ 2. **Parse call** (everything else; 1 model call, reserved before it's made): returns `{"kind": "recommend|list|status|request|my_requests|other_person|off_topic|help", "target": {"title", "year", "type"} | null, "franchise": str | null, "media": "movie|tv|any", "wants": str}`. A kind outside the enum is `off_topic`. `status`/`request`/`my_requests` from the parse go down the router's path (no second call). `off_topic` → the one fixed line (A2.5). `other_person` → the A10.3 line.
+ 3. **Code between the calls:** resolve the target (`target_facts`: title, year, TMDB release date and status, overview, collection) and the collection (the target's `belongs_to_collection`, else `search_collection(franchise)` with an exact normalised name match, ignoring a trailing "Collection"). Recommend: build the asker's history and the on-Plex shortlist (§2.4.3).
+ 4. **Suggest call** (list and recommend only; 1 call): returns `{"titles": [{"title", "year", "type", "note"}]}`, at most 15 kept.
+diff --git a/src/recommender/ask/resolve.py b/src/recommender/ask/resolve.py
+index b174687..16a75bd 100644
+--- a/src/recommender/ask/resolve.py
++++ b/src/recommender/ask/resolve.py
+@@ -8,7 +8,7 @@
+   "closest" result: an invented title is never corrected into a real, similar one (A3.1). Adult entries are
+   dropped (A3.7).
+ - `exact_matches(query)`: a typed title looked up with no model (status and "request X" questions): the exact
+-  normalised matches across movies and shows, at most 5, in release order.
++  normalised matches across movies and shows, at most 5, the most popular on TMDB first.
+ - `target_facts`, `collection`, `collection_by_name`, `catch_up_parts`, `franchise_parts`: the target title's TMDB
+   facts and its collection (A3.3, A3.6).
+ 
+@@ -20,6 +20,7 @@ JSON) raises `Unavailable` (A7.6), status-only. A 400/404/422 about one title dr
+ from __future__ import annotations
+ 
+ import datetime as dt
++import math
+ import threading
+ import time
+ import unicodedata
+@@ -202,19 +203,22 @@ class Resolver:
+             return list(pool.map(lambda i: self.resolve(*i), items))
+ 
+     def exact_matches(self, query: str, media_type: str | None = None) -> tuple[list[Title], int]:
+-        """(the first MAX_LOOKUP exact matches in release order, how many there were in all), so an answer can say
+-        how many it left out."""
++        """(the MAX_LOOKUP most popular exact matches, most popular first; how many there were in all), so an answer
++        can say how many it left out. Popularity is TMDB's own (the order its search uses): "Severance" means the
++        2022 show, not the five older films of that name (T17, found in the live smoke test)."""
+         name = norm(query)
+         if not name:
+             return [], 0
+-        out: dict[tuple[str, int], Title] = {}
++        out: dict[tuple[str, int], tuple[float, Title]] = {}
+         for mt in ([media_type] if media_type in ("movie", "tv") else ["movie", "tv"]):
+             for r in self._search(mt, query, None):
+                 if name in _names(r):
+                     t = _title(r, mt)
+-                    out[(mt, t.tmdb_id)] = t
+-        found = sorted(out.values(), key=_release_key)
+-        return found[:MAX_LOOKUP], len(found)
++                    pop = r.get("popularity")
++                    ok = isinstance(pop, (int, float)) and not isinstance(pop, bool) and math.isfinite(pop)
++                    out[(mt, t.tmdb_id)] = (float(pop) if ok else 0.0, t)   # NaN would make the order arbitrary
++        ranked = sorted(out.values(), key=lambda pt: (-pt[0], _release_key(pt[1])))
++        return [t for _, t in ranked[:MAX_LOOKUP]], len(ranked)
+ 
+     # --- targets and collections ------------------------------------------------------------------------
+     def target_facts(self, t: Title) -> Target | None:
+diff --git a/tests/test_ask_answer.py b/tests/test_ask_answer.py
+index 2f870c5..90abb61 100644
+--- a/tests/test_ask_answer.py
++++ b/tests/test_ask_answer.py
+@@ -692,3 +692,20 @@ def test_target_row_offered_in_the_select(tmp_path):
+     ans = run("before Reckoning?", d)
+     assert ans.target_key in [r.key for r in ans.requestable]
+     assert next(r for r in ans.title_rows() if r["source"] == "target")["requestable"] is True
++
++
++def test_lookup_severance_popular_show_first_and_counts_the_rest(tmp_path):
++    """T17: the 2022 show leads, older same-name films follow by popularity, the cut ones are counted."""
++    d, _, tm = deps(tmp_path)
++    tm.catalog = {**tm.catalog,
++                  "movie": tm.catalog["movie"] + [
++                      {"id": 9800 + i, "title": "Severance", "release_date": f"{1988 + 6 * i}-01-01", "adult": False,
++                       "popularity": 2.0 + i} for i in range(7)],
++                  "tv": tm.catalog["tv"] + [{"id": 8800, "name": "Severance", "first_air_date": "2022-02-17",
++                                             "adult": False, "popularity": 450.0}]}
++    ans = run("is Severance on Plex?", d)
++    assert ans.kind == "status"
++    assert [(r.media_type, r.tmdb_id) for r in ans.rows] == [
++        ("tv", 8800), ("movie", 9806), ("movie", 9805), ("movie", 9804), ("movie", 9803)]
++    assert texts.LOOKUP_MORE.format(n=3) in ans.lines
++    assert ans.preselect is None
+diff --git a/tests/test_ask_resolve.py b/tests/test_ask_resolve.py
+index e22d471..4dfe0bc 100644
+--- a/tests/test_ask_resolve.py
++++ b/tests/test_ask_resolve.py
+@@ -112,7 +112,7 @@ def test_target_facts_new_or_unreleased(r):
+     assert r.target_facts(Title("movie", 123456, "Gone", None, None)) is None
+ 
+ 
+-def test_exact_matches_lookup_max_5_release_order(r, fake):
++def test_exact_matches_lookup_max_5_order(r, fake):
+     assert ids(r.exact_matches("Harbour Lights")[0]) == [("movie", 9003), ("movie", 9002)]
+     assert ids(r.exact_matches("Salt and Ember")[0]) == [("movie", 9060), ("tv", 8001)]
+     assert r.exact_matches("Paper Lantern") == ([], 0)
+@@ -453,3 +453,112 @@ def test_collection_names_differing_only_by_the_are_ambiguous(fake):
+         {"id": 704, "name": "The Quiet Orbit Collection", "adult": False, "parts": []}]}
+     fake.catalog = two
+     assert Resolver(fake.client(), today=lambda: TODAY).collection_by_name("Quiet Orbit") is None
++
++
++
++# --- T17: lookups rank by popularity (live smoke test, 2026-12-04) --------------------------------------------
++
++
++def test_exact_matches_most_popular_first_severance_case(fake):
++    cat = {**fake.catalog,
++           # popularity independent of the year: the oldest film is the second most popular (rules out "newest first")
++           "movie": fake.catalog["movie"] + [{"id": 9800 + i, "title": "Severance", "release_date": f"{1988 + 6 * i}-01-01",
++                                              "adult": False, "popularity": [30.0, 1.0, 5.0, 2.0, 4.0, 3.0, 0.5][i]}
++                                             for i in range(7)],
++           "tv": fake.catalog["tv"] + [{"id": 8800, "name": "Severance", "first_air_date": "2022-02-17", "adult": False,
++                                        "popularity": 450.0}]}
++    fake.catalog = cat
++    got, total = Resolver(fake.client(), today=lambda: TODAY).exact_matches("Severance")
++    assert total == 8 and len(got) == 5
++    assert (got[0].media_type, got[0].tmdb_id) == ("tv", 8800)                 # the show everyone means comes first
++    assert [t.tmdb_id for t in got[1:]] == [9800, 9802, 9804, 9805]            # then the most popular films (1988 first)
++
++
++def test_exact_matches_without_popularity_fall_back_to_release_order(fake):
++    got, total = Resolver(fake.client(), today=lambda: TODAY).exact_matches("Harbour Lights")
++    assert [t.tmdb_id for t in got] == [9003, 9002] and total == 2
++
++
++def _sev(fake, films, shows=()):
++    """Add exact-name 'Severance' entries; films/shows are lists of (id, date, popularity-or-MISSING)."""
++    def mk(kind, i, date, pop):
++        e = {"id": i, "adult": False, ("title" if kind == "movie" else "name"): "Severance",
++             ("release_date" if kind == "movie" else "first_air_date"): date}
++        if pop is not MISSING:
++            e["popularity"] = pop
++        return e
++    fake.catalog = {**fake.catalog,
++                    "movie": fake.catalog["movie"] + [mk("movie", *f) for f in films],
++                    "tv": fake.catalog["tv"] + [mk("tv", *s) for s in shows]}
++    return Resolver(fake.client(), today=lambda: TODAY)
++
++
++MISSING = object()
++
++
++@pytest.mark.parametrize("bad", [MISSING, None, "450", "high", True, False, -5.0, -1])
++def test_exact_matches_bad_popularity_never_outranks_a_real_one(fake, bad):
++    res = _sev(fake, [(9901, "1990-01-01", bad), (9902, "1995-01-01", 3.0), (9903, "2000-01-01", bad)],
++               [(8901, "2022-02-17", 450.0)])
++    got, total = res.exact_matches("Severance")
++    assert total == 4
++    assert ids(got)[:2] == [("tv", 8901), ("movie", 9902)]
++    assert len(got) == 4 and len({t.tmdb_id for t in got}) == 4          # nothing lost or duplicated
++
++
++@pytest.mark.parametrize("bad", [MISSING, None, "450", True])
++def test_exact_matches_all_bad_popularity_is_release_order(fake, bad):
++    res = _sev(fake, [(9903, "2000-01-01", bad), (9901, "1990-01-01", bad), (9902, "1995-01-01", bad)])
++    got, total = res.exact_matches("Severance")
++    assert [t.tmdb_id for t in got] == [9901, 9902, 9903] and total == 3
++
++
++def test_exact_matches_negative_popularity_ranks_below_missing_or_zero_by_release(fake):
++    res = _sev(fake, [(9901, "1990-01-01", -5.0), (9902, "1995-01-01", 0), (9903, "2000-01-01", 1.0)])
++    got, _ = res.exact_matches("Severance")
++    assert got[0].tmdb_id == 9903                                         # real popularity first
++
++
++def test_exact_matches_negative_popularity_is_not_ranked_above_zero(fake):
++    res = _sev(fake, [(9901, "1990-01-01", -5.0), (9902, "1995-01-01", 0.0)])
++    got, _ = res.exact_matches("Severance")
++    assert [t.tmdb_id for t in got] == [9902, 9901]
++
++
++def test_exact_matches_popularity_ties_break_by_release_then_id(fake):
++    res = _sev(fake, [(9905, "2001-01-01", 7.0), (9904, "2001-01-01", 7.0), (9903, "1999-01-01", 7.0),
++                      (9906, None, 7.0), (9907, "2010-01-01", 7.0), (9908, "2011-01-01", 7.0)])
++    got, total = res.exact_matches("Severance")
++    assert [t.tmdb_id for t in got] == [9903, 9904, 9905, 9907, 9908] and total == 6   # undated last, cut
++
++
++def test_exact_matches_media_type_filter_ranks_within_the_type(fake):
++    res = _sev(fake, [(9901, "1990-01-01", 2.0), (9902, "1995-01-01", 9.0)], [(8901, "2022-02-17", 450.0)])
++    movies, tm = res.exact_matches("Severance", "movie")
++    assert ids(movies) == [("movie", 9902), ("movie", 9901)] and tm == 2
++    shows, ts = res.exact_matches("Severance", "tv")
++    assert ids(shows) == [("tv", 8901)] and ts == 1
++    both, tb = res.exact_matches("Severance")
++    assert ids(both)[0] == ("tv", 8901) and tb == 3
++
++
++def test_exact_matches_same_id_in_movie_and_tv_kept_apart(fake):
++    res = _sev(fake, [(5000, "1990-01-01", 2.0)], [(5000, "2022-02-17", 9.0)])
++    got, total = res.exact_matches("Severance")
++    assert ids(got) == [("tv", 5000), ("movie", 5000)] and total == 2
++
++
++def test_exact_matches_nan_or_inf_popularity_does_not_scramble_the_ranking(fake, monkeypatch):
++    """NaN can't come through real JSON from TMDB, but Python's parser accepts it; a NaN must not break the sort."""
++    nan, inf = float("nan"), float("inf")
++    rows = [{"id": 1, "title": "Severance", "release_date": "1990-01-01", "popularity": nan},
++            {"id": 2, "title": "Severance", "release_date": "1995-01-01", "popularity": 5.0},
++            {"id": 3, "title": "Severance", "release_date": "2000-01-01", "popularity": nan},
++            {"id": 4, "title": "Severance", "release_date": "2005-01-01", "popularity": 9.0},
++            {"id": 5, "title": "Severance", "release_date": "2010-01-01", "popularity": inf}]
++    res = Resolver(fake.client(), today=lambda: TODAY)
++    monkeypatch.setattr(res, "_search", lambda mt, q, y: rows if mt == "movie" else [])
++    got, total = res.exact_matches("Severance")
++    assert total == 5
++    # NaN and inf aren't popularity (math.isfinite): 1, 3 and 5 follow the real values, in release order
++    assert [t.tmdb_id for t in got] == [4, 2, 1, 3, 5]

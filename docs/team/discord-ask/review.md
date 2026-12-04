@@ -170,3 +170,8 @@ Carried forward (tasks.md): the T13 page labels the new reasons and counts rows 
 
 **First pass: PASS** (reviewer, Opus) with minors: statuses in the copy could be stale (footer "as of"); the button on history-only answers; an unguarded undo; every send error read "can't post here" (and a timeout undid the mark); no server-side kind check (a forged share on "my requests"); notes on shared recommendations could reveal viewing; replies outside texts.py. All fixed. Tester: the unguarded undo (failing test). Fixed. My edit dropped the Wrong? handler; the suite caught it; restored.
 **Re-check: PASS** (note: an unknown send outcome now says it may have posted).
+
+## T17: lookups rank by popularity (live smoke test, 2026-12-04)
+
+"is Severence on Plex?" showed five old films named Severance and cut the 2022 show: `exact_matches` kept the 5 oldest exact matches. Fixed: ranked by TMDB popularity (the 2022 show 47.6, films ≤ 3.0 live), the top 5 shown most popular first, the rest counted.
+**First pass: PASS** (reviewer, Opus) with minors: the test couldn't tell popularity from newest-first; NaN unguarded; the plan line. Fixed. Tester: the NaN case (failing test). Fixed. **Re-check: PASS.**

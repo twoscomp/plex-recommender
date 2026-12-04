@@ -692,3 +692,20 @@ def test_target_row_offered_in_the_select(tmp_path):
     ans = run("before Reckoning?", d)
     assert ans.target_key in [r.key for r in ans.requestable]
     assert next(r for r in ans.title_rows() if r["source"] == "target")["requestable"] is True
+
+
+def test_lookup_severance_popular_show_first_and_counts_the_rest(tmp_path):
+    """T17: the 2022 show leads, older same-name films follow by popularity, the cut ones are counted."""
+    d, _, tm = deps(tmp_path)
+    tm.catalog = {**tm.catalog,
+                  "movie": tm.catalog["movie"] + [
+                      {"id": 9800 + i, "title": "Severance", "release_date": f"{1988 + 6 * i}-01-01", "adult": False,
+                       "popularity": 2.0 + i} for i in range(7)],
+                  "tv": tm.catalog["tv"] + [{"id": 8800, "name": "Severance", "first_air_date": "2022-02-17",
+                                             "adult": False, "popularity": 450.0}]}
+    ans = run("is Severance on Plex?", d)
+    assert ans.kind == "status"
+    assert [(r.media_type, r.tmdb_id) for r in ans.rows] == [
+        ("tv", 8800), ("movie", 9806), ("movie", 9805), ("movie", 9804), ("movie", 9803)]
+    assert texts.LOOKUP_MORE.format(n=3) in ans.lines
+    assert ans.preselect is None

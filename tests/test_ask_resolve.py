@@ -112,7 +112,7 @@ def test_target_facts_new_or_unreleased(r):
     assert r.target_facts(Title("movie", 123456, "Gone", None, None)) is None
 
 
-def test_exact_matches_lookup_max_5_release_order(r, fake):
+def test_exact_matches_lookup_max_5_order(r, fake):
     assert ids(r.exact_matches("Harbour Lights")[0]) == [("movie", 9003), ("movie", 9002)]
     assert ids(r.exact_matches("Salt and Ember")[0]) == [("movie", 9060), ("tv", 8001)]
     assert r.exact_matches("Paper Lantern") == ([], 0)
@@ -453,3 +453,112 @@ def test_collection_names_differing_only_by_the_are_ambiguous(fake):
         {"id": 704, "name": "The Quiet Orbit Collection", "adult": False, "parts": []}]}
     fake.catalog = two
     assert Resolver(fake.client(), today=lambda: TODAY).collection_by_name("Quiet Orbit") is None
+
+
+
+# --- T17: lookups rank by popularity (live smoke test, 2026-12-04) --------------------------------------------
+
+
+def test_exact_matches_most_popular_first_severance_case(fake):
+    cat = {**fake.catalog,
+           # popularity independent of the year: the oldest film is the second most popular (rules out "newest first")
+           "movie": fake.catalog["movie"] + [{"id": 9800 + i, "title": "Severance", "release_date": f"{1988 + 6 * i}-01-01",
+                                              "adult": False, "popularity": [30.0, 1.0, 5.0, 2.0, 4.0, 3.0, 0.5][i]}
+                                             for i in range(7)],
+           "tv": fake.catalog["tv"] + [{"id": 8800, "name": "Severance", "first_air_date": "2022-02-17", "adult": False,
+                                        "popularity": 450.0}]}
+    fake.catalog = cat
+    got, total = Resolver(fake.client(), today=lambda: TODAY).exact_matches("Severance")
+    assert total == 8 and len(got) == 5
+    assert (got[0].media_type, got[0].tmdb_id) == ("tv", 8800)                 # the show everyone means comes first
+    assert [t.tmdb_id for t in got[1:]] == [9800, 9802, 9804, 9805]            # then the most popular films (1988 first)
+
+
+def test_exact_matches_without_popularity_fall_back_to_release_order(fake):
+    got, total = Resolver(fake.client(), today=lambda: TODAY).exact_matches("Harbour Lights")
+    assert [t.tmdb_id for t in got] == [9003, 9002] and total == 2
+
+
+def _sev(fake, films, shows=()):
+    """Add exact-name 'Severance' entries; films/shows are lists of (id, date, popularity-or-MISSING)."""
+    def mk(kind, i, date, pop):
+        e = {"id": i, "adult": False, ("title" if kind == "movie" else "name"): "Severance",
+             ("release_date" if kind == "movie" else "first_air_date"): date}
+        if pop is not MISSING:
+            e["popularity"] = pop
+        return e
+    fake.catalog = {**fake.catalog,
+                    "movie": fake.catalog["movie"] + [mk("movie", *f) for f in films],
+                    "tv": fake.catalog["tv"] + [mk("tv", *s) for s in shows]}
+    return Resolver(fake.client(), today=lambda: TODAY)
+
+
+MISSING = object()
+
+
+@pytest.mark.parametrize("bad", [MISSING, None, "450", "high", True, False, -5.0, -1])
+def test_exact_matches_bad_popularity_never_outranks_a_real_one(fake, bad):
+    res = _sev(fake, [(9901, "1990-01-01", bad), (9902, "1995-01-01", 3.0), (9903, "2000-01-01", bad)],
+               [(8901, "2022-02-17", 450.0)])
+    got, total = res.exact_matches("Severance")
+    assert total == 4
+    assert ids(got)[:2] == [("tv", 8901), ("movie", 9902)]
+    assert len(got) == 4 and len({t.tmdb_id for t in got}) == 4          # nothing lost or duplicated
+
+
+@pytest.mark.parametrize("bad", [MISSING, None, "450", True])
+def test_exact_matches_all_bad_popularity_is_release_order(fake, bad):
+    res = _sev(fake, [(9903, "2000-01-01", bad), (9901, "1990-01-01", bad), (9902, "1995-01-01", bad)])
+    got, total = res.exact_matches("Severance")
+    assert [t.tmdb_id for t in got] == [9901, 9902, 9903] and total == 3
+
+
+def test_exact_matches_negative_popularity_ranks_below_missing_or_zero_by_release(fake):
+    res = _sev(fake, [(9901, "1990-01-01", -5.0), (9902, "1995-01-01", 0), (9903, "2000-01-01", 1.0)])
+    got, _ = res.exact_matches("Severance")
+    assert got[0].tmdb_id == 9903                                         # real popularity first
+
+
+def test_exact_matches_negative_popularity_is_not_ranked_above_zero(fake):
+    res = _sev(fake, [(9901, "1990-01-01", -5.0), (9902, "1995-01-01", 0.0)])
+    got, _ = res.exact_matches("Severance")
+    assert [t.tmdb_id for t in got] == [9902, 9901]
+
+
+def test_exact_matches_popularity_ties_break_by_release_then_id(fake):
+    res = _sev(fake, [(9905, "2001-01-01", 7.0), (9904, "2001-01-01", 7.0), (9903, "1999-01-01", 7.0),
+                      (9906, None, 7.0), (9907, "2010-01-01", 7.0), (9908, "2011-01-01", 7.0)])
+    got, total = res.exact_matches("Severance")
+    assert [t.tmdb_id for t in got] == [9903, 9904, 9905, 9907, 9908] and total == 6   # undated last, cut
+
+
+def test_exact_matches_media_type_filter_ranks_within_the_type(fake):
+    res = _sev(fake, [(9901, "1990-01-01", 2.0), (9902, "1995-01-01", 9.0)], [(8901, "2022-02-17", 450.0)])
+    movies, tm = res.exact_matches("Severance", "movie")
+    assert ids(movies) == [("movie", 9902), ("movie", 9901)] and tm == 2
+    shows, ts = res.exact_matches("Severance", "tv")
+    assert ids(shows) == [("tv", 8901)] and ts == 1
+    both, tb = res.exact_matches("Severance")
+    assert ids(both)[0] == ("tv", 8901) and tb == 3
+
+
+def test_exact_matches_same_id_in_movie_and_tv_kept_apart(fake):
+    res = _sev(fake, [(5000, "1990-01-01", 2.0)], [(5000, "2022-02-17", 9.0)])
+    got, total = res.exact_matches("Severance")
+    assert ids(got) == [("tv", 5000), ("movie", 5000)] and total == 2
+
+
+def test_exact_matches_nan_or_inf_popularity_does_not_scramble_the_ranking(fake, monkeypatch):
+    """NaN can't come through real JSON from TMDB, but Python's parser accepts it; a NaN must not break the sort."""
+    nan, inf = float("nan"), float("inf")
+    rows = [{"id": 1, "title": "Severance", "release_date": "1990-01-01", "popularity": nan},
+            {"id": 2, "title": "Severance", "release_date": "1995-01-01", "popularity": 5.0},
+            {"id": 3, "title": "Severance", "release_date": "2000-01-01", "popularity": nan},
+            {"id": 4, "title": "Severance", "release_date": "2005-01-01", "popularity": 9.0},
+            {"id": 5, "title": "Severance", "release_date": "2010-01-01", "popularity": inf}]
+    res = Resolver(fake.client(), today=lambda: TODAY)
+    monkeypatch.setattr(res, "_search", lambda mt, q, y: rows if mt == "movie" else [])
+    got, total = res.exact_matches("Severance")
+    assert total == 5
+    # NaN and inf aren't popularity (math.isfinite): 1, 3 and 5 follow the real values, in release order
+    assert [t.tmdb_id for t in got] == [4, 2, 1, 3, 5]
