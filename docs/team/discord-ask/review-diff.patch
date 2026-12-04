@@ -1,801 +1,908 @@
-diff --git a/src/recommender/ask/history.py b/src/recommender/ask/history.py
+diff --git a/src/recommender/ask/people.py b/src/recommender/ask/people.py
 new file mode 100644
-index 0000000..6277626
+index 0000000..2eac3fc
 --- /dev/null
-+++ b/src/recommender/ask/history.py
-@@ -0,0 +1,253 @@
-+"""The asker's own viewing, for recommendations (plan §2.4.3, spec A5, A10.2).
++++ b/src/recommender/ask/people.py
+@@ -0,0 +1,139 @@
++"""Who is asking (plan §2.1, spec A1, A9.3, A10).
 +
-+- `snapshot_index(db)`: per snapshot (cached on the DB object, like `identity.active_viewers`): each viewer's
-+  engagement per title, the distinct finishers per title, the library and the kids-labelled titles.
-+- `asker_view(db, idx, plex_user_id)`: the asker's finished and engaged titles, the same rules as `profile.py`
-+  (a movie at 50 % or more, a show at 80 % or more of aired episodes), plus newer `watch_event` finishes.
-+  Kids-labelled titles (the snapshot's labels, and `watch_event.kids` whenever the poller set it) are left out of the
-+  taste (A5.3). When the kids labels couldn't be read, no history is used and the view says it isn't personalised
-+  (fail closed); so does a view with no snapshot or no qualifying plays.
-+- `shortlist(idx, view, media_type, details)`: library titles of that type the asker hasn't finished and that
-+  aren't in their history, ranked by overlap with their history's genres times the vote quality the engine uses.
-+  Kids-labelled titles stay in this pool: they're not taste, but a parent asking for family titles gets them (A5.3).
-+- `warm_details(idx, have, fetch)`: once per snapshot, the library titles with no cached details, fetched into memory
-+  as slim dicts (`slim`), with an attempt cap; it stops on repeated failures and says so.
-+- `finish(idx, details)` then `finished_count(idx, key)`: "finished by N people here", only when N ≥ 3 (A5.4); never
-+  names. Call `finish` after the warm pass (show finishes need details); before it, counts are None.
-+
-+Only the asker's own rows are read into a view: other viewers appear only as counts of 3 or more.
++- `People.asker(discord_user_id, name)`: the identity map's row for that Discord id → the link state:
++  `linked` (one Seerr user with that Plex id), `flagged` (any open flag: Not me, held by the sync, a conflict, or a
++  "Not me" DM opt-out on that Discord id, which the console lists for attention too),
++  `no_seerr`, `ambiguous_seerr` (two Seerr users with that Plex id), `seerr_unknown` (Seerr's user list couldn't be
++  read), `unlinked`. Only `linked` can request. The Seerr user is found only from the identity row's Plex id, never
++  from anything typed. A flagged link isn't used for "for me" history either (it may be the wrong person).
++- The owner is recognised by Plex id (`ask.owner_plex_ids`) from an unflagged identity row only.
++- `Membership`: whether a DM's author is in the guild, cached (10 min yes, 1 min no); any error is a no (fail
++  closed), logged without ids.
++- `allowed(allow_list, discord_user_id)`: the access list (A9.3); empty = everyone.
 +"""
 +
 +from __future__ import annotations
 +
-+from collections import defaultdict
-+from dataclasses import dataclass, field
-+from typing import Any, Callable
-+
-+from ..profile import episodes_aired, genres_of
-+from ..score import bayes
-+
-+HISTORY_MAX = 25
-+SHORTLIST_MAX = 30
-+MIN_COUNT = 3
-+ROLES = {"movies": "movie", "anime_movies": "movie", "tv": "tv", "anime": "tv"}
-+BAYES_M, BAYES_PRIOR = 50, 6.8
-+
-+Key = tuple[str, int]
-+Details = Callable[[str, int], "dict | None"]
-+
-+
-+@dataclass
-+class SnapshotIndex:
-+    run_id: int
-+    newest_play: float
-+    # plex_user_id -> key -> (best movie percent, last play, distinct episodes at 50 %+)
-+    engagement: dict[int, dict[Key, list]]
-+    library: dict[Key, dict]                 # key -> {"title", "year"}
-+    kids: set[Key] | None                    # None: the labels couldn't be read
-+    finishers: dict[Key, int] | None = None   # None until `finish` has run (after the warm pass)
-+    facts: dict[Key, tuple[list[int], float]] = field(default_factory=dict)   # memo: genres, quality per title
-+
-+
-+@dataclass(frozen=True)
-+class AskerView:
-+    personalised: bool
-+    history: list[Key]                       # newest first, at most HISTORY_MAX, kids titles left out
-+    finished: frozenset[Key]                 # everything the asker finished (kids titles included: never suggest them)
-+    reason: str | None = None                # why not personalised: unlinked | no_snapshot | kids_unknown | no_history
-+
-+
-+def _index(db: Any, run_id: int) -> SnapshotIndex:
-+    snap = db.load_snapshot(run_id)
-+    plays = snap.get("plays") or []
-+    eng: dict[int, dict[Key, list]] = defaultdict(dict)
-+    for p in plays:
-+        uid, mt, tid = p.get("user_id"), p.get("media_type"), p.get("tmdb_id")
-+        if uid is None or mt not in ("movie", "tv") or not tid:
-+            continue
-+        e = eng[uid].setdefault((mt, int(tid)), [0, 0.0, set()])
-+        pct = p.get("percent_complete") or 0
-+        if mt == "movie":
-+            e[0] = max(e[0], pct)
-+            e[1] = max(e[1], p.get("date") or 0.0)
-+        elif pct >= 50 and p.get("episode_key"):        # profile.py: a show is dated by its episodes at 50 %+
-+            e[2].add(p["episode_key"])
-+            e[1] = max(e[1], p.get("date") or 0.0)
-+    library: dict[Key, dict] = {}
-+    for role, items in (snap.get("library") or {}).items():
-+        mt = ROLES.get(role)
-+        for it in items or []:
-+            if mt and it.get("tmdb_id"):
-+                library[(mt, int(it["tmdb_id"]))] = {"title": it.get("title") or "", "year": it.get("year")}
-+    kids_raw = snap.get("kids")
-+    kids = {(k[0], int(k[1])) for k in kids_raw.get("keys") or []} if isinstance(kids_raw, dict) else None
-+    newest = max((p.get("date") or 0.0 for p in plays), default=0.0)
-+    return SnapshotIndex(run_id, newest, dict(eng), library, kids)
-+
-+
-+def snapshot_index(db: Any) -> SnapshotIndex | None:
-+    """The latest snapshot's index, built once per snapshot and cached on the DB object. None without a snapshot."""
-+    row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
-+    if row is None:
-+        return None
-+    rid = row[0]
-+    cached = db.__dict__.get("_ask_index")
-+    if cached is not None and cached.run_id == rid:
-+        return cached
-+    idx = _index(db, rid)
-+    db.__dict__["_ask_index"] = idx         # replaced whole: threads never see it half-built
-+    return idx
-+
-+
-+def _finished(key: Key, e: list, details: Details) -> bool:
-+    mt, tid = key
-+    if mt == "movie":
-+        return e[0] >= 50
-+    d = details(mt, tid)
-+    return bool(d) and len(e[2]) / episodes_aired(d) >= 0.8
-+
-+
-+def finish(idx: SnapshotIndex, details: Details) -> None:
-+    """Fill the distinct-finisher counts (show finishes need details for the 80 % rule). Run after the warm pass;
-+    running it again later recomputes with whatever details exist then."""
-+    counts: dict[Key, int] = defaultdict(int)
-+    for per_user in idx.engagement.values():
-+        for key, e in per_user.items():
-+            if _finished(key, e, details):
-+                counts[key] += 1
-+    idx.finishers = dict(counts)
-+
-+
-+def finished_count(idx: SnapshotIndex, key: Key) -> int | None:
-+    """N ≥ 3 distinct finishers (the asker may be one of them), else None; None too before `finish` has run."""
-+    if idx.finishers is None:
-+        return None
-+    n = idx.finishers.get(key, 0)
-+    return n if n >= MIN_COUNT else None
-+
-+
-+def _watch_events(db: Any, plex_user_id: int, after: float) -> list[tuple[Key, float]]:
-+    rows = db.conn.execute("SELECT media_type, tmdb_id, finished_at FROM watch_event"
-+                           " WHERE plex_user_id = ? AND finished_at > ?", (plex_user_id, after)).fetchall()
-+    return [((r[0], int(r[1])), float(r[2])) for r in rows if r[0] in ("movie", "tv")]
-+
-+
-+def _kids_flagged(db: Any, plex_user_id: int) -> set[Key]:
-+    """Titles the poller flagged kids for this viewer, whenever (it re-flags old rows when a label is added)."""
-+    rows = db.conn.execute("SELECT DISTINCT media_type, tmdb_id FROM watch_event WHERE plex_user_id = ? AND kids = 1",
-+                           (plex_user_id,)).fetchall()
-+    return {(r[0], int(r[1])) for r in rows}
-+
-+
-+def asker_view(db: Any, idx: SnapshotIndex | None, plex_user_id: int | None, details: Details) -> AskerView:
-+    if plex_user_id is None:
-+        return AskerView(False, [], frozenset(), "unlinked")
-+    mine = (idx.engagement.get(plex_user_id, {}) if idx else {})
-+    finished: set[Key] = set()
-+    last: dict[Key, float] = {}
-+    for key, e in mine.items():
-+        if _finished(key, e, details):
-+            finished.add(key)
-+        # the engine's rule: a movie at 50 %+; a show with episodes at 50 %+ and known details
-+        if (key[0] == "movie" and e[0] < 50) or (key[0] == "tv" and (not e[2] or not details(*key))):
-+            continue
-+        last[key] = e[1]
-+    for key, at in _watch_events(db, plex_user_id, idx.newest_play if idx else 0.0):
-+        last[key] = max(last.get(key, 0.0), at)
-+        if key[0] == "movie":
-+            finished.add(key)
-+    if idx is None:
-+        return AskerView(False, [], frozenset(finished), "no_snapshot")
-+    if idx.kids is None:
-+        return AskerView(False, [], frozenset(finished), "kids_unknown")
-+    kids = idx.kids | _kids_flagged(db, plex_user_id)
-+    taste = [k for k in sorted(last, key=lambda k: (-last[k], k)) if k not in kids]
-+    if not taste:
-+        return AskerView(False, [], frozenset(finished), "no_history")
-+    return AskerView(True, taste[:HISTORY_MAX], frozenset(finished))
-+
-+
-+def shortlist(idx: SnapshotIndex, view: AskerView, media_type: str, details: Details,
-+              limit: int = SHORTLIST_MAX) -> list[dict]:
-+    """[{media_type, tmdb_id, title, year, genres, score}] best first: library titles of the type the asker hasn't
-+    finished and that aren't in their history, with known details."""
-+    hist_genres: dict[int, int] = defaultdict(int)
-+    for mt, tid in view.history:
-+        for g in genres_of(details(mt, tid) or {}):
-+            hist_genres[g] += 1
-+    total = sum(hist_genres.values()) or 1
-+    seen = set(view.history) | set(view.finished)
-+    out = []
-+    for key, item in idx.library.items():
-+        if key[0] != media_type or key in seen:
-+            continue                          # kids-labelled titles stay in the pool (A5.3: family questions)
-+        fact = idx.facts.get(key)
-+        if fact is None:
-+            d = details(*key)
-+            if not d:
-+                continue
-+            fact = (genres_of(d), bayes(d.get("vote_average") or 0.0, d.get("vote_count") or 0, BAYES_M, BAYES_PRIOR) / 10)
-+            idx.facts[key] = fact             # once per title per index: no JSON parse per question
-+        genres, quality = fact
-+        overlap = sum(hist_genres.get(g, 0) for g in genres) / total if genres else 0.0
-+        out.append({"media_type": key[0], "tmdb_id": key[1], "title": item["title"], "year": item["year"],
-+                    "genres": genres, "score": round((0.25 + overlap) * quality, 6)})
-+    out.sort(key=lambda r: (-r["score"], r["tmdb_id"]))
-+    return out[:limit]
-+
-+
-+SLIM_KEYS = ("genres", "vote_average", "vote_count", "number_of_episodes", "status", "release_date",
-+             "first_air_date", "title", "name")
-+WARM_GIVE_UP = 3                              # consecutive failures that mean TMDB is down, not one bad title
-+GONE = (404, 410, 422)                        # TMDB's answer for a merged or deleted id
-+
-+
-+def slim(d: dict) -> dict:
-+    """What history and the shortlist need from a TMDB details body (a few hundred bytes, not tens of KB)."""
-+    out = {k: d[k] for k in SLIM_KEYS if k in d}
-+    if isinstance(d.get("seasons"), list):
-+        out["seasons"] = [{"season_number": s.get("season_number"), "episode_count": s.get("episode_count")}
-+                          for s in d["seasons"] if isinstance(s, dict)]
-+    last = d.get("last_episode_to_air")
-+    if isinstance(last, dict):
-+        out["last_episode_to_air"] = {"season_number": last.get("season_number"),
-+                                      "episode_number": last.get("episode_number")}
-+    return out
-+
-+
-+@dataclass(frozen=True)
-+class Warmed:
-+    details: dict[Key, dict]                  # slim bodies for the caller's memory cache; {} = TMDB doesn't know the id
-+    attempted: int
-+    failed: int
-+    gave_up: bool                             # stopped on repeated failures: retry the pass later
-+
-+
-+def warm_details(idx: SnapshotIndex, have: Details, fetch: Callable[[str, int], Any], limit: int = 500) -> Warmed:
-+    """Library titles with no cached details (`have` returns None; `{}` is TMDB's cached "unknown id" and isn't
-+    fetched again), fetched once into memory, never into engine.db. At most `limit` attempts; it gives up after
-+    WARM_GIVE_UP failures in a row, so an outage stalls the pass instead of silently trying every title."""
-+    got: dict[Key, dict] = {}
-+    attempted = failed = streak = 0
-+    for key in idx.library:
-+        if attempted >= limit:
-+            break
-+        if have(*key) is not None:
-+            continue
-+        attempted += 1
-+        try:
-+            d = fetch(*key)
-+        except Exception as e:                # noqa: BLE001 - classified: a gone id vs one bad title vs an outage
-+            if getattr(e, "status", None) in GONE:
-+                got[key] = {}                 # TMDB doesn't know it: remembered, not retried, not an outage
-+                streak = 0
-+                continue
-+            failed += 1
-+            streak += 1
-+            if streak >= WARM_GIVE_UP:
-+                return Warmed(got, attempted, failed, True)
-+            continue
-+        streak = 0
-+        if d:
-+            got[key] = slim(d)
-+    return Warmed(got, attempted, failed, False)
-diff --git a/tests/test_ask_history.py b/tests/test_ask_history.py
-new file mode 100644
-index 0000000..63b13c3
---- /dev/null
-+++ b/tests/test_ask_history.py
-@@ -0,0 +1,536 @@
-+"""discord-ask T5: the asker's own viewing and the on-Plex shortlist (plan §2.4.3, spec A5, A10.2). No network."""
-+
-+import json
-+import resource
++import logging
++import threading
 +import time
++from dataclasses import dataclass
++from typing import Any, Awaitable, Callable, Iterable
++
++log = logging.getLogger(__name__)
++
++SEERR_TTL_S = 600
++MEMBER_YES_S = 600
++MEMBER_NO_S = 60
++
++
++@dataclass(frozen=True)
++class Asker:
++    discord_user_id: str
++    discord_name: str | None
++    plex_user_id: int | None          # the identity row's Plex id (audit); None when unlinked
++    state: str                        # linked | flagged | no_seerr | ambiguous_seerr | seerr_unknown | unlinked
++    seerr_user_id: int | None = None
++    seerr_name: str | None = None
++    is_owner: bool = False
++
++    @property
++    def can_request(self) -> bool:
++        return self.state == "linked" and self.seerr_user_id is not None
++
++    @property
++    def viewer_id(self) -> int | None:
++        """The Plex id whose viewing may be used for "for me" answers: not for a flagged link."""
++        return None if self.state in ("unlinked", "flagged") else self.plex_user_id
++
++
++class People:
++    def __init__(self, db: Any, seerr_users: Callable[[], list[dict]], owner_plex_ids: Iterable[int] = (),
++                 clock: Callable[[], float] = time.monotonic):
++        self.db, self._fetch, self.clock = db, seerr_users, clock
++        self.owner_plex_ids = {int(x) for x in owner_plex_ids}
++        self._users: list[dict] | None = None
++        self._at = 0.0
++        self._lock = threading.Lock()
++
++    def _seerr_users(self, fresh: bool) -> list[dict] | None:
++        with self._lock:
++            if not fresh and self._users is not None and self.clock() - self._at < SEERR_TTL_S:
++                return self._users
++        try:
++            users = self._fetch()
++        except Exception as e:                 # noqa: BLE001 - any failure: requests unavailable, never guessed
++            log.warning("ask: Seerr user list unreadable (%s)", type(e).__name__)
++            return None
++        if not isinstance(users, list):
++            log.warning("ask: Seerr user list unreadable (unexpected shape)")
++            return None
++        with self._lock:
++            self._users, self._at = users, self.clock()
++        return users
++
++    def asker(self, discord_user_id: str, discord_name: str | None = None, fresh: bool = False) -> Asker:
++        """`fresh` re-reads Seerr's users (at Confirm)."""
++        row = self.db.conn.execute("SELECT plex_user_id, flagged FROM identity WHERE discord_user_id = ?",
++                                   (str(discord_user_id),)).fetchone()
++        if row is None:
++            return Asker(str(discord_user_id), discord_name, None, "unlinked")
++        pid = int(row[0])
++        not_me = self.db.conn.execute("SELECT 1 FROM discord_optout WHERE discord_user_id = ? AND reason = 'not_me'",
++                                      (str(discord_user_id),)).fetchone() is not None
++        if row[1] or not_me:                   # the link may be the wrong person: no requests, history or owner limit
++            return Asker(str(discord_user_id), discord_name, pid, "flagged")
++        owner = pid in self.owner_plex_ids
++        users = self._seerr_users(fresh)
++        if users is None:
++            return Asker(str(discord_user_id), discord_name, pid, "seerr_unknown", is_owner=owner)
++        matches = [u for u in users if isinstance(u, dict) and _plex_id(u.get("plexId")) == pid
++                   and isinstance(u.get("id"), int) and not isinstance(u.get("id"), bool) and u["id"] > 0]
++        if not matches:
++            return Asker(str(discord_user_id), discord_name, pid, "no_seerr", is_owner=owner)
++        if len(matches) > 1:
++            return Asker(str(discord_user_id), discord_name, pid, "ambiguous_seerr", is_owner=owner)
++        u = matches[0]
++        name = u.get("displayName") or u.get("plexUsername") or u.get("username") or f"Seerr user {u['id']}"
++        return Asker(str(discord_user_id), discord_name, pid, "linked", u["id"], str(name), owner)
++
++
++def _plex_id(v: Any) -> int | None:
++    """Seerr's plexId as the identity sync reads it (`int(...)`): an int or a digit string; never a bool."""
++    if isinstance(v, bool):
++        return None
++    if isinstance(v, int):
++        return v
++    if isinstance(v, str) and v.strip().isdigit():
++        return int(v)
++    return None
++
++
++def allowed(allow_list: Iterable[str], discord_user_id: str) -> bool:
++    allow = {str(x) for x in allow_list}
++    return not allow or str(discord_user_id) in allow
++
++
++class Membership:
++    """Guild membership for DM authors. `fetch(discord_user_id)` is async and returns True for a member, False for
++    "not a member" (404); anything it raises counts as not a member (fail closed) and is cached briefly."""
++
++    def __init__(self, fetch: Callable[[str], Awaitable[bool]], clock: Callable[[], float] = time.monotonic):
++        self._fetch, self.clock = fetch, clock
++        self._cache: dict[str, tuple[bool, float]] = {}
++
++    async def is_member(self, discord_user_id: str) -> bool:
++        key = str(discord_user_id)
++        hit = self._cache.get(key)
++        if hit is not None and self.clock() < hit[1]:
++            return hit[0]
++        try:
++            yes = bool(await self._fetch(key))
++        except Exception as e:                 # noqa: BLE001 - fail closed; logged without the id
++            log.warning("ask: guild membership check failed (%s)", type(e).__name__)
++            yes = False
++        self._cache[key] = (yes, self.clock() + (MEMBER_YES_S if yes else MEMBER_NO_S))
++        if len(self._cache) > 5000:
++            now = self.clock()
++            self._cache = {k: v for k, v in self._cache.items() if v[1] > now}
++        return yes
+diff --git a/src/recommender/ask/router.py b/src/recommender/ask/router.py
+new file mode 100644
+index 0000000..348f12a
+--- /dev/null
++++ b/src/recommender/ask/router.py
+@@ -0,0 +1,155 @@
++"""The deterministic router (plan §2.4.1 step 1, spec A2, A6.11, A7.4, A10.3): the questions answered without the
++model. `route(text, names)` returns a `Routed`, or None when the question needs the model.
++
++Kinds: `empty`/`help`, `too_long`, `my_requests`, `request` (a title), `status` (a title), `pointer` ("request
++those": no memory, A2.3), `other_person` (a Discord mention, or a known viewer's name in a "for/like <name>" or
++"what does <name> watch" phrase, A10.3). Titles are taken as typed and later resolved on TMDB with no model; a
++trailing "(YYYY)" is the year. A captured "title" that reads like an open question ("anything good", "something like
++Arrival", "any good comedies") comes back with `open=True`: the answer builder sends it to the model's parse call when
++the model can be used, and otherwise tries the exact lookup (so a real title like *There Will Be Blood* still works
++with the model down, A7.4). "request X for <name>" is a request filed as the asker.
++A bare "request it/them/this/that" is the pointer: a film called *It* or *Them!* is requested with its year,
++"request It (2017)".
++"""
++
++from __future__ import annotations
++
++import re
++from dataclasses import dataclass, field
++from typing import Iterable
++
++MAX_CHARS = 500
++
++_WS = re.compile(r"\s+")
++_MENTION = re.compile(r"<@[!&]?\d+>|@everyone|@here")
++_YEAR = re.compile(r"^(?P<title>.+?)\s*\((?P<year>(19|20)\d\d)\)$")
++_TAIL = re.compile(r"[\s?.!]+$")
++
++_HELP = re.compile(r"^(help|\?|/help|commands|what can you do|how does this work|how do i use (this|you))$", re.I)
++_MY_REQUESTS = re.compile(r"^(show me |show |list |what are |what's |whats |see )?(my|all my|all of my) requests?( please| pls)?$"
++                          r"|^what (have|did) i request(ed)?$|^my requested (titles|films|movies|shows)$", re.I)
++_COUNT = r"(one|two|three|four|five|six|seven|eight|nine|ten|few|\d+)"
++_PRONOUN = re.compile(r"^(please |can you |could you )*(request|add|get|grab|download)\s+"
++                      r"(those|these|them|it|that|this|all|all of them|both|everything"
++                      rf"|the (first|last|top) {_COUNT}( ones| films| movies| shows| titles)?"
++                      rf"|({_COUNT}|both|all|some) of (them|those|these)|(those|these|them|both|all) {_COUNT}?)"
++                      r"( please| pls| for me| thanks)?$", re.I)
++_REQUEST_TAIL = re.compile(r"\s+(please|pls|thanks|thank you|for me)\s*$", re.I)
++_REQUEST = re.compile(r"^(please |can you |could you |pls )*request\s+(?P<title>.+)$", re.I)   # not "add": "add more horror"
++_WHEN = r"( yet| now| already| or not| at the moment)?"
++_STATUS = [
++    re.compile(rf"^(is there|have we got|have you got)\s+(?P<title>.+?)( on plex| here)?{_WHEN}$", re.I),
++    re.compile(rf"^(is|are)\s+(?P<title>.+?)\s+(on|in)\s+(plex|here|the server|the collection|twosclub){_WHEN}$", re.I),
++    re.compile(rf"^(is|are)\s+(?P<title>.+?)\s+(available|here)( on plex)?{_WHEN}$", re.I),
++    re.compile(rf"^do (we|you) have\s+(?P<title>.+?)( on plex| here)?{_WHEN}$", re.I),
++]
++# a "title" that is really an open question: goes to the model, never to a lookup
++_OPEN_START = {"any", "anything", "something", "some", "more", "others", "there", "every", "everything",
++               "recommendations", "suggestions", "anyone", "what", "which", "whatever"}   # not "good"/"new": titles
++_OPEN_END = {"films", "movies", "shows", "series", "recommendations", "suggestions", "comedies", "dramas", "thrillers",
++             "documentaries", "cartoons", "sequels", "prequels", "westerns", "musicals", "romcoms", "titles",
++             "episodes", "seasons", "stuff", "tonight"}
++_OPEN_ANY = re.compile(r"\b(like|similar to|sequel to|prequel to|for kids|for tonight|to watch|in order)\b", re.I)
++_A_GENERIC = {"film", "movie", "show", "series", "documentary", "comedy", "drama", "thriller", "one", "cartoon",
++              "miniseries", "anime"}   # "a good heist film" is a question; "A Quiet Place" is a title
++_PRONOUNS = {"it", "that", "this", "them", "those", "these", "they", "both"}
++# viewer names that are also ordinary words never count as a person
++_COMMON = {"kids", "family", "me", "us", "you", "everyone", "tonight", "today", "fun", "her", "him", "them", "it"}
++
++
++@dataclass(frozen=True)
++class Routed:
++    kind: str
++    title: str | None = None
++    year: int | None = None
++    open: bool = field(default=False, compare=False)   # every capture may be an open question: prefer the model when it's usable
++    alts: tuple[str, ...] = field(default=(), compare=False)   # every title the patterns captured ("is There Will Be Blood on Plex" gives
++                                      # "Will Be Blood" and "There Will Be Blood"): exact lookups tried in order,
++                                      # each with `year` (every capture shares the one year typed at the end)
++
++
++def clean(text: str) -> str:
++    return _WS.sub(" ", (text or "").replace("’", "'").replace("‘", "'")).strip()
++
++
++def _open_question(title: str) -> bool:
++    words = title.lower().split()
++    return (not words or words[0] in _OPEN_START or words[-1] in _OPEN_END or bool(_OPEN_ANY.search(title))
++            or (words[0] in ("a", "an") and words[-1] in _A_GENERIC))
++
++
++def _title(raw: str) -> tuple[str, int | None]:
++    t = _TAIL.sub("", raw.strip().strip('"“”\'*_'))
++    t = t.strip('"“”\'*_ ')
++    m = _YEAR.match(t)
++    if m:
++        return m.group("title").strip('"“”\' '), int(m.group("year"))
++    return t, None
++
++
++def _names_pattern(names: Iterable[str]) -> re.Pattern | None:
++    good = sorted({n.strip() for n in names if n and len(n.strip()) >= 2 and n.strip().lower() not in _COMMON},
++                  key=len, reverse=True)
++    if not good:
++        return None
++    alt = "|".join(re.escape(n) for n in good)
++    # only phrases about a person: never a bare word that could be part of a title
++    return re.compile(rf"\bfor\s+(?P<n0>{alt})(\s+(tonight|today|please|to watch))?\s*[?.!]*$"
++                      rf"|\b(?P<n5>{alt})\s+(would|might|will|could)\s+(like|enjoy|watch|love)\b"
++                      rf"|\b(is|was|has been)\s+(?P<n6>{alt})\s+(watching|into)\b"
++                      rf"|\b(like|to|than)\s+(?P<n1>{alt})\s+(does|did|would|likes|liked|watches|watched)\b"
++                      rf"|\b(does|did|has|would|will)\s+(?P<n2>{alt})\s+(watch|like|enjoy|want|see|watched|liked)\b"
++                      rf"|^(what|which)\s+(is|are|was)\s+(?P<n3>{alt})\s+(watching|into)\b"
++                      rf"|\b(?P<n4>{alt})'s\s+(history|taste|watchlist|plays|viewing|list|favou?rites)\b", re.I)
++
++
++def route(text: str, names: Iterable[str] = ()) -> Routed | None:
++    q = clean(text)
++    if not q:
++        return Routed("empty")
++    if len(q) > MAX_CHARS:
++        return Routed("too_long")
++    bare = _TAIL.sub("", q)
++    if not bare or _HELP.match(bare):
++        return Routed("help")
++    if _MENTION.search(q):
++        return Routed("other_person")
++    if _MY_REQUESTS.match(bare):
++        return Routed("my_requests")
++    if _PRONOUN.match(bare):
++        return Routed("pointer")
++    m = _REQUEST.match(bare)
++    if m:
++        raw = m.group("title")
++        for _ in range(3):                    # "Dune for me please"
++            raw = _REQUEST_TAIL.sub("", raw)
++        raw = _strip_for_name(raw, names)     # filed as the asker anyway
++        title, year = _title(raw)
++        if title:
++            return Routed("request", title, year, open=_open_question(title), alts=(title,))
++    pat = _names_pattern(names)
++    if pat is not None and pat.search(q):
++        return Routed("other_person")
++    found: list[tuple[str, int | None]] = []
++    for pat in _STATUS:
++        m = pat.match(bare)
++        if m:
++            title, year = _title(m.group("title"))
++            if title and (title, year) not in found:
++                found.append((title, year))
++    if found:
++        if any(t.lower() in _PRONOUNS and y is None for t, y in found):
++            return Routed("pointer")                  # "is it (available) on plex?": no memory of what "it" is
++        found.sort(key=lambda f: _open_question(f[0]))   # real-looking titles first; stable otherwise
++        title, year = found[0]
++        return Routed("status", title, year, open=all(_open_question(t) for t, _ in found),
++                      alts=tuple(t for t, _ in found))
++    return None
++
++
++def _strip_for_name(raw: str, names: Iterable[str]) -> str:
++    good = [n.strip() for n in names if n and len(n.strip()) >= 2 and n.strip().lower() not in _COMMON]
++    if not good:
++        return raw
++    alt = "|".join(re.escape(n) for n in sorted(set(good), key=len, reverse=True))
++    return re.sub(rf"\s+for\s+({alt})\s*$", "", raw, flags=re.I)
+diff --git a/src/recommender/ask/texts.py b/src/recommender/ask/texts.py
+new file mode 100644
+index 0000000..d1cfd1d
+--- /dev/null
++++ b/src/recommender/ask/texts.py
+@@ -0,0 +1,50 @@
++"""Every fixed line the ask bot says (spec A1-A10), in one place. No model text is ever one of these."""
++
++from __future__ import annotations
++
++OFF = "The ask feature is off right now."
++TOO_LONG = "Please keep questions under 500 characters."
++NOT_MEMBER = "This bot only answers members of the twosclub server."
++NOT_AVAILABLE = "Not available yet."
++ACK = "Looking that up… This can take a minute or two if the model has to wake up."
++OTHER_PERSON = "I can only use your own viewing."
++POINTER = "I don't remember earlier messages. Use the buttons under an answer to request its titles."
++OFF_TOPIC = ("I can suggest films and shows, list what to watch before a title, check whether something is on Plex, "
++             "request titles and show your requests. Type help for examples.")
++LINK_HINT = ("To request titles from here, link your account: save your Discord ID in Seerr's notification settings, "
++             "or ask the server owner.")
++NO_SEERR = "Your Plex account isn't set up in Seerr yet. Ask the server owner."
++NO_MODEL = "No answer from the model right now. Try again in a few minutes."
++CAPPED = "The bot has answered a lot today; try again tomorrow."
++LIMITED_AT = "You've hit the question limit; try again at {at}."
++LIMITED_TOMORROW = "You've hit today's question limit; try again tomorrow."
++EXPIRED = "This answer has expired; ask again."
++NOT_YOURS = "This answer isn't yours."
++REQUESTS_OFF = "Requests from Discord are off right now."
++NOT_FOUND = "I couldn't find a title called \"{title}\" on TMDB."
++TMDB_DOWN = "Couldn't reach TMDB right now, so I can't check titles. Try again in a few minutes."
++SEERR_DOWN = "Couldn't check Seerr right now: statuses unknown, requests unavailable."
++QUOTA_DOWN = "Couldn't check your Seerr quota right now, so requests are unavailable for this answer."
++NEW_TITLE = "This film is new or not out yet; the model may know little about it, so treat the list as a starting point."
++FAILED = "Something went wrong answering that. Try again in a few minutes."
++
++
++def help_text(per_10min: int, per_day: int, question_days: int) -> str:
++    """A2.4: what the bot does, the five kinds of question with an example each, where suggestions come from, who
++    can request, the limits, and what the owner can see (A10.5)."""
++    return "\n".join([
++        "**Ask me about films and shows on the twosclub server.** Five kinds of question:",
++        "• Recommendations: *something like Arrival for tonight*",
++        "• Title lists: *what do I need to watch before Avengers: Doomsday?*",
++        "• Is it here: *is Severance on Plex?*",
++        "• Requests: *request Paddington 2*",
++        "• Your requests: *my requests*",
++        "",
++        "Suggestions come from an AI model; every title is checked against TMDB, and anything that doesn't match a "
++        "real title is left out. Statuses come from Seerr.",
++        "Anyone in the server can ask. To request, your Discord account must be linked to your Plex account "
++        "(save your Discord ID in Seerr's notification settings, or ask the server owner). Requests go to Seerr as "
++        "you, with your own quota, and start downloading right away.",
++        f"Limits: {per_10min} questions per 10 minutes and {per_day} a day.",
++        f"The server owner can see the questions you ask (kept {question_days} days) and the requests you make.",
++    ])
+diff --git a/tests/test_ask_people.py b/tests/test_ask_people.py
+new file mode 100644
+index 0000000..cce5e3e
+--- /dev/null
++++ b/tests/test_ask_people.py
+@@ -0,0 +1,261 @@
++"""discord-ask T6: askers, link states, owner, access list, membership (plan §2.1, spec A1, A9.3). No network."""
++
++import asyncio
++import logging
 +
 +import pytest
 +
-+from recommender.ask import history as h
++from recommender.ask.people import Asker, Membership, People, allowed
 +from recommender.db import DB
 +
-+ALICE, BOB, CARA, DEV = 11, 22, 33, 44            # synthetic Plex user ids
-+T0 = 1_760_000_000.0
++D1, D2, D3, D4 = "100000000000000001", "100000000000000002", "100000000000000003", "100000000000000004"
++P1, P2, P3, P4 = 501, 502, 503, 504          # synthetic Plex ids
 +
-+DETAILS = {
-+    ("movie", 1): {"genres": [{"id": 18}], "vote_average": 7.5, "vote_count": 900},
-+    ("movie", 2): {"genres": [{"id": 18}, {"id": 10749}], "vote_average": 7.0, "vote_count": 400},
-+    ("movie", 3): {"genres": [{"id": 28}], "vote_average": 8.0, "vote_count": 2000},
-+    ("movie", 4): {"genres": [{"id": 18}], "vote_average": 6.0, "vote_count": 50},
-+    ("movie", 5): {"genres": [{"id": 16}], "vote_average": 7.9, "vote_count": 800},      # kids-labelled
-+    ("movie", 6): {"genres": [{"id": 18}], "vote_average": 8.2, "vote_count": 1500},
-+    ("tv", 100): {"genres": [{"id": 18}], "number_of_episodes": 10, "status": "Ended", "vote_average": 8, "vote_count": 300},
-+    ("tv", 101): {"genres": [{"id": 35}], "number_of_episodes": 10, "status": "Ended", "vote_average": 7, "vote_count": 100},
-+}
++USERS = [{"id": 12, "plexId": P1, "displayName": "Viewer One", "email": "v1@example.invalid"},
++         {"id": 13, "plexId": P2, "plexUsername": "viewer2"},
++         {"id": 14, "plexId": P3}, {"id": 15, "plexId": P3}]     # two Seerr users for P3
 +
 +
-+def details(mt, tid):
-+    return DETAILS.get((mt, tid))
-+
-+
-+def play(uid, mt, tid, pct, date, ep=None, user=None):
-+    return {"user_id": uid, "user": user or f"user{uid}", "friendly_name": f"Friend {uid}", "media_type": mt,
-+            "tmdb_id": tid, "percent_complete": pct, "date": date, "episode_key": ep}
-+
-+
-+def make_db(tmp_path, plays, kids=({"keys": [["movie", 5]]}), library=None, run=1):
-+    db = DB(tmp_path / "e.db")
-+    library = library or {"movies": [{"tmdb_id": i, "title": f"Movie {i}", "year": 2000 + i} for i in (1, 2, 3, 4, 5, 6)],
-+                          "tv": [{"tmdb_id": 100, "title": "Show 100", "year": 2020},
-+                                 {"tmdb_id": 101, "title": "Show 101", "year": 2021}]}
-+    snap = {"collected_at": "2026-12-07T15:00:00+00:00", "plays": plays, "library": library, "requests": [], "kids": kids}
-+    for r in range(1, run + 1):
-+        db.conn.execute("INSERT INTO run (id, started_at, kind, status) VALUES (?, 1, 'run', 'ok')", (r,))
-+        db.conn.execute("INSERT INTO snapshot (run_id, body) VALUES (?, ?)", (r, json.dumps(snap)))
-+    db.conn.commit()
-+    return db
-+
-+
-+BASE = [play(ALICE, "movie", 1, 95, T0 + 10), play(ALICE, "movie", 2, 30, T0 + 20),           # 2 sampled, not taste
-+        play(ALICE, "movie", 5, 100, T0 + 30),                                                 # kids title
-+        *[play(ALICE, "tv", 100, 90, T0 + 40 + i, ep=f"e{i}") for i in range(8)],              # 8/10: finished
-+        play(BOB, "movie", 3, 100, T0 + 5), play(BOB, "movie", 6, 100, T0 + 6),
-+        play(CARA, "movie", 6, 80, T0 + 7), play(DEV, "movie", 6, 60, T0 + 8), play(DEV, "movie", 3, 99, T0 + 9)]
-+
-+
-+def test_asker_history_own_only(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
-+    v = h.asker_view(db, idx, ALICE, details)
-+    assert v.personalised and set(v.history) == {("movie", 1), ("tv", 100)}
-+    assert ("movie", 3) not in v.history and ("movie", 6) not in v.history         # Bob's, Cara's, Dev's titles
-+    b = h.asker_view(db, idx, BOB, details)
-+    assert set(b.history) == {("movie", 3), ("movie", 6)} and ("movie", 1) not in b.history
-+
-+
-+def test_finished_rules_match_profile(tmp_path):
-+    plays = BASE + [*[play(BOB, "tv", 101, 90, T0 + 50 + i, ep=f"x{i}") for i in range(7)],     # 7/10: not finished
-+                    play(BOB, "tv", 101, 40, T0 + 60, ep="x9")]                                 # under 50 %: no episode
-+    db = make_db(tmp_path, plays)
-+    idx = h.snapshot_index(db)
-+    a = h.asker_view(db, idx, ALICE, details)
-+    assert a.finished == {("movie", 1), ("movie", 5), ("tv", 100)}                  # movie 2 at 30 % isn't
-+    b = h.asker_view(db, idx, BOB, details)
-+    assert ("tv", 101) not in b.finished and ("tv", 101) in b.history               # engaged, not finished
-+    h.finish(idx, lambda mt, tid: None)                                            # no show details: shows unknown
-+    assert idx.finishers.get(("tv", 100), 0) == 0
-+
-+
-+def test_kids_titles_not_taste(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
-+    assert ("movie", 5) not in v.history and ("movie", 5) in v.finished             # never suggested again either
-+    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
-+                    " VALUES (?, 'movie', 4, 0, ?, 1, 'ineligible')", (ALICE, T0 + 999))
-+    db.conn.commit()
-+    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
-+    assert ("movie", 4) not in v.history and ("movie", 4) in v.finished             # watch_event.kids
-+
-+
-+def test_kids_unknown_fails_closed(tmp_path):
-+    db = make_db(tmp_path, BASE, kids=None)
-+    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
-+    assert not v.personalised and v.history == [] and v.reason == "kids_unknown"
-+    assert ("movie", 1) in v.finished                                              # still never re-suggested
-+    assert h.asker_view(db, h.snapshot_index(db), None, details).reason == "unlinked"
-+
-+
-+def test_counts_three_or_more_only(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
-+    h.finish(idx, details)
-+    assert h.finished_count(idx, ("movie", 6)) == 3                                 # Bob, Cara, Dev
-+    assert h.finished_count(idx, ("movie", 3)) is None                              # 2: not shown
-+    assert h.finished_count(idx, ("movie", 1)) is None
-+    names = repr([h.asker_view(db, idx, ALICE, details), idx.finishers])
-+    assert "user" not in names and "Friend" not in names
-+
-+
-+def test_snapshot_plus_newer_watch_events(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    db.conn.executemany("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
-+                        " VALUES (?, ?, ?, ?, ?, 0, 'new')",
-+                        [(ALICE, "movie", 3, 0, T0 + 500), (ALICE, "tv", 101, 1, T0 + 600),
-+                         (ALICE, "movie", 4, 0, T0 - 500),                          # older than the snapshot: already in it
-+                         (BOB, "movie", 4, 0, T0 + 700)])                           # someone else's
-+    db.conn.commit()
-+    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
-+    assert v.history[:2] == [("tv", 101), ("movie", 3)]                             # newest first
-+    assert ("movie", 3) in v.finished and ("movie", 4) not in v.finished
-+
-+
-+def test_shortlist_on_plex_unfinished_of_type_ranked(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
-+    v = h.asker_view(db, idx, ALICE, details)
-+    got = h.shortlist(idx, v, "movie", details)
-+    keys = [r["tmdb_id"] for r in got]
-+    assert 1 not in keys and 5 not in keys                                         # finished; kids-labelled
-+    assert all(r["media_type"] == "movie" for r in got)
-+    assert keys.index(6) < keys.index(4)                                           # drama like her taste, higher quality
-+    assert keys.index(6) < keys.index(3)                                           # action doesn't match her genres
-+    assert got[0]["title"] == "Movie 6" and got[0]["year"] == 2006
-+    assert [r["tmdb_id"] for r in h.shortlist(idx, v, "tv", details)] == [101]      # 100 finished
-+    assert len(h.shortlist(idx, v, "movie", details, limit=2)) == 2
-+
-+
-+def test_shortlist_skips_titles_without_details(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
-+    v = h.asker_view(db, idx, ALICE, details)
-+    assert h.shortlist(idx, v, "movie", lambda mt, tid: details(mt, tid) if tid != 6 else None)[0]["tmdb_id"] != 6
-+
-+
-+def test_cached_per_snapshot(tmp_path, monkeypatch):
-+    db = make_db(tmp_path, BASE)
-+    calls = []
-+    real = db.load_snapshot
-+    monkeypatch.setattr(db, "load_snapshot", lambda rid: calls.append(rid) or real(rid))
-+    a = h.snapshot_index(db)
-+    assert h.snapshot_index(db) is a and calls == [1]
-+    db.conn.execute("INSERT INTO run (id, started_at, kind, status) VALUES (2, 2, 'run', 'ok')")
-+    db.conn.execute("INSERT INTO snapshot (run_id, body) VALUES (2, ?)", (json.dumps(
-+        {"collected_at": "x", "plays": [], "library": {}, "kids": {"keys": []}}),))
-+    db.conn.commit()
-+    b = h.snapshot_index(db)
-+    assert b is not a and b.run_id == 2 and calls == [1, 2]
-+    assert h.snapshot_index(DB(tmp_path / "empty.db")) is None
-+
-+
-+def test_warmup_fills_missing_details_in_memory_only(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
-+    before = db.conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0]
-+    fetched = []
-+
-+    def fetch(mt, tid):
-+        fetched.append((mt, tid))
-+        if tid == 4:
-+            raise RuntimeError("tmdb down")
-+        return {"id": tid}
-+    got = h.warm_details(idx, lambda mt, tid: details(mt, tid) if tid != 3 and tid != 4 else None, fetch)
-+    assert set(fetched) == {("movie", 3), ("movie", 4)} and set(got.details) == {("movie", 3)}
-+    assert (got.attempted, got.failed, got.gave_up) == (2, 1, False)
-+    assert db.conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0] == before
-+    capped = h.warm_details(idx, lambda *_: None, lambda mt, tid: {"id": tid}, limit=2)
-+    assert capped.attempted == 2 and len(capped.details) == 2
-+
-+
-+def test_memory_for_10000_play_snapshot_and_500_warm_entries(tmp_path):
-+    """The index plus 500 slim warm-cache entries stays under the plan's +15 MB (tracemalloc: live allocations held
-+    by references, not the process peak). The figure is printed for test-results.md."""
-+    import tracemalloc
-+    plays = [play(1000 + i % 36, "movie" if i % 3 else "tv", 1 + i % 600, 90, T0 + i, ep=f"e{i % 40}")
-+             for i in range(10_000)]
-+    lib = {"movies": [{"tmdb_id": i, "title": f"M{i}", "year": 2000} for i in range(1, 600)],
-+           "tv": [{"tmdb_id": i, "title": f"S{i}", "year": 2000} for i in range(1, 600)]}
-+    db = make_db(tmp_path, plays, library=lib)
-+    big = {"genres": [{"id": 18, "name": "Drama"}], "vote_average": 7.1, "vote_count": 999, "status": "Ended",
-+           "number_of_episodes": 40, "overview": "x" * 2000, "keywords": {"keywords": [{"id": i} for i in range(200)]},
-+           "release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [{"x": "y" * 50}] * 20}] * 30},
-+           "seasons": [{"season_number": n, "episode_count": 10, "overview": "z" * 500} for n in range(1, 5)]}
-+    tracemalloc.start()
-+    base = tracemalloc.get_traced_memory()[0]
-+    idx = h.snapshot_index(db)
-+    h.finish(idx, lambda mt, tid: {"number_of_episodes": 40, "status": "Ended"})
-+    warm = h.warm_details(idx, lambda *_: None, lambda mt, tid: big, limit=500)
-+    held = (idx, warm)
-+    mb = (tracemalloc.get_traced_memory()[0] - base) / 1e6
-+    tracemalloc.stop()
-+    print(f"\nMemory held: index of 10,000 plays + {len(held[1].details)} slim details = {mb:.1f} MB")
-+    assert len(warm.details) == 500 and "overview" not in next(iter(warm.details.values()))
-+    assert mb < 15
-+
-+
-+# --- tester additions (T5 first pass) ------------------------------------------------------------------
-+
-+def _sub(tmp_path, name):
-+    d = tmp_path / name
-+    d.mkdir()
++@pytest.fixture
++def db(tmp_path):
++    d = DB(tmp_path / "e.db")
++    rows = [(P1, "one", D1, "seerr", None), (P2, "two", D2, "manual", None), (P3, "three", D3, "seerr", None),
++            (P4, "four", D4, "seerr", None)]
++    d.conn.executemany("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, flagged)"
++                       " VALUES (?, ?, ?, ?, ?)", rows)
++    d.conn.commit()
 +    return d
 +
 +
-+def _view(tmp_path, plays, **kw):
-+    d = kw.pop("details", details)
-+    db = make_db(tmp_path, plays, **kw)
-+    idx = h.snapshot_index(db)
-+    return db, idx, h.asker_view(db, idx, ALICE, d)
-+
-+
-+def test_movie_threshold_is_exactly_50(tmp_path):
-+    _, _, v = _view(tmp_path, [play(ALICE, "movie", 1, 50, T0), play(ALICE, "movie", 2, 49.9, T0 + 1)])
-+    assert ("movie", 1) in v.finished and ("movie", 2) not in v.finished
-+    assert v.history == [("movie", 1)]
-+
-+
-+def test_show_threshold_is_80_percent_of_aired_and_episodes_are_distinct(tmp_path):
-+    plays = [play(ALICE, "tv", 100, 90, T0 + i, ep=f"e{i % 7}") for i in range(20)]       # 7 distinct, replayed
-+    plays += [play(ALICE, "tv", 101, 90, T0 + i, ep=f"e{i}") for i in range(8)]           # 8 of 10
-+    _, _, v = _view(tmp_path, plays)
-+    assert ("tv", 100) not in v.finished and ("tv", 101) in v.finished
-+    assert ("tv", 100) in v.history                                                        # engaged still counts
-+
-+
-+def test_show_episode_below_50_percent_or_without_key_is_not_engagement(tmp_path):
-+    plays = [play(ALICE, "tv", 100, 49, T0, ep="e1"), play(ALICE, "tv", 101, 95, T0 + 1, ep=None)]
-+    _, _, v = _view(tmp_path, plays)
-+    assert v.history == [] and v.finished == frozenset()
-+
-+
-+def test_returning_series_uses_aired_episodes_like_profile(tmp_path):
-+    ret = {"genres": [{"id": 18}], "status": "Returning Series", "number_of_episodes": 30,
-+           "last_episode_to_air": {"season_number": 2, "episode_number": 2},
-+           "seasons": [{"season_number": 0, "episode_count": 9}, {"season_number": 1, "episode_count": 8},
-+                       {"season_number": 2, "episode_count": 10}]}                         # aired = 8 + 2 = 10
-+    d = lambda mt, tid: ret if (mt, tid) == ("tv", 100) else details(mt, tid)
-+    plays = [play(ALICE, "tv", 100, 90, T0 + i, ep=f"e{i}") for i in range(8)]
-+    db, idx, v = _view(tmp_path, plays, details=d)
-+    assert ("tv", 100) in v.finished                                                       # 8/10, not 8/30
-+    from recommender.profile import episodes_aired
-+    assert episodes_aired(ret) == 10
-+
-+
-+def test_show_without_details_is_not_finished_but_still_engaged(tmp_path):
-+    plays = [play(ALICE, "tv", 100, 90, T0 + i, ep=f"e{i}") for i in range(10)]
-+    db = make_db(tmp_path, plays)
-+    v = h.asker_view(db, h.snapshot_index(db), ALICE, lambda mt, tid: None)
-+    assert ("tv", 100) not in v.finished and ("tv", 100) not in v.history       # profile.py drops it too
-+
-+
-+def test_bad_plays_are_skipped_not_crashes(tmp_path):
-+    plays = [play(None, "movie", 1, 90, T0), play(ALICE, "music", 1, 90, T0), play(ALICE, "movie", 0, 90, T0),
-+             play(ALICE, "movie", None, 90, T0), {"user_id": ALICE, "media_type": "movie", "tmdb_id": 2},
-+             play(ALICE, "movie", 3, None, None)]
-+    _, _, v = _view(tmp_path, plays)
-+    assert v.history == [] and v.finished == frozenset()
-+
-+
-+def test_snapshot_without_plays_library_or_kids_keys(tmp_path):
-+    db = make_db(tmp_path, None, kids={}, library={"movies": []})
-+    idx = h.snapshot_index(db)
-+    v = h.asker_view(db, idx, ALICE, details)
-+    assert not v.personalised and v.reason == "no_history" and h.shortlist(idx, v, "movie", details) == []
-+    db2 = make_db(_sub(tmp_path, "b"), BASE, kids={"keys": None})
-+    assert h.snapshot_index(db2).kids == set()
-+
-+
-+def test_history_is_capped_at_25_newest_first(tmp_path):
-+    plays = [play(ALICE, "movie", 1000 + i, 90, T0 + i) for i in range(40)]
-+    _, _, v = _view(tmp_path, plays)
-+    assert len(v.history) == 25 and v.history[0] == ("movie", 1039) and v.history[-1] == ("movie", 1015)
-+    assert len(v.finished) == 40                                                           # the cap is for taste only
-+
-+
-+def test_unlinked_asker_gets_nothing_even_with_a_snapshot(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    v = h.asker_view(db, h.snapshot_index(db), None, details)
-+    assert (v.personalised, v.history, v.finished, v.reason) == (False, [], frozenset(), "unlinked")
-+
-+
-+def test_asker_not_in_snapshot_is_not_personalised(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    v = h.asker_view(db, h.snapshot_index(db), 9999, details)
-+    assert not v.personalised and v.reason == "no_history" and v.finished == frozenset()
-+
-+
-+def test_no_snapshot_view_uses_watch_events_but_is_not_personalised(tmp_path):
-+    db = DB(tmp_path / "n.db")
-+    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
-+                    " VALUES (?, 'movie', 1, 0, ?, 0, 'new')", (ALICE, T0))
-+    db.conn.commit()
-+    v = h.asker_view(db, None, ALICE, details)
-+    assert not v.personalised and v.history == [] and v.reason == "no_snapshot"
-+    assert ("movie", 1) in v.finished
-+
-+
-+def test_kids_unknown_never_leaks_watch_event_history(tmp_path):
-+    db = make_db(tmp_path, BASE, kids=None)
-+    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
-+                    " VALUES (?, 'movie', 3, 0, ?, 0, 'new')", (ALICE, T0 + 900))
-+    db.conn.commit()
-+    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
-+    assert v.history == [] and not v.personalised
-+
-+
-+def test_kids_label_covers_shows_and_events_for_taste_titles(tmp_path):
-+    plays = [play(ALICE, "tv", 100, 90, T0 + i, ep=f"e{i}") for i in range(8)] + [play(ALICE, "movie", 1, 90, T0 + 50)]
-+    db, idx, v = _view(tmp_path, plays, kids={"keys": [["tv", 100]]})
-+    assert v.history == [("movie", 1)] and ("tv", 100) in v.finished
-+    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
-+                    " VALUES (?, 'movie', 1, 0, ?, 1, 'ineligible')", (ALICE, T0 + 999))      # kids-labelled re-watch
-+    db.conn.commit()
-+    assert h.asker_view(db, h.snapshot_index(db), ALICE, details).history == []
-+
-+
-+def test_watch_event_boundaries(tmp_path):
-+    plays = [play(ALICE, "movie", 1, 90, T0 + 10)]
-+    db = make_db(tmp_path, plays)
-+    rows = [(ALICE, "movie", 3, 0, T0 + 10),            # exactly the newest play: not newer
-+            (ALICE, "music", 4, 0, T0 + 20),            # odd type ignored
-+            (ALICE, "movie", 2, 0, T0 + 11)]
-+    db.conn.executemany("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
-+                        " VALUES (?, ?, ?, ?, ?, 0, 'new')", rows)
-+    db.conn.commit()
-+    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
-+    assert set(v.finished) == {("movie", 1), ("movie", 2)} and ("music", 4) not in v.history
-+    assert v.history[0] == ("movie", 2)
-+
-+
-+def test_newer_season_event_makes_history_not_finished(tmp_path):
-+    db = make_db(tmp_path, [play(ALICE, "movie", 1, 90, T0)])
-+    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
-+                    " VALUES (?, 'tv', 101, 1, ?, 0, 'new')", (ALICE, T0 + 5))
-+    db.conn.commit()
-+    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
-+    assert ("tv", 101) in v.history and ("tv", 101) not in v.finished
-+    # so the show is not in the shortlist because it is in her history
-+    assert 101 not in [r["tmdb_id"] for r in h.shortlist(h.snapshot_index(db), v, "tv", details)]
-+
-+
-+def test_counts_distinct_viewers_and_boundary(tmp_path):
-+    plays = [play(BOB, "movie", 6, 100, T0 + i) for i in range(5)] + [play(CARA, "movie", 6, 100, T0)]   # 2 people
-+    db = make_db(tmp_path, plays)
-+    idx = h.snapshot_index(db)
-+    h.finish(idx, details)
-+    assert idx.finishers[("movie", 6)] == 2 and h.finished_count(idx, ("movie", 6)) is None
-+    db2 = make_db(_sub(tmp_path, "c"), plays + [play(DEV, "movie", 6, 50, T0)])
-+    i2 = h.snapshot_index(db2)
-+    h.finish(i2, details)
-+    assert h.finished_count(i2, ("movie", 6)) == 3
-+    assert h.finished_count(i2, ("movie", 999)) is None
-+    assert h.finished_count(h.SnapshotIndex(1, 0.0, {}, {}, set()), ("movie", 6)) is None   # finish() not run: no count
-+
-+
-+def test_shortlist_output_has_only_title_data(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
-+    h.finish(idx, details)
-+    got = h.shortlist(idx, h.asker_view(db, idx, ALICE, details), "movie", details)
-+    assert got and all(set(r) == {"media_type", "tmdb_id", "title", "year", "genres", "score"} for r in got)
-+    text = json.dumps(got) + repr(h.asker_view(db, idx, ALICE, details))
-+    assert "user" not in text and "Friend" not in text
-+
-+
-+def test_shortlist_excludes_finished_and_history_keeps_kids(tmp_path):
-+    plays = BASE + [play(ALICE, "movie", 4, 20, T0 + 70)]                                  # 4 sampled only: allowed
-+    db = make_db(tmp_path, plays)
-+    idx = h.snapshot_index(db)
-+    v = h.asker_view(db, idx, ALICE, details)
-+    ids = {r["tmdb_id"] for r in h.shortlist(idx, v, "movie", details)}
-+    assert ids == {2, 3, 4, 6}                                              # not 1 or 5: Alice finished both
-+    unk = make_db(_sub(tmp_path, "k"), BASE, kids=None)
-+    i2 = h.snapshot_index(unk)
-+    v2 = h.asker_view(unk, i2, ALICE, details)
-+    assert {r["tmdb_id"] for r in h.shortlist(i2, v2, "movie", details)} == {2, 3, 4, 6}        # 5 is finished (never re-suggested)
-+
-+
-+def test_shortlist_empty_history_ranks_by_quality_and_caps_at_30(tmp_path):
-+    lib = {"movies": [{"tmdb_id": i, "title": f"M{i}", "year": 2000} for i in range(1, 51)]}
-+    d = lambda mt, tid: {"genres": [{"id": 18}], "vote_average": 5 + tid / 10, "vote_count": 500}
-+    db = make_db(tmp_path, [], library=lib)
-+    idx = h.snapshot_index(db)
-+    got = h.shortlist(idx, h.asker_view(db, idx, ALICE, d), "movie", d)
-+    assert len(got) == 30 and got[0]["tmdb_id"] == 50 and got[-1]["tmdb_id"] == 21
-+
-+
-+def test_shortlist_handles_missing_votes_and_genres(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
-+    v = h.asker_view(db, idx, ALICE, details)
-+    bare = lambda mt, tid: {"id": tid}
-+    got = h.shortlist(idx, v, "movie", bare)
-+    assert got and all(r["genres"] == [] and r["score"] > 0 for r in got)
-+
-+
-+def test_index_holds_other_viewers_only_as_engagement_never_names(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
-+    assert "user" not in repr(idx.engagement) and "Friend" not in repr(idx.library)
-+
-+
-+def test_cache_lives_on_the_db_object_and_survives_repeat_calls(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    assert h.snapshot_index(db) is h.snapshot_index(db)
-+    other = DB(tmp_path / "e.db")
-+    assert h.snapshot_index(other) is not h.snapshot_index(db)
-+
-+
-+def test_warmup_skips_cached_and_non_object_and_respects_limit(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
-+    got = h.warm_details(idx, lambda mt, tid: {"x": 1}, lambda *_: pytest.fail("fetched a cached title"))
-+    assert got.details == {} and got.attempted == 0
-+    got = h.warm_details(idx, lambda *_: None, lambda mt, tid: None)
-+    assert got.details == {}                                                                       # empty answers aren't kept
-+
-+
-+
-+# --- T5 review fixes ----------------------------------------------------------------------------------------
-+
-+
-+def test_kids_flag_set_later_on_an_old_row_stays_out_of_taste(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
-+                    " VALUES (?, 'movie', 1, 0, ?, 1, 'ineligible')", (ALICE, T0 - 99_999))   # older than the snapshot
-+    db.conn.commit()
-+    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
-+    assert ("movie", 1) not in v.history and ("tv", 100) in v.history
-+
-+
-+def test_kids_titles_stay_in_the_shortlist_pool(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
-+    bob = h.asker_view(db, idx, BOB, details)
-+    assert 5 in [r["tmdb_id"] for r in h.shortlist(idx, bob, "movie", details)]   # family titles still offered
-+
-+
-+def test_warm_gives_up_on_an_outage_and_caps_attempts(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
++def people(db, users=USERS, owners=(), clock=None):
 +    calls = []
 +
-+    def down(mt, tid):
-+        calls.append(tid)
-+        raise RuntimeError("503")
-+    w = h.warm_details(idx, lambda *_: None, down)
-+    assert w.gave_up and w.attempted == h.WARM_GIVE_UP == len(calls) and w.details == {}
-+    flaky = iter([RuntimeError("x"), {"id": 1}, RuntimeError("x"), {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}])
-+
-+    def sometimes(mt, tid):
-+        v = next(flaky)
-+        if isinstance(v, Exception):
-+            raise v
-+        return v
-+    w = h.warm_details(idx, lambda *_: None, sometimes)
-+    assert not w.gave_up and w.failed == 2                                     # one bad title isn't an outage
++    def fetch():
++        calls.append(1)
++        if isinstance(users, Exception):
++            raise users
++        return users
++    p = People(db, fetch, owners, clock=clock or (lambda: 0.0))
++    return p, calls
 +
 +
-+def test_cached_unknown_id_not_fetched_again(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    w = h.warm_details(h.snapshot_index(db), lambda mt, tid: {}, lambda *_: pytest.fail("refetched"))
-+    assert w.attempted == 0
++def test_seerr_user_from_identity_plex_id_only(db):
++    p, _ = people(db)
++    a = p.asker(D1, "disc1")
++    assert (a.state, a.plex_user_id, a.seerr_user_id, a.seerr_name) == ("linked", P1, 12, "Viewer One")
++    assert a.can_request and a.viewer_id == P1
++    assert p.asker(D2).seerr_name == "viewer2"
++    assert "example" not in repr(a)
 +
 +
-+def test_slim_keeps_what_history_needs():
-+    d = {"genres": [{"id": 18}], "vote_average": 7, "vote_count": 9, "number_of_episodes": 20, "status": "Returning Series",
-+         "seasons": [{"season_number": 1, "episode_count": 10, "overview": "long"}],
-+         "last_episode_to_air": {"season_number": 2, "episode_number": 3, "overview": "x"}, "overview": "big"}
-+    s = h.slim(d)
-+    assert "overview" not in s and s["seasons"] == [{"season_number": 1, "episode_count": 10}]
-+    from recommender.profile import episodes_aired, genres_of
-+    assert episodes_aired(s) == episodes_aired(d) and genres_of(s) == genres_of(d)
++def test_unlinked(db):
++    p, _ = people(db)
++    a = p.asker("100000000000000099", "stranger")
++    assert a.state == "unlinked" and not a.can_request and a.viewer_id is None and a.plex_user_id is None
 +
 +
-+def test_movie_finish_boundaries_and_null_user(tmp_path):
-+    plays = [play(ALICE, "movie", 1, 50, T0), play(ALICE, "movie", 2, 49, T0 + 1),
-+             play(ALICE, "tv", 101, 40, T0 + 2, ep="a"), play(None, "movie", 3, 100, T0 + 3)]
-+    db = make_db(tmp_path, plays)
-+    idx = h.snapshot_index(db)
-+    v = h.asker_view(db, idx, ALICE, details)
-+    assert ("movie", 1) in v.finished and ("movie", 2) not in v.finished
-+    assert v.history == [("movie", 1)]                                         # 49 % and a show under 50 % aren't taste
-+    h.finish(idx, details)
-+    assert idx.finishers.get(("movie", 3), 0) == 0                             # a play with no user id is ignored
++def test_two_seerr_users_no_requests(db):
++    p, _ = people(db)
++    a = p.asker(D3)
++    assert a.state == "ambiguous_seerr" and not a.can_request and a.viewer_id == P3
 +
 +
-+def test_finished_count_is_none_before_finish(tmp_path):
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
-+    assert idx.finishers is None and h.finished_count(idx, ("movie", 6)) is None
-+    h.finish(idx, details)
-+    assert h.finished_count(idx, ("movie", 6)) == 3
++def test_no_seerr_user_line(db):
++    p, _ = people(db)
++    a = p.asker(D4)
++    assert a.state == "no_seerr" and not a.can_request and a.viewer_id == P4
 +
 +
-+def test_finish_rules_match_profile(tmp_path):
-+    """The same synthetic snapshot through profile.build_profiles: its finishers agree with `finish` (one rule)."""
-+    from recommender.profile import build_profiles
-+
-+    class FakeTmdb:
-+        def details(self, mt, tid):
-+            return {**(DETAILS.get((mt, tid)) or {}), "original_language": "en",
-+                    "release_date": "2010-01-01", "first_air_date": "2010-01-01"}
-+    plays = BASE + [*[play(BOB, "tv", 101, 90, T0 + 50 + i, ep=f"x{i}") for i in range(8)]]
-+    db = make_db(tmp_path, plays)
-+    snap = db.load_snapshot(1)
-+    profiles = build_profiles(snap, FakeTmdb(), now=T0 + 10_000)
-+    engine = {(s.media_type, s.tmdb_id): s.finishers for p in profiles.values() for s in p.seeds}
-+    idx = h.snapshot_index(db)
-+    h.finish(idx, FakeTmdb().details)
-+    assert len(engine) >= 4 and any(n >= 2 for n in engine.values())         # not vacuous
-+    for key, n in engine.items():
-+        assert idx.finishers.get(key, 0) == n, key
++@pytest.mark.parametrize("flag", ["not_me", "seerr:held", "seerr:conflict", "not_me | seerr:several"])
++def test_any_flag_counts_unlinked(db, flag):
++    db.conn.execute("UPDATE identity SET flagged = ? WHERE plex_user_id = ?", (flag, P1))
++    db.conn.commit()
++    p, calls = people(db)
++    a = p.asker(D1)
++    assert a.state == "flagged" and not a.can_request and a.viewer_id is None   # no requests, no "for me" history
++    assert calls == []                                                          # Seerr not even asked
 +
 +
++def test_owner_by_plex_id(db):
++    p, _ = people(db, owners=[P2])
++    assert p.asker(D2).is_owner and not p.asker(D1).is_owner
++    assert not p.asker("100000000000000099").is_owner
 +
-+def test_warm_gone_ids_remembered_not_an_outage(tmp_path):
-+    from recommender.clients.base import ApiError
-+    db = make_db(tmp_path, BASE)
-+    idx = h.snapshot_index(db)
 +
-+    def gone(mt, tid):
-+        raise ApiError("tmdb: HTTP 404", status=404)
-+    w = h.warm_details(idx, lambda *_: None, gone)
-+    assert not w.gave_up and w.failed == 0 and w.attempted == len(idx.library)
-+    assert all(v == {} for v in w.details.values()) and len(w.details) == len(idx.library)
-+    again = h.warm_details(idx, lambda mt, tid: w.details.get((mt, tid)), lambda *_: pytest.fail("retried a gone id"))
-+    assert again.attempted == 0
++def test_seerr_unreadable_no_requests(db, caplog):
++    p, _ = people(db, users=RuntimeError("seerr down http://seerr/api?key=secret"))
++    a = p.asker(D1)
++    assert a.state == "seerr_unknown" and not a.can_request
++    assert "secret" not in caplog.text and D1 not in caplog.text
++
++
++def test_seerr_users_cached_and_fresh_at_confirm(db):
++    now = [0.0]
++    p, calls = people(db, clock=lambda: now[0])
++    p.asker(D1)
++    p.asker(D2)
++    assert len(calls) == 1
++    p.asker(D1, fresh=True)
++    assert len(calls) == 2
++    now[0] = 601
++    p.asker(D1)
++    assert len(calls) == 3
++
++
++def test_seerr_user_ids_must_be_positive_ints(db):
++    p, _ = people(db, users=[{"id": "12", "plexId": P1}, {"id": True, "plexId": P1}, {"id": 0, "plexId": P1}])
++    assert p.asker(D1).state == "no_seerr"
++
++
++def test_access_list_not_available_yet():
++    assert allowed([], D1)
++    assert allowed([D1], D1) and not allowed([D1], D2)
++
++
++def test_not_member_dm_one_line():
++    from recommender.ask import texts
++    assert texts.NOT_MEMBER == "This bot only answers members of the twosclub server."
++
++
++def test_member_check_cached_and_fails_closed(caplog):
++    caplog.set_level(logging.WARNING)
++    now = [0.0]
++    seen = []
++
++    async def fetch(uid):
++        seen.append(uid)
++        if uid == D3:
++            raise RuntimeError("HTTP 403 Forbidden")
++        return uid == D1
++
++    m = Membership(fetch, clock=lambda: now[0])
++    run = asyncio.run
++    assert run(m.is_member(D1)) and run(m.is_member(D1)) and seen == [D1]           # cached yes
++    assert not run(m.is_member(D2)) and not run(m.is_member(D2)) and seen.count(D2) == 1
++    now[0] = 61
++    assert not run(m.is_member(D2)) and seen.count(D2) == 2                        # a no is cached 1 min
++    assert run(m.is_member(D1)) and seen.count(D1) == 1                            # a yes 10 min
++    assert not run(m.is_member(D3))                                                # error → no
++    assert D3 not in caplog.text and "membership check failed" in caplog.text
++    now[0] = 700
++    assert run(m.is_member(D1)) and seen.count(D1) == 2
++
++
++def test_asker_is_frozen():
++    a = Asker(D1, None, P1, "linked", 12, "x")
++    with pytest.raises(Exception):
++        a.state = "unlinked"
++
++
++# ---- tester probes (T6 first pass) ----
++
++def test_flag_wins_over_ambiguity_and_drops_owner(db):
++    db.conn.execute("UPDATE identity SET flagged = 'seerr:held' WHERE plex_user_id = ?", (P3,))
++    db.conn.commit()
++    p, calls = people(db, owners=[P3])
++    a = p.asker(D3)
++    assert a.state == "flagged" and not a.is_owner and not a.can_request and calls == []   # fail closed
++
++
++def test_owner_with_unreadable_seerr_is_still_owner_but_cannot_request(db):
++    p, _ = people(db, users=OSError("down"), owners=[P1])
++    a = p.asker(D1)
++    assert a.state == "seerr_unknown" and a.is_owner and not a.can_request and a.viewer_id == P1
++
++
++def test_empty_string_flag_is_not_flagged(db):
++    db.conn.execute("UPDATE identity SET flagged = '' WHERE plex_user_id = ?", (P1,))
++    db.conn.commit()
++    p, _ = people(db)
++    assert p.asker(D1).state == "linked"
++
++
++def test_discord_id_given_as_int_matches_text_column(db):
++    p, _ = people(db)
++    assert p.asker(int(D1)).state == "linked"
++
++
++def test_seerr_plexid_digit_string_matches_like_the_sync(db):
++    p, _ = people(db, users=[{"id": 12, "plexId": str(P1)}, {"id": 13, "plexId": P2, "plexUsername": "x"},
++                             "junk", None, {"id": 14}])
++    assert p.asker(D1).seerr_user_id == 12      # the identity sync reads it with int(): the same user here
++    assert p.asker(D2).seerr_user_id == 13
++
++
++def test_seerr_name_fallback_never_empty(db):
++    p, _ = people(db, users=[{"id": 12, "plexId": P1, "displayName": "", "email": "e@example.invalid"}])
++    a = p.asker(D1)
++    assert a.seerr_name == "Seerr user 12" and "example" not in repr(a)
++
++
++def test_seerr_unreadable_is_not_cached(db):
++    seq = [RuntimeError("x"), USERS]
++
++    def fetch():
++        r = seq.pop(0)
++        if isinstance(r, Exception):
++            raise r
++        return r
++    p = People(db, fetch, clock=lambda: 0.0)
++    assert p.asker(D1).state == "seerr_unknown"
++    assert p.asker(D1).state == "linked"        # the next question retries
++
++
++def test_allowed_compares_as_text():
++    assert allowed([int(D1)], D1) and not allowed([D2], D1) and allowed(set(), D1)
++
++
++def test_membership_falsy_and_cache_expiry_boundary():
++    now = [0.0]
++    n = []
++
++    async def fetch(uid):
++        n.append(uid)
++        return None if len(n) == 1 else True
++
++    m = Membership(fetch, clock=lambda: now[0])
++    assert not asyncio.run(m.is_member(D1))     # None is a no
++    now[0] = 59.9
++    assert not asyncio.run(m.is_member(D1)) and len(n) == 1
++    now[0] = 60
++    assert asyncio.run(m.is_member(D1)) and len(n) == 2
++
++
++def test_membership_error_log_has_no_message_text(caplog):
++    caplog.set_level(logging.WARNING)
++
++    async def fetch(uid):
++        raise RuntimeError("Bearer abc123 token for 100000000000000001")
++    assert not asyncio.run(Membership(fetch).is_member(D1))
++    assert "abc123" not in caplog.text and D1 not in caplog.text
++
++
++
++# --- T6 review fixes ----------------------------------------------------------------------------------------
++
++
++def test_not_me_optout_counts_as_flagged(db):
++    db.conn.execute("INSERT INTO discord_optout (discord_user_id, reason, at) VALUES (?, 'not_me', 1)", (D1,))
++    db.conn.commit()
++    p, _ = people(db, owners=[P1])
++    a = p.asker(D1)
++    assert a.state == "flagged" and not a.can_request and a.viewer_id is None and not a.is_owner
++    db.conn.execute("UPDATE discord_optout SET reason = 'stop' WHERE discord_user_id = ?", (D1,))
++    db.conn.commit()
++    assert p.asker(D1).state == "linked"                     # "Stop these" DMs doesn't affect asking (A1.6)
++
++
++@pytest.mark.parametrize("bad", [{"id": 12, "plexId": P1}, None, "users", 42])
++def test_seerr_list_of_wrong_shape_is_unknown(db, bad):
++    p, _ = people(db, users=bad)
++    assert p.asker(D1).state == "seerr_unknown"
++
++
++def test_plexid_bool_or_junk_never_matches(db):
++    p, _ = people(db, users=[{"id": 12, "plexId": True}, {"id": 13, "plexId": "50x"}, {"id": 14, "plexId": 501.0}])
++    assert p.asker(D1).state == "no_seerr"
++
++
++def test_access_list_wording():
++    from recommender.ask import texts
++    assert texts.NOT_AVAILABLE == "Not available yet."
+diff --git a/tests/test_ask_router.py b/tests/test_ask_router.py
+new file mode 100644
+index 0000000..ecc080f
+--- /dev/null
++++ b/tests/test_ask_router.py
+@@ -0,0 +1,273 @@
++"""discord-ask T6: the deterministic router and the fixed lines (plan §2.4.1, spec A2, A6.11, A7.4, A10.3). No network."""
++
++import pytest
++
++from recommender.ask import texts
++from recommender.ask.router import MAX_CHARS, Routed, clean, route
++
++NAMES = ["Sam", "Priya", "Max", "Will", "Jordan Lee"]
++
++
++def test_too_long_500():
++    assert route("a" * MAX_CHARS) is None or route("a" * MAX_CHARS).kind != "too_long"
++    assert route("a" * (MAX_CHARS + 1)).kind == "too_long"
++    spaced = "word " * 99 + "end" + " " * 400               # 498 characters once whitespace is collapsed
++    assert len(clean(spaced)) <= MAX_CHARS and (route(spaced) is None or route(spaced).kind != "too_long")
++
++
++def test_empty_and_help():
++    assert route("").kind == "empty" and route("   ").kind == "empty"
++    for q in ("help", "HELP", "help?", "what can you do", "?"):
++        assert route(q).kind == "help", q
++
++
++def test_help_text_covers_kinds_ai_tmdb_linking_limits_owner_sees():
++    h = texts.help_text(5, 20, 30)
++    for must in ("Recommendations", "Title lists", "Is it here", "Requests", "Your requests",       # the five kinds
++                 "AI model", "TMDB", "link", "Seerr", "5 questions per 10 minutes", "20 a day",
++                 "owner can see", "30 days"):
++        assert must in h, must
++    assert h.count("•") == 5
++
++
++@pytest.mark.parametrize("q,title,year", [
++    ("request Paddington 2", "Paddington 2", None),
++    ("Request Severance.", "Severance", None),
++    ("please request Harbour Lights (1987)", "Harbour Lights", 1987),
++    ("can you request \"Paper Lanterns\"?", "Paper Lanterns", None),
++    ("request Blade Runner 2049", "Blade Runner 2049", None),            # a bare year in the title stays the title
++])
++def test_request_x_without_model(q, title, year):
++    assert route(q) == Routed("request", title, year)
++
++
++def test_add_isnt_a_request():
++    assert route("add more horror to the list") is None                  # goes to the model, not a title lookup
++
++
++@pytest.mark.parametrize("q,title", [
++    ("is Severance on Plex?", "Severance"), ("Is Paper Lanterns on plex", "Paper Lanterns"),
++    ("do we have Quiet Orbit?", "Quiet Orbit"), ("Do you have Lantern Street on Plex", "Lantern Street"),
++    ("is Harbour Lights available", "Harbour Lights"), ("is there Salt and Ember here?", "Salt and Ember"),
++])
++def test_status_x_forms(q, title):
++    r = route(q)
++    assert r.kind == "status" and r.title == title
++
++
++def test_status_with_year():
++    assert route("is Harbour Lights (1987) on Plex?") == Routed("status", "Harbour Lights", 1987)
++
++
++@pytest.mark.parametrize("q", ["my requests", "My requests?", "show my requests", "what are my requests",
++                               "what have I requested", "what did i request", "all my requests"])
++def test_my_requests_forms(q):
++    assert route(q).kind == "my_requests"
++
++
++@pytest.mark.parametrize("q", ["request those", "Request them!", "request all of them", "add these", "get both",
++                               "request the first two", "please request it", "download all"])
++def test_pronoun_request_points_to_buttons(q):
++    assert route(q).kind == "pointer"
++
++
++@pytest.mark.parametrize("q", ["what does <@123456789012345678> watch?", "recommend for Priya",
++                               "something for Sam", "what does Sam watch", "films like Jordan Lee likes",
++                               "what is Priya watching", "show me Sam's history", "hey @everyone"])
++def test_other_person_line(q):
++    assert route(q, NAMES).kind == "other_person"
++
++
++@pytest.mark.parametrize("q", ["is Mad Max on Plex?", "what will I like tonight?", "something like Fury Road",
++                               "recommend a heist film", "request Max", "films with Sam Neill"])
++def test_other_person_no_false_hit_on_titles(q):
++    r = route(q, NAMES)
++    assert r is None or r.kind != "other_person", q
++
++
++def test_model_questions_route_to_none():
++    for q in ("what do I need to watch before Avengers: Doomsday?", "something cosy for tonight",
++              "all the Mission Impossible films in order", "recommend a show like Severance"):
++        assert route(q, NAMES) is None, q
++
++
++def test_fixed_lines_are_present():
++    assert texts.OTHER_PERSON == "I can only use your own viewing."
++    assert "Seerr's notification settings" in texts.LINK_HINT and "owner" in texts.NO_SEERR
++    assert texts.NOT_MEMBER.startswith("This bot only answers members")
++    assert "{at}" in texts.LIMITED_AT and "{title}" in texts.NOT_FOUND
++
++
++# ---- tester probes (T6 first pass) ----
++
++@pytest.mark.parametrize("q,kind,title", [
++    ("is Good Will Hunting on Plex?", "status", "Good Will Hunting"),        # a name inside a title
++    ("do we have Will & Grace?", "status", "Will & Grace"),
++    ("request Good Will Hunting", "request", "Good Will Hunting"),
++    ("Is Al Capone on Plex", "status", "Al Capone"),
++    ("is Dune: Part Two on Plex?", "status", "Dune: Part Two"),
++    ("is the matrix on plex", "status", "the matrix"),
++    ("Is Paddington on Plex??", "status", "Paddington"),
++])
++def test_titles_with_names_or_common_words(q, kind, title):
++    r = route(q, NAMES + ["Al"])
++    assert r is not None and (r.kind, r.title) == (kind, title)
++
++
++@pytest.mark.parametrize("q", ["something for Sam", "what would Max like", "Sam's favourites",
++                               "what about Priya's taste", "FOR PRIYA", "what does <@!123> like", "<@&99> picks"])
++def test_other_person_more_phrasings(q):
++    assert route(q, NAMES).kind == "other_person", q
++
++
++def test_mention_wins_over_request_and_status():
++    assert route("request <@123456789012345678>", NAMES).kind == "other_person"
++    assert route("is @everyone on plex", NAMES).kind == "other_person"
++
++
++def test_names_ignored_when_none_known_and_short_names_skipped():
++    assert route("something for Sam") is None
++    assert route("something for A", ["A", ""]) is None
++
++
++def test_whitespace_collapsed_before_matching():
++    assert route("  request \n  Paddington   2 ").title == "Paddington 2"
++    assert route("MY   REQUESTS").kind == "my_requests"
++
++
++def test_year_only_stripped_in_parentheses():
++    assert route("request Blade Runner 2049").year is None      # bare number stays in the title
++    assert route("request Heat (1995)") == Routed("request", "Heat", 1995)
++
++
++@pytest.mark.parametrize("q", ["add Paddington", "download Paddington", "get me something scary", "request", "request ?",
++                               "help me find a film", "status of Paddington", "what's on Plex"])
++def test_not_a_title_command_goes_to_model(q):
++    assert route(q, NAMES) is None, q
++
++
++# Router gaps the T6 tester found; fixed after the T6 review.
++@pytest.mark.parametrize("q", ["is it on plex?", "is that on plex", "do we have it", "have you got that"])
++def test_pronoun_status_is_not_a_title_lookup(q):
++    r = route(q)
++    assert r is None or r.kind == "pointer"
++
++
++@pytest.mark.parametrize("q", ["is there anything scary on plex", "do we have any horror films", "is there a good heist film",
++                               "do you have any recommendations", "are there any new films on plex",
++                               "have we got anything funny"])
++def test_generic_availability_question_goes_to_model(q):
++    r = route(q)
++    assert r is None or r.open                    # open hint: the model when usable (T6 second review)
++
++
++@pytest.mark.parametrize("q", ["Request those please", "request those two", "request both of those please"])
++def test_pointer_with_trailing_words(q):
++    assert route(q).kind == "pointer"
++
++
++@pytest.mark.parametrize("q,title", [("can you request Paddington 2 for me", "Paddington 2"),
++                                     ("please request Severance for me", "Severance")])
++def test_request_for_me_suffix_stripped(q, title):
++    assert route(q).title == title
++
++
++@pytest.mark.parametrize("q", ["show me my requests", "my requests please", "list my requests please"])
++def test_my_requests_polite_forms(q):
++    assert route(q).kind == "my_requests"
++
++
++@pytest.mark.parametrize("q", ["recommend for Sam tonight", "something Sam would like", "is Sam watching Severance"])
++def test_other_person_with_trailing_words(q):
++    assert route(q, NAMES).kind == "other_person"
++
++
++
++# --- T6 review fixes ----------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("q", ["is there anything good to watch tonight?", "do you have any recommendations?",
++                               "are there any good comedies on Plex?", "can you request something like Arrival",
++                               "do we have anything like Arrival", "is there a sequel to Dune here",
++                               "are the Skyfall Guardians films on the server?"])
++def test_open_questions_go_to_the_model(q):
++    r = route(q, NAMES)
++    assert r is None or r.open, q
++
++
++def test_names_checked_before_status():
++    assert route("do we have anything for Priya?", NAMES).kind == "other_person"
++
++
++@pytest.mark.parametrize("q,title,year", [("request The Last Duel", "The Last Duel", None),
++                                          ("request The Last Kingdom", "The Last Kingdom", None),
++                                          ("request The First Purge", "The First Purge", None),
++                                          ("request It (2017)", "It", 2017),
++                                          ("request Severance please", "Severance", None),
++                                          ("request Good Will Hunting", "Good Will Hunting", None)])
++def test_real_titles_not_taken_for_pronouns(q, title, year):
++    assert route(q, NAMES) == Routed("request", title, year)
++
++
++def test_first_last_counts_are_pointers():
++    for q in ("request the first two", "request the last three films", "request the top 5", "request those two"):
++        assert route(q).kind == "pointer", q
++
++
++@pytest.mark.parametrize("q", ["something like Max", "a film for kids"])
++def test_like_name_and_common_word_names_not_people(q):
++    assert route(q, NAMES + ["Kids"]) is None or route(q, NAMES + ["Kids"]).kind != "other_person"
++
++
++def test_curly_apostrophe():
++    assert route("show me Sam’s history", NAMES).kind == "other_person"
++    assert route("what’s my requests").kind == "my_requests"
++
++
++@pytest.mark.parametrize("names", [["C.J."], ["Max (TV)"], ["a+b"], ["[x]"]])
++def test_name_metacharacters_escaped(names):
++    assert route(f"recommend for {names[0]}", names).kind == "other_person"
++    assert route("recommend for CXJX", names) is None
++
++
++def test_worst_case_500_chars_is_fast():
++    import time
++    many = [f"Name{i}" for i in range(300)]
++    for q in ("is " + "x " * 248 + "?", "?!" * 250, "request " + "a " * 245, "do we have " + "the " * 120):
++        t = time.monotonic()
++        route(q, many)
++        assert time.monotonic() - t < 0.5, q[:20]
++
++
++@pytest.mark.parametrize("q", ["is Dune on Plex yet?", "is Severance on Plex now", "is Arrival on plex or not"])
++def test_status_with_when_suffix(q):
++    assert route(q).kind == "status"
++
++
++
++@pytest.mark.parametrize("q,real", [("is There Will Be Blood on Plex?", "There Will Be Blood"),
++                                    ("is Everything Everywhere All at Once on Plex?", "Everything Everywhere All at Once"),
++                                    ("is What We Do in the Shadows on plex", "What We Do in the Shadows"),
++                                    ("is A Minecraft Movie on Plex?", "A Minecraft Movie"),
++                                    ("request Some Like It Hot", "Some Like It Hot"),
++                                    ("request A Man for All Seasons", "A Man for All Seasons")])
++def test_real_titles_with_stoplist_words_still_reach_a_lookup(q, real):
++    """With the model down, the answer builder tries each capture: the real title is among them (A7.4)."""
++    r = route(q, NAMES)
++    assert r.kind in ("status", "request") and real in r.alts
++
++
++def test_is_there_capture_both_ways():
++    r = route("is there Salt and Ember here?")
++    assert r.title == "Salt and Ember" and not r.open and "there Salt and Ember" in r.alts
++
++
++def test_request_for_a_name_is_the_askers_request():
++    assert route("request Paddington for Sam", NAMES) == Routed("request", "Paddington", None)
++    assert route("request Dune for me please", NAMES) == Routed("request", "Dune", None)
++
++
++
++def test_pronoun_in_any_capture_is_the_pointer():
++    assert route("is it available on Plex?").kind == "pointer"
++    assert route("is It (2017) available on Plex?").kind == "status"

@@ -66,3 +66,16 @@ Carried forward (tasks.md): catch `Quota.from_seerr`'s ValueError like a quota r
 - Missing tests: all added.
 
 **Re-check: PASS** with two minors (gone ids in the warm pass; a misnamed test). Fixed; **second re-check: PASS.**
+
+## T6: router, askers and eligibility
+
+**First pass: CHANGES REQUESTED** (reviewer, Opus)
+- [major] status/request patterns took open questions as titles ("is there anything good to watch tonight?", "do you have any recommendations?", "can you request something like Arrival"), dead-ending on "couldn't find a title". Fixed: such captures carry `open=True`; names are checked before status.
+- [major] the pronoun pattern sent real titles to the "no memory" pointer ("request The Last Duel", "request It"). Fixed: count words only after first/last/top; *It*/*Them!* are requested with a year.
+- [minor] "like <name>" without a verb, curly apostrophes, a flagged owner keeping the owner limit, a not_me opt-out not counted as a flag, plexId digit strings, a non-list Seerr user list. All fixed.
+- Tester: six router gaps pinned as strict xfails ("is it on plex", generic availability questions, "request those please", "for me" suffixes, my-requests variants, "for <name> tonight"). All fixed; marks removed.
+
+**Re-check: PASS** with two minors: the stoplists also refused real titles (*There Will Be Blood*, *Everything Everywhere All at Once*), which would fail with the model down; "request Paddington for Sam" got the other-person line. Fixed: an open hint instead of None, every capture in `Routed.alts` for exact lookups, request before names.
+**Second re-check: PASS** with two minors ("is it available on Plex?" via a second capture; the year of `alts`). Fixed. **Third re-check: PASS.**
+
+Carried forward (tasks.md): T8 tries `Routed.alts` in order and uses the parse call for `open` captures when the model is usable; lines for `ambiguous_seerr`/`seerr_unknown`; T10 uses `SeerrAsk` for `People`, passes `Asker.is_owner` to `claim_question`, treats `empty` as help.

@@ -165,3 +165,41 @@ Fixes: kids-labelled titles stay in the shortlist pool (A5.3 family questions; p
 `uv run pytest -q`: **2424 passed, 1 xfailed** (245 s).
 
 T5 second re-check fixes (gone ids remembered in the warm pass; test renamed): `tests/test_ask_history.py` 43 passed.
+
+
+## T6 (router, askers, eligibility): first pass, 2026-12-03
+
+Result: **PASS for the tests as written, with source gaps pinned as strict xfails (reviewer to rule).**
+Suite: `uv run pytest -q`: **2526 passed, 22 xfailed** (244 s). One xfail was there before; 21 new (parametrised cases of the 5 gap tests below). No failures.
+
+Existing T6 tests cover every named test in tasks.md. Tests added:
+
+tests/test_ask_router.py
+- test_titles_with_names_or_common_words (Good Will Hunting, Will & Grace, Al Capone with names "Will"/"Al" known: still status/request, A10.3 no false hit).
+- test_other_person_more_phrasings (case, "Sam's favourites", "what would Max like", `<@!id>`, role mention).
+- test_mention_wins_over_request_and_status; test_names_ignored_when_none_known_and_short_names_skipped; test_whitespace_collapsed_before_matching; test_year_only_stripped_in_parentheses; test_not_a_title_command_goes_to_model ("add X", "download X", bare "request", "status of X" go to the model).
+- Strict xfails (document gaps; remove the mark when fixed): test_pronoun_status_is_not_a_title_lookup, test_generic_availability_question_goes_to_model, test_pointer_with_trailing_words, test_request_for_me_suffix_stripped, test_my_requests_polite_forms, test_other_person_with_trailing_words.
+
+tests/test_ask_people.py
+- test_flag_wins_over_ambiguity_and_keeps_owner; test_owner_with_unreadable_seerr_is_still_owner_but_cannot_request; test_empty_string_flag_is_not_flagged; test_discord_id_given_as_int_matches_text_column; test_seerr_plexid_as_string_or_other_user_never_matches (no loose match, junk entries); test_seerr_name_fallback_never_empty (email never shown); test_seerr_unreadable_is_not_cached; test_allowed_compares_as_text; test_membership_falsy_and_cache_expiry_boundary (None = no; 60 s boundary); test_membership_error_log_has_no_message_text (token and id not logged).
+
+Source gaps found (src/recommender/ask/router.py; not fixed by me):
+1. Pronoun status: "is it on plex?", "is that on plex", "do we have it", "have you got that" route as `status` with title "it"/"that", so the answer is a TMDB "couldn't find a title called "it"" instead of the A2.3 pointer (or the model).
+2. Generic availability questions are taken as a title: "is there anything scary on plex", "do we have any horror films", "is there a good heist film", "do you have any recommendations", "have we got anything funny", "are there any new films on plex" (title "there any new films"). They should go to the model; as is, a model-worthy question gets a not-found line. The `_STATUS` patterns need a guard for a/an/any/anything/some/there-prefixed titles, and `are there` is captured wrongly (title starts with "there").
+3. "Request those please", "request those two" route as `request` with title "those please" (pointer regex needs `$` right after the pronoun). "request the first one" and "request all" do work.
+4. "can you request Paddington 2 for me" gives title "Paddington 2 for me" (also "... for Sam"), which then fails on TMDB. A trailing "for me" should be stripped; "for <name>" arguably should be other_person.
+5. "show me my requests", "my requests please" fall to the model (works, costs a model call; low severity).
+6. Other-person phrasing with trailing words ("recommend for Sam tonight", "something Sam would like", "is Sam watching X") isn't caught by the router. Not a leak (plan §2.4.1 parse call also returns `other_person`, and the model is given only the asker's data), so low severity, but the A10.3 line then depends on the model.
+Also noted, by design: `request something scary` / `request more like that` route as a title request and end in the not-found line.
+
+People link states (plan §2.1): all six states, owner by Plex id only, flag precedence, fail-closed membership behave as specified; no source bugs found there.
+
+### T6 re-check (main session, after review and tester findings)
+
+Fixes: open questions captured as a "title" ("anything good", "any recommendations", "something like Arrival", "a good heist film", "the X films") are refused, so they go to the model; the names/mention check runs before status and request; pronoun pointers only for count words after first/last/top and bare pronouns (*It* and *Them!* are requested with a year); "like/to/than <name>" needs a verb, "for <name>" may be followed by tonight/today/please, "<name> would like" and "is <name> watching" count, names that are ordinary words never do; curly apostrophes normalised; "please", "for me" stripped from request titles; status accepts yet/now/already/or not; "show me my requests", "my requests please"; "is it on plex?" → pointer. People: a flagged row (or a not_me opt-out on that Discord id) is `flagged` and never owner; plexId digit strings match like the sync; a non-list Seerr user list is `seerr_unknown`. The tester's six strict-xfail gaps are fixed and the marks removed; tests that pinned the old behaviour updated.
+
+`uv run pytest -q`: **2578 passed, 1 xfailed** (245 s).
+
+T6 second re-check fixes (open hint instead of None, every status capture in `Routed.alts`, "request X for <name>" filed as the asker, repeated request suffixes): full suite **2586 passed, 1 xfailed**.
+
+T6 third re-check fix ("is it available on Plex?" → pointer): router tests 117 passed.
