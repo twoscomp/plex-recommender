@@ -462,8 +462,8 @@ def test_same_timestamp_ties_are_not_skipped(tmp_path):
     assert f"**#f{a}**" in ch.sent[0] and f"**#f{b}**" in ch.sent[1]
 
 
-def test_digest_answers_are_never_posted_but_dm_pick_and_tv_season_are(tmp_path):
-    """console-feedback M6.11: no responder names anywhere in Discord, so digest answers stay in the console."""
+def test_digest_answers_are_posted_with_the_viewer_name_dm_pick_and_tv_season(tmp_path):
+    """Owner 2026-12-04: "Viewer names in my admin area is fine": digest answers go to this owner-only log too."""
     lg, db, ch, _ = make(tmp_path)
     run(lg.post_pass())
     db.conn.execute("INSERT INTO run (id, started_at, kind, status) VALUES (1, ?, 'run', 'ok')", (NOW,))
@@ -476,8 +476,9 @@ def test_digest_answers_are_never_posted_but_dm_pick_and_tv_season_are(tmp_path)
     fb_row(db, answer="ok", tmdb_id=999, ref_id=5)                 # no title anywhere in the DB
     run(lg.post_pass())
     t = "\n".join(ch.sent)
-    assert f"**#f{d}**" not in t and "digest" not in t and "Want it" not in t
-    assert "anonymous (not linked)" in t and "S2 · pick" in t and "**Loved it**" in t
+    line = next(x for x in t.split("\n") if f"**#f{d}**" in x)
+    assert "viewer one" in line and "digest" in line and "S2 · pick" in line and "**Want it**" in line
+    assert "anonymous (not linked)" in t and "**Loved it**" in t and DISCORD_ID not in t
     assert "<@123456789012345678>" not in t and "movie tmdb 999" in t and "**It was OK**" in t
 
 
@@ -680,3 +681,89 @@ def test_ask_disabled_posts_nothing_and_writes_no_cursor(tmp_path):
     fb_row(db, tmdb_id=2, ref_id=2)
     run(lg.post_pass())
     assert ch.sent == [] and kv_get(db.conn, F_KEY) is None
+
+
+# --- T23b: digest answers are logged too (owner-only channel) -------------------------------------------------------
+@pytest.mark.parametrize("key,label", [("seen", "Seen it"), ("want", "Want it"), ("not_for_me", "Not for me")])
+def test_digest_answer_labels(tmp_path, key, label):
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    f = fb_row(db, answer=key, source="digest")
+    run(lg.post_pass())
+    assert len(ch.sent) == 1 and f"**#f{f}**" in ch.sent[0]
+    assert f"**{label}**" in ch.sent[0] and "digest" in ch.sent[0] and "post-watch DM" not in ch.sent[0]
+    assert "viewer one" in ch.sent[0]
+
+
+def test_digest_answer_changed_via_save_answer_one_line_identical_reclick_none(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    kw = dict(source="digest", ref_id=7, rec_id=None, discord_user_id=DISCORD_ID, plex_user_id=501,
+              media_type="movie", tmdb_id=603, season=0)
+    save_answer(db.conn, now=NOW - 40 - S, answer="want", **kw)
+    db.conn.commit()
+    run(lg.post_pass())
+    assert len(ch.sent) == 1 and "**Want it**" in ch.sent[0] and "changed" not in ch.sent[0]
+    save_answer(db.conn, now=NOW - 30 - S, answer="want", **kw)        # identical re-click
+    db.conn.commit()
+    run(lg.post_pass())
+    assert len(ch.sent) == 1
+    save_answer(db.conn, now=NOW - 20 - S, answer="seen", **kw)        # a real change
+    db.conn.commit()
+    run(lg.post_pass())
+    run(lg.post_pass())
+    assert len(ch.sent) == 2 and "changed to **Seen it**" in ch.sent[1] and ch.sent[1].count("changed to") == 1
+    assert DISCORD_ID not in "\n".join(ch.sent)
+
+
+def test_mixed_dm_and_digest_answers_post_in_updated_at_id_order_without_loss(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    a = fb_row(db, source="dm", created=NOW - 50, tmdb_id=1, ref_id=1)
+    b = fb_row(db, source="digest", answer="want", created=NOW - 40, tmdb_id=2, ref_id=2)
+    c = fb_row(db, source="digest", answer="seen", created=NOW - 40, tmdb_id=3, ref_id=3)   # same instant: id breaks the tie
+    d = fb_row(db, source="dm", answer="ok", created=NOW - 45, tmdb_id=4, ref_id=4)
+    e = fb_row(db, source="digest", answer="not_for_me", created=NOW - 30, tmdb_id=5, ref_id=5)
+    run(lg.post_pass())
+    run(lg.post_pass())
+    ids = re.findall(r"\*\*#f(\d+)\*\*", "\n".join(ch.sent))
+    assert ids == [str(x) for x in (a, d, b, c, e)]
+    assert kv_get(db.conn, F_KEY).endswith(f"|{e}")
+
+
+def test_first_pass_cursor_counts_digest_rows_no_backlog(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    fb_row(db, source="dm", created=NOW - 900, tmdb_id=1, ref_id=1)
+    old = fb_row(db, source="digest", answer="want", created=NOW - 600, tmdb_id=2, ref_id=2)   # newest, and a digest row
+    run(lg.post_pass())
+    run(lg.post_pass())
+    assert ch.sent == [] and kv_get(db.conn, F_KEY).endswith(f"|{old}")
+    new = fb_row(db, source="digest", answer="seen", created=NOW - 5, tmdb_id=3, ref_id=3)
+    run(lg.post_pass())
+    assert len(ch.sent) == 1 and f"**#f{new}**" in ch.sent[0] and f"**#f{old}**" not in ch.sent[0]
+
+
+def test_upgrade_with_existing_cursors_does_not_backlog_old_digest_answers(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    db.conn.execute("INSERT INTO kv (key, value) VALUES (?, '0'), (?, '0')", (Q_KEY, R_KEY))
+    db.conn.commit()
+    fb_row(db, source="digest", answer="want", created=NOW - 900, tmdb_id=1, ref_id=1)
+    fb_row(db, source="digest", answer="seen", created=NOW - 800, tmdb_id=2, ref_id=2)
+    run(lg.post_pass())
+    run(lg.post_pass())
+    assert ch.sent == [] and kv_get(db.conn, F_KEY) is not None
+    f = fb_row(db, source="digest", answer="not_for_me", tmdb_id=3, ref_id=3)
+    run(lg.post_pass())
+    assert len(ch.sent) == 1 and f"**#f{f}**" in ch.sent[0] and "**Not for me**" in ch.sent[0]
+
+
+def test_digest_unlinked_viewer_is_anonymous_and_no_discord_id(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    fb_row(db, source="digest", answer="want", plex=None, tmdb_id=8, ref_id=8)
+    fb_row(db, source="digest", answer="seen", tmdb_id=9, ref_id=9)
+    run(lg.post_pass())
+    t = "\n".join(ch.sent)
+    assert "anonymous (not linked)" in t and "viewer one" in t
+    assert DISCORD_ID not in t and all(DISCORD_ID not in str(kw) for kw in ch.kw)
+    assert all(kw.get("allowed_mentions") is not None for kw in ch.kw)

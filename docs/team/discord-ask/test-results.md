@@ -559,3 +559,17 @@ Untested: live Discord behaviour (fakes only).
 
 ### T23 re-run after review fixes (main session, 2026-12-04)
 `uv run pytest -q`: 3218 passed, 1 xfailed (4 min 17 s). tests/test_ask_log.py 44 passed. The `save_answer` unit test added after the reviewer's re-check (tests/test_feedback_store.py) passes on its own.
+
+
+## T23b digest lines    Date: 2026-12-04    Result: PASS
+Suite: 3227 passed, 1 xfailed (command: uv run pytest -q, 4 min 21 s). tests/test_ask_log.py 52 passed.
+
+New tests (tests/test_ask_log.py, bottom; the existing digest test was already rewritten in the diff)
+- test_digest_answer_labels[seen|want|not_for_me]: "Seen it" / "Want it" / "Not for me", "digest" source, viewer name, no "post-watch DM".
+- test_digest_answer_changed_via_save_answer_one_line_identical_reclick_none: real save_answer; first click one plain line, identical re-click none, real change exactly one "changed to" line.
+- test_mixed_dm_and_digest_answers_post_in_updated_at_id_order_without_loss: five mixed rows (one same-instant tie), exact (updated_at, id) order, each once, cursor at the top.
+- test_first_pass_cursor_counts_digest_rows_no_backlog: newest row is a digest row; cursor lands on it, no backlog, new digest answer posts.
+- test_upgrade_with_existing_cursors_does_not_backlog_old_digest_answers: q/r cursors saved, no f cursor, old digest answers skipped, new one posts.
+- test_digest_unlinked_viewer_is_anonymous_and_no_discord_id: unlinked digest viewer shows "anonymous (not linked)", no Discord id in text or kwargs, allowed_mentions set.
+
+Failures: none. Source bugs: none found.

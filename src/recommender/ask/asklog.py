@@ -6,8 +6,9 @@ finished request to `ask.log_channel_id`, in id order, batched under Discord's 2
 restarts; a row still `started` / `filing` holds the queue for up to HOLD_S (then it is posted as it stands). The
 first pass starts at the newest rows: no backlog. Nobody is ever pinged (escaped text, allowed_mentions none) and no
 Discord id is ever written: people are shown by their Discord name and linked Plex viewer, as on the console's /ask
-page. Post-watch DM answers (`feedback` rows with source 'dm') are logged too (owner request 2026-12-04, "post
-watch feedback"; digest answers never are: no responder names in Discord, console-feedback M6.11): one line per answer
+page. Viewers' answers (the `feedback` table: post-watch DMs and the digest's buttons) are logged too (owner
+requests 2026-12-04: "post watch feedback"; then "Viewer names in my admin area is fine": digest answers with names
+in this owner-only channel, an exception to console-feedback M6.11 for it alone; never in a public one): one line per answer
 and one per changed answer, in (updated_at, id) order behind a third cursor (`ask_log:f`, "ts|id"). An answer is
 posted once it has settled (SETTLE_S old, and no feedback write queued), because `updated_at` is taken before a write
 that can wait on a busy DB or sit in the retry queue; a later commit with an earlier time would otherwise fall behind
@@ -29,6 +30,7 @@ from typing import Any, Callable
 import discord
 
 from ..clients.tmdb import cached_details
+from ..feedback.digest_render import ANSWER_LABEL as DIGEST_LABEL
 from ..feedback.dm import ANSWERS as DM_LABEL
 from ..feedback.schedule import TZ
 from .render import safe
@@ -112,10 +114,11 @@ def _title_of(c: Any, media_type: str | None, tmdb_id: int | None, rec_id: int |
 
 def feedback_entry(r: dict, viewer: str | None, title: str) -> str:
     what = title + (f" S{r['season']}" if r["media_type"] == "tv" and r["season"] else "")
-    answer = _safe(DM_LABEL.get(r["answer"], r["answer"]))
+    labels = DM_LABEL if r["source"] == "dm" else DIGEST_LABEL
+    answer = _safe(labels.get(r["answer"], r["answer"]))
     changed = r["updated_at"] > r["created_at"]
     parts = [f"**#f{r['id']}** {_hhmm(r['updated_at'])}", _safe(viewer) if viewer else "anonymous (not linked)",
-             "post-watch DM", what + (" · pick" if r["rec_id"] else ""),
+             "post-watch DM" if r["source"] == "dm" else "digest", what + (" · pick" if r["rec_id"] else ""),
              ("changed to " if changed else "") + f"**{answer}**"]
     return " · ".join(parts)
 
@@ -188,7 +191,7 @@ class AskLog:
             f0 = saved
         # None: started by post_pass from the newest answer. A queued feedback write: wait (its time is older).
         if f0 is not None and self.store.pending() == 0:
-            for r in c.execute("SELECT * FROM feedback WHERE source = 'dm' AND updated_at <= ?"
+            for r in c.execute("SELECT * FROM feedback WHERE updated_at <= ?"
                                " AND (updated_at > ? OR (updated_at = ? AND id > ?))"
                                " ORDER BY updated_at, id LIMIT ?", (now - SETTLE_S, f0[0], f0[0], f0[1], F_MAX)):
                 r = dict(r)
@@ -197,7 +200,7 @@ class AskLog:
         return out, q0, r0
 
     def _newest_feedback(self) -> tuple[float, int]:
-        row = self.db.conn.execute("SELECT updated_at, id FROM feedback WHERE source = 'dm'"
+        row = self.db.conn.execute("SELECT updated_at, id FROM feedback"
                                    " ORDER BY updated_at DESC, id DESC LIMIT 1").fetchone()
         return (float(row[0]), int(row[1])) if row else (0.0, 0)
 

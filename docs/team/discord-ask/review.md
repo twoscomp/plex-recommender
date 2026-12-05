@@ -205,3 +205,22 @@ Findings:
 - [minor] src/recommender/feedback/store.py: the CASE in `save_answer` is covered only through tests/test_ask_log.py. Needs a unit test in tests/test_feedback_store.py covering both cases: the same answer at a later time keeps updated_at and still updates plex_user_id; a different answer moves updated_at and keeps created_at. Fixed: `test_save_answer_identical_reclick_keeps_time_change_moves_it`.
 Verified: digest answers excluded (and tested); settle window plus pending() pause close the late-commit gap (each test fails without its guard); save_answer's upsert semantics (plex_user_id still updates; digest dirty count unaffected); titles from cached_details; F_MAX 50 and the burst test; restart, float round-trip, ties, ask.enabled off; no import cycle.
 Notes (non-blocking): SETTLE_S 120 assumes writes aren't delayed more than ~90 s past their 30 s busy wait; pending() > 0 also pauses answer lines during unrelated queued writes (delay only); explain.py's "at" now shows when the answer was first given (arguably more correct).
+
+## T23b digest answers back in #ask-log (2026-12-04)
+
+Verdict: PASS
+Task: T23b
+Findings: none at blocker, major or minor level.
+Checked:
+- Digest answer path (digest.py:171-207): `now` is taken after the pick read, and only a WAL read and a thread hop come before `save_or_queue` (at most a 30 s busy wait, then the retry queue). That is the same bound as the DM path, so SETTLE_S plus the `pending()` pause cover it. A late answer rejected by the `closes_at > now` check stores no row.
+- Things that only held while the log was DM-only, now fine with digest rows too:
+  - A re-click on the digest's change buttons keeps updated_at (the `save_answer` CASE).
+  - Unlinked digest responders show as anonymous.
+  - Digest rows always have a rec_id, so the title comes from `recommendation`.
+  - An unknown label falls back to the raw value through `_safe`.
+  - Monday bursts are bounded by F_MAX and MAX_MESSAGES.
+  - The T22 config check keeps the log out of the public digest channel.
+- The owner's exception to M6.11 is recorded in the spec change log and the module docstring, limited to this owner-only channel.
+Notes (non-blocking):
+- The live `ask_log:f` cursor only moved past DM rows, so digest answers given since the T23 deploy post once as a short backlog. Harmless.
+- The test's digest row has season=2, but real digest writes carry no season.
