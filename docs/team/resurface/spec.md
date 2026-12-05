@@ -1,6 +1,6 @@
 ---
 feature: resurface (weekly picks also bring back good unwatched titles already on Plex)
-status: draft, owner direction 2026-12-05; 3 open owner questions (§6)
+status: ready for planning (owner answered all open questions 2026-12-05; none open)
 owner of this file: product agent
 amends: docs/team/console-feedback/spec.md M6.1, M6.4, M6.5, M6.7 (digest layout, see R5); design decision O5 (resurfacing is an explicit exception to "skip anything already on the server")
 background inputs: ../smarthomeserver/docs/recommendation-engine-design.md (O4, O5, §6 baseline), ../smarthomeserver/docs/media.md ("The twosclub Collection", "Home and library layout", "Cleanup rules (Maintainerr)"), console-feedback spec (M1, M6, M7, M8, §5), the engine's act.py, score.py and cli.py `baseline_groups`
@@ -40,7 +40,7 @@ If R-S1 isn't above R-S2 after 10 resolved resurfaced titles, the owner reviews 
 
 **In**
 
-- One resurfaced title per weekly live run, in an extra slot on top of the lane caps (R2), chosen from unwatched titles already on Plex that are managed by Radarr or Sonarr (requests, `pmm` titles and any other Arr-managed title, subject to open question 2).
+- One resurfaced title per weekly live run, in an extra slot on top of the lane caps (R2), chosen from unwatched titles already on Plex that are managed by Radarr or Sonarr (requests, Steven Lu/Kometa `pmm` titles and titles added by hand), except titles in the per-person "Movies for …" collections (R1.10).
 - Showing it in the same twosclub collection as the new picks, with a backend marker distinct from `recommended` so it can be told apart and measured (R3).
 - Reasons from the same taste profiles and templates, plus an optional "requested here" line (R4).
 - Digest layout changes for the resurfaced title (R5, amends M6).
@@ -50,7 +50,8 @@ If R-S1 isn't above R-S2 after 10 resolved resurfaced titles, the owner reviews 
 **Out (non-goals)**
 
 - Downloading, re-downloading, upgrading or re-monitoring anything. Resurfacing never adds to Radarr/Sonarr, never triggers a search, never changes a title's quality profile, root folder, monitoring or seasons.
-- Changing Maintainerr rules or protections (unless the owner answers open question 1 with "yes").
+- Changing Maintainerr rules or protections. Resurfaced titles get no deletion protection (owner decision 2026-12-05, R3.6).
+- Deliberately resurfacing titles already in Leaving Soon as "last chance" picks (R1.9).
 - Titles that are on Plex but not in Radarr or Sonarr (hand-placed files): not eligible in this version. The run report counts how many were skipped for that reason.
 - Resurfacing titles someone already watched ("finished by one person, others might like it"). Different product, different privacy question.
 - Telling a requester that their request was resurfaced (no DM, no mention).
@@ -71,15 +72,15 @@ If R-S1 isn't above R-S2 after 10 resolved resurfaced titles, the owner reviews 
 *As a viewer, a resurfaced title is something good that's been sitting on the server long enough that I've had my chance to find it, and that nobody here has tried.*
 
 - **R1.1 On Plex, playable, Arr-managed.** The title is playable on Plex in one of the four twosclub libraries and has a Radarr or Sonarr entry. For a show, all of season 1 is playable.
-- **R1.2 At least 30 days on the server.** It first became playable on Plex at least 30 days before the run. (Gives a requester and the Recently Added row their turn first.)
+- **R1.2 At least 30 days on the server.** It first became playable on Plex at least 30 days before the run (owner decision 2026-12-05). (Gives a requester and the Recently Added row their turn first.)
 - **R1.3 Nobody has started it.** No viewer, the owner included, has a play of it that reached 10% of a movie or of any episode of a show. (Refines the brief's "nobody has watched it": a 20% abandon is a "not for me", not an undiscovered title. Plays below 10% are treated as browsing.)
 - **R1.4 Never an engine pick.** Titles the engine ever picked (live runs, `recommended` or `recommended-past`, still on disk or not) are excluded, so an unwatched past pick never comes back.
 - **R1.5 At most once, ever.** A title that was resurfaced before is never resurfaced again, even if it was deleted and later re-added.
 - **R1.6 Not kids.** Titles with the `maintainerr_keep_kids` label are excluded. If a resurfaced title gains that label while it's in the collection, it leaves the collection at the next run.
 - **R1.7 Same quality and content rules as new picks.** The engine's existing filters apply unchanged: adult, excluded genres and keywords, minimum votes, rating floors, minimum runtime, and the owner's block rules (M3.1). Only the `already_have` drop is lifted for this slot; the `watched` and `recommended_before` drops stay (R1.3, R1.4).
 - **R1.8 Not already on Home.** Titles currently in another Home-pinned Plex collection (today: Popular Now, Steven Lu's current list) are excluded: the slot is wasted on something viewers already see on Home.
-- **R1.9 Not leaving.** Titles currently in a Maintainerr Leaving Soon collection are excluded. Because Maintainerr deletes 30 days after a title enters Leaving Soon, this guarantees every resurfaced title stays on Plex for at least 30 days after it's picked (see R3.6). Alternative under open question 1.
-- **R1.10 Sources.** Requests by any viewer and `pmm` titles are eligible. Other Arr-managed titles follow open question 2.
+- **R1.9 Not leaving.** Titles currently in a Maintainerr Leaving Soon collection are excluded. Because Maintainerr deletes 30 days after a title enters Leaving Soon, this guarantees every resurfaced title stays on Plex for at least 30 days after it's picked (see R3.6). Resurfaced titles get no Maintainerr protection (owner decision 2026-12-05).
+- **R1.10 Sources.** Any title Radarr or Sonarr manages is eligible, whoever added it: requests by any viewer, Steven Lu/Kometa list titles (`pmm`), and titles added by hand (owner decision 2026-12-05). Titles in a per-person "Movies for …" collection are excluded.
 
 ### R2 Selection: one extra slot, rotating through the libraries
 
@@ -185,19 +186,15 @@ Responses close Mon 28 Dec.
 
 ## 6. Open customer questions
 
-1. **Should a resurfaced title be protected from Maintainerr while it's in the twosclub collection?**
-   *Why:* resurfacing doesn't touch the deletion countdown (R3.6). Protecting it (for example by making the twosclub collection exempt) gives it a full collection stint but means changing Maintainerr rules and keeping titles longer on disk. The opposite option is to resurface titles already in Leaving Soon on purpose, as a "last chance" pick.
-   *Default:* no protection, and skip titles already in Leaving Soon (R1.9), so every resurfaced title gets at least 30 days on Plex and Maintainerr stays untouched.
+None open. The owner settled everything on 2026-12-05, taking the recommended defaults:
 
-2. **Besides requests and Kometa (`pmm`) titles, are other unwatched titles on the server eligible: things you added by hand in Radarr/Sonarr, old library titles, and the per-person collections ("Movies for ...")?**
-   *Why:* decides how big the pool is, especially for TV and anime where `pmm` doesn't add anything, and whether titles curated for one person can be pushed to everyone.
-   *Default:* any Radarr/Sonarr-managed title is eligible, except titles in the per-person collections.
-
-3. **Is 30 days on the server the right wait before a title can be resurfaced?**
-   *Why:* combined with Maintainerr (R3.6), unwatched movies and shows are only eligible from day 30 to day 90 (60 for unwatched TV requests). A shorter wait grows the pool but takes the "first chance" away from the requester and from Recently Added sooner; a longer one shrinks the pool to almost only kept titles.
-   *Default:* 30 days.
+- **Requester names:** the reason line may name the requester (R4.2).
+- **Maintainerr:** resurfaced titles get no protection, and titles already in Leaving Soon stay excluded, so each one gets at least 30 days on Plex (R1.9, R3.6).
+- **Eligible titles:** any title Radarr or Sonarr manages (requests, Steven Lu/Kometa lists, titles added by hand), except titles in the per-person "Movies for …" collections (R1.10).
+- **Minimum time on the server:** 30 days (R1.2).
 
 ## 7. Change log
 
 - 2026-12-05: First version, from the owner's decisions of 2026-12-05 and the main session's starting rules. Refinements to those rules: "nobody watched" became "nobody started (10%)" (R1.3); added "not already in a Home row" (R1.8) and "not in Leaving Soon" (R1.9); same quality filters and block rules as new picks (R1.7); the slot is an extra one on top of the lane caps, rotating through the libraries in the new picks' 3/2/1/1 mix (R2); `recommended` is never put on a resurfaced title, so Kometa's twosclub entries need a one-time change to also select the new marker (R3.1); resurfaced titles count toward the newest-10 rotation (R3.4); resurfaced titles stay out of the new picks' watch rates and multipliers (R6.2, R6.5); the reason never says a title was unwatched (R4.3). Amends M6.1, M6.4, M6.5 and M6.7 (R5).
 - 2026-12-05: Former open question 2 closed by the owner's relaxed request-privacy rule: the reason line may name the requester ("Requested by <display name>", plain text, first requester plus a count). R4.2, the users table, §5 and the mockup updated; the remaining questions are renumbered 1-3.
+- 2026-12-05: The owner answered questions 1-3 with the defaults: no Maintainerr protection and Leaving Soon stays excluded (R1.9, non-goals); every Radarr/Sonarr-managed title is eligible except the per-person "Movies for …" collections (R1.10, scope); 30 days on the server (R1.2). §6 now has no open questions. The spec is ready for planning.
