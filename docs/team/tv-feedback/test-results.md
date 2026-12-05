@@ -142,3 +142,4 @@ Console 1036e4a gave a 500 on `/feedback`: `no such column: q.plex_user_id`. Pro
 - Dev (3.54.1): tests/test_feedback_views.py, 40 passed.
 - Production image (SQLite 3.46.1), whole repo: the 11 tv-feedback-related test files, 542 passed. The full in-image suite run follows.
 - Reviewer: PASS. The tester wasn't run: a regression test can't fail on dev's SQLite, so the in-image run is the test.
+- Full suite inside the production image (SQLite 3.46.1, whole repo at afdcfeb): 3431 passed, 1 xfailed.
