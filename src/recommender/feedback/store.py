@@ -1,7 +1,7 @@
 """Console writes to the shared engine.db, and what happens when the database is busy.
 
-Until the engine is redeployed (T17), Monday's run uses today's engine image, which can hold the
-write lock for its whole lifecycle loop (tens of seconds). Two kinds of write, two behaviours:
+The engine's Monday run writes to the same database, so a console write can find it busy for a while.
+Two kinds of write, two behaviours:
 
 - `write_now(fn)`: one short `BEGIN IMMEDIATE` transaction that waits up to the busy timeout
   (30 s, `db.BUSY_TIMEOUT_S`) and then raises. It never queues. Use it for anything someone

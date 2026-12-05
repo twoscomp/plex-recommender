@@ -48,6 +48,18 @@ def cmd_collect(args) -> int:
     return 0
 
 
+def baseline_groups(movies: list[dict], rec_tags: list[str]) -> dict[str, list[dict]]:
+    """Kometa-added (`pmm`), the engine's own picks (its output tags plus `recommended-past`) and the rest
+    (requests). A pick that also carries `pmm` counts as the engine's."""
+    from .act import PAST_TAG
+    ours = {*rec_tags, PAST_TAG}
+    return {
+        "kometa (pmm tag)": [m for m in movies if "pmm" in m["tags"] and not ours & set(m["tags"])],
+        "recommended (this engine)": [m for m in movies if ours & set(m["tags"])],
+        "other (requests)": [m for m in movies if not ({"pmm"} | ours) & set(m["tags"])],
+    }
+
+
 def cmd_baseline(args) -> int:
     cfg, db, c = _setup(args)
     row = db.conn.execute("SELECT run_id FROM snapshot ORDER BY run_id DESC LIMIT 1").fetchone()
@@ -55,11 +67,7 @@ def cmd_baseline(args) -> int:
         raise SystemExit("no snapshot yet: run `recommender collect` first")
     snap = db.load_snapshot(row["run_id"])
     movies = [m for m in snap["radarr"] if m["has_file"] or m["file_added"]]
-    groups = {
-        "kometa (pmm tag)": [m for m in movies if "pmm" in m["tags"]],
-        "ai-rec": [m for m in movies if "ai-rec" in m["tags"] or "ai-rec-past" in m["tags"]],
-        "other (requests)": [m for m in movies if not {"pmm", "ai-rec", "ai-rec-past"} & set(m["tags"])],
-    }
+    groups = baseline_groups(movies, cfg.output.tags)
     out = {name: watch_rate(ms, snap["plays"], c.radarr, db, args.window) for name, ms in groups.items() if ms}
     out["snapshot_run"] = row["run_id"]
     print(json.dumps(out, indent=2))

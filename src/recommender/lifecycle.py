@@ -24,7 +24,9 @@ def _ts(iso: str | None) -> float | None:
 
 def _transition(db: DB, rid: int, status: str, sql: str, params: tuple, *, at: float, detail: str | None = None,
                 dry_run: bool = False) -> None:
-    """A status change and its `recommendation_event` row, in one commit (the console's history, M1.4).
+    """A status change and its `recommendation_event` row, in one commit. The events are
+    an append-only status history; today only `_event` reads them back (to skip a repeat). No console page
+    shows them yet.
     Committed at once: never hold the write lock across the Arr calls in this loop. A dry run computes
     and reports everything but writes neither."""
     if dry_run:

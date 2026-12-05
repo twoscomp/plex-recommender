@@ -5,11 +5,11 @@ dry_run: false
 data_dir: /data
 urls:
   tautulli: http://media_tautulli:8181
-  plex: http://192.168.0.196:32400
+  plex: http://plex.example.lan:32400   # the Plex server's LAN address
   seerr: http://media_overseerr:5055
   radarr: http://media_radarr:7878
   sonarr: http://media_sonarr:8989
-  litellm: http://192.168.0.196:30528/v1
+  litellm: http://litellm.example.lan:4000/v1   # your LiteLLM proxy
 plex_sections:          # Plex library section id -> role
   "1": movies
   "2": tv

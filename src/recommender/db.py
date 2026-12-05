@@ -1,4 +1,5 @@
-"""SQLite state: ID mappings, API cache, runs and snapshots (recommendations come in phase 4)."""
+"""SQLite state shared by the engine and the console: schema migrations, ID mappings, the API cache, runs,
+snapshots, picks and the console's tables. Table-by-table guide: docs/data-model.md."""
 
 from __future__ import annotations
 

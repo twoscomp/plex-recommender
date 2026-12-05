@@ -38,7 +38,7 @@ uv run recommender -c config.dev.yaml dry-run --snapshot 1 --no-llm   # replay a
 uv run recommender -c config.dev.yaml explain --rec 12               # why a pick was made
 ```
 
-State lives in `<data_dir>/engine.db` (SQLite). `config.dev.yaml` points at the LAN services; a dry run reads them but never writes to Radarr/Sonarr. Production deploys build an image on nuc8-2; see [docs/operations.md](docs/operations.md).
+State lives in `<data_dir>/engine.db` (SQLite). `config.dev.yaml` is your local copy of `config.example.yaml` (git-ignored: it holds LAN addresses) pointed at the LAN services; a dry run reads them but never writes to Radarr/Sonarr. Production deploys build an image on nuc8-2; see [docs/operations.md](docs/operations.md).
 
 ## Background
 

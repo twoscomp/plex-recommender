@@ -61,3 +61,13 @@ Result: PASS. `uv run pytest -q`: 3156 passed, 1 xfailed (4m21s).
 Names fix re-run (after review: shared formatter in facts.names_text, used by render.viewer_lines and the Based on list): full suite **3157 passed, 1 xfailed**.
 
 Names fix final (review notes applied): **3157 passed, 1 xfailed**.
+
+## Doc-pass follow-ups (2026-12-04)
+
+Result: PASS. `uv run pytest -q`: 3234 passed, 1 xfailed (4m20s).
+New in tests/test_cli_baseline.py (5 added to the 2 existing):
+- test_cmd_baseline_end_to_end_groups_and_rates: stored snapshot in a tmp DB, fake Radarr (no history, falls back to file_added), real watch_rate; groups (pmm / engine incl. recommended-past / other incl. legacy ai-rec) and conversion counts, no "ai-rec" group in the output.
+- test_cmd_baseline_omits_empty_groups; test_cmd_baseline_skips_movies_without_file; test_cmd_baseline_no_snapshot_exits.
+- test_config_example_loads_with_placeholder_hosts: config.example.yaml loads via load_config (copied to tmp with data_dir redirected, because load_config mkdirs the absolute /data) and contains no private-range IPs.
+Note: load_config on the unmodified example fails outside a container (creates /data); expected, not a source bug.
+Untested: the config.dev.yaml untracking (git-state change, not behaviour).
