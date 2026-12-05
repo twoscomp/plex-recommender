@@ -84,7 +84,8 @@ def collect_kids(cfg: Config, plex: Plex, resolver: Resolver | None = None) -> t
     return {"keys": sorted([list(k) for k in keys]), "unresolved": unresolved}, None
 
 
-def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> dict:
+def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None, *, resurface: bool = True) -> dict:
+    """`resurface`: also read resurfacing's inputs (off for a top-off, which never resurfaces)."""
     today = today or dt.date.today()
 
     # --- library (what's in Plex now) --------------------------------------------
@@ -100,6 +101,7 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
                 "rating_key": str(it["ratingKey"]), "title": it["title"], "year": it.get("year"),
                 "tmdb_id": _tmdb_of(ext), "tvdb_id": ext.get("tvdb"),
                 "user_rating": it.get("userRating"),  # owner's star rating (0-10), if any
+                "added_at": it.get("addedAt"),        # resurface: days on the server
             })
         log.info("plex section %s (%s): %d items", sid, role, len(items))
 
@@ -115,6 +117,7 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
         "id": s["id"], "tmdb_id": s.get("tmdbId") or None, "tvdb_id": s["tvdbId"], "title": s["title"],
         "year": s.get("year"), "tags": sorted(stags.get(t, str(t)) for t in s["tags"]), "added": s["added"],
         "size": (s.get("statistics") or {}).get("sizeOnDisk", 0),
+        **_season1_counts(s),                 # resurface: all of season 1 playable
     } for s in c.sonarr.series()]
     exclusions = {
         "movie": sorted({e["tmdbId"] for e in c.radarr.exclusions() if e.get("tmdbId")}),
@@ -134,6 +137,7 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
             "tmdb_id": media["tmdbId"], "media_type": "tv" if r["type"] == "tv" else "movie",
             "user": by.get("plexUsername") or by.get("displayName") or str(by.get("id")),
             "created_at": r["createdAt"], "status": r["status"],
+            "plex_id": by.get("plexId"), "display_name": by.get("displayName"),   # resurface: "Requested by"
         })
     log.info("seerr: %d requests", len(requests))
 
@@ -203,4 +207,66 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
     }
     if kids_error:
         out["kids_error"] = kids_error
+    if resurface and cfg.resurface.per_week > 0:   # resurface's inputs: a failure never fails the collect
+        out.update(collect_resurface_inputs(cfg, c, resolver, after))
     return out
+
+
+def _season1_counts(s: dict) -> dict:
+    for season in s.get("seasons") or []:
+        if season.get("seasonNumber") == 1:
+            st = season.get("statistics") or {}
+            return {"s1_files": st.get("episodeFileCount"), "s1_total": st.get("totalEpisodeCount")}
+    return {"s1_files": None, "s1_total": None}
+
+
+def collect_resurface_inputs(cfg: Config, c: Clients, resolver: Resolver, after: str) -> dict:
+    """resurface (plan §2.3): collections and their Home flags, the members of the collections the rules need
+    (Leaving Soon, personal "Movies for ...", Home-pinned, and the Maintainerr-exempt ones for display), the
+    `maintainerr_keep` labels, and who started
+    what before the history window. Any failure returns {"resurface_inputs_error": <type>}: the slot is off
+    that week (fail closed), and the rest of the snapshot is untouched."""
+    r = cfg.resurface
+    try:
+        collections: dict[str, list[dict]] = {}
+        members: dict[str, list[str]] = {}
+        keep: list[str] = []
+        for sid, role in sorted(cfg.plex_sections.items()):
+            if role not in ROLE_MEDIA:
+                continue
+            home = {h["collection_key"] for h in c.plex.home_hubs(sid) if h["home"] and h["collection_key"]}
+            rows = []
+            for col in c.plex.collections(sid):
+                rk, title = str(col["ratingKey"]), str(col.get("title") or "")
+                kind = ("leaving_soon" if r.leaving_soon_match in title else
+                        "personal" if title.startswith(r.personal_prefix) else
+                        "own" if r.own_collection_match in title else
+                        "home" if rk in home else
+                        "exempt" if title in r.exempt_collections else "other")
+                rows.append({"rating_key": rk, "title": title, "home": rk in home, "kind": kind})
+                if kind in ("leaving_soon", "personal", "home", "exempt"):
+                    members[rk] = sorted(str(it["ratingKey"]) for it in c.plex.collection_items(rk))
+            collections[sid] = rows
+            keep += [str(it["ratingKey"]) for it in c.plex.labelled_items(sid, "maintainerr_keep")]
+        started: set[tuple[str, int]] = set()
+        unresolved = 0
+        # `before` is the day after `history_after`: a play on the boundary day is in one set or both (a set: no
+        # harm), never neither, whichever way Tautulli treats the boundary or its local date
+        before = (dt.date.fromisoformat(after) + dt.timedelta(days=1)).isoformat()
+        for sid, role in sorted(cfg.plex_sections.items()):
+            for p in c.tautulli.history_before(sid, before):
+                if p.get("live") or (p.get("percent_complete") or 0) < r.started_pct:
+                    continue
+                res = resolver.resolve_play(p)
+                if res is None:
+                    unresolved += 1
+                else:
+                    started.add((res.media_type, res.tmdb_id))
+        log.info("resurface inputs: %d collections, %d titles started before the window (%d unresolved)",
+                 sum(len(v) for v in collections.values()), len(started), unresolved)
+        return {"collections": collections, "collection_members": members, "labels": {"keep": sorted(set(keep))},
+                "started_before_window": sorted([list(k) for k in started]),
+                "started_before_window_unresolved": unresolved}
+    except Exception as e:  # noqa: BLE001 - fail closed for resurfacing only, never the collect
+        log.warning("resurface inputs not read (%s): no resurfacing this week", type(e).__name__)
+        return {"resurface_inputs_error": type(e).__name__}

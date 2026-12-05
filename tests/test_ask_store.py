@@ -13,6 +13,8 @@ from recommender.db import DB, SCHEMA
 from recommender.feedback.schedule import TZ
 from recommender.feedback.store import FeedbackStore
 
+ALTERED_LATER = {"recommendation"}   # tables a later version changes with ALTER TABLE (v9: kind)
+
 NOW = dt.datetime(2026, 12, 9, 12, 0, tzinfo=TZ).timestamp()
 U = "100000000000000001"          # synthetic Discord ids
 V = "100000000000000002"
@@ -69,7 +71,7 @@ def test_v7_is_additive_v6_definitions_unchanged(tmp_path):
     before = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
     DB(p).conn.close()
     after = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
-    assert all(after[k] == v for k, v in before.items())
+    assert all(after[k] == v for k, v in before.items() if k not in ALTERED_LATER)   # v9 ALTERs recommendation
     assert not any("CHECK" in (sql or "").upper() for k, sql in after.items() if k.startswith("ask"))
 
 

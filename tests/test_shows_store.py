@@ -11,6 +11,8 @@ from recommender.feedback import shows_store as ss
 from recommender.feedback.shows_store import Episode
 from recommender.feedback.store import FeedbackStore
 
+ALTERED_LATER = {"recommendation"}   # tables a later version changes with ALTER TABLE (v9: kind)
+
 V8_TABLES = {"episode_watch", "show_progress", "quiet_signal"}
 U, W, SHOW = 11, 12, 500
 
@@ -40,7 +42,7 @@ def test_v7_to_v8_on_fixture_db(tmp_path):
     p = tmp_path / "e.db"
     _v7_db(p)
     d = DB(p)
-    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) == 8
+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) >= 8
     tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert V8_TABLES <= tables
     idx = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
@@ -55,7 +57,7 @@ def test_v8_additive_and_no_checks(tmp_path):
     before = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
     DB(p).conn.close()
     after = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
-    assert all(after[k] == v for k, v in before.items())
+    assert all(after[k] == v for k, v in before.items() if k not in ALTERED_LATER)   # v9 ALTERs recommendation
     assert not any(re.search(r"\bCHECK\s*\(", dbmod._COMMENTS.sub("", after[t]), re.I) for t in V8_TABLES)
 
 
@@ -79,7 +81,7 @@ def test_engine_v7_code_runs_on_v8(tmp_path, monkeypatch, n):
     DB(p).conn.close()
     monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:n])
     old = DB(p)                                   # 6: the deployed engine 65b652f; 7: rollback console 1458878
-    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
     rid = old.start_run("run")
     assert old.conn.execute("SELECT COUNT(*) FROM run WHERE id = ?", (rid,)).fetchone()[0] == 1
 

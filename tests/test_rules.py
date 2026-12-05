@@ -395,7 +395,7 @@ def test_v5_is_purely_additive_existing_table_definitions_unchanged(tmp_path):
     v4 = dict(ca.execute(q).fetchall())
     v5 = dict(cb.execute(q).fetchall())
     assert {"owner_rule", "owner_rule_active", "run_rule"} <= set(v5) - set(v4)
-    assert all(v5[k] == v4[k] for k in v4)
+    assert all(v5[k] == v4[k] for k in v4 if k != "recommendation")   # v9 ALTERs recommendation (kind)
 
 
 def test_v4_era_queries_still_work_on_a_v5_db(tmp_path):

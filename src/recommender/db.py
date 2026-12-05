@@ -491,6 +491,56 @@ SCHEMA = [
     CREATE UNIQUE INDEX quiet_signal_once ON quiet_signal (plex_user_id, media_type, tmdb_id, kind, season);
     CREATE INDEX quiet_signal_recorded ON quiet_signal (recorded_at);
     """,
+    # v9: resurface (engine + console; additive). v8 is frozen from the tv-feedback deploy (afdcfeb).
+    """
+    ALTER TABLE recommendation ADD COLUMN kind TEXT NOT NULL DEFAULT 'new';   -- new | resurfaced
+    CREATE TABLE resurface_run (                -- one row per run that evaluated resurfacing (run, dry-run, preview)
+        run_id          INT  NOT NULL PRIMARY KEY,
+        enabled         INT  NOT NULL,          -- the switch at run time (0 = shadow: chosen and reported, never marked)
+        per_week        INT  NOT NULL,
+        cycle_start     INT  NOT NULL,          -- rotation position this run started from (0..6)
+        cycle_next      INT  NOT NULL,          -- where the next live run starts (only live, marked runs advance it)
+        outcome         TEXT NOT NULL,          -- chosen | none | off | shadow | inputs_missing | kids_unknown
+                                                -- | blocks_unknown | failed | mark_failed | topoff
+        pool            TEXT NOT NULL,          -- JSON per library: {arr_managed, eligible, drops: {rule: n}}; not_in_arr
+        inputs          TEXT,                   -- JSON: what replay needs beyond run_input (cycle_start, settings)
+        detail          TEXT                    -- error type or note, never a response body
+    );
+    CREATE TABLE resurface_candidate (          -- the eligible pool per run and library: R-S2 runners-up, why page
+        run_id          INT  NOT NULL,
+        lane            TEXT NOT NULL,
+        media_type      TEXT NOT NULL,
+        tmdb_id         INT  NOT NULL,
+        title           TEXT,
+        year            INT,
+        score           REAL,
+        rank            INT,                    -- 1-based within (run, lane)
+        outcome         TEXT NOT NULL,          -- chosen | eligible
+        source          TEXT NOT NULL,          -- request | pmm | other
+        plex_added_at   REAL,
+        features        TEXT,                   -- JSON
+        reason          TEXT,
+        main_genre      TEXT,
+        genres          TEXT,                   -- JSON list
+        seeds           TEXT,                   -- JSON [{seed_tmdb_id, direction, weight}]
+        PRIMARY KEY (run_id, lane, media_type, tmdb_id)
+    );
+    CREATE INDEX resurface_candidate_title ON resurface_candidate (media_type, tmdb_id);
+    CREATE TABLE resurface_pick (               -- one row per resurfaced recommendation
+        rec_id          INT  NOT NULL PRIMARY KEY,
+        run_id          INT  NOT NULL,
+        cycle_pos       INT  NOT NULL,          -- rotation position used
+        lane_wanted     TEXT NOT NULL,          -- the rotation's library that week (differs when it was skipped)
+        source          TEXT NOT NULL,          -- request | pmm | other
+        requested_by    TEXT,                   -- JSON list of Plex user ids in request order (names resolved at display)
+        plex_rating_key TEXT,                   -- Watch on Plex from the first post
+        plex_added_at   REAL,                   -- days on the server = run start - this
+        maintainerr     TEXT,                   -- at pick: kept_label | kept_collection | unprotected
+        marked_at       REAL NOT NULL,
+        unmarked_at     REAL,                   -- moved to resurfaced-past
+        unmarked_why    TEXT                    -- rotation | kids | block | entry_gone
+    );
+    """,
 ]
 
 

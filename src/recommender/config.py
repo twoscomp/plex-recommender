@@ -274,6 +274,40 @@ def ask_model_on(cfg: "Config", secrets: ConsoleSecrets) -> bool:
     return bool(ask_wired(cfg, secrets) and secrets.litellm_api_key and cfg.urls.litellm)
 
 
+RESURFACE_LANES = ("movie", "tv", "anime_movie", "anime_tv")
+
+
+class Resurface(BaseModel):
+    """resurface: each weekly run may also bring back one good unwatched title already on Plex (engine).
+    `enabled: false` is shadow mode: the choice is computed and reported, never marked. `per_week: 0` computes
+    nothing. Read at engine start: a change applies after an engine restart (not during the Monday run)."""
+    enabled: bool = False
+    per_week: int = Field(1, ge=0, le=2)
+    min_days_on_server: int = Field(30, ge=0)
+    started_pct: int = Field(10, ge=1, le=100)
+    rotation: list[str] = Field(default_factory=lambda: ["movie", "tv", "movie", "anime_tv", "movie", "tv",
+                                                         "anime_movie"])
+    tag: str = Field("resurfaced", min_length=1)
+    past_tag: str = Field("resurfaced-past", min_length=1)
+    leaving_soon_match: str = Field("Leaving Soon", min_length=1)   # a collection whose title contains this
+    personal_prefix: str = Field("Movies for ", min_length=1)        # a collection whose title starts with this
+    own_collection_match: str = Field("twosclub", min_length=1)     # our own rows, skipped by the Home-row rule
+    exempt_collections: list[str] = Field(default_factory=lambda: ["Asian Cinema", "MyAnimeList Top Movies"])
+
+    @field_validator("rotation")
+    @classmethod
+    def _rotation_known(cls, v: list[str]) -> list[str]:
+        if len(v) != 7 or any(x not in RESURFACE_LANES for x in v):
+            raise ValueError(f"resurface.rotation must list 7 libraries from {RESURFACE_LANES}")
+        return v
+
+    @model_validator(mode="after")
+    def _tags_distinct(self) -> "Resurface":
+        if not self.tag or self.tag == self.past_tag or {self.tag, self.past_tag} & {"recommended", "recommended-past"}:
+            raise ValueError("resurface.tag and past_tag must be distinct and never the new picks' tags")
+        return self
+
+
 class Feedback(BaseModel):
     min_responses: int = 8
     clamp: list[float] = Field(default_factory=lambda: [0.7, 1.3])
@@ -293,6 +327,7 @@ class Config(BaseModel):
     scoring: Scoring = Scoring()
     output: Output = Output()
     lifecycle: Lifecycle = Lifecycle()
+    resurface: Resurface = Resurface()
     schedule: Schedule = Schedule()
     # Console service only; the engine ignores these (and older engine images ignore unknown keys).
     console: Console = Console()
@@ -308,6 +343,14 @@ class Config(BaseModel):
 
     def sections(self, *roles: str) -> list[str]:
         return [sid for sid, role in self.plex_sections.items() if role in roles]
+
+    @model_validator(mode="after")
+    def _resurface_tags_not_the_new_picks(self) -> "Config":
+        """resurface R3.1: a resurfaced title never carries the new picks' tags."""
+        theirs = set(self.output.tags) | {"recommended-past"}
+        if {self.resurface.tag, self.resurface.past_tag} & theirs:
+            raise ValueError("resurface.tag/past_tag must differ from output.tags and recommended-past")
+        return self
 
     @model_validator(mode="after")
     def _ask_log_not_public(self) -> "Config":

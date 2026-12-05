@@ -68,3 +68,9 @@ ask:                        # console only: questions to the bot by DM and /ask,
   question_days: 30         # question text kept for the owner's /ask page (at most 30)
   dm_hint: false            # a one-line pointer to the bot on each linked viewer's next post-watch DM (once each)
   log_channel_id: ""        # an OWNER-ONLY channel: one line per question (DM and /ask) and per request; deleted after question_days
+resurface:                  # engine: each run may also bring back one good unwatched title already on Plex (resurface)
+  enabled: false            # false = shadow: the choice is computed and reported, never marked
+  per_week: 1               # 0..2; 0 = off
+  min_days_on_server: 30
+  started_pct: 10           # a play of 10% or more (any episode for shows) means someone started it
+  rotation: [movie, tv, movie, anime_tv, movie, tv, anime_movie]

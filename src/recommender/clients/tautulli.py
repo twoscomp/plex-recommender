@@ -40,6 +40,18 @@ class Tautulli(BaseClient):
             if start >= data["recordsFiltered"] or not data["data"]:
                 return rows
 
+    def history_before(self, section_id: str, before: str, page: int = 5000) -> list[dict]:
+        """Plays in one section (ungrouped, no in-progress sessions) started before `before` (YYYY-MM-DD):
+        the part of Tautulli's history older than the engine's window (resurface: "has anyone started it")."""
+        rows, start = [], 0
+        while True:
+            data = self.cmd("get_history", section_id=section_id, before=before, grouping=0, include_activity=0,
+                            length=page, start=start, order_column="date", order_dir="desc")
+            rows += data["data"]
+            start += page
+            if start >= data["recordsFiltered"] or not data["data"]:
+                return rows
+
     def show_history(self, user_id: int, grandparent_rating_key: str, page: int = 1000) -> list[dict]:
         """Every ended session (partial ones included: check `watched_status`) of one show by one Plex
         account, ungrouped, newest first. Used once per (person, show) pair the first time the console

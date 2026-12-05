@@ -1,0 +1,1352 @@
+diff --git a/config.example.yaml b/config.example.yaml
+index a4edb16..137eacb 100644
+--- a/config.example.yaml
++++ b/config.example.yaml
+@@ -68,3 +68,9 @@ ask:                        # console only: questions to the bot by DM and /ask,
+   question_days: 30         # question text kept for the owner's /ask page (at most 30)
+   dm_hint: false            # a one-line pointer to the bot on each linked viewer's next post-watch DM (once each)
+   log_channel_id: ""        # an OWNER-ONLY channel: one line per question (DM and /ask) and per request; deleted after question_days
++resurface:                  # engine: each run may also bring back one good unwatched title already on Plex (resurface)
++  enabled: false            # false = shadow: the choice is computed and reported, never marked
++  per_week: 1               # 0..2; 0 = off
++  min_days_on_server: 30
++  started_pct: 10           # a play of 10% or more (any episode for shows) means someone started it
++  rotation: [movie, tv, movie, anime_tv, movie, tv, anime_movie]
+diff --git a/src/recommender/clients/plex.py b/src/recommender/clients/plex.py
+index 48ea7dc..6674ef8 100644
+--- a/src/recommender/clients/plex.py
++++ b/src/recommender/clients/plex.py
+@@ -30,6 +30,34 @@ class Plex(BaseClient):
+                         includeGuids=1)["MediaContainer"].get("Metadata", [])
+ 
+ 
++    # --- resurface: collections and Home rows -------------------------------------------------------
++    def collections(self, section_id: str) -> list[dict]:
++        """A section's collections (`ratingKey`, `title`, `childCount`)."""
++        return self.get(f"/library/sections/{section_id}/collections")["MediaContainer"].get("Metadata", [])
++
++    def collection_items(self, rating_key: str) -> list[dict]:
++        """Every item of a collection, with Guids and `addedAt` (complete, unlike the `Collection` tags of a
++        section listing, which may be cut short)."""
++        return self.get(f"/library/collections/{rating_key}/children",
++                        includeGuids=1)["MediaContainer"].get("Metadata", [])
++
++    def home_hubs(self, section_id: str) -> list[dict]:
++        """A section's managed hubs: [{identifier, title, home, collection_key}]. `home` is true when the hub
++        is promoted to the owner's or shared users' Home; `collection_key` is the collection's ratingKey for
++        a collection hub (`custom.collection.<section>.<ratingKey>`), else None."""
++        mc = self.get(f"/hubs/sections/{section_id}/manage")["MediaContainer"]
++        if "Hub" not in mc:                   # every section lists its built-in hubs: absent means a changed reply
++            raise ApiError(f"plex: /hubs/sections/{section_id}/manage: no Hub list")
++        hubs = mc["Hub"]
++        out = []
++        for h in hubs:
++            ident = str(h.get("identifier") or "")
++            parts = ident.split(".")
++            key = parts[3] if len(parts) == 4 and parts[:2] == ["custom", "collection"] and parts[3].isdigit() else None
++            out.append({"identifier": ident, "title": h.get("title"), "collection_key": key,
++                        "home": bool(h.get("promotedToOwnHome") or h.get("promotedToSharedHome"))})
++        return out
++
+     def identity(self) -> str:
+         """This server's machineIdentifier (the Watch on Plex link needs it)."""
+         return self.get("/identity")["MediaContainer"]["machineIdentifier"]
+diff --git a/src/recommender/clients/tautulli.py b/src/recommender/clients/tautulli.py
+index f88dddf..b48a1cc 100644
+--- a/src/recommender/clients/tautulli.py
++++ b/src/recommender/clients/tautulli.py
+@@ -40,6 +40,18 @@ class Tautulli(BaseClient):
+             if start >= data["recordsFiltered"] or not data["data"]:
+                 return rows
+ 
++    def history_before(self, section_id: str, before: str, page: int = 5000) -> list[dict]:
++        """Plays in one section (ungrouped, no in-progress sessions) started before `before` (YYYY-MM-DD):
++        the part of Tautulli's history older than the engine's window (resurface: "has anyone started it")."""
++        rows, start = [], 0
++        while True:
++            data = self.cmd("get_history", section_id=section_id, before=before, grouping=0, include_activity=0,
++                            length=page, start=start, order_column="date", order_dir="desc")
++            rows += data["data"]
++            start += page
++            if start >= data["recordsFiltered"] or not data["data"]:
++                return rows
++
+     def show_history(self, user_id: int, grandparent_rating_key: str, page: int = 1000) -> list[dict]:
+         """Every ended session (partial ones included: check `watched_status`) of one show by one Plex
+         account, ungrouped, newest first. Used once per (person, show) pair the first time the console
+diff --git a/src/recommender/collect.py b/src/recommender/collect.py
+index d932dad..24c7c9a 100644
+--- a/src/recommender/collect.py
++++ b/src/recommender/collect.py
+@@ -84,7 +84,8 @@ def collect_kids(cfg: Config, plex: Plex, resolver: Resolver | None = None) -> t
+     return {"keys": sorted([list(k) for k in keys]), "unresolved": unresolved}, None
+ 
+ 
+-def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> dict:
++def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None, *, resurface: bool = True) -> dict:
++    """`resurface`: also read resurfacing's inputs (off for a top-off, which never resurfaces)."""
+     today = today or dt.date.today()
+ 
+     # --- library (what's in Plex now) --------------------------------------------
+@@ -100,6 +101,7 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
+                 "rating_key": str(it["ratingKey"]), "title": it["title"], "year": it.get("year"),
+                 "tmdb_id": _tmdb_of(ext), "tvdb_id": ext.get("tvdb"),
+                 "user_rating": it.get("userRating"),  # owner's star rating (0-10), if any
++                "added_at": it.get("addedAt"),        # resurface: days on the server
+             })
+         log.info("plex section %s (%s): %d items", sid, role, len(items))
+ 
+@@ -115,6 +117,7 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
+         "id": s["id"], "tmdb_id": s.get("tmdbId") or None, "tvdb_id": s["tvdbId"], "title": s["title"],
+         "year": s.get("year"), "tags": sorted(stags.get(t, str(t)) for t in s["tags"]), "added": s["added"],
+         "size": (s.get("statistics") or {}).get("sizeOnDisk", 0),
++        **_season1_counts(s),                 # resurface: all of season 1 playable
+     } for s in c.sonarr.series()]
+     exclusions = {
+         "movie": sorted({e["tmdbId"] for e in c.radarr.exclusions() if e.get("tmdbId")}),
+@@ -134,6 +137,7 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
+             "tmdb_id": media["tmdbId"], "media_type": "tv" if r["type"] == "tv" else "movie",
+             "user": by.get("plexUsername") or by.get("displayName") or str(by.get("id")),
+             "created_at": r["createdAt"], "status": r["status"],
++            "plex_id": by.get("plexId"), "display_name": by.get("displayName"),   # resurface: "Requested by"
+         })
+     log.info("seerr: %d requests", len(requests))
+ 
+@@ -203,4 +207,65 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None) -> di
+     }
+     if kids_error:
+         out["kids_error"] = kids_error
++    if resurface and cfg.resurface.per_week > 0:   # resurface's inputs: a failure never fails the collect
++        out.update(collect_resurface_inputs(cfg, c, resolver, after))
+     return out
++
++
++def _season1_counts(s: dict) -> dict:
++    for season in s.get("seasons") or []:
++        if season.get("seasonNumber") == 1:
++            st = season.get("statistics") or {}
++            return {"s1_files": st.get("episodeFileCount"), "s1_total": st.get("totalEpisodeCount")}
++    return {"s1_files": None, "s1_total": None}
++
++
++def collect_resurface_inputs(cfg: Config, c: Clients, resolver: Resolver, after: str) -> dict:
++    """resurface (plan §2.3): collections and their Home flags, the members of the collections the rules need
++    (Leaving Soon, personal "Movies for ...", Home-pinned), the `maintainerr_keep` labels, and who started
++    what before the history window. Any failure returns {"resurface_inputs_error": <type>}: the slot is off
++    that week (fail closed), and the rest of the snapshot is untouched."""
++    r = cfg.resurface
++    try:
++        collections: dict[str, list[dict]] = {}
++        members: dict[str, list[str]] = {}
++        keep: list[str] = []
++        for sid, role in sorted(cfg.plex_sections.items()):
++            if role not in ROLE_MEDIA:
++                continue
++            home = {h["collection_key"] for h in c.plex.home_hubs(sid) if h["home"] and h["collection_key"]}
++            rows = []
++            for col in c.plex.collections(sid):
++                rk, title = str(col["ratingKey"]), str(col.get("title") or "")
++                kind = ("leaving_soon" if r.leaving_soon_match in title else
++                        "personal" if title.startswith(r.personal_prefix) else
++                        "own" if r.own_collection_match in title else
++                        "home" if rk in home else
++                        "exempt" if title in r.exempt_collections else "other")
++                rows.append({"rating_key": rk, "title": title, "home": rk in home, "kind": kind})
++                if kind in ("leaving_soon", "personal", "home", "exempt"):
++                    members[rk] = sorted(str(it["ratingKey"]) for it in c.plex.collection_items(rk))
++            collections[sid] = rows
++            keep += [str(it["ratingKey"]) for it in c.plex.labelled_items(sid, "maintainerr_keep")]
++        started: set[tuple[str, int]] = set()
++        unresolved = 0
++        # `before` is the day after `history_after`: a play on the boundary day is in one set or both (a set: no
++        # harm), never neither, whichever way Tautulli treats the boundary or its local date
++        before = (dt.date.fromisoformat(after) + dt.timedelta(days=1)).isoformat()
++        for sid, role in sorted(cfg.plex_sections.items()):
++            for p in c.tautulli.history_before(sid, before):
++                if p.get("live") or (p.get("percent_complete") or 0) < r.started_pct:
++                    continue
++                res = resolver.resolve_play(p)
++                if res is None:
++                    unresolved += 1
++                else:
++                    started.add((res.media_type, res.tmdb_id))
++        log.info("resurface inputs: %d collections, %d titles started before the window (%d unresolved)",
++                 sum(len(v) for v in collections.values()), len(started), unresolved)
++        return {"collections": collections, "collection_members": members, "labels": {"keep": sorted(set(keep))},
++                "started_before_window": sorted([list(k) for k in started]),
++                "started_before_window_unresolved": unresolved}
++    except Exception as e:  # noqa: BLE001 - fail closed for resurfacing only, never the collect
++        log.warning("resurface inputs not read (%s): no resurfacing this week", type(e).__name__)
++        return {"resurface_inputs_error": type(e).__name__}
+diff --git a/src/recommender/config.py b/src/recommender/config.py
+index d4cb399..da317d6 100644
+--- a/src/recommender/config.py
++++ b/src/recommender/config.py
+@@ -274,6 +274,40 @@ def ask_model_on(cfg: "Config", secrets: ConsoleSecrets) -> bool:
+     return bool(ask_wired(cfg, secrets) and secrets.litellm_api_key and cfg.urls.litellm)
+ 
+ 
++RESURFACE_LANES = ("movie", "tv", "anime_movie", "anime_tv")
++
++
++class Resurface(BaseModel):
++    """resurface: each weekly run may also bring back one good unwatched title already on Plex (engine).
++    `enabled: false` is shadow mode: the choice is computed and reported, never marked. `per_week: 0` computes
++    nothing. Read at engine start: a change applies after an engine restart (not during the Monday run)."""
++    enabled: bool = False
++    per_week: int = Field(1, ge=0, le=2)
++    min_days_on_server: int = Field(30, ge=0)
++    started_pct: int = Field(10, ge=1, le=100)
++    rotation: list[str] = Field(default_factory=lambda: ["movie", "tv", "movie", "anime_tv", "movie", "tv",
++                                                         "anime_movie"])
++    tag: str = Field("resurfaced", min_length=1)
++    past_tag: str = Field("resurfaced-past", min_length=1)
++    leaving_soon_match: str = Field("Leaving Soon", min_length=1)   # a collection whose title contains this
++    personal_prefix: str = Field("Movies for ", min_length=1)        # a collection whose title starts with this
++    own_collection_match: str = Field("twosclub", min_length=1)     # our own rows, skipped by the Home-row rule
++    exempt_collections: list[str] = Field(default_factory=lambda: ["Asian Cinema", "MyAnimeList Top Movies"])
++
++    @field_validator("rotation")
++    @classmethod
++    def _rotation_known(cls, v: list[str]) -> list[str]:
++        if len(v) != 7 or any(x not in RESURFACE_LANES for x in v):
++            raise ValueError(f"resurface.rotation must list 7 libraries from {RESURFACE_LANES}")
++        return v
++
++    @model_validator(mode="after")
++    def _tags_distinct(self) -> "Resurface":
++        if not self.tag or self.tag == self.past_tag or {self.tag, self.past_tag} & {"recommended", "recommended-past"}:
++            raise ValueError("resurface.tag and past_tag must be distinct and never the new picks' tags")
++        return self
++
++
+ class Feedback(BaseModel):
+     min_responses: int = 8
+     clamp: list[float] = Field(default_factory=lambda: [0.7, 1.3])
+@@ -293,6 +327,7 @@ class Config(BaseModel):
+     scoring: Scoring = Scoring()
+     output: Output = Output()
+     lifecycle: Lifecycle = Lifecycle()
++    resurface: Resurface = Resurface()
+     schedule: Schedule = Schedule()
+     # Console service only; the engine ignores these (and older engine images ignore unknown keys).
+     console: Console = Console()
+@@ -309,6 +344,14 @@ class Config(BaseModel):
+     def sections(self, *roles: str) -> list[str]:
+         return [sid for sid, role in self.plex_sections.items() if role in roles]
+ 
++    @model_validator(mode="after")
++    def _resurface_tags_not_the_new_picks(self) -> "Config":
++        """resurface R3.1: a resurfaced title never carries the new picks' tags."""
++        theirs = set(self.output.tags) | {"recommended-past"}
++        if {self.resurface.tag, self.resurface.past_tag} & theirs:
++            raise ValueError("resurface.tag/past_tag must differ from output.tags and recommended-past")
++        return self
++
+     @model_validator(mode="after")
+     def _ask_log_not_public(self) -> "Config":
+         """T22: the ask log carries question text and names; it must never be the (public) digest channel."""
+diff --git a/src/recommender/db.py b/src/recommender/db.py
+index c8e07cd..7240fbc 100644
+--- a/src/recommender/db.py
++++ b/src/recommender/db.py
+@@ -491,6 +491,56 @@ SCHEMA = [
+     CREATE UNIQUE INDEX quiet_signal_once ON quiet_signal (plex_user_id, media_type, tmdb_id, kind, season);
+     CREATE INDEX quiet_signal_recorded ON quiet_signal (recorded_at);
+     """,
++    # v9: resurface (engine + console; additive). v8 is frozen from the tv-feedback deploy (afdcfeb).
++    """
++    ALTER TABLE recommendation ADD COLUMN kind TEXT NOT NULL DEFAULT 'new';   -- new | resurfaced
++    CREATE TABLE resurface_run (                -- one row per run that evaluated resurfacing (run, dry-run, preview)
++        run_id          INT  NOT NULL PRIMARY KEY,
++        enabled         INT  NOT NULL,          -- the switch at run time (0 = shadow: chosen and reported, never marked)
++        per_week        INT  NOT NULL,
++        cycle_start     INT  NOT NULL,          -- rotation position this run started from (0..6)
++        cycle_next      INT  NOT NULL,          -- where the next live run starts (only live, marked runs advance it)
++        outcome         TEXT NOT NULL,          -- chosen | none | off | shadow | inputs_missing | kids_unknown
++                                                -- | blocks_unknown | failed | mark_failed | topoff
++        pool            TEXT NOT NULL,          -- JSON per library: {arr_managed, eligible, drops: {rule: n}}; not_in_arr
++        inputs          TEXT,                   -- JSON: what replay needs beyond run_input (cycle_start, settings)
++        detail          TEXT                    -- error type or note, never a response body
++    );
++    CREATE TABLE resurface_candidate (          -- the eligible pool per run and library: R-S2 runners-up, why page
++        run_id          INT  NOT NULL,
++        lane            TEXT NOT NULL,
++        media_type      TEXT NOT NULL,
++        tmdb_id         INT  NOT NULL,
++        title           TEXT,
++        year            INT,
++        score           REAL,
++        rank            INT,                    -- 1-based within (run, lane)
++        outcome         TEXT NOT NULL,          -- chosen | eligible
++        source          TEXT NOT NULL,          -- request | pmm | other
++        plex_added_at   REAL,
++        features        TEXT,                   -- JSON
++        reason          TEXT,
++        main_genre      TEXT,
++        genres          TEXT,                   -- JSON list
++        seeds           TEXT,                   -- JSON [{seed_tmdb_id, direction, weight}]
++        PRIMARY KEY (run_id, lane, media_type, tmdb_id)
++    );
++    CREATE INDEX resurface_candidate_title ON resurface_candidate (media_type, tmdb_id);
++    CREATE TABLE resurface_pick (               -- one row per resurfaced recommendation
++        rec_id          INT  NOT NULL PRIMARY KEY,
++        run_id          INT  NOT NULL,
++        cycle_pos       INT  NOT NULL,          -- rotation position used
++        lane_wanted     TEXT NOT NULL,          -- the rotation's library that week (differs when it was skipped)
++        source          TEXT NOT NULL,          -- request | pmm | other
++        requested_by    TEXT,                   -- JSON list of Plex user ids in request order (names resolved at display)
++        plex_rating_key TEXT,                   -- Watch on Plex from the first post
++        plex_added_at   REAL,                   -- days on the server = run start - this
++        maintainerr     TEXT,                   -- at pick: kept_label | kept_collection | unprotected
++        marked_at       REAL NOT NULL,
++        unmarked_at     REAL,                   -- moved to resurfaced-past
++        unmarked_why    TEXT                    -- rotation | kids | block | entry_gone
++    );
++    """,
+ ]
+ 
+ 
+diff --git a/src/recommender/lineage.py b/src/recommender/lineage.py
+index bb4f1ed..95cdeaf 100644
+--- a/src/recommender/lineage.py
++++ b/src/recommender/lineage.py
+@@ -40,7 +40,8 @@ def config_json(cfg: Config) -> str:
+ 
+ # The config sections that decide picks. The hash covers only these, so console-only or deployment
+ # settings (discord, console, summaries, feedback, explain, ask, data_dir, dry_run, urls) don't look like a change.
+-ENGINE_SECTIONS = ("plex_sections", "history", "llm", "discover", "filters", "scoring", "output", "lifecycle")
++ENGINE_SECTIONS = ("plex_sections", "history", "llm", "discover", "filters", "scoring", "output", "lifecycle",
++                   "resurface")
+ # Everything else in Config, deliberately left out of the hash (a new top-level field must be put in one list).
+ NON_ENGINE_SECTIONS = ("dry_run", "data_dir", "urls", "schedule", "console", "discord", "summaries", "feedback",
+                        "explain", "ask")
+diff --git a/src/recommender/resurface_store.py b/src/recommender/resurface_store.py
+new file mode 100644
+index 0000000..9497f21
+--- /dev/null
++++ b/src/recommender/resurface_store.py
+@@ -0,0 +1,156 @@
++"""Storage for resurfacing (schema v9): the weekly evaluation, the pool and the resurfaced picks.
++
++Write helpers take a connection and never commit: call them inside `FeedbackStore.write_now`, after any
++network call (network first, then one write).
++
++- `resurface_run`: one row per run that evaluated resurfacing (live, dry run, preview). Its `cycle_next` is
++  where the next live run starts in the 7-week library rotation; only live runs (`run.kind = 'run'`,
++  trigger `schedule` or `manual`) whose outcome is `chosen` or `none` move it (`cycle_start`).
++- `resurface_candidate`: the eligible pool per run and library (the why page's runners-up, the concurrent
++  baseline).
++- A resurfaced title is a normal `recommendation` row with `kind = 'resurfaced'` (so the digest, answers
++  and conversion work unchanged) plus a `resurface_pick` row. `db.recommended_keys()` reads both kinds, so
++  "never an engine pick" and "at most once" are the same check.
++"""
++
++from __future__ import annotations
++
++import json
++import sqlite3
++from dataclasses import dataclass, field
++from typing import Any, Iterable
++
++LIVE_TRIGGERS = ("schedule", "manual")
++ADVANCING = ("chosen", "none")
++
++
++def cycle_start(conn: sqlite3.Connection) -> int:
++    """Where this run starts in the rotation: the latest live run's `cycle_next` whose outcome moves it
++    (chosen or none). Dry runs, previews, shadow, failed and mark_failed runs don't count. Default 0."""
++    row = conn.execute(
++        "SELECT rr.cycle_next FROM resurface_run rr JOIN run r ON r.id = rr.run_id"
++        " WHERE r.kind = 'run' AND r.run_trigger IN (?, ?) AND rr.enabled = 1 AND rr.outcome IN (?, ?)"
++        " ORDER BY rr.run_id DESC LIMIT 1", (*LIVE_TRIGGERS, *ADVANCING)).fetchone()
++    return int(row[0]) if row else 0
++
++
++def record_run(conn: sqlite3.Connection, *, run_id: int, enabled: bool, per_week: int, cycle_start: int,
++               cycle_next: int, outcome: str, pool: dict[str, Any], inputs: dict[str, Any] | None = None,
++               detail: str | None = None) -> None:
++    """Insert or replace the run's evaluation. A live run records `marking` (which never moves the rotation)
++    before it calls Radarr/Sonarr; `chosen` is written only after the mark succeeds (`set_outcome`), so a run
++    that dies mid-mark leaves the library's turn in place."""
++    conn.execute(
++        "INSERT INTO resurface_run (run_id, enabled, per_week, cycle_start, cycle_next, outcome, pool, inputs, detail)"
++        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (run_id) DO UPDATE SET enabled = excluded.enabled,"
++        " per_week = excluded.per_week, cycle_start = excluded.cycle_start, cycle_next = excluded.cycle_next,"
++        " outcome = excluded.outcome, pool = excluded.pool, inputs = excluded.inputs, detail = excluded.detail",
++        (run_id, int(enabled), per_week, cycle_start, cycle_next, outcome, json.dumps(pool, sort_keys=True),
++         json.dumps(inputs, sort_keys=True) if inputs is not None else None, detail))
++
++
++def set_outcome(conn: sqlite3.Connection, run_id: int, outcome: str, *, cycle_next: int | None = None,
++                detail: str | None = None) -> None:
++    conn.execute("UPDATE resurface_run SET outcome = ?, cycle_next = COALESCE(?, cycle_next),"
++                 " detail = COALESCE(?, detail) WHERE run_id = ?", (outcome, cycle_next, detail, run_id))
++
++
++@dataclass
++class CandidateRow:
++    lane: str
++    media_type: str
++    tmdb_id: int
++    outcome: str                         # chosen | eligible
++    source: str                          # request | pmm | other
++    title: str | None = None
++    year: int | None = None
++    score: float | None = None
++    rank: int | None = None
++    plex_added_at: float | None = None
++    features: dict[str, float] = field(default_factory=dict)
++    reason: str | None = None
++    main_genre: str | None = None
++    genres: list[str] = field(default_factory=list)
++    seeds: list[dict[str, Any]] = field(default_factory=list)
++
++
++def record_candidates(conn: sqlite3.Connection, run_id: int, rows: Iterable[CandidateRow]) -> int:
++    n = 0
++    for c in rows:
++        conn.execute(
++            "INSERT OR REPLACE INTO resurface_candidate (run_id, lane, media_type, tmdb_id, title, year, score, rank,"
++            " outcome, source, plex_added_at, features, reason, main_genre, genres, seeds)"
++            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
++            (run_id, c.lane, c.media_type, c.tmdb_id, c.title, c.year, c.score, c.rank, c.outcome, c.source,
++             c.plex_added_at, json.dumps(c.features, sort_keys=True), c.reason, c.main_genre, json.dumps(c.genres),
++             json.dumps(c.seeds, sort_keys=True)))
++        n += 1
++    return n
++
++
++@dataclass
++class Pick:
++    """A resurfaced title as marked: what `record_pick` writes."""
++    run_id: int
++    lane: str
++    media_type: str
++    tmdb_id: int
++    title: str
++    score: float
++    reason: str | None
++    features: dict[str, float]
++    arr_id: int
++    cycle_pos: int
++    lane_wanted: str
++    source: str
++    marked_at: float
++    tvdb_id: int | None = None
++    year: int | None = None
++    requested_by: list[int] = field(default_factory=list)
++    plex_rating_key: str | None = None
++    plex_added_at: float | None = None
++    maintainerr: str | None = None
++
++
++def record_pick(conn: sqlite3.Connection, p: Pick) -> int:
++    """The `recommendation` row (`kind = 'resurfaced'`, status imported at the mark time) and its
++    `resurface_pick` row, in the caller's transaction. Returns the recommendation id."""
++    rid = conn.execute(
++        "INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, tvdb_id, title, year, score, sources, reason,"
++        " features, added_at, arr_id, imported_at, status, kind)"
++        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'imported', 'resurfaced')",
++        (p.run_id, p.lane, p.media_type, p.tmdb_id, p.tvdb_id, p.title, p.year, p.score, json.dumps(["resurface"]),
++         p.reason, json.dumps(p.features, sort_keys=True), p.marked_at, p.arr_id, p.marked_at)).lastrowid
++    conn.execute(
++        "INSERT INTO resurface_pick (rec_id, run_id, cycle_pos, lane_wanted, source, requested_by, plex_rating_key,"
++        " plex_added_at, maintainerr, marked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
++        (rid, p.run_id, p.cycle_pos, p.lane_wanted, p.source, json.dumps(p.requested_by), p.plex_rating_key,
++         p.plex_added_at, p.maintainerr, p.marked_at))
++    return int(rid)
++
++
++def mark_unmarked(conn: sqlite3.Connection, rec_id: int, at: float, why: str) -> bool:
++    """The title moved to the past tag (rotation, kids, block) or its Arr entry is gone. True if changed."""
++    return conn.execute("UPDATE resurface_pick SET unmarked_at = ?, unmarked_why = ? WHERE rec_id = ?"
++                        " AND unmarked_at IS NULL", (at, why, rec_id)).rowcount == 1
++
++
++def resurfaced_rows(conn: sqlite3.Connection, *, current_only: bool = False) -> list[sqlite3.Row]:
++    """Resurfaced recommendations with their pick details, oldest first."""
++    return conn.execute(
++        "SELECT r.*, p.cycle_pos, p.lane_wanted, p.source AS resurface_source, p.requested_by, p.plex_rating_key,"
++        " p.plex_added_at, p.maintainerr, p.marked_at, p.unmarked_at, p.unmarked_why"
++        " FROM recommendation r JOIN resurface_pick p ON p.rec_id = r.id WHERE r.kind = 'resurfaced'"
++        + (" AND p.unmarked_at IS NULL" if current_only else "") + " ORDER BY p.marked_at, r.id").fetchall()
++
++
++def eligible_history(conn: sqlite3.Connection) -> list[sqlite3.Row]:
++    """The concurrent baseline's population: each title's first live run where it was eligible (not chosen),
++    with that run's start time. Titles later resurfaced are included; the caller excludes them in their window."""
++    return conn.execute(
++        "SELECT c.media_type, c.tmdb_id, c.lane, r.started_at AS first_at, c.run_id FROM resurface_candidate c"
++        " JOIN run r ON r.id = c.run_id JOIN (SELECT c2.media_type, c2.tmdb_id, MIN(c2.run_id) AS run_id"
++        "   FROM resurface_candidate c2 JOIN run r2 ON r2.id = c2.run_id WHERE c2.outcome = 'eligible'"
++        "   AND r2.kind = 'run' AND r2.run_trigger IN (?, ?) GROUP BY c2.media_type, c2.tmdb_id) f"
++        " ON f.media_type = c.media_type AND f.tmdb_id = c.tmdb_id AND f.run_id = c.run_id"
++        " ORDER BY first_at, c.tmdb_id", LIVE_TRIGGERS).fetchall()
+diff --git a/tests/test_ask_store.py b/tests/test_ask_store.py
+index f887b21..de7dbe3 100644
+--- a/tests/test_ask_store.py
++++ b/tests/test_ask_store.py
+@@ -13,6 +13,8 @@ from recommender.db import DB, SCHEMA
+ from recommender.feedback.schedule import TZ
+ from recommender.feedback.store import FeedbackStore
+ 
++ALTERED_LATER = {"recommendation"}   # tables a later version changes with ALTER TABLE (v9: kind)
++
+ NOW = dt.datetime(2026, 12, 9, 12, 0, tzinfo=TZ).timestamp()
+ U = "100000000000000001"          # synthetic Discord ids
+ V = "100000000000000002"
+@@ -69,7 +71,7 @@ def test_v7_is_additive_v6_definitions_unchanged(tmp_path):
+     before = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
+     DB(p).conn.close()
+     after = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
+-    assert all(after[k] == v for k, v in before.items())
++    assert all(after[k] == v for k, v in before.items() if k not in ALTERED_LATER)   # v9 ALTERs recommendation
+     assert not any("CHECK" in (sql or "").upper() for k, sql in after.items() if k.startswith("ask"))
+ 
+ 
+diff --git a/tests/test_resurface_clients.py b/tests/test_resurface_clients.py
+new file mode 100644
+index 0000000..b01fb2d
+--- /dev/null
++++ b/tests/test_resurface_clients.py
+@@ -0,0 +1,96 @@
++"""resurface T3: Plex collection/Home reads and Tautulli's pre-window history. MockTransport only."""
++
++import httpx
++import pytest
++
++from recommender.clients.base import ApiError
++from recommender.clients.plex import Plex
++from recommender.clients.tautulli import Tautulli
++
++
++def plex(handler):
++    return Plex("http://plex", "tok", transport=httpx.MockTransport(handler), retries=0)
++
++
++def test_collections_list():
++    seen = []
++
++    def h(req):
++        seen.append(req.url.path)
++        return httpx.Response(200, json={"MediaContainer": {"Metadata": [
++            {"ratingKey": "11", "title": "Movies - Leaving Soon", "childCount": 4},
++            {"ratingKey": "12", "title": "Movies for Someone", "childCount": 2}]}})
++    got = plex(h).collections("1")
++    assert seen == ["/library/sections/1/collections"] and [c["title"] for c in got][0] == "Movies - Leaving Soon"
++    assert plex(lambda r: httpx.Response(200, json={"MediaContainer": {}})).collections("2") == []
++
++
++def test_collection_items_complete_with_guids():
++    seen = {}
++
++    def h(req):
++        seen.update(path=req.url.path, guids=req.url.params.get("includeGuids"))
++        return httpx.Response(200, json={"MediaContainer": {"Metadata": [
++            {"ratingKey": "101", "addedAt": 1700000000, "Guid": [{"id": "tmdb://55"}]}]}})
++    got = plex(h).collection_items("11")
++    assert seen == {"path": "/library/collections/11/children", "guids": "1"} and got[0]["addedAt"] == 1700000000
++
++
++def test_home_hubs_parsed():
++    def h(req):
++        assert req.url.path == "/hubs/sections/1/manage"
++        return httpx.Response(200, json={"MediaContainer": {"Hub": [
++            {"identifier": "movie.recentlyadded.1", "title": "Recently Added", "promotedToOwnHome": True},
++            {"identifier": "custom.collection.1.21", "title": "twosclub Movies", "promotedToSharedHome": 1},
++            {"identifier": "custom.collection.1.22", "title": "Popular Now", "promotedToOwnHome": True},
++            {"identifier": "custom.collection.1.23", "title": "Not Home", "promotedToOwnHome": False},
++            {"identifier": "custom.collection.1.abc", "title": "Odd", "promotedToOwnHome": True}]}})
++    hubs = plex(h).home_hubs("1")
++    assert [(x["collection_key"], x["home"]) for x in hubs] == [(None, True), ("21", True), ("22", True),
++                                                               ("23", False), (None, True)]
++
++
++def _taut(handler):
++    return Tautulli("http://t", "k", transport=httpx.MockTransport(handler), retries=0)
++
++
++def test_history_before_paged():
++    seen = []
++
++    def h(req):
++        q = req.url.params
++        seen.append(dict(q))
++        start, length = int(q["start"]), int(q["length"])
++        rows = [{"i": i} for i in range(start, min(start + length, 7))]
++        return httpx.Response(200, json={"response": {"result": "success", "data": {"recordsFiltered": 7, "data": rows}}})
++    got = _taut(h).history_before("2", "2024-12-05", page=3)
++    assert len(got) == 7 and len(seen) == 3
++    q = seen[0]
++    assert (q["section_id"], q["before"], q["grouping"], q["include_activity"]) == ("2", "2024-12-05", "0", "0")
++    assert "after" not in q
++
++
++def test_history_before_stops_on_empty_page():
++    calls = []
++
++    def h(req):
++        calls.append(1)
++        start = int(req.url.params["start"])
++        rows = [{"i": 1}] * 3 if start == 0 else []
++        return httpx.Response(200, json={"response": {"result": "success", "data": {"recordsFiltered": 99, "data": rows}}})
++    assert len(_taut(h).history_before("1", "2024-01-01", page=3)) == 3 and len(calls) == 2
++
++
++@pytest.mark.parametrize("call", [lambda p: p.collections("1"), lambda p: p.collection_items("9"),
++                                  lambda p: p.home_hubs("1")])
++def test_plex_errors_raise_api_error_with_status(call):
++    """The shared client puts up to 200 characters of the body into the message (as for every caller), so
++    resurfacing records and reports only the error's type and status, never str(e) (checked in T4/T10)."""
++    with pytest.raises(ApiError) as e:
++        call(plex(lambda r: httpx.Response(500, text="x")))
++    assert e.value.status == 500 and "tok" not in str(e.value)
++
++
++def test_tautulli_error_raises_api_error():
++    with pytest.raises(ApiError):
++        _taut(lambda r: httpx.Response(200, json={"response": {"result": "error", "message": "x"}})).history_before("1", "2024-01-01")
+diff --git a/tests/test_resurface_collect.py b/tests/test_resurface_collect.py
+new file mode 100644
+index 0000000..ec2cd9e
+--- /dev/null
++++ b/tests/test_resurface_collect.py
+@@ -0,0 +1,337 @@
++"""resurface T4: snapshot additions in collect. Every service is a small in-memory fake; no network."""
++
++import datetime as dt
++
++import pytest
++
++from recommender.collect import Clients, collect
++from recommender.config import Config
++from recommender.db import DB
++
++TODAY = dt.date(2026, 12, 7)
++
++
++class FakePlex:
++    def __init__(self, fail_collections=False):
++        self.fail_collections, self.member_calls = fail_collections, []
++
++    def section_items(self, sid):
++        return {"1": [{"ratingKey": 101, "title": "Movie A", "year": 2001, "addedAt": 1600000000,
++                       "Guid": [{"id": "tmdb://11"}]},
++                      {"ratingKey": 102, "title": "Movie B", "year": 2002, "addedAt": 1700000000,
++                       "Guid": [{"id": "tmdb://12"}]}],
++                "2": [{"ratingKey": 201, "title": "Show A", "year": 2010, "addedAt": 1650000000,
++                       "Guid": [{"id": "tmdb://21"}, {"id": "tvdb://921"}]}]}[sid]
++
++    def labelled_items(self, sid, label):
++        if label == "maintainerr_keep":
++            return [{"ratingKey": 101}] if sid == "1" else []
++        return []
++
++    def home_hubs(self, sid):
++        return [{"identifier": "x", "title": "Popular Now", "collection_key": "13", "home": True},
++                {"identifier": "y", "title": "twosclub Movies", "collection_key": "14", "home": True}] if sid == "1" else []
++
++    def collections(self, sid):
++        if self.fail_collections:
++            raise RuntimeError("plex down")
++        return {"1": [{"ratingKey": "11", "title": "Movies - Leaving Soon"}, {"ratingKey": "12", "title": "Movies for Someone"},
++                      {"ratingKey": "13", "title": "Popular Now"}, {"ratingKey": "14", "title": "twosclub Movies"},
++                      {"ratingKey": "15", "title": "Some Franchise"}],
++                "2": [{"ratingKey": "21", "title": "TV Shows - Leaving Soon"}]}[sid]
++
++    def collection_items(self, rk):
++        self.member_calls.append(rk)
++        return {"11": [{"ratingKey": 102}], "12": [{"ratingKey": 101}], "13": [{"ratingKey": 101}],
++                "21": [{"ratingKey": 201}]}.get(rk, [])
++
++
++class FakeArr:
++    def __init__(self, kind):
++        self.kind = kind
++
++    def tags(self):
++        return {1: "pmm"}
++
++    def movies(self):
++        return [{"id": 1, "tmdbId": 11, "title": "Movie A", "year": 2001, "tags": [1], "added": "2021-01-01",
++                 "hasFile": True}]
++
++    def series(self):
++        return [{"id": 5, "tmdbId": 21, "tvdbId": 921, "title": "Show A", "year": 2010, "tags": [], "added": "2022-01-01",
++                 "seasons": [{"seasonNumber": 0, "statistics": {"episodeFileCount": 1, "totalEpisodeCount": 9}},
++                             {"seasonNumber": 1, "statistics": {"episodeFileCount": 8, "totalEpisodeCount": 10}}]},
++                {"id": 6, "tmdbId": 22, "tvdbId": 922, "title": "Show B", "year": 2011, "tags": [], "added": "2022-01-01"}]
++
++    def exclusions(self):
++        return []
++
++
++class FakeSeerr:
++    def requests(self):
++        return [{"type": "movie", "media": {"tmdbId": 12}, "requestedBy": {"plexUsername": "u1", "plexId": 7001,
++                                                                          "displayName": "Viewer One"},
++                 "createdAt": "2026-01-01", "status": 2}]
++
++
++class FakeTautulli:
++    def __init__(self, fail_before=False):
++        self.fail_before = fail_before
++
++    def history(self, sid, after):
++        return [{"user_id": 1, "user": "u", "media_type": "movie", "rating_key": 101, "guid": "plex://m/a",
++                 "title": "Movie A", "date": 1, "percent_complete": 100, "grandparent_title": ""}] if sid == "1" else []
++
++    def history_before(self, sid, before):
++        if self.fail_before:
++            raise RuntimeError("tautulli down")
++        if sid == "1":
++            return [{"user_id": 2, "user": "v", "media_type": "movie", "rating_key": 102, "guid": "plex://m/b",
++                     "title": "Movie B", "date": 1, "percent_complete": 15, "grandparent_title": ""},
++                    {"user_id": 2, "user": "v", "media_type": "movie", "rating_key": 999, "guid": "plex://m/z",
++                     "title": "Gone", "date": 1, "percent_complete": 90, "grandparent_title": ""}]
++        return [{"user_id": 3, "user": "w", "media_type": "episode", "rating_key": 2011, "grandparent_rating_key": 201,
++                 "guid": "plex://e/1", "title": "Ep", "grandparent_title": "Show A", "date": 1, "percent_complete": 9},
++                {"user_id": 3, "user": "w", "media_type": "episode", "rating_key": 2012, "grandparent_rating_key": 201,
++                 "guid": "plex://e/2", "title": "Ep", "grandparent_title": "Show A", "date": 1, "percent_complete": 10}]
++
++
++class NoProvider:
++    def metadata(self, guid):
++        return None
++
++
++class NoTmdb:
++    def __getattr__(self, name):
++        def f(*a, **k):
++            return {}
++        return f
++
++
++def cfg(per_week=1):
++    return Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
++                                  "plex_sections": {"1": "movies", "2": "tv"}, "resurface": {"per_week": per_week}})
++
++
++def run(tmp_path, per_week=1, **kw):
++    plex = FakePlex(fail_collections=kw.get("fail_collections", False))
++    c = Clients(tautulli=FakeTautulli(fail_before=kw.get("fail_before", False)), plex=plex, provider=NoProvider(),
++                seerr=FakeSeerr(), radarr=FakeArr("r"), sonarr=FakeArr("s"), tmdb=NoTmdb())
++    return collect(cfg(per_week), c, DB(tmp_path / "e.db"), today=TODAY), plex
++
++
++def test_added_at_in_snapshot(tmp_path):
++    snap, _ = run(tmp_path)
++    assert [i["added_at"] for i in snap["library"]["movies"]] == [1600000000, 1700000000]
++
++
++def test_snapshot_s1_counts(tmp_path):
++    snap, _ = run(tmp_path)
++    by = {s["tmdb_id"]: s for s in snap["sonarr"]}
++    assert (by[21]["s1_files"], by[21]["s1_total"]) == (8, 10)
++    assert (by[22]["s1_files"], by[22]["s1_total"]) == (None, None)
++
++
++def test_request_plex_id_and_display_name(tmp_path):
++    snap, _ = run(tmp_path)
++    assert (snap["requests"][0]["plex_id"], snap["requests"][0]["display_name"]) == (7001, "Viewer One")
++
++
++def test_collections_members_only_for_needed_kinds(tmp_path):
++    snap, plex = run(tmp_path)
++    kinds = {c["title"]: (c["kind"], c["home"]) for c in snap["collections"]["1"]}
++    assert kinds == {"Movies - Leaving Soon": ("leaving_soon", False), "Movies for Someone": ("personal", False),
++                     "Popular Now": ("home", True), "twosclub Movies": ("own", True),
++                     "Some Franchise": ("other", False)}
++    assert sorted(plex.member_calls) == ["11", "12", "13", "21"]              # never our own row or "other"
++    assert snap["collection_members"]["11"] == ["102"]
++
++
++def test_keep_labels(tmp_path):
++    snap, _ = run(tmp_path)
++    assert snap["labels"]["keep"] == ["101"]
++
++
++def test_started_before_window_resolved(tmp_path):
++    snap, _ = run(tmp_path)
++    assert snap["started_before_window"] == [["movie", 12], ["tv", 21]]     # 15% movie; a 10% episode; not 9%
++    assert snap["started_before_window_unresolved"] == 1                   # the play of a title gone from Plex
++
++
++@pytest.mark.parametrize("kw", [{"fail_collections": True}, {"fail_before": True}])
++def test_resurface_inputs_error_never_fails_collect(tmp_path, kw):
++    snap, _ = run(tmp_path, **kw)
++    assert snap["resurface_inputs_error"] == "RuntimeError"
++    assert "collections" not in snap and "started_before_window" not in snap
++    assert len(snap["plays"]) == 1 and snap["library"]["movies"]
++
++
++def test_plays_and_profile_inputs_unchanged(tmp_path):
++    on, _ = run(tmp_path)
++    (tmp_path / "off").mkdir()
++    off, plex = run(tmp_path / "off", per_week=0)
++    assert plex.member_calls == [] and "collections" not in off and "resurface_inputs_error" not in off
++    for k in ("plays", "library", "radarr", "requests", "exclusions", "resolution", "kids", "history_after"):
++        assert on[k] == off[k], k
++
++
++# --- edge cases (tester) ----------------------------------------------------------------------------------
++def _run_with(tmp_path, plex, tautulli=None, sections=None):
++    c = Clients(tautulli=tautulli or FakeTautulli(), plex=plex, provider=NoProvider(), seerr=FakeSeerr(),
++                radarr=FakeArr("r"), sonarr=FakeArr("s"), tmdb=NoTmdb())
++    conf = cfg()
++    if sections is not None:
++        conf = conf.model_copy(update={"plex_sections": sections})
++    return collect(conf, c, DB(tmp_path / "e.db"), today=TODAY)
++
++
++def test_non_library_section_role_skipped_for_collections(tmp_path):
++    class P(FakePlex):
++        def section_items(self, sid):
++            return [] if sid == "9" else super().section_items(sid)
++
++        def collections(self, sid):
++            assert sid != "9", "collections read for a non-library section"
++            return super().collections(sid)
++
++        def home_hubs(self, sid):
++            assert sid != "9"
++            return super().home_hubs(sid)
++
++        def labelled_items(self, sid, label):
++            assert sid != "9"
++            return super().labelled_items(sid, label)
++
++    class T(FakeTautulli):
++        def history(self, sid, after):
++            return [] if sid == "9" else super().history(sid, after)
++
++        def history_before(self, sid, before):
++            return [] if sid == "9" else super().history_before(sid, before)
++
++    snap = _run_with(tmp_path, P(), T(), {"1": "movies", "2": "tv", "9": "photos"})
++    assert "resurface_inputs_error" not in snap and set(snap["collections"]) == {"1", "2"}
++
++
++def test_title_in_two_collections_listed_in_each(tmp_path):
++    snap, _ = run(tmp_path)           # Movie A (101) is in the personal and the Home collection
++    assert snap["collection_members"]["12"] == ["101"] and snap["collection_members"]["13"] == ["101"]
++
++
++def test_leaving_soon_children_listing_fails_closed(tmp_path):
++    class P(FakePlex):
++        def collection_items(self, rk):
++            if rk == "11":
++                raise RuntimeError("children unreadable")
++            return super().collection_items(rk)
++
++    snap = _run_with(tmp_path, P())
++    assert snap["resurface_inputs_error"] == "RuntimeError"
++    assert "collections" not in snap and "collection_members" not in snap       # no partial Leaving Soon list
++    assert snap["library"]["movies"] and len(snap["plays"]) == 1
++
++
++def test_history_before_live_and_missing_percent(tmp_path):
++    class T(FakeTautulli):
++        def history_before(self, sid, before):
++            if sid != "1":
++                return []
++            base = {"user_id": 2, "user": "v", "media_type": "movie", "guid": "plex://m/b", "title": "Movie B",
++                    "date": 1, "grandparent_title": ""}
++            return [{**base, "rating_key": 101, "live": 1, "percent_complete": 100},   # live TV: ignored
++                    {**base, "rating_key": 101, "percent_complete": None},             # null: not started
++                    {**base, "rating_key": 102}]                                        # key absent: not started
++
++    snap = _run_with(tmp_path, FakePlex(), T())
++    assert snap["started_before_window"] == [] and snap["started_before_window_unresolved"] == 0
++
++
++def test_history_before_exact_threshold_counts(tmp_path):
++    class T(FakeTautulli):
++        def history_before(self, sid, before):
++            return [{"user_id": 2, "user": "v", "media_type": "movie", "rating_key": 102, "guid": "plex://m/b",
++                     "title": "Movie B", "date": 1, "percent_complete": 10, "grandparent_title": ""}] if sid == "1" else []
++
++    assert _run_with(tmp_path, FakePlex(), T())["started_before_window"] == [["movie", 12]]
++
++
++def test_per_week_zero_enabled_true_reads_nothing(tmp_path):
++    plex = FakePlex()
++    c = Clients(tautulli=FakeTautulli(fail_before=True), plex=plex, provider=NoProvider(), seerr=FakeSeerr(),
++                radarr=FakeArr("r"), sonarr=FakeArr("s"), tmdb=NoTmdb())
++    conf = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
++                                  "plex_sections": {"1": "movies", "2": "tv"},
++                                  "resurface": {"enabled": True, "per_week": 0}})
++    snap = collect(conf, c, DB(tmp_path / "e.db"), today=TODAY)       # history_before would raise if it were called
++    assert "resurface_inputs_error" not in snap and "collections" not in snap and plex.member_calls == []
++
++
++# --- Phase A review fixes ----------------------------------------------------------------------------------
++def test_exempt_collection_members_fetched_for_maintainerr_state(tmp_path, monkeypatch):
++    real = FakePlex.collections
++    monkeypatch.setattr(FakePlex, "collections", lambda self, sid: real(self, sid) + (
++        [{"ratingKey": "16", "title": "Asian Cinema"}] if sid == "1" else []))
++    snap, plex = run(tmp_path)
++    kinds = {c["title"]: c["kind"] for c in snap["collections"]["1"]}
++    assert kinds["Asian Cinema"] == "exempt" and "16" in plex.member_calls
++
++
++def test_history_before_is_the_day_after_history_after(tmp_path, monkeypatch):
++    seen = []
++    real = FakeTautulli.history_before
++    monkeypatch.setattr(FakeTautulli, "history_before", lambda self, sid, before: (seen.append(before), real(self, sid, before))[1])
++    snap, _ = run(tmp_path)
++    import datetime as _dt
++    assert set(seen) == {(_dt.date.fromisoformat(snap["history_after"]) + _dt.timedelta(days=1)).isoformat()}
++
++
++def test_missing_hub_list_is_an_input_error(tmp_path, monkeypatch):
++    from recommender.clients.plex import Plex
++    import httpx
++    p = Plex("http://p", "t", transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"MediaContainer": {}})),
++             retries=0)
++    with pytest.raises(Exception):
++        p.home_hubs("1")
++    q = Plex("http://p", "t", transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"MediaContainer": {"Hub": []}})),
++             retries=0)
++    assert q.home_hubs("1") == []                                    # nothing promoted is fine
++
++
++@pytest.mark.parametrize("where", ["home_hubs", "collection_items", "labelled_items"])
++def test_any_plex_failure_gives_input_error_and_no_partial_keys(tmp_path, monkeypatch, where):
++    def boom(self, *a):
++        if where != "labelled_items" or (len(a) > 1 and a[1] == "maintainerr_keep"):
++            raise RuntimeError("x")
++        return []
++    monkeypatch.setattr(FakePlex, where, boom)
++    snap, _ = run(tmp_path)
++    assert snap["resurface_inputs_error"] == "RuntimeError"
++    assert not {"collections", "collection_members", "labels", "started_before_window"} & set(snap)
++
++
++def test_failing_run_snapshot_equals_off_snapshot(tmp_path):
++    bad, _ = run(tmp_path, fail_before=True)
++    (tmp_path / "off").mkdir()
++    off, _ = run(tmp_path / "off", per_week=0)
++    strip = lambda s: {k: v for k, v in s.items() if k not in ("collected_at", "resurface_inputs_error")}
++    assert strip(bad) == strip(off)
++
++
++def test_per_week_0_makes_no_resurface_reads(tmp_path, monkeypatch):
++    calls = []
++    for name in ("home_hubs", "collections"):
++        monkeypatch.setattr(FakePlex, name, lambda self, sid, n=name: calls.append(n) or [])
++    monkeypatch.setattr(FakeTautulli, "history_before", lambda self, sid, before: calls.append("before") or [])
++    real = FakePlex.labelled_items
++    monkeypatch.setattr(FakePlex, "labelled_items", lambda self, sid, label: (calls.append(label) if label == "maintainerr_keep" else None, real(self, sid, label))[1])
++    run(tmp_path, per_week=0)
++    assert calls == []
++
++
++def test_topoff_collect_skips_resurface_inputs(tmp_path):
++    from recommender.collect import collect
++    plex = FakePlex()
++    c = Clients(tautulli=FakeTautulli(), plex=plex, provider=NoProvider(), seerr=FakeSeerr(), radarr=FakeArr("r"),
++                sonarr=FakeArr("s"), tmdb=NoTmdb())
++    snap = collect(cfg(1), c, DB(tmp_path / "e.db"), today=TODAY, resurface=False)
++    assert "collections" not in snap and plex.member_calls == []
+diff --git a/tests/test_resurface_config.py b/tests/test_resurface_config.py
+new file mode 100644
+index 0000000..ee96b2a
+--- /dev/null
++++ b/tests/test_resurface_config.py
+@@ -0,0 +1,76 @@
++"""resurface T2: the config section. No network."""
++
++import pytest
++from pydantic import ValidationError
++
++from recommender.config import Config, Resurface
++from recommender.lineage import ENGINE_SECTIONS, config_hash
++
++URLS = {"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""}}
++
++
++def test_resurface_defaults_off():
++    r = Config.model_validate(URLS).resurface
++    assert (r.enabled, r.per_week, r.min_days_on_server, r.started_pct) == (False, 1, 30, 10)
++    assert r.rotation == ["movie", "tv", "movie", "anime_tv", "movie", "tv", "anime_movie"]
++    assert (r.tag, r.past_tag) == ("resurfaced", "resurfaced-past")
++
++
++@pytest.mark.parametrize("n,ok", [(-1, False), (0, True), (2, True), (3, False)])
++def test_per_week_bounds_0_2(n, ok):
++    if ok:
++        assert Resurface(per_week=n).per_week == n
++    else:
++        with pytest.raises(ValidationError):
++            Resurface(per_week=n)
++
++
++@pytest.mark.parametrize("rot", [["movie"] * 6, ["movie"] * 8, ["movie"] * 6 + ["documentary"]])
++def test_rotation_must_be_7_known_lanes(rot):
++    with pytest.raises(ValidationError):
++        Resurface(rotation=rot)
++
++
++@pytest.mark.parametrize("tag,past", [("recommended", "x"), ("a", "a"), ("", "x"), ("a", "recommended-past")])
++def test_tags_never_the_new_picks_tags(tag, past):
++    with pytest.raises(ValidationError):
++        Resurface(tag=tag, past_tag=past)
++
++
++def test_engine_sections_include_resurface():
++    assert "resurface" in ENGINE_SECTIONS
++    a = Config.model_validate(URLS)
++    b = Config.model_validate({**URLS, "resurface": {"enabled": True}})
++    assert config_hash(a) != config_hash(b)
++
++
++def test_old_stored_config_loads_without_resurface():
++    """A run recorded before v9 has no `resurface` key in run_input.config: replay still loads it (defaults)."""
++    old = Config.model_validate(URLS).model_dump(mode="json")
++    old.pop("resurface")
++    assert Config.model_validate(old).resurface.enabled is False
++
++
++def test_example_config_has_resurface_off():
++    import pathlib
++    import yaml
++    ex = yaml.safe_load((pathlib.Path(__file__).resolve().parents[1] / "config.example.yaml").read_text())
++    assert ex["resurface"]["enabled"] is False and Resurface(**ex["resurface"]).per_week == 1
++
++
++def test_per_week_zero_with_enabled_true_is_valid_and_hash_changes():
++    base = Config.model_validate(URLS)
++    z = Config.model_validate({**URLS, "resurface": {"enabled": True, "per_week": 0}})
++    assert (z.resurface.enabled, z.resurface.per_week) == (True, 0)
++    assert config_hash(z) != config_hash(base)                  # a decision-changing section is hashed
++
++
++@pytest.mark.parametrize("field", ["past_tag", "leaving_soon_match", "personal_prefix", "own_collection_match"])
++def test_empty_strings_refused(field):
++    with pytest.raises(ValidationError):
++        Resurface(**{field: ""})
++
++
++def test_tags_checked_against_configured_output_tags():
++    with pytest.raises(ValidationError):
++        Config.model_validate({**URLS, "output": {"tags": ["mypicks"]}, "resurface": {"tag": "mypicks"}})
+diff --git a/tests/test_resurface_store.py b/tests/test_resurface_store.py
+new file mode 100644
+index 0000000..02e5001
+--- /dev/null
++++ b/tests/test_resurface_store.py
+@@ -0,0 +1,259 @@
++"""resurface T1: schema v9 and the resurface store. No network."""
++
++import re
++import sqlite3
++
++import pytest
++
++import recommender.db as dbmod
++from recommender import resurface_store as rs
++from recommender.db import DB, SCHEMA
++from recommender.feedback.store import FeedbackStore
++
++V9_TABLES = {"resurface_run", "resurface_candidate", "resurface_pick"}
++
++
++def _v8_db(p):
++    c = sqlite3.connect(p)
++    for script in SCHEMA[:8]:
++        c.executescript(script)
++    c.execute("PRAGMA user_version = 8")
++    c.execute("INSERT INTO run (id, started_at, kind, status) VALUES (1, 1, 'run', 'ok')")
++    c.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++              " added_at, status) VALUES (1, 'movie', 'movie', 5, 'Old Pick', 0.5, '[]', '{}', 1, 'imported')")
++    c.commit()
++    c.close()
++
++
++@pytest.fixture
++def fs(tmp_path):
++    return FeedbackStore(DB(tmp_path / "e.db"))
++
++
++def run(fs, kind="run", trigger="schedule", at=1.0):
++    return fs.write_now(lambda c: c.execute("INSERT INTO run (started_at, kind, status, run_trigger) VALUES"
++                                            " (?, ?, 'ok', ?)", (at, kind, trigger)).lastrowid)
++
++
++def rrun(fs, run_id, outcome, nxt, start=0):
++    fs.write_now(lambda c: rs.record_run(c, run_id=run_id, enabled=True, per_week=1, cycle_start=start,
++                                         cycle_next=nxt, outcome=outcome, pool={"movie": {"eligible": 3}}))
++
++
++def pick(run_id, tmdb=900, **kw):
++    base = dict(run_id=run_id, lane="movie", media_type="movie", tmdb_id=tmdb, title="Invented Movie", score=0.7,
++                reason="Because someone finished X", features={"sim": 0.5}, arr_id=42, cycle_pos=0, lane_wanted="movie",
++                source="request", marked_at=100.0, requested_by=[3, 1], plex_rating_key="5555", plex_added_at=50.0,
++                maintainerr="unprotected")
++    return rs.Pick(**{**base, **kw})
++
++
++# --- migration -------------------------------------------------------------------------------------------
++def test_v8_to_v9_on_fixture_db(tmp_path):
++    p = tmp_path / "e.db"
++    _v8_db(p)
++    d = DB(p)
++    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) == 9
++    tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
++    assert V9_TABLES <= tables
++    assert d.conn.execute("SELECT kind FROM recommendation").fetchone()[0] == "new"     # old rows default to new
++    assert sqlite3.connect(tmp_path / "e.db.pre-v9").execute("PRAGMA user_version").fetchone()[0] == 8
++
++
++def test_v9_additive_no_checks(tmp_path):
++    p = tmp_path / "e.db"
++    _v8_db(p)
++    before = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
++    DB(p).conn.close()
++    after = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
++    assert all(after[k] == v for k, v in before.items() if k != "recommendation")
++    assert "kind TEXT NOT NULL DEFAULT 'new'" in after["recommendation"]
++    assert not any(re.search(r"\bCHECK\s*\(", dbmod._COMMENTS.sub("", after[t]), re.I) for t in V9_TABLES)
++
++
++def test_v9_idempotent(tmp_path):
++    p = tmp_path / "e.db"
++    _v8_db(p)
++    DB(p).conn.close()
++    q = "SELECT type, name, sql FROM sqlite_master ORDER BY name"
++    before = sqlite3.connect(p).execute(q).fetchall()
++    for _ in range(3):
++        DB(p).conn.close()
++    assert sqlite3.connect(p).execute(q).fetchall() == before
++
++
++@pytest.mark.parametrize("n", [6, 8])
++def test_engine_v8_code_runs_on_v9(tmp_path, monkeypatch, n):
++    """6: the deployed engine 65b652f; 8: the deployed console afdcfeb. Their inserts get kind = 'new'."""
++    p = tmp_path / "e.db"
++    _v8_db(p)
++    DB(p).conn.close()
++    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:n])
++    old = DB(p)
++    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 9
++    rid = old.start_run("run")
++    old.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                     " added_at, status) VALUES (?, 'tv', 'tv', 6, 'New Pick', 0.5, '[]', '{}', 1, 'added')", (rid,))
++    old.conn.commit()
++    assert old.conn.execute("SELECT kind FROM recommendation WHERE tmdb_id = 6").fetchone()[0] == "new"
++
++
++@pytest.mark.parametrize("table,cols", [
++    ("resurface_run", ["run_id", "enabled", "per_week", "cycle_start", "cycle_next", "outcome", "pool"]),
++    ("resurface_candidate", ["run_id", "lane", "media_type", "tmdb_id", "outcome", "source"]),
++    ("resurface_pick", ["rec_id", "run_id", "cycle_pos", "lane_wanted", "source", "marked_at"]),
++])
++def test_key_columns_not_null(fs, table, cols):
++    info = {r[1]: r[3] for r in fs.db.conn.execute(f"PRAGMA table_info({table})")}
++    assert all(info[c] == 1 for c in cols)
++
++
++# --- helpers ---------------------------------------------------------------------------------------------
++def test_recommended_keys_include_resurfaced(fs):
++    r = run(fs)
++    fs.write_now(lambda c: rs.record_pick(c, pick(r)))
++    assert ("movie", 900) in fs.db.recommended_keys()
++
++
++def test_record_pick_and_rec_one_transaction(fs):
++    r = run(fs)
++    rid = fs.write_now(lambda c: rs.record_pick(c, pick(r)))
++    rec = fs.db.conn.execute("SELECT * FROM recommendation WHERE id = ?", (rid,)).fetchone()
++    assert (rec["kind"], rec["status"], rec["imported_at"], rec["added_at"], rec["arr_id"], rec["sources"]) == \
++        ("resurfaced", "imported", 100.0, 100.0, 42, '["resurface"]')
++    rows = rs.resurfaced_rows(fs.db.conn)
++    assert len(rows) == 1 and rows[0]["requested_by"] == "[3, 1]" and rows[0]["plex_rating_key"] == "5555"
++
++    def boom(c):
++        rs.record_pick(c, pick(r, tmdb=901))
++        raise RuntimeError("x")
++    with pytest.raises(RuntimeError):
++        fs.write_now(boom)
++    assert fs.db.conn.execute("SELECT COUNT(*) FROM recommendation WHERE tmdb_id = 901").fetchone()[0] == 0
++    assert fs.db.conn.execute("SELECT COUNT(*) FROM resurface_pick").fetchone()[0] == 1
++
++
++def test_record_pick_refuses_a_title_already_recommended(fs):
++    r = run(fs)
++    fs.write_now(lambda c: rs.record_pick(c, pick(r)))
++    with pytest.raises(sqlite3.IntegrityError):
++        fs.write_now(lambda c: rs.record_pick(c, pick(r)))       # UNIQUE (media_type, tmdb_id): at most once
++
++
++def test_cycle_start_from_latest_live_run(fs):
++    assert fs.write_now(rs.cycle_start) == 0
++    a = run(fs, at=1)
++    rrun(fs, a, "chosen", 3)
++    for kind, trig, outcome, nxt in (("dry-run", None, "chosen", 5), ("preview", None, "chosen", 6),
++                                     ("run", "schedule", "shadow", 6), ("run", "manual", "mark_failed", 6),
++                                     ("run", "schedule", "failed", 6), ("run", "topoff", "topoff", 6)):
++        rrun(fs, run(fs, kind=kind, trigger=trig), outcome, nxt)
++    assert rs.cycle_start(fs.db.conn) == 3
++    rrun(fs, run(fs, trigger="manual"), "none", 3)
++    b = run(fs)
++    rrun(fs, b, "chosen", 4)
++    assert rs.cycle_start(fs.db.conn) == 4
++
++
++def test_record_run_upsert_and_set_outcome(fs):
++    r = run(fs)
++    rrun(fs, r, "chosen", 2)
++    fs.write_now(lambda c: rs.set_outcome(c, r, "mark_failed", cycle_next=0, detail="entry_gone"))
++    row = fs.db.conn.execute("SELECT outcome, cycle_next, detail, pool FROM resurface_run").fetchone()
++    assert tuple(row)[:3] == ("mark_failed", 0, "entry_gone") and '"eligible": 3' in row[3]
++    rrun(fs, r, "shadow", 1)
++    assert fs.db.conn.execute("SELECT outcome, cycle_next FROM resurface_run").fetchone()[:] == ("shadow", 1)
++
++
++def test_mark_unmarked_once(fs):
++    r = run(fs)
++    rid = fs.write_now(lambda c: rs.record_pick(c, pick(r)))
++    assert fs.write_now(lambda c: rs.mark_unmarked(c, rid, 200.0, "rotation"))
++    assert not fs.write_now(lambda c: rs.mark_unmarked(c, rid, 300.0, "kids"))
++    assert rs.resurfaced_rows(fs.db.conn, current_only=True) == []
++    row = rs.resurfaced_rows(fs.db.conn)[0]
++    assert (row["unmarked_at"], row["unmarked_why"]) == (200.0, "rotation")
++
++
++def test_eligible_history_first_eligible_run(fs):
++    a, b = run(fs, at=10), run(fs, at=20)
++    d = run(fs, kind="dry-run", trigger=None, at=5)
++    cand = lambda tmdb, outcome="eligible": rs.CandidateRow(lane="movie", media_type="movie", tmdb_id=tmdb,
++                                                            outcome=outcome, source="pmm")
++    fs.write_now(lambda c: rs.record_candidates(c, d, [cand(1), cand(9)]))       # a dry run doesn't count
++    fs.write_now(lambda c: rs.record_candidates(c, a, [cand(1), cand(2, "chosen")]))
++    fs.write_now(lambda c: rs.record_candidates(c, b, [cand(1), cand(3)]))
++    hist = [(r["tmdb_id"], r["first_at"]) for r in rs.eligible_history(fs.db.conn)]
++    assert hist == [(1, 10.0), (3, 20.0)]
++
++
++# --- edge cases (tester) ----------------------------------------------------------------------------------
++def test_cycle_start_several_live_runs_same_day_latest_id_wins(fs):
++    a, b, c = run(fs, at=100.0), run(fs, trigger="manual", at=100.0), run(fs, at=100.0)   # same started_at
++    rrun(fs, a, "chosen", 1)
++    rrun(fs, c, "chosen", 3)
++    rrun(fs, b, "chosen", 2)                      # written last but its run id is lower than c's
++    assert fs.write_now(rs.cycle_start) == 3
++    d = run(fs, at=100.0)                         # same day, newer id, but shadow: ignored
++    rrun(fs, d, "shadow", 6)
++    assert fs.write_now(rs.cycle_start) == 3
++
++
++def test_record_candidates_replace_same_key_not_duplicate(fs):
++    r = run(fs)
++    cand = lambda **kw: rs.CandidateRow(**{**dict(lane="movie", media_type="movie", tmdb_id=1, outcome="eligible",
++                                                  source="pmm", score=0.1), **kw})
++    assert fs.write_now(lambda c: rs.record_candidates(c, r, [cand()])) == 1
++    assert fs.write_now(lambda c: rs.record_candidates(c, r, [cand(outcome="chosen", score=0.9, rank=1)])) == 1
++    rows = fs.db.conn.execute("SELECT outcome, score, rank FROM resurface_candidate").fetchall()
++    assert [tuple(x) for x in rows] == [("chosen", 0.9, 1)]
++    # the same title in another lane is a different row (the key includes the lane)
++    fs.write_now(lambda c: rs.record_candidates(c, r, [cand(lane="anime_movie")]))
++    assert fs.db.conn.execute("SELECT COUNT(*) FROM resurface_candidate").fetchone()[0] == 2
++
++
++def test_record_candidates_empty_and_does_not_delete_other_runs(fs):
++    a, b = run(fs), run(fs)
++    cand = rs.CandidateRow(lane="movie", media_type="movie", tmdb_id=1, outcome="eligible", source="pmm")
++    fs.write_now(lambda c: rs.record_candidates(c, a, [cand]))
++    assert fs.write_now(lambda c: rs.record_candidates(c, b, [])) == 0
++    assert fs.db.conn.execute("SELECT COUNT(*) FROM resurface_candidate").fetchone()[0] == 1
++
++
++def test_cycle_start_ignores_disabled_runs_even_if_chosen(fs):
++    a = run(fs)
++    rrun(fs, a, "chosen", 3)
++    b = run(fs)
++    fs.write_now(lambda c: rs.record_run(c, run_id=b, enabled=False, per_week=1, cycle_start=3, cycle_next=5,
++                                         outcome="chosen", pool={}))            # a bug writing chosen for a shadow run
++    assert rs.cycle_start(fs.db.conn) == 3
++
++
++def test_marking_outcome_never_moves_rotation(fs):
++    a = run(fs)
++    rrun(fs, a, "chosen", 2)
++    rrun(fs, run(fs), "marking", 4)                                             # the run died mid-mark
++    assert rs.cycle_start(fs.db.conn) == 2
++
++
++def test_v9_adds_exactly_one_column_to_recommendation(tmp_path):
++    p = tmp_path / "e.db"
++    _v8_db(p)
++    before = [tuple(r) for r in sqlite3.connect(p).execute("PRAGMA table_info(recommendation)")]
++    DB(p).conn.close()
++    after = [tuple(r) for r in sqlite3.connect(p).execute("PRAGMA table_info(recommendation)")]
++    assert after[:len(before)] == before and len(after) == len(before) + 1
++    assert after[-1][1:5] == ("kind", "TEXT", 1, "'new'")
++
++
++def test_record_candidates_round_trip_and_set_outcome_keeps_detail(fs):
++    r = run(fs)
++    row = rs.CandidateRow(lane="movie", media_type="movie", tmdb_id=5, outcome="eligible", source="pmm", features={"a": 1.0},
++                          genres=["Drama"], seeds=[{"seed_tmdb_id": 9, "direction": "fwd", "weight": 0.1}])
++    fs.write_now(lambda c: rs.record_candidates(c, r, [row]))
++    got = fs.db.conn.execute("SELECT features, genres, seeds FROM resurface_candidate").fetchone()
++    assert tuple(got) == ('{"a": 1.0}', '["Drama"]', '[{"direction": "fwd", "seed_tmdb_id": 9, "weight": 0.1}]')
++    rrun(fs, r, "marking", 1)
++    fs.write_now(lambda c: rs.set_outcome(c, r, "mark_failed", detail="entry_gone"))
++    fs.write_now(lambda c: rs.set_outcome(c, r, "mark_failed", detail=None))
++    assert fs.db.conn.execute("SELECT detail FROM resurface_run").fetchone()[0] == "entry_gone"
+diff --git a/tests/test_rules.py b/tests/test_rules.py
+index ea4226a..9ecbd6d 100644
+--- a/tests/test_rules.py
++++ b/tests/test_rules.py
+@@ -395,7 +395,7 @@ def test_v5_is_purely_additive_existing_table_definitions_unchanged(tmp_path):
+     v4 = dict(ca.execute(q).fetchall())
+     v5 = dict(cb.execute(q).fetchall())
+     assert {"owner_rule", "owner_rule_active", "run_rule"} <= set(v5) - set(v4)
+-    assert all(v5[k] == v4[k] for k in v4)
++    assert all(v5[k] == v4[k] for k in v4 if k != "recommendation")   # v9 ALTERs recommendation (kind)
+ 
+ 
+ def test_v4_era_queries_still_work_on_a_v5_db(tmp_path):
+diff --git a/tests/test_shows_store.py b/tests/test_shows_store.py
+index 27a7ff2..b1a9862 100644
+--- a/tests/test_shows_store.py
++++ b/tests/test_shows_store.py
+@@ -11,6 +11,8 @@ from recommender.feedback import shows_store as ss
+ from recommender.feedback.shows_store import Episode
+ from recommender.feedback.store import FeedbackStore
+ 
++ALTERED_LATER = {"recommendation"}   # tables a later version changes with ALTER TABLE (v9: kind)
++
+ V8_TABLES = {"episode_watch", "show_progress", "quiet_signal"}
+ U, W, SHOW = 11, 12, 500
+ 
+@@ -40,7 +42,7 @@ def test_v7_to_v8_on_fixture_db(tmp_path):
+     p = tmp_path / "e.db"
+     _v7_db(p)
+     d = DB(p)
+-    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) == 8
++    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) >= 8
+     tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+     assert V8_TABLES <= tables
+     idx = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+@@ -55,7 +57,7 @@ def test_v8_additive_and_no_checks(tmp_path):
+     before = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
+     DB(p).conn.close()
+     after = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
+-    assert all(after[k] == v for k, v in before.items())
++    assert all(after[k] == v for k, v in before.items() if k not in ALTERED_LATER)   # v9 ALTERs recommendation
+     assert not any(re.search(r"\bCHECK\s*\(", dbmod._COMMENTS.sub("", after[t]), re.I) for t in V8_TABLES)
+ 
+ 
+@@ -79,7 +81,7 @@ def test_engine_v7_code_runs_on_v8(tmp_path, monkeypatch, n):
+     DB(p).conn.close()
+     monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:n])
+     old = DB(p)                                   # 6: the deployed engine 65b652f; 7: rollback console 1458878
+-    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 8
++    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
+     rid = old.start_run("run")
+     assert old.conn.execute("SELECT COUNT(*) FROM run WHERE id = ?", (rid,)).fetchone()[0] == 1
+ 

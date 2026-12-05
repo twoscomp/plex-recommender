@@ -30,6 +30,34 @@ class Plex(BaseClient):
                         includeGuids=1)["MediaContainer"].get("Metadata", [])
 
 
+    # --- resurface: collections and Home rows -------------------------------------------------------
+    def collections(self, section_id: str) -> list[dict]:
+        """A section's collections (`ratingKey`, `title`, `childCount`)."""
+        return self.get(f"/library/sections/{section_id}/collections")["MediaContainer"].get("Metadata", [])
+
+    def collection_items(self, rating_key: str) -> list[dict]:
+        """Every item of a collection, with Guids and `addedAt` (complete, unlike the `Collection` tags of a
+        section listing, which may be cut short)."""
+        return self.get(f"/library/collections/{rating_key}/children",
+                        includeGuids=1)["MediaContainer"].get("Metadata", [])
+
+    def home_hubs(self, section_id: str) -> list[dict]:
+        """A section's managed hubs: [{identifier, title, home, collection_key}]. `home` is true when the hub
+        is promoted to the owner's or shared users' Home; `collection_key` is the collection's ratingKey for
+        a collection hub (`custom.collection.<section>.<ratingKey>`), else None."""
+        mc = self.get(f"/hubs/sections/{section_id}/manage")["MediaContainer"]
+        if "Hub" not in mc:                   # every section lists its built-in hubs: absent means a changed reply
+            raise ApiError(f"plex: /hubs/sections/{section_id}/manage: no Hub list")
+        hubs = mc["Hub"]
+        out = []
+        for h in hubs:
+            ident = str(h.get("identifier") or "")
+            parts = ident.split(".")
+            key = parts[3] if len(parts) == 4 and parts[:2] == ["custom", "collection"] and parts[3].isdigit() else None
+            out.append({"identifier": ident, "title": h.get("title"), "collection_key": key,
+                        "home": bool(h.get("promotedToOwnHome") or h.get("promotedToSharedHome"))})
+        return out
+
     def identity(self) -> str:
         """This server's machineIdentifier (the Watch on Plex link needs it)."""
         return self.get("/identity")["MediaContainer"]["machineIdentifier"]
