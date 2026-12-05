@@ -52,7 +52,7 @@ def test_v6_to_v7_on_fixture_db(tmp_path):
     p = tmp_path / "e.db"
     _v6_db(p)
     d = DB(p)
-    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 7 == len(SCHEMA)
+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) >= 7
     tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert V7_TABLES <= tables
     assert d.conn.execute("SELECT COUNT(*) FROM explanation_attempt").fetchone()[0] == 1     # v6 data kept
@@ -91,7 +91,7 @@ def test_engine_v6_code_runs_on_v7(tmp_path, monkeypatch):
     DB(p).conn.close()
     monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:6])
     old = DB(p)                                                   # the deployed 65b652f engine
-    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
     rid = old.start_run("run")
     assert old.conn.execute("SELECT COUNT(*) FROM run WHERE id = ?", (rid,)).fetchone()[0] == 1
 

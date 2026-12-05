@@ -39,3 +39,20 @@ class Tautulli(BaseClient):
             start += page
             if start >= data["recordsFiltered"] or not data["data"]:
                 return rows
+
+    def show_history(self, user_id: int, grandparent_rating_key: str, page: int = 1000) -> list[dict]:
+        """Every ended session (partial ones included: check `watched_status`) of one show by one Plex
+        account, ungrouped, newest first. Used once per (person, show) pair the first time the console
+        sees it (tv-feedback). Rows are re-checked against the filter, so a Tautulli that ignored it can't
+        attribute someone's whole history to one show."""
+        rows, start = [], 0
+        key, uid = str(grandparent_rating_key), int(user_id)
+        while True:
+            data = self.cmd("get_history", user_id=int(user_id), grandparent_rating_key=str(grandparent_rating_key),
+                            grouping=0, include_activity=0, length=page, start=start,
+                            order_column="date", order_dir="desc")
+            rows += data["data"]
+            start += page
+            if start >= data["recordsFiltered"] or not data["data"]:
+                return [r for r in rows if str(r.get("grandparent_rating_key")) == key
+                        and str(r.get("user_id")) == str(uid)]

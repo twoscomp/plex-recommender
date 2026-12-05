@@ -441,6 +441,56 @@ SCHEMA = [
     CREATE UNIQUE INDEX ask_request_once ON ask_request (confirm_id, media_type, tmdb_id);
     CREATE INDEX ask_request_at ON ask_request (at);
     """,
+    # v8: tv-feedback (console; additive). v7 is frozen from the discord-ask deploy (1458878).
+    # watch_event / prompt rows with media_type 'tv' and season 0 are the show-level prompt.
+    """
+    CREATE TABLE episode_watch (                -- distinct counted episodes per person per show
+        plex_user_id    INT  NOT NULL,
+        tmdb_id         INT  NOT NULL,          -- the show
+        season          INT  NOT NULL,          -- regular seasons only (> 0)
+        episode         INT  NOT NULL,
+        watched_at      REAL NOT NULL,          -- the earliest counted play's `stopped`
+        tautulli_row_id INT,
+        PRIMARY KEY (plex_user_id, tmdb_id, season, episode)
+    );
+    CREATE TABLE show_progress (                -- one row per person per show, from their first counted episode
+        plex_user_id    INT  NOT NULL,
+        tmdb_id         INT  NOT NULL,
+        plex_key        TEXT,                   -- latest grandparent_rating_key seen (left-the-server check)
+        title           TEXT,                   -- TMDB name at first sight, for the console
+        start_season    INT  NOT NULL,          -- fixed at first sight
+        threshold       INT  NOT NULL,          -- fixed at first sight
+        episodes        INT  NOT NULL,          -- = COUNT(episode_watch) for the pair
+        start_episodes  INT  NOT NULL,          -- of those, in start_season
+        first_at        REAL NOT NULL,
+        last_at         REAL NOT NULL,          -- latest counted episode
+        live_at         REAL,                   -- first counted episode at/after go-live; NULL = none
+        reached_at      REAL,                   -- the episode that reached the threshold (after go-live)
+        state           TEXT NOT NULL,          -- watching | reached | past_at_launch | abandoned
+        rec_id          INT,                    -- recommendation.id if the show was a pick
+        kids            INT  NOT NULL DEFAULT 0,
+        PRIMARY KEY (plex_user_id, tmdb_id)
+    );
+    CREATE INDEX show_progress_state ON show_progress (state, last_at);
+    CREATE TABLE quiet_signal (                 -- owner-only; never in Discord, Plex or reason text
+        id              INTEGER PRIMARY KEY,
+        plex_user_id    INT  NOT NULL,
+        media_type      TEXT NOT NULL,          -- 'tv'
+        tmdb_id         INT  NOT NULL,
+        kind            TEXT NOT NULL,          -- abandoned | finished_season
+        season          INT  NOT NULL,          -- finished_season: that season; abandoned: the starting season
+        at              REAL NOT NULL,          -- finished: the finishing episode; abandoned: last counted episode
+        recorded_at     REAL NOT NULL,
+        episodes        INT,                    -- abandoned: count and threshold at the time
+        threshold       INT,
+        rec_id          INT,
+        kids            INT  NOT NULL DEFAULT 0,  -- informational; scoring applies the current labels
+        origin          TEXT NOT NULL,          -- live | switchover
+        withdrawn_at    REAL                    -- abandoned only: the viewer came back and reached the threshold
+    );
+    CREATE UNIQUE INDEX quiet_signal_once ON quiet_signal (plex_user_id, media_type, tmdb_id, kind, season);
+    CREATE INDEX quiet_signal_recorded ON quiet_signal (recorded_at);
+    """,
 ]
 
 
