@@ -13,13 +13,13 @@ Everything persistent lives in one SQLite file, `engine.db` (`/data/engine.db` o
 | v5 | Owner rules: `owner_rule`, `run_rule` | `796daa1`, 2026-12-01 |
 | v6 | Pick explainer: `explanation`, `explanation_flag`, `explanation_attempt` | `ba10f98`, 2026-12-03 |
 | v7 | Ask bot: `ask`, `ask_title`, `ask_confirm`, `ask_request` | console `32132ed`, 2026-12-04 |
-| v8 | TV feedback: `episode_watch`, `show_progress`, `quiet_signal` | Not yet (built at `f863a2d`; tv-feedback T11 deploys it, console only) |
+| v8 | TV feedback: `episode_watch`, `show_progress`, `quiet_signal` | Console `afdcfeb`, 2026-12-05 (frozen) |
 
 How migration works (`db.DB._migrate`):
 
 - `PRAGMA user_version` is the version. Whichever process opens the file first with newer code migrates it, inside one `BEGIN IMMEDIATE` (one migrator across processes), applying each pending script and bumping the version.
 - Before migrating an existing file to vN it writes `engine.db.pre-vN` with `VACUUM INTO`. It never overwrites an existing copy, so after a restore-and-redeploy move a stale copy aside first.
-- Code whose `SCHEMA` is shorter than the file's version returns early and runs as is. That is how the engine stays on `65b652f` (v6 code) on a v7 database, and will on v8.
+- Code whose `SCHEMA` is shorter than the file's version returns early and runs as is. That is how the engine stays on `65b652f` (v6 code) on a v7 or v8 database.
 
 **Rules for changing the schema:**
 

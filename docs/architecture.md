@@ -1,6 +1,6 @@
 # Architecture
 
-What the system is made of, where it runs, and why it is shaped this way. Data tables are in [data-model.md](data-model.md); step-by-step flows are in [sequences.md](sequences.md). Live as of 2026-12-04: engine `65b652f`, console `1458878`, schema v7. This page describes `main` at `f863a2d`, which adds tv-feedback (schema v8, console only) and isn't deployed yet (tv-feedback T11).
+What the system is made of, where it runs, and why it is shaped this way. Data tables are in [data-model.md](data-model.md); step-by-step flows are in [sequences.md](sequences.md). Live as of 2026-12-05: engine `65b652f`, console `afdcfeb`, schema v8.
 
 ## What it does
 

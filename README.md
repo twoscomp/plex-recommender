@@ -11,7 +11,7 @@ Weekly picks for "The twosclub Collection" on the twosclub Plex server, plus the
 |---|---|
 | Engine | Live on nuc8-2 at `65b652f`, schema v6 code (runs fine on v7). Weekly since 2026-11-29. The Mon 7 Dec run should be the first with native lineage (to confirm) |
 | Console | Live at `1458878`, schema v7. DMs open to every linked viewer; ask bot open to the whole server with requests on; #ask-log on |
-| TV feedback | Built on `main` (`f863a2d`, schema v8, console only), not deployed: show prompts a few episodes in, quiet abandoned and finished-a-season signals for the owner. Deploy is tv-feedback T11 |
+| TV feedback | Live since 2026-12-05 (console `afdcfeb`, schema v8): show prompts a few episodes in, quiet abandoned and finished-a-season signals for the owner |
 | Digest | Enabled in the public #weekly-picks channel; the first post follows the Mon 7 Dec run |
 | Explanations | Live (prompt v2), at most 100 per day |
 | Not built | Feedback multipliers in scoring, including the quiet TV signals, and Plex collection summaries (console-feedback T35 to T39); resurfacing unwatched library titles (draft spec) |
