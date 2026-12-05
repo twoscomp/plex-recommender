@@ -12,10 +12,10 @@ A pointer page: configuration, commands, alarms, deploy and rollback. The homela
 | `history`, `llm`, `discover`, `filters`, `scoring`, `output` | engine | The pipeline: 730-day history, 240-day half-life, seeds per lane; `llm.model` (`home-ai`) and nominations per lane; candidate sources; hard filters; feature weights and MMR lambda; lanes (cap, new-release slots, Arr app, root, profile), tags and `collection_size` |
 | `lifecycle`, `schedule` | engine | Conversion window (60 d) and download grace (30 d); Monday 10:00 local |
 | `console` | console | Listen address, `allowed_hosts` (Host allowlist: the NPM name and the Swarm service name for the probe), disk alert |
-| `discord` | console | `guild_id`, `digest_channel_id`, `dm_enabled`, `dm_allowlist` (empty = every linked viewer), `digest_enabled`, quiet hours, DM cap, answer and close windows |
+| `discord` | console | `guild_id`, `digest_channel_id`, `dm_enabled`, `dm_allowlist` (empty = every linked viewer), `digest_enabled`, quiet hours, DM cap, answer and close windows. TV show prompts use the same switches and limits; the TV rules themselves (threshold 3 or 2, 21 days to abandoned) are constants in `feedback/shows.py`, not config |
 | `explain` | console | Pick explanations: `enabled`, `model`, timeouts, batch window, `daily_limit` |
 | `ask` | console | The ask bot: `enabled`, `requests_enabled`, `allow_discord_ids` (empty = everyone in the guild), per-person and server-wide limits, `timeout_s`, `concurrency`, `answer_minutes`, `max_titles`, `question_days`, `dm_hint`, `log_channel_id` (owner-only; may not be the digest channel) |
-| `feedback`, `summaries` | nobody yet | Reserved for console-feedback T35 to T38 (feedback multipliers, Plex collection summaries) |
+| `feedback`, `summaries` | nobody yet | Reserved for console-feedback T35 to T38 (feedback multipliers, Plex collection summaries). T35 will add `feedback.quiet_signal_scope` (all or linked) for tv-feedback's quiet signals |
 
 Both services load the whole file. The engine on `65b652f` already has the `explain` class, so a bad `explain:` value stops the engine loading too; `ask:` is ignored by that engine but will be validated by any engine image built after `eb7d9a5`. Validate a config change with both pinned images before restarting.
 
@@ -26,7 +26,7 @@ Environment (set in `media.yaml` from nuc8-1's `.env`; names in `.env.example`):
 | To stop | Do | Effect |
 |---|---|---|
 | Everything the console does | `docker service scale media_plex-recommender-console=0` | The weekly run is unaffected |
-| Post-watch DMs | `discord.dm_enabled: false` + console restart | No new DMs; buttons on sent ones still answer |
+| Post-watch DMs | `discord.dm_enabled: false` + console restart | No new DMs, movies or shows; buttons on sent ones still answer. The poller keeps counting episodes and recording quiet signals |
 | The digest | `discord.digest_enabled: false` + console restart | No new posts; clears its health alert |
 | The ask bot | `ask.enabled: false` + console restart | DMs and `/ask` answer "the ask feature is off" |
 | Only the bot's Seerr requests | `ask.requests_enabled: false` + console restart | Answers stay, no request controls; checked again at every click |
@@ -65,7 +65,9 @@ A 403 from `ask-commands` means the bot lacks `applications.commands`: re-author
 | "Plex recommender (weekly)" | Engine pushes after each run (`cli._kuma`), 8-day interval | A run failed, or owner blocks couldn't be loaded (nothing added). A skipped slot pushes up |
 | "Plex recommender console" | heartbeat-pusher probes `/healthz` | Any condition in `console/health.py`: DB down, gateway down 15+ min, a loop past its age limit, digest stuck or failed, identity sync stale or holding links, feedback writes stuck or lost, explainer failing on our side, a request not filed as the asker (held 24 h) |
 
-`/healthz` JSON lists each loop's last success and the reasons for a 503; problem texts carry counts, never ids. Seerr outages and the model not answering are never console conditions (Seerr has its own monitor). Owner pages to check: `/scoreboard` (watch rate vs baseline), `/feedback` (DM and digest numbers by week), `/explanations` (units, withheld rate), `/ask` (K2 matched titles, K4 Wrong? rate, K6 answer times, K7 people, every request).
+Loops with an age limit (`console/health.py` `LOOP_MAX_AGE`, counted from the last successful pass, or from process start): `tautulli_poll` 30 min, `kids_refresh` 13 h, `show_quiet` 13 h (two missed 6-hourly abandoned checks: Plex unreachable, or every candidate's TMDB lookup failing), `dm_send`, `digest_post`, `digest_edit`, `explain_batch` and `ask_log` 30 min, `digest_status` 3 h, `ask_followup` 26 h.
+
+`/healthz` JSON lists each loop's last success and the reasons for a 503; problem texts carry counts, never ids. Seerr outages and the model not answering are never console conditions (Seerr has its own monitor). Owner pages to check: `/scoreboard` (watch rate vs baseline), `/feedback` (DM and digest numbers by week; show prompts sent, answered and dropped, abandoned and finished-a-season counts, median days from first episode to prompt; the 30-day quiet-signals list), `/explanations` (units, withheld rate), `/ask` (K2 matched titles, K4 Wrong? rate, K6 answer times, K7 people, every request).
 
 ## Deploy
 
@@ -79,6 +81,12 @@ Start-up-style ops (owner decision 2026-12-01, see `CLAUDE.md`): one go-ahead fr
 
 Writing a full runbook (the `ops` agent) is for new or risky infrastructure only. Past runbooks: `docs/team/console-feedback/runbook-T*.md`.
 
+## State in `kv` worth knowing
+
+Most `kv` keys are bookkeeping (full list in [data-model.md](data-model.md#kv-keys)). Three mark a go-live and must not be deleted, or the feature treats the next pass as a fresh launch: `dm_launch_at` (movie finishes before it are ignored), `digest_launch_at` (no retroactive digests), and `tv_feedback_launch_at` (set on the first poller pass of v8 code, together with copying old TV season finishes into `quiet_signal`; episodes before it never prompt). Read on nuc8-2 with `sqlite3 -readonly /servarrData/plex-recommender/engine.db "SELECT key, value FROM kv WHERE key LIKE '%launch_at'"`.
+
 ## Rollback
 
-Pin the previous image in `media.yaml` and redeploy. Because migrations are additive and the older code returns early on a newer `user_version`, the previous image runs on the migrated file. The rollback shas are named in the `media.yaml` comments. To undo a migration itself, stop both services and restore the backup (move any stale `engine.db.pre-vN` aside before re-migrating).
+Pin the previous image in `media.yaml` and redeploy. Because migrations are additive and the older code returns early on a newer `user_version`, the previous image runs on the migrated file. The rollback shas are named in the `media.yaml` comments.
+
+Rolling the console back from tv-feedback (v8 code) to a v7 image: first mark pending show prompts dropped (`UPDATE watch_event SET state = 'dropped' WHERE media_type = 'tv' AND season = 0 AND state = 'new'`), or the old DM code sends them as "You finished *X* S0". The old code also resumes per-season DMs for shows. The v8 tables stay and are ignored (tv-feedback `tasks.md` T11). To undo a migration itself, stop both services and restore the backup (move any stale `engine.db.pre-vN` aside before re-migrating).

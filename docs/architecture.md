@@ -1,12 +1,12 @@
 # Architecture
 
-What the system is made of, where it runs, and why it is shaped this way. Data tables are in [data-model.md](data-model.md); step-by-step flows are in [sequences.md](sequences.md). Current as of 2026-12-04: engine `65b652f`, console `1458878`, schema v7.
+What the system is made of, where it runs, and why it is shaped this way. Data tables are in [data-model.md](data-model.md); step-by-step flows are in [sequences.md](sequences.md). Live as of 2026-12-04: engine `65b652f`, console `1458878`, schema v7. This page describes `main` at `f863a2d`, which adds tv-feedback (schema v8, console only) and isn't deployed yet (tv-feedback T11).
 
 ## What it does
 
 Every Monday the **engine** learns the server's taste from what people finished in Plex (Tautulli history), finds titles nobody here has seen (TMDB, plus nominations from a language model), picks 7 of them across four libraries and adds them to Radarr/Sonarr with the tag `recommended`. Kometa turns that tag into "The twosclub Collection" in each library, pinned to Home.
 
-The **console** is a second, long-running process. It runs the owner's LAN web pages (why each pick was made, lineage graph, scoreboard, owner rules), the Discord bot (post-watch feedback DMs, the weekly digest of picks, the ask bot with Seerr requests, the owner-only #ask-log) and the written pick explanations.
+The **console** is a second, long-running process. It runs the owner's LAN web pages (why each pick was made, lineage graph, scoreboard, owner rules, feedback health with quiet TV signals), the Discord bot (post-watch feedback DMs: a movie when it's finished, a show once a few episodes in; the weekly digest of picks, the ask bot with Seerr requests, the owner-only #ask-log) and the written pick explanations.
 
 ## System context
 
@@ -40,8 +40,8 @@ flowchart LR
 
 | External | Used by | For |
 |---|---|---|
-| Tautulli | engine, console | Play history (engine: 730 days for the taste profile; console: the last 2 days every 10 min to spot finishes). |
-| Plex | engine, console | Library contents and GUIDs for ID resolution, the `maintainerr_keep_kids` label, the server's machine id for Watch links, "is it playable yet" for the digest. Plex's online metadata provider resolves GUIDs of deleted items. |
+| Tautulli | engine, console | Play history (engine: 730 days for the taste profile; console: the last 2 days every 10 min to spot finishes and count episodes, plus one per-show history lookup the first time a person and show are seen). |
+| Plex | engine, console | Library contents and GUIDs for ID resolution, the `maintainerr_keep_kids` label, the server's machine id for Watch links, "is it playable yet" for the digest, "is this show still on the server" for the abandoned check. Plex's online metadata provider resolves GUIDs of deleted items. |
 | TMDB | engine, console | Recommendations, discover, trending, new releases, details. Cached in `http_cache`. |
 | Seerr | engine, console | Engine: who requested what (an engagement signal). Console: Discord ids users entered in Seerr (identity links), title status and quota for the ask bot, and **filing requests as the asking viewer** (admin key + `X-Api-User`). |
 | Radarr, Sonarr | engine only | Add picks, read import state, promote converted shows to all seasons, move tags. The console has no Arr keys. |
@@ -72,8 +72,9 @@ One asyncio event loop (`console/main.py`) holding three things:
 |---|---|---|---|---|
 | `feedback_retry` | 15 s | always | Retries viewer answers queued while the DB was busy | `feedback/store.py` `FeedbackStore.flush` |
 | `identity_sync` | 1 h | always | Seerr users' Discord ids into `identity` | `feedback/identity.py` `sync_from_seerr` |
-| `tautulli_poll` | 10 min | always | Finished movies and seasons into `watch_event` | `feedback/watch.py` `WatchPoller.poll` |
-| `kids_refresh` | 6 h | always | Reloads the kids label list, re-flags events | `WatchPoller.refresh` |
+| `tautulli_poll` | 10 min | always | Finished movies into `watch_event`; TV/anime episodes into `episode_watch` and `show_progress`, the show prompt event at the threshold, season finishes into `quiet_signal` | `feedback/watch.py` `WatchPoller.poll` |
+| `kids_refresh` | 6 h | always | Reloads the kids label list, re-flags events, show progress and quiet signals | `WatchPoller.refresh` |
+| `show_quiet` | 6 h, first after 20 min | always | Records abandoned shows as owner-only quiet signals (no DM) | `feedback/quiet.py` `QuietPass.run` |
 | `preview_prune` | daily | always | Drops old rule-preview lineage | `preview.py` `prune_previews` |
 | `dm_send` | 60 s | bot token | Decides and sends post-watch DMs | `feedback/dm.py` `DmService.send_pass` |
 | `dm_expire` | 1 h | bot token | Removes buttons from DMs past `dm_answer_days` | `DmService.expire_pass` |
@@ -91,7 +92,7 @@ One asyncio event loop (`console/main.py`) holding three things:
 
 "Bot token" means `DISCORD_BOT_TOKEN` is set. "Token + guild" adds `discord.guild_id` (`config.ask_wired`); `ask.enabled` is deliberately not part of it, because `/ask` stays registered in Discord and the handler must exist to answer "the ask feature is off". "Explainer on" is `explain.enabled` plus `urls.litellm` plus `LITELLM_API_KEY` (`explainer/client.py` `explainer_active`). The `dm_enabled` and `digest_enabled` switches are checked inside each pass, so those loops always exist with a token.
 
-`/healthz` (`console/health.py`) returns 503 with reasons when the owner should look: DB not answering, gateway down 15+ min, a loop older than its limit, the digest stuck or failed, the identity sync stale or holding links, feedback writes stuck or lost, the explainer's own failures, or a Seerr request that couldn't be filed as the asker. Every condition lasts as long as the outage and clears itself, because Kuma alerts once per change of state. Seerr being down and the model not answering are deliberately never conditions.
+`/healthz` (`console/health.py`) returns 503 with reasons when the owner should look: DB not answering, gateway down 15+ min, a loop older than its limit (`LOOP_MAX_AGE`, for example 30 min for `tautulli_poll`, 13 h for `kids_refresh` and `show_quiet`), the digest stuck or failed, the identity sync stale or holding links, feedback writes stuck or lost, the explainer's own failures, or a Seerr request that couldn't be filed as the asker. Every condition lasts as long as the outage and clears itself, because Kuma alerts once per change of state. Seerr being down and the model not answering are deliberately never conditions.
 
 ## Module map
 
@@ -103,7 +104,7 @@ All under `src/recommender/`.
 |---|---|
 | `cli.py` | Every command; `run_once` (one weekly cycle end to end), `cmd_serve` (the schedule loop), Kuma pushes. |
 | `config.py` | Pydantic models for `config.yaml` (one class per section) and env secrets (`Secrets` for the engine, `ConsoleSecrets` for the console). |
-| `db.py` | `SCHEMA` (v1 to v7), the migrator, the pre-migration copy, `DB` (one connection per thread, WAL, 30 s busy timeout). |
+| `db.py` | `SCHEMA` (v1 to v8), the migrator, the pre-migration copy, `DB` (one connection per thread, WAL, 30 s busy timeout). |
 | `collect.py` | The snapshot: plays, library, Radarr/Sonarr state and tags, Arr exclusions, Seerr requests, kids-labelled titles. |
 | `ids.py` | Plays to TMDB ids (Plex GUIDs, the Plex provider, legacy agent GUIDs, Arr title+year), cached forever in `id_map`. Never guesses. |
 | `lanes.py` | The four lanes (`movie`, `tv`, `anime_movie`, `anime_tv`) and which one a title belongs to. |
@@ -132,11 +133,14 @@ All under `src/recommender/`.
 | `console/bot.py` | Gateway client, `custom_id` dispatch, `/ask` command tree, REST member search. |
 | `console/web.py` | FastAPI app, host allowlist, CSRF middleware, security headers, `/healthz`. |
 | `console/health.py` | The 503 conditions and their kv stickies. |
-| `console/views_*.py`, `metrics.py`, `graph.py` | Pages: `/` home, `/picks`, `/picks/{id}` and `/runs/{id}/why/...` (why page), `/runs/{id}`, `/graph`, `/scoreboard`, `/taste`, `/feedback`, `/identity` (link viewers), `/rules` (owner rules with preview), `/explanations`, `/ask`. POST routes exist only for identity links, owner rules and explanations (write, rewrite, flag, the About switch, write-missing). |
-| `feedback/watch.py` | Tautulli poller: finished movies and seasons. Fails closed until the kids list has loaded. |
+| `console/views_*.py`, `metrics.py`, `graph.py` | Pages: `/` home, `/picks`, `/picks/{id}` and `/runs/{id}/why/...` (why page, with a separate quiet-signals list for shows), `/runs/{id}`, `/graph`, `/scoreboard`, `/taste`, `/feedback` (DM and digest numbers by week, show-prompt columns, the 30-day "Quiet signals (not answers)" list), `/identity` (link viewers), `/rules` (owner rules with preview), `/explanations`, `/ask`. POST routes exist only for identity links, owner rules and explanations (write, rewrite, flag, the About switch, write-missing). |
+| `feedback/watch.py` | Tautulli poller: finished movies; TV/anime episode progress per person and show, the show prompt event at the threshold, finished-a-season signals; the go-live switch-over. Fails closed until the kids list has loaded. |
+| `feedback/shows.py` | Pure TV rules, no DB, clock or network: the threshold (3, or 2 for a short starting season), aired counts, caught up, the progress step, the abandon clock and `abandon_due` (21 days), `ASK_AFTER_COMEBACK`. |
+| `feedback/shows_store.py` | v8 storage helpers that run inside `write_now`: `add_episodes`, `upsert_progress`, compare-and-set state changes, `record_quiet`, `switchover_copy`, `show_prompt_blocked`; readers `quiet_rows` (owner console) and `quiet_inputs` (entry point for console-feedback T35 scoring; unused so far). |
+| `feedback/quiet.py` | `QuietPass`: the 6-hourly abandoned check (Plex presence first, then the TMDB season clock). |
 | `feedback/identity.py` | Seerr-to-Discord identity sync; every unclear case stays unlinked and flagged. |
 | `feedback/schedule.py` | Pure decision: which finishes get a DM and when (24 h freshness, quiet hours 22:00 to 09:00 Chicago, 2 DMs per 7 days, opt-outs, allowlist). |
-| `feedback/dm.py` | Sends post-watch DMs and handles their buttons (Loved it, It was OK, Not for me, Stop these, Not me). |
+| `feedback/dm.py` | Sends post-watch DMs and handles their buttons (Loved it, It was OK, Not for me, Stop these, Not me; show prompts read Loving it, It's OK via `labels_for`). The once-per-show guard in `_claim`. |
 | `feedback/digest.py`, `digest_render.py` | The weekly digest post: exactly-once posting, answers, count edits, closing, playable status. |
 | `feedback/store.py` | `FeedbackStore`: `write_now` (one short `BEGIN IMMEDIATE`) and `save_or_queue` (viewer answers, queued in memory if the DB is busy). Every console write goes through it. |
 | `explainer/` | Pick explanations: `facts.py` (allowlisted facts and their hash), `prompt.py`, `client.py` (`LiteLlm`), `render.py` (tokens to text), `check.py` (grounding checks), `generate.py`, `service.py` (queue, daily limit), `store.py`. |
@@ -170,6 +174,8 @@ Defined in `../smarthomeserver/media.yaml` (services `plex-recommender` and `ple
 | The ask bot's model never decides anything that matters | Who asks, whose Seerr account, the quota and the requestable set come from code and data. Every title is one real TMDB entry; nothing is filed before Confirm; requests always carry `X-Api-User`. | `ask/__init__.py`, `docs/team/discord-ask/spec.md` |
 | Explanations are grounded by construction | The model writes connecting words and tokens; code renders every title, name and number; checks withhold anything else. | `explainer/check.py`, `docs/team/pick-explainer/plan.md` |
 | Names: viewer-facing reasons may name viewers who finished a seed; digest counts never carry names; the owner-only #ask-log may show names | Owner answers 8 and S-Q4; T23b owner decision 2026-12-04 (owner-only channel only). | `reasons.py`, `docs/team/console-feedback/owner-answers.md`, `ask/asklog.py` |
+| TV is asked about once per show, a few episodes in; drops and season finishes are quiet signals | Earlier answers, the "tried it, didn't stick" signal, and no DM budget spent on shows a viewer already likes. A show prompt is a `watch_event` with season 0, so the existing key enforces once per show and the DM pipeline is reused unchanged. | `docs/team/tv-feedback/spec.md`, `plan.md` §1 (owner direction and approval 2026-12-05) |
+| Quiet signals are owner-only | "Your friend dropped this after 2 episodes" is a judgment about a person. `quiet_signal` appears only on owner console pages, never in Discord (DMs, digest, #ask-log), Plex, reason text, the explainer's facts or logs; the pick page reads it outside `explain()`, and a static test bans it from the Discord-side and scoring modules. | tv-feedback spec §5, `console/views_picks.py` `pick_quiet`, `tests/test_shows_store.py` |
 | Kids content never shapes taste and is never prompted | The `maintainerr_keep_kids` label (applied by Kometa) excludes titles from seeds and DMs. The engine fails open (the report says the rule wasn't applied); the poller fails closed. | `rules.py` `load_seed_exclusions`, `feedback/watch.py` |
 | Owner blocks fail closed | If blocks can't be read, the run still computes and reports but adds nothing. | `cli.run_once` |
 | Console is LAN-only with no login | Accepted risk R17. Defences target other web pages: a Host allowlist (DNS rebinding) and CSRF on every non-GET. | `console/web.py`, `docs/team/console-feedback/plan.md` |

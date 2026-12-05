@@ -7,13 +7,14 @@ Contents:
 1. [Weekly run](#1-weekly-run)
 2. [Lifecycle and rotation](#2-lifecycle-and-rotation)
 3. [Post-watch DMs and answers](#3-post-watch-dms-and-answers)
-4. [Weekly digest](#4-weekly-digest)
-5. [Ask bot: from a DM or /ask to the answer](#5-ask-bot-from-a-dm-or-ask-to-the-answer)
-6. [Confirm and Seerr request](#6-confirm-and-seerr-request)
-7. [Share to channel and Wrong?](#7-share-to-channel-and-wrong)
-8. [Pick explanations](#8-pick-explanations)
-9. [Owner #ask-log](#9-owner-ask-log)
-10. [Identity sync](#10-identity-sync)
+4. [Abandoned shows](#4-abandoned-shows)
+5. [Weekly digest](#5-weekly-digest)
+6. [Ask bot: from a DM or /ask to the answer](#6-ask-bot-from-a-dm-or-ask-to-the-answer)
+7. [Confirm and Seerr request](#7-confirm-and-seerr-request)
+8. [Share to channel and Wrong?](#8-share-to-channel-and-wrong)
+9. [Pick explanations](#9-pick-explanations)
+10. [Owner #ask-log](#10-owner-ask-log)
+11. [Identity sync](#11-identity-sync)
 
 ## 1. Weekly run
 
@@ -66,7 +67,7 @@ Walk-through:
 - **Cycle** (`pipeline.run_cycle`): per lane, `profile.build_profiles` (decayed per-user engagement, user cap, seed titles), `llm.LlmSource.suggestions` (each nomination must resolve on TMDB with a matching year), `discover.discover_lane`, `score.score_lane` (hard filters and weighted features), `score.select` (reserved new-release slot first, then greedy MMR for variety), then `score.apply_pins`. Caps per week: 3 movies, 2 shows, 1 anime movie, 1 anime show (`config.DEFAULT_LANES`).
 - **Act** (`act.add_picks`): skips titles already in Radarr/Sonarr; shows get season 1 only; Asian live action also gets the `asia` tag.
 - **Record** (`lineage.record_lineage`, `archive.record_run`, `lineage.record_baseline`, `cli._owner_rules_after`): best effort. A failure here is written into the report and never fails a run that already added titles.
-- **Afterwards**, the console notices the new `run` row: `digest_post` posts the digest (section 4) and `explain_batch` writes explanations (section 8).
+- **Afterwards**, the console notices the new `run` row: `digest_post` posts the digest (section 5) and `explain_batch` writes explanations (section 9).
 
 ## 2. Lifecycle and rotation
 
@@ -112,24 +113,50 @@ Kometa's collections follow the `recommended` tag (`sync_mode: sync`), so rotati
 
 ## 3. Post-watch DMs and answers
 
-Three loops cooperate: `tautulli_poll` records finishes, `dm_send` decides and sends, and the button handler stores answers. Code: `feedback/watch.py`, `feedback/schedule.py`, `feedback/dm.py`, `feedback/store.py`.
+Three loops cooperate: `tautulli_poll` records movie finishes and TV episode progress, `dm_send` decides and sends, and the button handler stores answers. Code: `feedback/watch.py` (`WatchPoller.poll`, `_episode`, `apply_episode`), `feedback/shows.py`, `feedback/shows_store.py`, `feedback/schedule.py`, `feedback/dm.py`, `feedback/store.py`.
+
+A movie is asked about when it's finished. A TV or anime show is asked about once per person per show, a few episodes in; finishing a season is no longer a DM but an owner-only quiet signal (tv-feedback, from schema v8). The first diagram is the poller, the second the DM.
 
 ```mermaid
 sequenceDiagram
   autonumber
   participant P as tautulli_poll
   participant Tau as Tautulli
+  participant T as TMDB
   participant DB as engine.db
+  P->>Tau: history of the last 2 days past the row cursor
+  loop each new row
+    alt movie watched
+      P->>P: event new, or ineligible if kids, rec_id if a pick
+    else episode watched, season 1 or more, not live
+      P->>T: show details, cached a day
+      opt first sight of this person and show
+        P->>Tau: earlier plays of this show by this person, once
+        P->>P: start season and threshold, fixed from now on
+      end
+    end
+  end
+  P->>DB: write_now, one transaction for the whole pass
+  Note over P,DB: the steps below share that transaction, with the cursor
+  opt episodes reach the threshold after go-live
+    P->>DB: show_progress reached, watch_event tv season 0
+  end
+  opt a season finished after go-live
+    P->>DB: quiet_signal finished_season, no DM
+  end
+```
+
+```mermaid
+sequenceDiagram
+  autonumber
   participant D as dm_send
+  participant DB as engine.db
   participant Bot as Discord bot
   participant V as Viewer
-  P->>Tau: history of the last 2 days past the row cursor
-  P->>P: movie watched, or last aired episode of a season
-  P->>DB: watch_event new, or ineligible if kids, rec_id if a pick
   D->>DB: new events, links, opt-outs, prompts in the last 7 days
   D->>D: schedule.decide
   D->>DB: drop too old, opted out, kids, unlinked after 24 h
-  D->>DB: claim, event new to prompted, prompt sending, cap re-counted
+  D->>DB: claim, event new to prompted, once per show, cap re-counted
   D->>Bot: open DM and send text, poster and buttons
   alt delivered
     D->>DB: prompt sent, answerable for 7 days
@@ -138,7 +165,7 @@ sequenceDiagram
   else unknown outcome
     D->>DB: stays sending, counted, never retried
   end
-  V->>Bot: Loved it, It was OK or Not for me
+  V->>Bot: Loved it or Loving it, OK, Not for me
   Bot->>D: handler for dm custom_id
   D->>DB: save_or_queue feedback row, latest answer wins
   D->>Bot: edit the DM to show the answer
@@ -147,17 +174,65 @@ sequenceDiagram
   end
 ```
 
-Rules worth knowing:
+How a show is counted (`feedback/shows.py`, tv-feedback spec TF1):
 
-- Only finishes after the launch time (`kv` `dm_launch_at`) count; one event per person per movie or season, ever.
-- The poller records nothing until the kids list has loaded once (fail closed).
-- `schedule.decide`: no DM for a finish more than 24 h old, none during quiet hours (22:00 to 09:00 Chicago), at most `discord.dm_cap_per_7d` (2) per person per 7 days, only to linked viewers (and only the allowlist, if `dm_allowlist` is set).
+- An episode counts when Tautulli marks it watched (`watched_status` 1), it isn't live, and its season is 1 or more. Each counted episode goes into `episode_watch`; a rewatch or a rescanned row counts once, and only a play new to `episode_watch` has live effects.
+- The first time the poller sees a (person, show) pair it makes one `Tautulli.show_history` call for that person's earlier plays of the show (up to this play). Those set the **starting season** (season of the earliest counted episode) and the **threshold**: 3 episodes, or 2 if the starting season has 6 or fewer; if it's airing and fewer have aired, the number aired, never below 2 (`shows.threshold`, from TMDB's `last_episode_to_air`). Both are fixed at first sight. A failed lookup is transient: the cursor stops before that row and the pass retries.
+- Plays before go-live (`kv` `tv_feedback_launch_at`) count toward progress only. A pair already at the threshold from those plays becomes `past_at_launch` and is never asked.
+- At the threshold after go-live the pair becomes `reached` and gets a `watch_event` with season 0, unless `show_prompt_blocked` finds any prompt or event for that person and show (including old per-season ones). From `abandoned` (a comeback) the abandoned signal is withdrawn and the prompt follows (`shows.ASK_AFTER_COMEBACK`).
+- Season finishes after go-live (the final episode, or the last aired one) write `quiet_signal` `finished_season`. On the first pass of v8 code, old TV `watch_event` rows are copied into `quiet_signal` as `switchover` finishes, in the same transaction that sets `tv_feedback_launch_at`.
+- Progress and signals are recorded for every Plex account; DMs still only go to linked viewers.
+
+Rules worth knowing for the DM:
+
+- Only finishes after the launch time (`kv` `dm_launch_at`) count; one event per person per movie, or per show, ever (`watch_event`'s key).
+- The poller records nothing until the kids list has loaded once (fail closed). A kids-labelled show's threshold event is written `ineligible`.
+- `schedule.decide`: no DM for an event more than 24 h old (for a show, the 24 h run from the episode that reached the threshold), none during quiet hours (22:00 to 09:00 Chicago), at most `discord.dm_cap_per_7d` (2) per person per 7 days, only to linked viewers (and only the allowlist, if `dm_allowlist` is set). A show prompt dropped by these limits is still that show's one prompt.
+- `DmService._claim` re-checks once per show: a TV event is dropped (`once_per_show` in the log) if the person already has a prompt for another season of that show. That covers an old per-season event still pending at go-live (sent with the old wording, then it blocks the show prompt), and two old pending seasons.
+- Wording (`dm.prompt_text`, `labels_for`): movies and old season prompts say "You finished *X* on twosclub. How was it?" with Loved it / It was OK / Not for me; show prompts say "You've started *X* on twosclub. How is it so far?" with Loving it / It's OK / Not for me. The button ids and stored answers are the same, so scoring sees no difference.
 - The first DM to a Discord user for a Plex account carries "Not me". "Not me" flags the link for the owner; "Turn back on" only undoes Stop.
 - With `ask.dm_hint` on, a linked viewer's next delivered DM carries a one-line pointer to the ask bot, once per person (`kv` `ask_dm_hint:`).
-- A text reply to a post-watch DM is a question for the ask bot (section 5), not feedback.
+- A text reply to a post-watch DM is a question for the ask bot (section 6), not feedback.
 - `dm_expire` removes buttons after `discord.dm_answer_days` (7).
 
-## 4. Weekly digest
+## 4. Abandoned shows
+
+A viewer who tries a show and stops below the threshold is recorded as **abandoned**: an owner-only `quiet_signal`, never a DM, no effect on the DM limits (tv-feedback TF3). The `show_quiet` loop runs every 6 h (first pass 20 min after start). Code: `feedback/quiet.py` `QuietPass.run`, `feedback/shows.py` (`abandon_clock`, `abandon_due`, `caught_up`), `feedback/shows_store.py` `mark_abandoned`, `clients/tmdb.py` `tv_season`, `clients/plex.py` `existing_keys`.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Q as show_quiet
+  participant DB as engine.db
+  participant Plex as Plex
+  participant T as TMDB
+  Q->>DB: watching pairs, live, below threshold, idle 21 days, no season finished
+  Q->>Q: pairs without a numeric Plex key are skipped, unverified
+  Q->>Plex: existing_keys for the rest, one batch
+  Note over Q,Plex: a show that left the server is skipped, no signal
+  loop each pair still on the server
+    Q->>T: starting season episodes and air dates, cached a day
+    Q->>Q: clock from the later of last episode and next unwatched air date
+    alt next episode not aired, or caught up
+      Q->>Q: waiting, check again next pass
+    else clock past 21 days
+      Q->>Q: due
+    end
+  end
+  Q->>DB: write_now mark_abandoned, compare-and-set per pair
+  Note over Q,DB: state abandoned plus quiet_signal abandoned in one transaction
+```
+
+Walk-through:
+
+- **Candidates** are `show_progress` rows in state `watching` with at least one episode after go-live (`live_at`), 1 to threshold-1 episodes, a last episode at least 21 days old, and no finished-a-season signal (a viewer who finished a season is waiting for more, not dropping it).
+- **On the server**: a pair with no numeric Plex key can't be checked and is skipped (fails closed, counted `unverified`). The rest are checked in one batched Plex call before any TMDB call. A failed Plex call fails the pass.
+- **The clock** (owner decision 3, plan §2.5): the next unwatched episode is the lowest-numbered starting-season episode missing from `episode_watch`. If there is none, or it has no air date or one in the future, the viewer is caught up or in a break: no signal. Otherwise the 21 days start at the later of the last counted episode and that air date (Chicago start of day). If TMDB doesn't know the season, the clock starts at the last episode and `shows.caught_up` decides from the show details.
+- **Write**: `mark_abandoned` only moves a pair still `watching` with the same `last_at` and episode count it checked, so an episode that arrived during the network calls wins. It records `episodes`, `threshold`, the starting season and the last episode's time.
+- **Failures**: one pair's TMDB failure skips it until the next pass; if every checked pair failed, the pass raises, the supervisor backs off and `/healthz` reports the loop stale after 13 h. Logs carry counts only.
+- **Coming back**: if the viewer later reaches the threshold, the poller moves the pair to `reached`, sets `withdrawn_at` on the signal and writes the show prompt (section 3).
+
+## 5. Weekly digest
 
 One public post per qualifying run: `kind='run'`, `status='ok'`, trigger `schedule` or `manual`, at least one pick added, finished after `kv` `digest_launch_at`. Code: `feedback/digest.py` (`DigestService`), `feedback/digest_render.py`, `reasons.py`.
 
@@ -199,10 +274,10 @@ sequenceDiagram
 Notes:
 
 - Exactly once: the row is claimed first (`digest.run_id` is UNIQUE); the same nonce is only re-sent inside `NONCE_WINDOW_S` (120 s) of `attempted_at`; past it the channel history is searched and an existing post is adopted. If the history can't be read, nothing is sent.
-- Reasons are fixed at post time in `digest_pick.reason` ("Because A, B and 4 others finished X", `reasons.pick_reason`). Counts on the post never carry names (console-feedback M6.11). The owner-only #ask-log does show names (section 9).
+- Reasons are fixed at post time in `digest_pick.reason` ("Because A, B and 4 others finished X", `reasons.pick_reason`). Counts on the post never carry names (console-feedback M6.11). The owner-only #ask-log does show names (section 10).
 - Failures go to `run_followup`, the run's report and a `/healthz` sticky (`health_digest_failed`).
 
-## 5. Ask bot: from a DM or /ask to the answer
+## 6. Ask bot: from a DM or /ask to the answer
 
 Anyone in the guild can DM the bot or use `/ask` (all replies ephemeral). Code: `console/bot.py`, `ask/service.py` (`AskService.on_dm`, `on_slash`, `_question`), `ask/router.py`, `ask/people.py`, `ask/store.py`, `ask/answer.py`, `ask/model.py`, `ask/resolve.py`, `ask/status.py`, `ask/render.py`.
 
@@ -256,9 +331,9 @@ Walk-through:
 - **Model** (`ask/model.py`): two calls at most, sharing one deadline (`ask.timeout_s`, 175 s) and `ask.concurrency` slots. The question is passed as data; output is validated strictly; notes are cleaned to one plain line. The model sees only the asker's own history.
 - **Answer** (`ask/answer.py`): names that don't resolve are dropped and counted (K2 on `/ask`). Statuses come from Seerr; a title Seerr didn't answer for reads "status unknown", never "Not on Plex", and then there are no request controls. At most `ask.max_titles` (10) titles.
 - **Finish** is compare-and-set: an answer that arrives after a stale sweep closed the question is discarded and the asker gets "no answer" with Try again.
-- "request X" with exactly one requestable match goes straight to the confirm step (section 6). Controls expire after `ask.answer_minutes` (30).
+- "request X" with exactly one requestable match goes straight to the confirm step (section 7). Controls expire after `ask.answer_minutes` (30).
 
-## 6. Confirm and Seerr request
+## 7. Confirm and Seerr request
 
 Clicks on an answer carry `ak:<ask_id>:<action>[:<arg>]`. Every click is acknowledged within 3 s, and only the asker's clicks count. Code: `ask/service.py` (`request_action`, `_confirm_view`, `_confirm_and_file`, `_file`), `ask/store.py`, `clients/seerr.py` `SeerrAsk`, `ask/followup.py`.
 
@@ -303,7 +378,7 @@ Rules:
 - A refusal that means the request couldn't be attributed to the asker (`user_unusable`, `wrong_user`, `permission`) sets the `/healthz` sticky `health_ask_seerr`, held 24 h or until that user files successfully 15+ min later.
 - Cancel (`ak no`) marks the confirm cancelled and edits the message in place.
 
-## 7. Share to channel and Wrong?
+## 8. Share to channel and Wrong?
 
 Both edit the clicked button in place (`render.restyle`: "Shared ✓", "Flagged, thanks"); if that edit fails, a short private follow-up says the same. Code: `ask/service.py` `_share`, `_wrong`, `_mark`.
 
@@ -322,7 +397,7 @@ sequenceDiagram
   A->>Ch: public copy, question, target line, titles, statuses, AI label
   alt Forbidden or HTTP error
     A->>DB: remove the mark
-    A-->>U: private line, can't post here
+    A-->>U: private line, cannot post here
   else posted
     A-->>U: button becomes Shared
   end
@@ -334,7 +409,7 @@ sequenceDiagram
 
 The shared copy never includes the quota, controls, the Seerr name, history rows or links, and pings nobody. Share is offered only on `/ask` answers of kind list, recommend, status or request (`render.SHARE_KINDS`). Wrong? feeds K4 on the console's `/ask` page; it stays open 7 days, longer than the request controls.
 
-## 8. Pick explanations
+## 9. Pick explanations
 
 The console's why page shows a written "why it was picked" plus a labelled "About the film". Two paths fill the same queue: the page itself (on demand) and the post-run batch. One worker drains it, one model call at a time. Code: `console/views_explain.py`, `explainer/service.py`, `explainer/facts.py`, `explainer/prompt.py`, `explainer/generate.py`, `explainer/render.py`, `explainer/check.py`, `explainer/store.py`.
 
@@ -382,7 +457,7 @@ Rules:
 - Limits: `explain.daily_limit` units per Chicago day (at most 100); per pick and batch window at most 2 units.
 - The batch upserts `run_followup` kind `explain` (shown on the run page and in Monday's report check).
 
-## 9. Owner #ask-log
+## 10. Owner #ask-log
 
 An owner-only Discord channel (`ask.log_channel_id`; config refuses the digest channel). Code: `ask/asklog.py` `AskLog`.
 
@@ -408,7 +483,7 @@ sequenceDiagram
 
 Each question (DM or `/ask`, any outcome), each finished request and each viewer answer (post-watch DMs and digest buttons, including changed answers) gets one line. People appear by Discord name and linked Plex name, never by Discord id. Digest answers carry viewer names here only, by owner decision (T23b, 2026-12-04); the public digest never shows them. A feedback row is posted only once it has settled (120 s old and nothing queued), because `updated_at` is taken before a write that may sit in the retry queue. Deleting log lines after `ask.question_days` keeps question text in Discord no longer than in the database.
 
-## 10. Identity sync
+## 11. Identity sync
 
 DMs, digest answer attribution and ask-bot requests all depend on knowing which Discord user owns which Plex account. Code: `feedback/identity.py`, `console/views_identity.py`.
 
