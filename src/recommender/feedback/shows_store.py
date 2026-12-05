@@ -236,7 +236,10 @@ def quiet_rows(conn: sqlite3.Connection, *, since: float | None = None, media_ty
     if media_type is not None:
         where.append("q.media_type = ? AND q.tmdb_id = ?")
         args += [media_type, tmdb_id]
-    sql = ("SELECT q.*, (SELECT p.title FROM show_progress p WHERE p.tmdb_id = q.tmdb_id AND p.title IS NOT NULL"
-           " ORDER BY p.plex_user_id = q.plex_user_id DESC, p.plex_user_id LIMIT 1) AS title FROM quiet_signal q"
+    # outer columns only in the subqueries' WHERE: production's SQLite 3.46.1 rejects them in a correlated
+    # subquery's ORDER BY ("no such column"); dev's 3.54.1 accepts them
+    sql = ("SELECT q.*, COALESCE((SELECT p.title FROM show_progress p WHERE p.plex_user_id = q.plex_user_id"
+           " AND p.tmdb_id = q.tmdb_id), (SELECT p.title FROM show_progress p WHERE p.tmdb_id = q.tmdb_id"
+           " AND p.title IS NOT NULL ORDER BY p.plex_user_id LIMIT 1)) AS title FROM quiet_signal q"
            + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY q.recorded_at DESC, q.id DESC LIMIT ?")
     return conn.execute(sql, (*args, limit + 1)).fetchall()

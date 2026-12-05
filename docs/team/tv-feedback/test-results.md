@@ -135,3 +135,10 @@ Changed tests:
 - the limit test asserts "and 30 more not shown";
 - the pick-page test compares `explain()` with and without quiet rows;
 - the static privacy guard names the console helpers, covers lineage/score/pipeline/profile and fails on empty globs.
+
+## Hotfix: quiet_rows on production's SQLite (main session, 2026-12-05)
+
+Console 1036e4a gave a 500 on `/feedback`: `no such column: q.plex_user_id`. Production's SQLite (3.46.1) rejects an outer column in a correlated subquery's ORDER BY; dev's 3.54.1 accepts it. Fixed with COALESCE over two subqueries that use outer columns only in WHERE. Added `test_quiet_title_fallback_order`.
+- Dev (3.54.1): tests/test_feedback_views.py, 40 passed.
+- Production image (SQLite 3.46.1), whole repo: the 11 tv-feedback-related test files, 542 passed. The full in-image suite run follows.
+- Reviewer: PASS. The tester wasn't run: a regression test can't fail on dev's SQLite, so the in-image run is the test.

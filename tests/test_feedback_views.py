@@ -558,3 +558,18 @@ def test_malformed_cached_title_falls_back_not_500(tmp_path):
         signal(d, 5, tid, "abandoned", NOW - 25 * DAY, NOW - DAY + tid, episodes=1)
     d.conn.commit()
     assert {q["title"] for q in ctx(d)["quiet_signals"]} == {"a show (title not recorded)"}
+
+
+def test_quiet_title_fallback_order(tmp_path):
+    """Own row first (even over a lower id); own row without a title falls through; else the lowest id's title."""
+    d = DB(tmp_path / "e.db")
+    rows = [(5, 300, None), (2, 300, "Other A"), (3, 301, "Lower"), (4, 301, "Higher")]
+    for pid, tid, title in rows:
+        d.conn.execute("INSERT INTO show_progress (plex_user_id, tmdb_id, title, start_season, threshold, episodes,"
+                       " start_episodes, first_at, last_at, state) VALUES (?, ?, ?, 1, 3, 1, 1, 1, 1, 'watching')",
+                       (pid, tid, title))
+    signal(d, 5, 300, "abandoned", NOW - 25 * DAY, NOW - DAY, episodes=1)      # own title NULL -> "Other A"
+    signal(d, 9, 301, "abandoned", NOW - 25 * DAY, NOW - DAY + 1, episodes=1)  # no own row -> lowest id
+    d.conn.commit()
+    got = {q["title"] for q in ctx(d)["quiet_signals"]}
+    assert got == {"Other A", "Lower"}

@@ -94,3 +94,7 @@ All six fixed with tests:
 - `explain()` is compared with and without quiet rows.
 
 Notes applied: a malformed cache body falls back instead of a 500 (tested), and the T35 amendment says to relax the privacy test on purpose.
+
+## Hotfix (quiet_rows on SQLite 3.46), 2026-12-05: PASS
+
+The fix keeps the reviewed semantics: the viewer's own title first, a deterministic fallback, then the TMDB cache. The other new tv-feedback SQL was scanned for 3.46-incompatible constructs and none were found. The comment was reworded to the versions actually seen, and a fallback-order test was added. A checklist line was added for SQLite version drift.
