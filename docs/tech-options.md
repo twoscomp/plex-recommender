@@ -7,6 +7,8 @@ author: lead technical architect (agent), for the owner and the product lead
 
 # Console, feedback and portal: technical options
 
+> **History (2026-12-04):** research input from 2026-11-30, superseded by `docs/team/console-feedback/plan.md` (the console became a separate service, not part of the engine container; schema numbering differs). Not current; for the system as built see [architecture.md](architecture.md).
+
 The owner asked for four things: a **portal** that eventually replaces Plex's discovery surfaces, **observability** of the recommendations (a graph from viewing behaviour to picks, and how past picks feed current ones), an **admin console** to tune the engine without code changes, and a way for viewers to **give feedback**, probably through Discord.
 
 **Short version:**

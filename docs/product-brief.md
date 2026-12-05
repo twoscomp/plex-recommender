@@ -7,6 +7,8 @@ inputs: smarthomeserver/docs/recommendation-engine-requirements.md, recommendati
 
 # twosclub recommendations, next phase: product brief
 
+> **History (2026-12-04):** research input from 2026-11-30, superseded by `docs/team/console-feedback/spec.md` and the owner's answers. Not current; for the system as built see [architecture.md](architecture.md).
+
 ## 0. Recommendation in one paragraph
 
 Build two things in parallel and defer the third. **(1) An owner console**, read-only first: every pick, why it was picked, how it links back to what people watched, and how it is doing. Tuning controls come second, with a preview of what a change would do before it touches Radarr/Sonarr. **(2) A Discord feedback pilot** for the people who are already on the twosclub Discord: a private DM after they finish a twosclub pick, with three buttons. Next to it, a zero-adoption channel inside Plex itself: the engine rewrites each twosclub collection's summary weekly with that week's picks and reasons. **(3) The viewer portal is deferred behind an adoption gate.** Most of what it promises ("the library laid out differently") can be delivered first as Plex rows that Kometa and the engine control, which every TV already shows.
