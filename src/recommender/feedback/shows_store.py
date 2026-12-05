@@ -220,3 +220,23 @@ def quiet_inputs(conn: sqlite3.Connection, *, scope: str = "all") -> list[QuietI
     return [QuietInput(int(r[0]), r[1], int(r[2]), r[3], 1.0 if r[3] == FINISHED else 0.0)
             for r in rows if allowed is None or int(r[0]) in allowed]
 
+
+def quiet_rows(conn: sqlite3.Connection, *, since: float | None = None, media_type: str | None = None,
+               tmdb_id: int | None = None, live_only: bool = False, limit: int = 200) -> list[sqlite3.Row]:
+    """Quiet signals for the owner console (TF8.2), newest first, with the show title from `show_progress`
+    (the viewer's own row first). `live_only` leaves out the switch-over copies of old season finishes.
+    Returns up to `limit` + 1 rows, so the caller can tell the list was cut. Never for Discord, Plex or
+    reason text."""
+    where, args = [], []
+    if since is not None:
+        where.append("q.recorded_at >= ?")
+        args.append(since)
+    if live_only:
+        where.append("q.origin = 'live'")
+    if media_type is not None:
+        where.append("q.media_type = ? AND q.tmdb_id = ?")
+        args += [media_type, tmdb_id]
+    sql = ("SELECT q.*, (SELECT p.title FROM show_progress p WHERE p.tmdb_id = q.tmdb_id AND p.title IS NOT NULL"
+           " ORDER BY p.plex_user_id = q.plex_user_id DESC, p.plex_user_id LIMIT 1) AS title FROM quiet_signal q"
+           + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY q.recorded_at DESC, q.id DESC LIMIT ?")
+    return conn.execute(sql, (*args, limit + 1)).fetchall()

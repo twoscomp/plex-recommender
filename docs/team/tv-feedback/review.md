@@ -70,3 +70,27 @@ No open findings. Applied as build notes in plan §8:
 - a Plex failure fails the pass;
 - a finished season excludes the pair from the abandoned check, and `quiet_inputs` drops abandoned when a finish exists;
 - the guard drop is counted and logged.
+
+## T9: first pass, 2026-12-05: CHANGES REQUESTED
+
+Majors:
+1. Quiet-list titles had no TMDB-cache fallback, so the switch-over rows were mostly untitled.
+2. Switch-over rows flooded the "last 30 days" list (filtered on `recorded_at`), and the 200 limit cut it without saying so.
+
+Minors:
+3. The "Dropped" note wasn't true at every value.
+4. Answered counted undelivered prompts.
+5. The static privacy guard missed the console helpers and lineage/score/pipeline, and didn't check its globs matched anything.
+6. The pick-page test only looked for the word "quiet".
+
+## T9 re-check, 2026-12-05: PASS
+
+All six fixed with tests:
+- the title prefers the viewer's own row, then the cache;
+- the list is `live_only` and says "and N more";
+- the note is accurate;
+- Answered counts delivered prompts only;
+- the guard is broadened and non-vacuous;
+- `explain()` is compared with and without quiet rows.
+
+Notes applied: a malformed cache body falls back instead of a 500 (tested), and the T35 amendment says to relax the privacy test on purpose.

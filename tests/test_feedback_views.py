@@ -320,3 +320,241 @@ def test_digest_people_counted_once_across_linking(tmp_path):
     d.conn.commit()
     (g,) = ctx(d)["digests"]
     assert (g["linked"], g["unlinked"], g["people"]) == (2, 2, 3)
+
+
+# --- tv-feedback T9: show prompts by week and the quiet-signal list -------------------------------------
+from recommender.feedback.store import kv_set  # noqa: E402
+from recommender.feedback.watch import TV_LAUNCH_KEY  # noqa: E402
+
+
+def show_prompt(d, pid, did, tmdb, status, sent, first_at=None):
+    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
+                   " VALUES (?, 'tv', ?, 0, ?, 0, 'prompted')", (pid, tmdb, sent - H))
+    if first_at is not None:
+        d.conn.execute("INSERT INTO show_progress (plex_user_id, tmdb_id, title, start_season, threshold, episodes,"
+                       " start_episodes, first_at, last_at, state) VALUES (?, ?, 'Invented Show', 1, 3, 3, 3, ?, ?,"
+                       " 'reached')", (pid, tmdb, first_at, sent - H))
+    return d.conn.execute("INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, due_at, sent_at,"
+                          " status) VALUES (?, ?, 'tv', ?, 0, ?, ?, ?)", (pid, did, tmdb, sent, sent, status)).lastrowid
+
+
+def signal(d, pid, tmdb, kind, at, recorded, season=1, origin="live", withdrawn=None, episodes=None):
+    d.conn.execute("INSERT INTO quiet_signal (plex_user_id, media_type, tmdb_id, kind, season, at, recorded_at, episodes,"
+                   " threshold, origin, withdrawn_at) VALUES (?, 'tv', ?, ?, ?, ?, ?, ?, 3, ?, ?)",
+                   (pid, tmdb, kind, season, at, recorded, episodes, origin, withdrawn))
+
+
+def test_feedback_week_show_columns(tmp_path):
+    d = DB(tmp_path / "e.db")
+    kv_set(d.conn, TV_LAUNCH_KEY, repr(MON - 30 * DAY))
+    p1 = show_prompt(d, 1, A, 200, "sent", MON + 10 * H)
+    show_prompt(d, 2, B, 201, "sent", MON + 11 * H)
+    prompt(d, 3, C, 5, "sent", sent=MON + 12 * H)                              # a movie: not in the show table
+    answer(d, p1, A)
+    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, state)"
+                   " VALUES (4, 'tv', 202, 0, ?, 'dropped')", (MON + 5 * H,))
+    signal(d, 5, 203, "abandoned", MON - 30 * DAY, MON + 6 * H, episodes=1)
+    signal(d, 6, 203, "abandoned", MON - 30 * DAY, MON + 7 * H, withdrawn=MON + 9 * H, episodes=2)
+    signal(d, 7, 204, "finished_season", MON + 8 * H, MON + 8 * H)
+    signal(d, 8, 204, "finished_season", MON + 8 * H, MON + 8 * H, origin="switchover")   # not new information
+    d.conn.commit()
+    w = ctx(d)["show_weeks"][0]
+    assert (w["sent"], w["answered"], w["dropped"], w["abandoned"], w["withdrawn"], w["finished"]) == (2, 1, 1, 2, 1, 1)
+    assert ctx(d)["weeks"][0]["sent"] == 3                                     # the main DM table counts both
+
+
+def test_median_first_episode_to_prompt_post_launch_only(tmp_path):
+    d = DB(tmp_path / "e.db")
+    kv_set(d.conn, TV_LAUNCH_KEY, repr(MON - 10 * DAY))
+    show_prompt(d, 1, A, 200, "sent", MON + 10 * H, first_at=MON + 10 * H - 2 * DAY)
+    show_prompt(d, 2, B, 201, "sent", MON + 11 * H, first_at=MON + 11 * H - 4 * DAY)
+    show_prompt(d, 3, C, 202, "sent", MON + 12 * H, first_at=MON - 90 * DAY)   # resumed from before go-live
+    d.conn.commit()
+    assert ctx(d)["show_weeks"][0]["median_days"] == 3.0
+    d2 = DB(tmp_path / "f.db")
+    assert ctx(d2)["show_weeks"][0]["median_days"] is None                     # no go-live yet, no prompts
+
+
+def test_quiet_list_labelled_not_answers(tmp_path):
+    d = DB(tmp_path / "e.db")
+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, source) VALUES (5, 'Viewer Five', 'seerr')")
+    d.conn.execute("INSERT INTO show_progress (plex_user_id, tmdb_id, title, start_season, threshold, episodes,"
+                   " start_episodes, first_at, last_at, state, kids) VALUES (5, 203, 'Invented Show', 1, 3, 2, 2, 1, 1,"
+                   " 'abandoned', 0)")
+    signal(d, 5, 203, "abandoned", NOW - 25 * DAY, NOW - DAY, episodes=2, withdrawn=NOW - 60)
+    signal(d, 9, 205, "finished_season", NOW - 2 * DAY, NOW - 2 * DAY, season=2)
+    signal(d, 5, 206, "finished_season", NOW - 40 * DAY, NOW - 40 * DAY)       # older than 30 days
+    d.conn.commit()
+    q = ctx(d)["quiet_signals"]
+    assert [x["kind"] for x in q] == ["abandoned", "finished season 2"]
+    assert q[0]["viewer"] == "Viewer Five" and q[0]["title"] == "Invented Show" and q[0]["detail"] == "2 of 3 episodes"
+    assert q[0]["withdrawn"] and q[1]["viewer"] == "a Plex account (name unknown)"
+    assert q[1]["title"] == "a show (title not recorded)"
+    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
+    page = TestClient(app, base_url=BASE).get("/feedback").text
+    assert "Quiet signals (not answers)" in page and "Viewer Five" in page and "withdrawn (came back)" in page
+    assert "TV and anime show prompts by week" in page and "203" not in page
+
+
+def test_pages_no_raw_ids(tmp_path):
+    d = DB(tmp_path / "e.db")
+    kv_set(d.conn, TV_LAUNCH_KEY, repr(MON - 10 * DAY))
+    show_prompt(d, 424242, A, 987654, "sent", MON + 10 * H, first_at=MON)
+    signal(d, 424242, 987654, "finished_season", NOW - DAY, NOW - DAY)
+    d.conn.commit()
+    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
+    page = TestClient(app, base_url=BASE).get("/feedback").text
+    assert "424242" not in page and "987654" not in page and A not in page
+
+
+# --- T9 tester additions: edge cases ---------------------------------------------------------------------
+def test_show_weeks_dst_boundaries(tmp_path):
+    """Fall-back (Sun 1 Nov 2026) and spring-forward (Sun 8 Mar 2026): late Sunday and early Monday land in
+    different weeks, and the week labels stay Mondays."""
+    d = DB(tmp_path / "e.db")
+    sun_late = dt.datetime(2026, 11, 1, 23, 30, tzinfo=TZ).timestamp()
+    mon_early = dt.datetime(2026, 11, 2, 0, 30, tzinfo=TZ).timestamp()
+    show_prompt(d, 1, A, 200, "sent", sun_late)
+    show_prompt(d, 2, B, 201, "sent", mon_early)
+    d.conn.commit()
+    now = dt.datetime(2026, 11, 4, 12, 0, tzinfo=TZ).timestamp()
+    w = feedback_context(d, now=now, cap=2, quiet=["22:00", "09:00"])["show_weeks"]
+    assert w[0]["label"] == "week of Mon 02 Nov 2026" and w[1]["label"] == "week of Mon 26 Oct 2026"
+    assert (w[0]["sent"], w[1]["sent"]) == (1, 1)
+    d2 = DB(tmp_path / "f.db")
+    sun_late = dt.datetime(2026, 3, 8, 23, 30, tzinfo=TZ).timestamp()
+    mon_early = dt.datetime(2026, 3, 9, 0, 30, tzinfo=TZ).timestamp()
+    signal(d2, 1, 300, "abandoned", sun_late, sun_late, episodes=1)
+    signal(d2, 2, 301, "abandoned", mon_early, mon_early, episodes=1)
+    d2.conn.commit()
+    now = dt.datetime(2026, 3, 11, 12, 0, tzinfo=TZ).timestamp()
+    w = feedback_context(d2, now=now, cap=2, quiet=["22:00", "09:00"])["show_weeks"]
+    assert (w[0]["abandoned"], w[1]["abandoned"]) == (1, 1) and len({x["label"] for x in w}) == len(w)
+
+
+def test_show_prompt_without_show_progress_row(tmp_path):
+    d = DB(tmp_path / "e.db")
+    kv_set(d.conn, TV_LAUNCH_KEY, repr(MON - 10 * DAY))
+    show_prompt(d, 1, A, 200, "sent", MON + 10 * H)                           # no show_progress row
+    d.conn.commit()
+    w = ctx(d)["show_weeks"][0]
+    assert w["sent"] == 1 and w["median_days"] is None
+
+
+def test_tv_launch_key_missing_still_counts(tmp_path):
+    d = DB(tmp_path / "e.db")
+    show_prompt(d, 1, A, 200, "sent", MON + 10 * H, first_at=MON)             # no launch key: no median, no crash
+    d.conn.commit()
+    w = ctx(d)["show_weeks"][0]
+    assert w["sent"] == 1 and w["median_days"] is None
+    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
+    assert TestClient(app, base_url=BASE).get("/feedback").status_code == 200
+
+
+def test_empty_db_show_sections(tmp_path):
+    d = DB(tmp_path / "e.db")
+    c = ctx(d)
+    assert len(c["show_weeks"]) == 8 and c["quiet_signals"] == []
+    assert all(w["sent"] == w["abandoned"] == w["finished"] == 0 and w["median_days"] is None for w in c["show_weeks"])
+    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
+    page = TestClient(app, base_url=BASE).get("/feedback").text
+    assert "None in the last 30 days." in page
+
+
+def test_quiet_list_html_in_title_and_name_is_escaped(tmp_path):
+    d = DB(tmp_path / "e.db")
+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, source) VALUES (5, '<script>alert(1)</script>', 'seerr')")
+    d.conn.execute("INSERT INTO show_progress (plex_user_id, tmdb_id, title, start_season, threshold, episodes,"
+                   " start_episodes, first_at, last_at, state) VALUES (5, 203, '<img src=x onerror=alert(2)>', 1, 3, 2, 2,"
+                   " 1, 1, 'abandoned')")
+    signal(d, 5, 203, "abandoned", NOW - DAY, NOW - DAY, episodes=2)
+    d.conn.commit()
+    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
+    page = TestClient(app, base_url=BASE).get("/feedback").text
+    assert "<script>alert(1)" not in page and "<img src=x" not in page
+    assert "&lt;script&gt;" in page and "&lt;img src=x" in page
+
+
+def test_quiet_list_limit_200_newest_first(tmp_path):
+    d = DB(tmp_path / "e.db")
+    for i in range(230):
+        signal(d, 5, 1000 + i, "abandoned", NOW - 2 * DAY, NOW - 2 * DAY + i, episodes=1)
+    d.conn.commit()
+    c = ctx(d)
+    assert len(c["quiet_signals"]) == 200 and c["quiet_more"] == 30          # the cut is counted (review)
+    app, _, _ = build(_cfg(tmp_path), _secrets(), d)
+    page = TestClient(app, base_url=BASE).get("/feedback").text
+    assert "and 30 more not shown" in page
+    from recommender.feedback.shows_store import quiet_rows
+    rows = quiet_rows(d.conn, since=0)
+    assert len(rows) == 201 and rows[0]["tmdb_id"] == 1229 and rows[-1]["tmdb_id"] == 1029   # limit + 1
+
+
+
+# --- T9 review fixes ---------------------------------------------------------------------------------------
+def test_quiet_list_title_falls_back_to_tmdb_cache_and_prefers_own_row(tmp_path):
+    import json
+    d = DB(tmp_path / "e.db")
+    d.conn.execute("INSERT INTO http_cache (key, body, fetched_at) VALUES (?, ?, 1)",
+                   ("console:" + __import__("recommender.clients.tmdb", fromlist=["Tmdb"]).Tmdb.details_key("tv", 207),
+                    json.dumps({"name": "Cached Show"})))
+    signal(d, 5, 207, "abandoned", NOW - 25 * DAY, NOW - DAY, episodes=1)
+    for pid, title in ((4, "Other Name"), (6, "Own Name")):
+        d.conn.execute("INSERT INTO show_progress (plex_user_id, tmdb_id, title, start_season, threshold, episodes,"
+                       " start_episodes, first_at, last_at, state) VALUES (?, 208, ?, 1, 3, 1, 1, 1, 1, 'watching')",
+                       (pid, title))
+    signal(d, 6, 208, "abandoned", NOW - 25 * DAY, NOW - DAY + 1, episodes=1)
+    d.conn.commit()
+    titles = {q["title"] for q in ctx(d)["quiet_signals"]}
+    assert titles == {"Cached Show", "Own Name"}
+
+
+def test_switchover_rows_stay_off_the_30_day_list(tmp_path):
+    d = DB(tmp_path / "e.db")
+    signal(d, 5, 209, "finished_season", NOW - 400 * DAY, NOW - DAY, origin="switchover")
+    signal(d, 5, 210, "finished_season", NOW - 2 * DAY, NOW - 2 * DAY)
+    d.conn.commit()
+    c = ctx(d)
+    assert [q["kind"] for q in c["quiet_signals"]] == ["finished season 1"] and c["quiet_more"] == 0
+
+
+def test_finished_bucketed_by_play_time_not_recorded_time(tmp_path):
+    d = DB(tmp_path / "e.db")
+    signal(d, 5, 211, "finished_season", MON - 2 * DAY, MON + 5 * H)        # played last week, recorded this week
+    signal(d, 6, 212, "abandoned", MON - 40 * DAY, MON - 3 * DAY, episodes=1)  # recorded last week
+    d.conn.commit()
+    this, last = ctx(d)["show_weeks"][:2]
+    assert (this["finished"], last["finished"]) == (0, 1)
+    assert (this["abandoned"], last["abandoned"]) == (0, 1)
+
+
+def test_show_table_ignores_old_season_prompts_and_events(tmp_path):
+    d = DB(tmp_path / "e.db")
+    d.conn.execute("INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, due_at, sent_at,"
+                   " status) VALUES (1, ?, 'tv', 213, 2, ?, ?, 'sent')", (A, MON + H, MON + H))
+    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, state)"
+                   " VALUES (2, 'tv', 214, 1, ?, 'dropped')", (MON + H,))
+    d.conn.commit()
+    w = ctx(d)["show_weeks"][0]
+    assert (w["sent"], w["dropped"]) == (0, 0)
+
+
+def test_show_answered_counts_delivered_only(tmp_path):
+    d = DB(tmp_path / "e.db")
+    pid = show_prompt(d, 1, A, 215, "undeliverable", MON + H)
+    d.conn.execute("UPDATE prompt SET sent_at = NULL WHERE id = ?", (pid,))
+    answer(d, pid, A)
+    d.conn.commit()
+    w = ctx(d)["show_weeks"][0]
+    assert (w["sent"], w["answered"]) == (1, 0)
+
+
+def test_malformed_cached_title_falls_back_not_500(tmp_path):
+    from recommender.clients.tmdb import Tmdb
+    d = DB(tmp_path / "e.db")
+    for tid, body in ((216, "not json"), (217, "[1, 2]")):
+        d.conn.execute("INSERT INTO http_cache (key, body, fetched_at) VALUES (?, ?, 1)",
+                       ("console:" + Tmdb.details_key("tv", tid), body))
+        signal(d, 5, tid, "abandoned", NOW - 25 * DAY, NOW - DAY + tid, episodes=1)
+    d.conn.commit()
+    assert {q["title"] for q in ctx(d)["quiet_signals"]} == {"a show (title not recorded)"}

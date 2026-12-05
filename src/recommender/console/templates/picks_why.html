@@ -68,6 +68,12 @@
 {% if x.feedback is string %}<p>{{ show(x.feedback) }}</p>{% else %}
 <ul class="feedback">{% for f in x.feedback %}<li><strong>{{ f.viewer }}</strong>: {{ f.answer.replace("_", " ") }} ({{ f.source }}, {{ f.at }})</li>{% endfor %}</ul>{% endif %}
 
+{% if quiet_signals %}
+<h3>Quiet signals (not answers)</h3>
+<p class="muted">What viewers did with this show without being asked. Owner-only; never shown in Discord.</p>
+<ul class="feedback">{% for q in quiet_signals %}<li><strong>{{ q.viewer }}</strong>: {{ q.kind }} ({{ q.when }})</li>{% endfor %}</ul>
+{% endif %}
+
 <h2>Owner rules and feedback multipliers</h2>
 {% if x.rules is string %}<p>{{ show(x.rules) }}</p>{% else %}
 <ul>{% for r in x.rules %}<li>{{ r.kind|capitalize }}: {{ r.target }} (saved {{ r.created }}): {{ r.effect }}</li>{% endfor %}</ul>{% endif %}

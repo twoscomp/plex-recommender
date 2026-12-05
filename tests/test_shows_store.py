@@ -438,11 +438,19 @@ def test_quiet_inputs_abandoned_dropped_when_a_season_was_finished(fs):
 
 def test_quiet_signals_never_reach_discord():
     """Spec §5: quiet signals are owner-only. Nothing that renders for Discord (DMs, the digest, the #ask-log,
-    the ask bot), the explainer's facts or reason text may read the table or its helpers."""
+    the ask bot), the explainer's facts, reason text or the engine's scoring may read the table, its helpers,
+    or the console views that carry them. (A static tripwire; the pick-page test also checks that `explain()`
+    is identical with and without quiet rows.)"""
     import pathlib
     root = pathlib.Path(__file__).resolve().parents[1] / "src" / "recommender"
-    discord_side = [*root.glob("ask/*.py"), *root.glob("explainer/*.py"), root / "feedback" / "dm.py",
-                    *root.glob("feedback/digest*.py"), root / "reasons.py", root / "explain.py", root / "console" / "bot.py"]
-    for f in discord_side:
+    groups = [list(root.glob("ask/*.py")), list(root.glob("explainer/*.py")), list(root.glob("feedback/digest*.py"))]
+    assert all(groups), "a glob matched nothing: the guard would check nothing"
+    singles = [root / n for n in ("feedback/dm.py", "reasons.py", "explain.py", "console/bot.py", "lineage.py",
+                                  "score.py", "pipeline.py", "profile.py")]
+    assert all(f.exists() for f in singles)
+    banned = ("quiet_signal", "quiet_rows", "quiet_inputs", "pick_quiet", "quiet_list", "show_weeks",
+              "views_picks", "views_feedback", "why_context")
+    for f in [*sum(groups, []), *singles]:
         text = f.read_text()
-        assert "quiet_signal" not in text and "quiet_rows" not in text and "quiet_inputs" not in text, f.name
+        hits = [b for b in banned if b in text]
+        assert not hits, (f.name, hits)

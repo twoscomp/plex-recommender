@@ -17,6 +17,11 @@ Weeks run Monday 00:00 to Monday 00:00, Chicago time. Per week:
   prompt about a kids title.
 - Digests (M6.3, S6): posted or failed, and per digest the distinct responders (linked and not) and
   the answers per pick by type.
+TV and anime shows (tv-feedback TF8.1), per week: show prompts sent / answered / dropped, shows abandoned
+(n withdrawn), seasons finished after go-live, and the median days from a viewer's first episode to the
+prompt (only viewers who started after go-live). Below it, the owner-only "Quiet signals (not answers)"
+list of the last 30 days, with viewer names (TF8.2). Quiet signals never appear in Discord.
+
 Viewers linked by week (S5): the hourly Seerr sync records the week's linked / active / share in kv
 (`identity.record_weekly_coverage`); weeks before that started read "not recorded". Plus today's coverage.
 """
@@ -25,16 +30,21 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import statistics
 from collections import defaultdict
 from typing import Any
 
 from fastapi import Request
 
 from ..db import DB
+from ..clients.tmdb import cached_details
 from ..feedback.digest_render import ANSWERS as DIGEST_ANSWERS
 from ..feedback.identity import COVERAGE_KEY, coverage
 from ..feedback.schedule import TZ, week_start
+from ..feedback.shows_store import quiet_rows
 from ..feedback.store import kv_get
+from ..feedback.watch import TV_LAUNCH_KEY
+from ..lineage import display_names
 
 WEEKS = 8
 UNKNOWN_AFTER_S = 600            # a claim older than this with no outcome: the send's result never came back
@@ -141,7 +151,8 @@ def feedback_context(db: DB, *, now: float, cap: int, quiet: list[str], weeks: i
                       "linked": cov if isinstance(cov, dict) else None})
     linked = db.conn.execute("SELECT COUNT(*) FROM identity WHERE discord_user_id IS NOT NULL").fetchone()[0]
     return {"weeks": table, "linked": linked, "coverage": coverage(db), "digests": digests_context(db, oldest),
-            "cap": cap, "quiet": quiet}
+            "cap": cap, "quiet": quiet, "show_weeks": show_weeks(db, starts),
+            **quiet_list(db, now - QUIET_LIST_DAYS * 86400), "quiet_days": QUIET_LIST_DAYS}
 
 
 def digests_context(db: DB, since: float) -> list[dict[str, Any]]:
@@ -177,3 +188,84 @@ def register(app, templates, db: DB, cfg, clock) -> None:
     def feedback(request: Request):
         ctx = feedback_context(db, now=clock(), cap=cfg.discord.dm_cap_per_7d, quiet=cfg.discord.quiet_hours)
         return templates.TemplateResponse(request, "feedback.html", ctx)
+
+
+QUIET_LIST_DAYS = 30
+QUIET_LIST_MAX = 200
+
+
+def show_weeks(db: DB, starts: list[float]) -> list[dict[str, Any]]:
+    """tv-feedback TF8.1: show-level prompts (tv, season 0) and quiet signals per Chicago week."""
+    oldest = starts[-1]
+    rows = {st: {"label": _label(st), "sent": 0, "answered": 0, "dropped": 0, "abandoned": 0, "withdrawn": 0,
+                 "finished": 0, "days": []} for st in starts}
+
+    def bucket(ts: float | None) -> dict[str, Any] | None:
+        return rows.get(week_start(ts)) if ts is not None and ts >= oldest else None
+
+    launch = kv_get(db.conn, TV_LAUNCH_KEY)
+    launch_at = float(launch) if launch else None
+    answered = {r[0] for r in db.conn.execute("SELECT DISTINCT ref_id FROM feedback WHERE source = 'dm'")}
+    for p in db.conn.execute(
+            "SELECT p.id, p.status, p.sent_at, p.due_at, sp.first_at FROM prompt p LEFT JOIN show_progress sp"
+            " ON sp.plex_user_id = p.plex_user_id AND sp.tmdb_id = p.tmdb_id"
+            " WHERE p.media_type = 'tv' AND p.season = 0 AND p.status IN ('sending', 'sent', 'expired', 'undeliverable')"):
+        at = p["sent_at"] if p["sent_at"] is not None else p["due_at"]
+        if (b := bucket(at)) is None:
+            continue
+        b["sent"] += 1
+        delivered = p["status"] in ("sent", "expired") and p["sent_at"] is not None   # as the main table
+        b["answered"] += int(delivered and p["id"] in answered)
+        # T-S2: first episode to prompt, only for viewers who started after go-live (resumed shows would skew it)
+        if p["first_at"] is not None and launch_at is not None and p["first_at"] >= launch_at:
+            b["days"].append((at - p["first_at"]) / 86400)
+    for w in db.conn.execute("SELECT finished_at FROM watch_event WHERE media_type = 'tv' AND season = 0"
+                             " AND state = 'dropped' AND finished_at >= ?", (oldest,)):
+        if (b := bucket(w[0])) is not None:
+            b["dropped"] += 1
+    for q in db.conn.execute("SELECT kind, origin, at, recorded_at, withdrawn_at FROM quiet_signal"
+                             " WHERE recorded_at >= ? OR at >= ?", (oldest, oldest)):
+        if q["kind"] == "abandoned" and (b := bucket(q["recorded_at"])) is not None:
+            b["abandoned"] += 1
+            b["withdrawn"] += int(q["withdrawn_at"] is not None)
+        elif q["kind"] == "finished_season" and q["origin"] == "live" and (b := bucket(q["at"])) is not None:
+            b["finished"] += 1
+    out = []
+    for st in starts:
+        r = rows[st]
+        days = r.pop("days")
+        r["median_days"] = round(statistics.median(days), 1) if days else None
+        out.append(r)
+    return out
+
+
+def quiet_list(db: DB, since: float) -> dict[str, Any]:
+    """The owner's "Quiet signals (not answers)" list (TF8.2): signals recorded live in the last 30 days, with
+    viewer names. The switch-over copies of old season finishes aren't new and stay off it (each pick's
+    page lists them with their real dates). A list cut at QUIET_LIST_MAX says how many more there are."""
+    rows = quiet_rows(db.conn, since=since, live_only=True, limit=QUIET_LIST_MAX)
+    more = 0
+    if len(rows) > QUIET_LIST_MAX:
+        rows = rows[:QUIET_LIST_MAX]
+        more = db.conn.execute("SELECT COUNT(*) FROM quiet_signal WHERE recorded_at >= ? AND origin = 'live'",
+                               (since,)).fetchone()[0] - QUIET_LIST_MAX
+    names = display_names(db) if rows else {}
+    return {"quiet_more": more, "quiet_signals": [{
+        "when": dt.datetime.fromtimestamp(r["recorded_at"], TZ).strftime("%a %d %b"),
+        "viewer": names.get(r["plex_user_id"], "a Plex account (name unknown)"),
+        "title": show_title(db, r["tmdb_id"], r["title"]),
+        "kind": "abandoned" if r["kind"] == "abandoned" else f"finished season {r['season']}",
+        "detail": (f"{r['episodes']} of {r['threshold']} episodes" if r["kind"] == "abandoned"
+                   and r["episodes"] is not None else ""),
+        "withdrawn": r["withdrawn_at"] is not None, "kids": bool(r["kids"])} for r in rows]}
+
+
+def show_title(db: DB, tmdb_id: int, recorded: str | None) -> str:
+    """The show's title: as recorded at first sight, else the TMDB cache (never a fetch), else a placeholder."""
+    if recorded:
+        return recorded
+    try:
+        name = (cached_details(db, "tv", tmdb_id) or {}).get("name")
+    except (ValueError, TypeError, AttributeError):   # a malformed cache body mustn't break the page
+        name = None
+    return name if isinstance(name, str) and name else "a show (title not recorded)"

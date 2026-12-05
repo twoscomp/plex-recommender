@@ -875,3 +875,71 @@ def test_t4_untitled_neighbour_and_unscored_runner_up(tmp_path):
     assert "Next: unknown title" in page and "None" not in page.split("<h1>")[0]
     runners = page.split("Runners-up", 1)[1].split("</ol>", 1)[0]
     assert "(not scored)" in runners                               # the runner-up's own score line
+
+
+def test_pick_page_quiet_signals_separate(tmp_path):
+    """tv-feedback TF8.2: quiet signals listed apart from answers, owner-only, and never in `explain()`'s dict."""
+    d = DB(tmp_path / "engine.db")
+    run = d.start_run("run")
+    rid = add_rec(d, run, "tv", 300, "Invented Show", "imported", imported_days=5)
+    d.conn.execute("UPDATE recommendation SET media_type = 'tv' WHERE id = ?", (rid,))
+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, source) VALUES (5, 'Sam', 'seerr'), (6, 'Kai', 'seerr')")
+    now = time.time()
+    d.conn.execute("INSERT INTO quiet_signal (plex_user_id, media_type, tmdb_id, kind, season, at, recorded_at, origin)"
+                   " VALUES (5, 'tv', 300, 'finished_season', 1, ?, ?, 'live'), (6, 'tv', 300, 'abandoned', 1, ?, ?, 'live'),"
+                   " (6, 'tv', 301, 'abandoned', 1, ?, ?, 'live')", (now,) * 6)
+    d.conn.commit()
+    ctx = why_context(d, rec_id=rid)
+    assert sorted(q["viewer"] for q in ctx["quiet_signals"]) == ["Kai", "Sam"]          # show 301 isn't this pick
+    with_rows = json.dumps(ctx["x"], default=str, sort_keys=True)
+    d.conn.execute("DELETE FROM quiet_signal")
+    d.conn.commit()
+    assert json.dumps(why_context(d, rec_id=rid)["x"], default=str, sort_keys=True) == with_rows   # explain() unaffected
+    d.conn.execute("INSERT INTO quiet_signal (plex_user_id, media_type, tmdb_id, kind, season, at, recorded_at, origin)"
+                   " VALUES (5, 'tv', 300, 'finished_season', 1, ?, ?, 'live'), (6, 'tv', 300, 'abandoned', 1, ?, ?, 'live')",
+                   (now,) * 4)
+    d.conn.commit()
+    _, c = client_for(tmp_path, d)
+    page = c.get(f"/picks/{rid}").text
+    assert "Quiet signals (not answers)" in page and "<strong>Sam</strong>: finished season 1" in page
+    assert "<strong>Kai</strong>: abandoned" in page
+
+
+def test_movie_pick_page_has_no_quiet_section(tmp_path):
+    d = DB(tmp_path / "engine.db")
+    run = d.start_run("run")
+    rid = add_rec(d, run, "movie", 300, "Invented Movie", "imported", imported_days=5)
+    d.conn.commit()
+    _, c = client_for(tmp_path, d)
+    assert "Quiet signals" not in c.get(f"/picks/{rid}").text
+
+
+def test_pick_page_quiet_html_escaped_and_empty(tmp_path):
+    d = DB(tmp_path / "engine.db")
+    run = d.start_run("run")
+    rid = add_rec(d, run, "tv", 300, "Invented Show", "imported", imported_days=5)
+    d.conn.execute("UPDATE recommendation SET media_type = 'tv' WHERE id = ?", (rid,))
+    d.conn.commit()
+    _, c = client_for(tmp_path, d)
+    assert "Quiet signals" not in c.get(f"/picks/{rid}").text           # tv pick, no signals: section hidden
+    d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, source) VALUES (5, '<b>Sam</b>', 'seerr')")
+    now = time.time()
+    d.conn.execute("INSERT INTO quiet_signal (plex_user_id, media_type, tmdb_id, kind, season, at, recorded_at, origin)"
+                   " VALUES (5, 'tv', 300, 'abandoned', 1, ?, ?, 'live')", (now, now))
+    d.conn.commit()
+    page = c.get(f"/picks/{rid}").text
+    assert "<b>Sam</b>" not in page and "&lt;b&gt;Sam&lt;/b&gt;" in page
+
+
+
+def test_pick_page_no_raw_plex_ids(tmp_path):
+    d = DB(tmp_path / "engine.db")
+    run = d.start_run("run")
+    rid = add_rec(d, run, "tv", 300, "Invented Show", "imported", imported_days=5)
+    d.conn.execute("UPDATE recommendation SET media_type = 'tv' WHERE id = ?", (rid,))
+    d.conn.execute("INSERT INTO quiet_signal (plex_user_id, media_type, tmdb_id, kind, season, at, recorded_at, origin)"
+                   " VALUES (424242, 'tv', 300, 'finished_season', 1, 1, 1, 'live')")
+    d.conn.commit()
+    _, c = client_for(tmp_path, d)
+    page = c.get(f"/picks/{rid}").text
+    assert "424242" not in page and "name unknown" in page

@@ -23,6 +23,8 @@ from ..db import DB
 from ..explain import SOURCE_WORDS, explain
 from ..explainer.facts import what_it_is
 from ..feedback.schedule import TZ
+from ..feedback.shows_store import quiet_rows
+from ..lineage import display_names
 
 LIBRARIES = {"movie": "Movies", "tv": "TV", "anime_tv": "Anime", "anime_movie": "Anime Movies"}
 STATUSES = ("added", "imported", "converted", "not_converted", "failed_download")
@@ -100,7 +102,21 @@ def why_context(db: DB, *, rec_id: int | None = None, run_id: int | None = None,
     return {"x": d, "not_live": d["run_kind"] in NOT_LIVE_KINDS,
             "library": LIBRARIES.get(d["lane"], d["lane"]),
             "tmdb": what_it_is(db, d["media_type"], d["tmdb_id"]),      # "From TMDB": cache only, never a fetch
-            "nav": neighbours(db, d)}
+            "nav": neighbours(db, d),
+            "quiet_signals": pick_quiet(db, d["media_type"], d["tmdb_id"])}   # owner-only, not in `explain`
+
+
+def pick_quiet(db: DB, media_type: str | None, tmdb_id: int | None) -> list[dict[str, Any]]:
+    """tv-feedback TF8.2: this title's quiet signals, listed apart from answers. Kept out of `explain()`'s
+    dict on purpose, so nothing built from it (the explainer's facts, reason lines) can carry them."""
+    if media_type != "tv" or tmdb_id is None:
+        return []
+    rows = quiet_rows(db.conn, media_type="tv", tmdb_id=tmdb_id)[:200]
+    names = display_names(db) if rows else {}
+    return [{"viewer": names.get(r["plex_user_id"], "a Plex account (name unknown)"),
+             "kind": "abandoned" + (" (came back)" if r["withdrawn_at"] else "") if r["kind"] == "abandoned"
+             else f"finished season {r['season']}",
+             "when": dt.datetime.fromtimestamp(r["at"], TZ).strftime("%a %d %b %Y")} for r in rows]
 
 
 def neighbours(db: DB, d: dict[str, Any]) -> dict[str, Any] | None:

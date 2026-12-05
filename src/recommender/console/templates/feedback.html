@@ -23,6 +23,34 @@
   </tbody>
 </table></div>
 
+<h2>TV and anime show prompts by week</h2>
+<p class="muted">Shows are asked about once, after the viewer's 3rd episode (2nd for a season of 6 or fewer). Sent counts every DM claimed, as in the table above. Answered counts delivered ones. Dropped = no DM (not linked, DMs off, limits, too old, or an older prompt for the show); it still counts as the show's one ask. Abandoned = stopped before the threshold with no episode for 21 days from when the next one aired (no DM). Seasons finished counts finales watched after go-live (no DM). Days to ask = median days from first episode to the DM, for viewers who started the show after go-live.</p>
+<div class="cols"><table>
+  <thead><tr><th>Week</th><th>Sent</th><th>Answered</th><th>Dropped</th><th>Abandoned</th><th>Seasons finished</th><th>Days to ask</th></tr></thead>
+  <tbody>
+  {% for w in show_weeks %}
+    <tr><td>{{ w.label }}</td><td>{{ w.sent }}</td><td>{{ w.answered }}</td><td>{{ w.dropped }}</td>
+      <td>{{ w.abandoned }}{% if w.withdrawn %} ({{ w.withdrawn }} withdrawn){% endif %}</td><td>{{ w.finished }}</td>
+      <td>{% if w.median_days is not none %}{{ w.median_days }}{% else %}<span class="muted">none</span>{% endif %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+
+<h2>Quiet signals (not answers)</h2>
+<p class="muted">What viewers did without being asked, recorded in the last {{ quiet_days }} days: shows abandoned before the threshold, and seasons finished. Season finishes from before go-live are on each pick's page instead. Owner-only: never shown in Discord. They don't affect picks until feedback multipliers ship.</p>
+{% if not quiet_signals %}<p>None in the last {{ quiet_days }} days.</p>{% else %}
+<table>
+  <thead><tr><th>Recorded</th><th>Viewer</th><th>Show</th><th>Signal</th><th>Notes</th></tr></thead>
+  <tbody>
+  {% for q in quiet_signals %}
+    <tr><td>{{ q.when }}</td><td>{{ q.viewer }}</td><td>{{ q.title }}</td><td>{{ q.kind }}</td>
+      <td>{{ q.detail }}{% if q.withdrawn %} · withdrawn (came back){% endif %}{% if q.kids %} · kids title{% endif %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if quiet_more %}<p class="muted">… and {{ quiet_more }} more not shown.</p>{% endif %}
+{% endif %}
+
 <h2>Weekly digests</h2>
 {% if not digests %}<p>No digests in these weeks.</p>{% endif %}
 {% for d in digests %}

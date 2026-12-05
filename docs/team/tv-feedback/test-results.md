@@ -98,3 +98,40 @@ Untested criteria: none known.
 
 (Full-suite result appended below.) New tests: `test_candidate_without_usable_plex_key_is_skipped` (replaces the tester's fail-open test, per review finding 2), `test_gone_shows_cost_no_tmdb_call`, `test_plex_check_failure_fails_the_pass_even_with_waiting_rows`, `test_not_abandoned_after_finishing_a_season`, `test_not_abandoned_if_caught_up_known_season`, `test_quiet_inputs_abandoned_dropped_when_a_season_was_finished`, `test_once_per_show_drop_is_counted`; the guard test also asserts there's no prompt row for the drop.
 `uv run pytest -q`: 3416 passed, 1 xfailed (the tree also holds the T9 console-page code, gated next).
+
+## T9 (owner console pages)
+
+Task: T9    Date: 2026-12-05    Result: PASS
+Suite: 3423 passed, 1 xfailed (pre-existing), 0 failed  (command: uv run pytest -q, about 4m30s)
+
+Named tests in tasks.md: all present. `test_feedback_week_show_columns`, `test_median_first_episode_to_prompt_post_launch_only`, `test_quiet_list_labelled_not_answers`, `test_pages_no_raw_ids` (tests/test_feedback_views.py); `test_pick_page_quiet_signals_separate` (tests/test_web_picks.py); `test_quiet_signals_never_reach_discord` (tests/test_shows_store.py) is a static source check (Discord-side modules never mention `quiet_signal`, `quiet_rows` or `quiet_inputs`), an equivalent of the "renders identical with and without rows" wording, not a behavioural render comparison.
+
+New tests (tests/test_feedback_views.py unless noted)
+- test_show_weeks_dst_boundaries - fall-back (Sun 1 Nov 2026) and spring-forward (Sun 8 Mar 2026): late Sunday and early Monday fall into different weeks, labels stay distinct Mondays.
+- test_show_prompt_without_show_progress_row - LEFT JOIN miss: counted as sent, no median, no crash.
+- test_tv_launch_key_missing_still_counts - no `tv_feedback_launch_at`: no median, page still 200.
+- test_empty_db_show_sections - 8 zero weeks, "None in the last 30 days.".
+- test_quiet_list_html_in_title_and_name_is_escaped - script/img tags in viewer name and show title are escaped.
+- test_quiet_list_limit_200_newest_first - 230 signals: 200 shown, newest first, page renders.
+- tests/test_web_picks.py::test_pick_page_quiet_html_escaped_and_empty - TV pick with no signals hides the section; HTML in viewer name is escaped on the pick page.
+
+Failures: none. No xfail added; no source bugs found.
+
+Notes (not bugs): `quiet_rows`' title subquery matches `show_progress` on tmdb_id only (no viewer filter, any viewer's title; fine since titles are per show). The 200-row limit is silent (no "showing newest 200" note on the page).
+
+Untested criteria: the behavioural "Discord renders identical with and without quiet rows" is covered only by the static check.
+
+## T9 re-check after review fixes (main session, 2026-12-05)
+
+`uv run pytest -q`: 3429 passed, 1 xfailed (pre-existing). New tests:
+- `test_quiet_list_title_falls_back_to_tmdb_cache_and_prefers_own_row`
+- `test_switchover_rows_stay_off_the_30_day_list`
+- `test_finished_bucketed_by_play_time_not_recorded_time`
+- `test_show_table_ignores_old_season_prompts_and_events`
+- `test_show_answered_counts_delivered_only`
+- `test_pick_page_no_raw_plex_ids`
+
+Changed tests:
+- the limit test asserts "and 30 more not shown";
+- the pick-page test compares `explain()` with and without quiet rows;
+- the static privacy guard names the console helpers, covers lineage/score/pipeline/profile and fails on empty globs.
