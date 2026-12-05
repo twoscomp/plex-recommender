@@ -1,1128 +1,1021 @@
-diff --git a/src/recommender/clients/tautulli.py b/src/recommender/clients/tautulli.py
-index 1e48b67..f88dddf 100644
---- a/src/recommender/clients/tautulli.py
-+++ b/src/recommender/clients/tautulli.py
-@@ -39,3 +39,20 @@ class Tautulli(BaseClient):
-             start += page
-             if start >= data["recordsFiltered"] or not data["data"]:
-                 return rows
-+
-+    def show_history(self, user_id: int, grandparent_rating_key: str, page: int = 1000) -> list[dict]:
-+        """Every ended session (partial ones included: check `watched_status`) of one show by one Plex
-+        account, ungrouped, newest first. Used once per (person, show) pair the first time the console
-+        sees it (tv-feedback). Rows are re-checked against the filter, so a Tautulli that ignored it can't
-+        attribute someone's whole history to one show."""
-+        rows, start = [], 0
-+        key, uid = str(grandparent_rating_key), int(user_id)
-+        while True:
-+            data = self.cmd("get_history", user_id=int(user_id), grandparent_rating_key=str(grandparent_rating_key),
-+                            grouping=0, include_activity=0, length=page, start=start,
-+                            order_column="date", order_dir="desc")
-+            rows += data["data"]
-+            start += page
-+            if start >= data["recordsFiltered"] or not data["data"]:
-+                return [r for r in rows if str(r.get("grandparent_rating_key")) == key
-+                        and str(r.get("user_id")) == str(uid)]
-diff --git a/src/recommender/db.py b/src/recommender/db.py
-index cfca923..c8e07cd 100644
---- a/src/recommender/db.py
-+++ b/src/recommender/db.py
-@@ -441,6 +441,56 @@ SCHEMA = [
-     CREATE UNIQUE INDEX ask_request_once ON ask_request (confirm_id, media_type, tmdb_id);
-     CREATE INDEX ask_request_at ON ask_request (at);
-     """,
-+    # v8: tv-feedback (console; additive). v7 is frozen from the discord-ask deploy (1458878).
-+    # watch_event / prompt rows with media_type 'tv' and season 0 are the show-level prompt.
-+    """
-+    CREATE TABLE episode_watch (                -- distinct counted episodes per person per show
-+        plex_user_id    INT  NOT NULL,
-+        tmdb_id         INT  NOT NULL,          -- the show
-+        season          INT  NOT NULL,          -- regular seasons only (> 0)
-+        episode         INT  NOT NULL,
-+        watched_at      REAL NOT NULL,          -- the earliest counted play's `stopped`
-+        tautulli_row_id INT,
-+        PRIMARY KEY (plex_user_id, tmdb_id, season, episode)
-+    );
-+    CREATE TABLE show_progress (                -- one row per person per show, from their first counted episode
-+        plex_user_id    INT  NOT NULL,
-+        tmdb_id         INT  NOT NULL,
-+        plex_key        TEXT,                   -- latest grandparent_rating_key seen (left-the-server check)
-+        title           TEXT,                   -- TMDB name at first sight, for the console
-+        start_season    INT  NOT NULL,          -- fixed at first sight
-+        threshold       INT  NOT NULL,          -- fixed at first sight
-+        episodes        INT  NOT NULL,          -- = COUNT(episode_watch) for the pair
-+        start_episodes  INT  NOT NULL,          -- of those, in start_season
-+        first_at        REAL NOT NULL,
-+        last_at         REAL NOT NULL,          -- latest counted episode
-+        live_at         REAL,                   -- first counted episode at/after go-live; NULL = none
-+        reached_at      REAL,                   -- the episode that reached the threshold (after go-live)
-+        state           TEXT NOT NULL,          -- watching | reached | past_at_launch | abandoned
-+        rec_id          INT,                    -- recommendation.id if the show was a pick
-+        kids            INT  NOT NULL DEFAULT 0,
-+        PRIMARY KEY (plex_user_id, tmdb_id)
-+    );
-+    CREATE INDEX show_progress_state ON show_progress (state, last_at);
-+    CREATE TABLE quiet_signal (                 -- owner-only; never in Discord, Plex or reason text
-+        id              INTEGER PRIMARY KEY,
-+        plex_user_id    INT  NOT NULL,
-+        media_type      TEXT NOT NULL,          -- 'tv'
-+        tmdb_id         INT  NOT NULL,
-+        kind            TEXT NOT NULL,          -- abandoned | finished_season
-+        season          INT  NOT NULL,          -- finished_season: that season; abandoned: the starting season
-+        at              REAL NOT NULL,          -- finished: the finishing episode; abandoned: last counted episode
-+        recorded_at     REAL NOT NULL,
-+        episodes        INT,                    -- abandoned: count and threshold at the time
-+        threshold       INT,
-+        rec_id          INT,
-+        kids            INT  NOT NULL DEFAULT 0,  -- informational; scoring applies the current labels
-+        origin          TEXT NOT NULL,          -- live | switchover
-+        withdrawn_at    REAL                    -- abandoned only: the viewer came back and reached the threshold
-+    );
-+    CREATE UNIQUE INDEX quiet_signal_once ON quiet_signal (plex_user_id, media_type, tmdb_id, kind, season);
-+    CREATE INDEX quiet_signal_recorded ON quiet_signal (recorded_at);
-+    """,
- ]
- 
- 
 diff --git a/src/recommender/feedback/shows.py b/src/recommender/feedback/shows.py
-new file mode 100644
-index 0000000..2a80951
---- /dev/null
+index 2a80951..5abb69f 100644
+--- a/src/recommender/feedback/shows.py
 +++ b/src/recommender/feedback/shows.py
-@@ -0,0 +1,140 @@
-+"""Pure rules for TV/anime post-watch feedback (tv-feedback spec TF1-TF3). No DB, clock or network.
-+
-+- The **episode count** for a person and a show is the number of distinct regular-season episodes
-+  they've watched (TF1.1). Their **starting season** is the season of their earliest counted episode.
-+- The **threshold** is 3 episodes, or 2 if the starting season has 6 or fewer. If the starting season
-+  is still airing and fewer than that have aired, it's the number aired, never below 2 (TF1.2). It's
-+  fixed when the pair is first seen.
-+- A pair is **abandoned** when the count is 1 to threshold-1 and the abandon clock has run 21 days
-+  (TF3.1). The clock (owner decision 3, 2026-12-05) starts at the later of the last counted episode
-+  and the air date of the first starting-season episode the viewer hasn't watched. If that episode
-+  hasn't aired (or has no air date), the viewer is caught up or in a break: no clock, no signal (TF3.2).
-+"""
-+
-+from __future__ import annotations
-+
-+import datetime as dt
-+from dataclasses import dataclass
-+from typing import Any, Iterable
-+from zoneinfo import ZoneInfo
-+
-+BASE_THRESHOLD = 3
-+SHORT_SEASON_MAX = 6
-+SHORT_THRESHOLD = 2
-+MIN_THRESHOLD = 2
-+ABANDON_DAYS = 21
-+ASK_AFTER_COMEBACK = True      # open question 3: a viewer back after abandoning is asked at the threshold
-+TZ = ZoneInfo("America/Chicago")
-+
-+
-+def _season_count(details: dict[str, Any], season: int) -> int | None:
-+    for s in details.get("seasons") or []:
-+        if s.get("season_number") == season:
-+            return s.get("episode_count")
-+    return None
-+
-+
-+def aired_in_season(details: dict[str, Any], season: int) -> int | None:
-+    """Episodes of `season` aired so far, from TMDB TV details; None if TMDB doesn't know the season.
-+    `episode_count` can include announced, unaired episodes, so the airing season uses
-+    `last_episode_to_air`."""
-+    last = details.get("last_episode_to_air") or {}
-+    last_season = last.get("season_number")
-+    if not isinstance(last_season, int) or last_season <= 0:   # unknown, or a special aired last
-+        return _season_count(details, season)
-+    if season == last_season:
-+        return last.get("episode_number")
-+    if season > last_season:
-+        return 0
-+    return _season_count(details, season)
-+
-+
-+def threshold(details: dict[str, Any], start_season: int) -> int:
-+    """TF1.2. A season TMDB doesn't know (numbering mismatch) gets the base threshold."""
-+    count = _season_count(details, start_season)
-+    if not count:
-+        return BASE_THRESHOLD
-+    t = SHORT_THRESHOLD if count <= SHORT_SEASON_MAX else BASE_THRESHOLD
-+    aired = aired_in_season(details, start_season)
-+    if aired is not None and aired < t:
-+        t = aired
-+    return max(t, MIN_THRESHOLD)
-+
-+
-+def caught_up(details: dict[str, Any], start_season: int, watched_in_start: int) -> bool:
-+    """Has the viewer watched every aired episode of the starting season? False if TMDB doesn't know it."""
-+    aired = aired_in_season(details, start_season)
-+    return bool(aired) and watched_in_start >= aired
-+
-+
-+def start_season_of(episodes: Iterable[tuple[int, int, float]]) -> int | None:
-+    """(season, episode, watched_at) rows -> the season of the earliest counted one (ties: lowest season)."""
-+    best = None
-+    for season, episode, at in episodes:
-+        if season <= 0:
-+            continue
-+        key = (at, season, episode)
-+        if best is None or key < best:
-+            best = key
-+    return best[1] if best else None
-+
-+
-+def _day_start(date_str: str) -> float | None:
-+    try:
-+        d = dt.date.fromisoformat(date_str)
-+    except (TypeError, ValueError):
-+        return None
-+    return dt.datetime(d.year, d.month, d.day, tzinfo=TZ).timestamp()
-+
-+
-+def abandon_clock(last_at: float, season_episodes: list[dict[str, Any]] | None, watched: set[int],
-+                  now: float) -> float | None:
-+    """When the 21 days start, or None if no clock runs (caught up, or the next episode hasn't aired).
-+
-+    `season_episodes` is TMDB's starting-season episode list (`episode_number`, `air_date`); None means
-+    TMDB doesn't know the season, and the clock falls back to `last_at` (the literal rule). In that case
-+    the caller must still skip a viewer who is `caught_up` per the TV details (plan §2.5 step 2)."""
-+    if season_episodes is None:
-+        return last_at
-+    numbered = [e for e in season_episodes
-+                if isinstance(e.get("episode_number"), int) and e["episode_number"] > 0]
-+    pending = sorted((e for e in numbered if e["episode_number"] not in watched),
-+                     key=lambda e: e["episode_number"])
-+    if not pending:
-+        return None
-+    aired = _day_start(pending[0].get("air_date") or "")
-+    if aired is None or aired > now:
-+        return None
-+    return max(last_at, aired)
-+
-+
-+@dataclass(frozen=True)
-+class Step:
-+    state: str            # the pair's new state
-+    prompt: bool = False  # write the show's season-0 watch_event (if not blocked)
-+    withdraw: bool = False  # withdraw the pair's abandoned signal
-+
-+
-+def progress_step(*, state: str | None, episodes: int, threshold: int, live: bool,
-+                  pre_launch_episodes: int = 0, ask_after_comeback: bool = ASK_AFTER_COMEBACK) -> Step:
-+    """What a counted episode does to a pair (plan §2.3 steps 2 and 4).
-+
-+    `state` is the pair's state before this episode (None: first sight), `episodes` the count including
-+    it, `live` whether this episode was played at/after go-live, and `pre_launch_episodes` how many of
-+    the pair's episodes were played before go-live (first sight only)."""
-+    if state is None:
-+        if pre_launch_episodes >= threshold:
-+            return Step("past_at_launch")              # TF1.5: never asked about this show
-+        state = "watching"
-+    if state in ("watching", "abandoned") and live and episodes >= threshold:
-+        if state == "abandoned":                       # TF3.4: came back
-+            return Step("reached", prompt=ask_after_comeback, withdraw=True)
-+        return Step("reached", prompt=True)
-+    return Step(state)
-+
-+
-+def abandon_due(*, episodes: int, threshold: int, live: bool, clock_start: float | None, now: float) -> bool:
-+    """TF3.1/TF3.5: below threshold, watched after go-live, and 21 days since the clock started."""
-+    if not live or not (1 <= episodes < threshold) or clock_start is None:
-+        return False
-+    return now >= clock_start + ABANDON_DAYS * 86400
+@@ -121,10 +121,10 @@ def progress_step(*, state: str | None, episodes: int, threshold: int, live: boo
+ 
+     `state` is the pair's state before this episode (None: first sight), `episodes` the count including
+     it, `live` whether this episode was played at/after go-live, and `pre_launch_episodes` how many of
+-    the pair's episodes were played before go-live (first sight only)."""
++    the pair's counted episodes were played before go-live (a late pre-launch row can raise it)."""
++    if state in (None, "watching") and pre_launch_episodes >= threshold:
++        return Step("past_at_launch")                  # TF1.5: past the threshold at go-live, never asked
+     if state is None:
+-        if pre_launch_episodes >= threshold:
+-            return Step("past_at_launch")              # TF1.5: never asked about this show
+         state = "watching"
+     if state in ("watching", "abandoned") and live and episodes >= threshold:
+         if state == "abandoned":                       # TF3.4: came back
 diff --git a/src/recommender/feedback/shows_store.py b/src/recommender/feedback/shows_store.py
-new file mode 100644
-index 0000000..1553262
---- /dev/null
+index 1553262..13691cb 100644
+--- a/src/recommender/feedback/shows_store.py
 +++ b/src/recommender/feedback/shows_store.py
-@@ -0,0 +1,171 @@
-+"""Storage for TV/anime episode progress and quiet signals (tv-feedback, schema v8).
+@@ -103,15 +103,18 @@ def set_state(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, state:
+                         (state, reached_at, plex_user_id, tmdb_id, expect)).rowcount == 1
+ 
+ 
+-def mark_reached(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, at: float) -> bool:
++def mark_reached(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, at: float) -> str | None:
+     """The pair reached its threshold at `at` (poller). Accepts `watching` or `abandoned`, whatever the
+-    abandoned pass did meanwhile, and always withdraws an abandoned signal (idempotent). True if moved."""
+-    moved = conn.execute("UPDATE show_progress SET state = 'reached', reached_at = ?"
+-                         " WHERE plex_user_id = ? AND tmdb_id = ? AND state IN ('watching', 'abandoned')",
+-                         (at, plex_user_id, tmdb_id)).rowcount == 1
+-    if moved:
+-        withdraw_abandoned(conn, plex_user_id, tmdb_id, at)
+-    return moved
++    abandoned pass did meanwhile, and withdraws an abandoned signal. Returns the state it moved from
++    (so the caller applies the comeback rule to the state actually found), or None if it didn't move."""
++    row = conn.execute("SELECT state FROM show_progress WHERE plex_user_id = ? AND tmdb_id = ?"
++                       " AND state IN ('watching', 'abandoned')", (plex_user_id, tmdb_id)).fetchone()
++    if row is None:
++        return None
++    conn.execute("UPDATE show_progress SET state = 'reached', reached_at = ? WHERE plex_user_id = ? AND tmdb_id = ?",
++                 (at, plex_user_id, tmdb_id))
++    withdraw_abandoned(conn, plex_user_id, tmdb_id, at)
++    return row["state"]
+ 
+ 
+ def mark_abandoned(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, *, expect_last_at: float,
+@@ -169,3 +172,4 @@ def show_prompt_blocked(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: in
+     state: the show's one prompt is used (TF2.1, TF7.1, TF7.2)."""
+     q = "SELECT 1 FROM {} WHERE plex_user_id = ? AND media_type = 'tv' AND tmdb_id = ? LIMIT 1"
+     return any(conn.execute(q.format(t), (plex_user_id, tmdb_id)).fetchone() for t in ("prompt", "watch_event"))
 +
-+Write helpers take a connection and never commit: call them inside `FeedbackStore.write_now`, with
-+the rest of the pass's writes, so a busy database can't leave half a pass behind.
+diff --git a/src/recommender/feedback/watch.py b/src/recommender/feedback/watch.py
+index 873e25d..a43b5af 100644
+--- a/src/recommender/feedback/watch.py
++++ b/src/recommender/feedback/watch.py
+@@ -1,13 +1,22 @@
+-"""Finished movies and seasons, from Tautulli, as `watch_event` rows (M5.1, M5.2, M5.4).
++"""Finished movies, and TV/anime episode progress, from Tautulli (M5.1, M5.2, M5.4; tv-feedback TF1-TF4, TF7).
+ 
+ Every 10 minutes the console reads recent Tautulli history (the last 2 days, so a long session
+ that's written late is still seen) and takes the rows past its `row_id` cursor:
+ 
+-- a movie counts when Tautulli marks it watched (`watched_status` 1, the Activity Feed's threshold);
+-- a TV/anime episode counts when it's watched and it's the season's last episode, or the last aired
+-  one if the season is still airing (TMDB, at most a day old). Specials (season 0) don't count;
+-- only finishes after the launch time (`kv` dm_launch_at, set on the first pass): no backfill;
+-- one event per person per movie or season, ever (`watch_event`'s key);
++- a movie counts when Tautulli marks it watched (`watched_status` 1, the Activity Feed's threshold),
++  only after the launch time (`kv` dm_launch_at, set on the first pass: no backfill), once per person
++  per movie, ever (`watch_event`'s key);
++- a TV/anime episode counts when it's watched (specials, live TV and partial plays don't). Each counted
++  episode goes to `episode_watch`, and the person's `show_progress` for that show is recomputed. The
++  first time a (person, show) pair is seen, one Tautulli call reads their earlier plays of it, so the
++  starting season, the threshold (3, or 2 for a season of 6 or fewer: `shows.threshold`) and the count
++  are right from the start. Plays before go-live (`kv` tv_feedback_launch_at) count toward progress only;
++- reaching the threshold after go-live writes the show's one prompt event: a `watch_event` with
++  season 0, unless the person already has any prompt or event for that show (`show_prompt_blocked`).
++  A viewer already past the threshold at go-live is never asked (`past_at_launch`);
++- finishing a season (its final episode, or its last aired one if still airing) after go-live writes a
++  "finished a season" `quiet_signal` (owner-only), not a DM. On the first pass of this code, earlier
++  season finishes are copied into `quiet_signal` (`switchover_copy`);
+ - titles labelled `maintainerr_keep_kids` are recorded as kids and never prompted. They're matched
+   by TMDB id and by Plex rating key (so a labelled item without a TMDB Guid still counts). The
+   label list is refreshed every 6 h, and events recorded before a title got its label are
+@@ -39,6 +48,8 @@ from ..clients.tmdb import ConsoleCacheView, Tmdb
+ from ..db import DB
+ from ..collect import YEAR_SUFFIX
+ from ..ids import LEGACY, Resolver, norm_title
++from . import shows
++from . import shows_store as ss
+ from .store import FeedbackStore, kv_get, kv_set, record_watch
+ 
+ log = logging.getLogger(__name__)
+@@ -48,6 +59,7 @@ LOOKBACK_DAYS = 2
+ RESCAN_MARGIN_S = 600
+ CURSOR_KEY = "tautulli_row_cursor"
+ LAUNCH_KEY = "dm_launch_at"
++TV_LAUNCH_KEY = "tv_feedback_launch_at"     # go-live of per-show TV feedback (tv-feedback)
+ MOVIE_ROLES = {"movies", "anime_movies"}
+ 
+ 
+@@ -63,11 +75,17 @@ class PollReport:
+     errors: int = 0
+     reflagged: int = 0
+     cursor: int = 0
++    episodes: int = 0          # counted TV/anime episode rows looked at
++    new_pairs: int = 0         # (person, show) pairs seen for the first time (one Tautulli lookup each)
++    season_finishes: int = 0   # finished-a-season signals recorded
++    show_prompts: int = 0      # show-level prompt events recorded
+ 
+     def summary(self) -> str:
+         return (f"{self.new_rows} new history rows: {self.finishes} finishes, {self.recorded} recorded "
+                 f"({self.kids} kids), {self.unresolved} unresolved, {self.before_launch} before launch, "
+-                f"{self.errors} skipped on errors, {self.reflagged} re-flagged as kids")
++                f"{self.errors} skipped on errors, {self.reflagged} re-flagged as kids; "
++                f"{self.episodes} episodes, {self.new_pairs} new viewer-show pairs, "
++                f"{self.season_finishes} season finishes, {self.show_prompts} show prompts")
+ 
+ 
+ def season_finished(details: dict[str, Any], season: int, episode: int) -> bool:
+@@ -125,6 +143,65 @@ def _transient(e: BaseException) -> bool:
+ 
+ REFLAG = ("UPDATE watch_event SET kids = 1, state = 'ineligible'"
+           " WHERE state = 'new' AND media_type = ? AND tmdb_id = ?")
++REFLAG_PROGRESS = "UPDATE show_progress SET kids = 1 WHERE kids = 0 AND 'tv' = ? AND tmdb_id = ?"
++REFLAG_QUIET = "UPDATE quiet_signal SET kids = 1 WHERE kids = 0 AND media_type = ? AND tmdb_id = ?"
 +
-+- `episode_watch`: one row per person, show, season and episode; a rewatch or a rescanned Tautulli
-+  row is ignored (`add_episodes`).
-+- `show_progress`: one row per person per show. The starting season and the threshold are fixed when
-+  the row is created; the counts are always recomputed from `episode_watch` (`upsert_progress`), so
-+  retries and rescans can't drift.
-+- `quiet_signal`: owner-only "finished a season" and "abandoned" rows. Never shown in Discord, Plex or
-+  reason text. One per person, show, kind and season (`quiet_signal_once`).
-+- A show-level DM prompt is a `watch_event` / `prompt` row with media_type 'tv' and season 0;
-+  `show_prompt_blocked` says whether a person may still get one for a show (once per show, ever,
-+  including any prompt or event left from the old per-season rule).
-+"""
 +
-+from __future__ import annotations
-+
-+import sqlite3
-+from dataclasses import dataclass
-+from typing import Iterable
-+
-+FINISHED = "finished_season"
-+ABANDONED = "abandoned"
-+
-+
-+@dataclass(frozen=True)
-+class Episode:
++@dataclass
++class EpisodeRow:
++    """A counted TV/anime episode play, resolved, with what the write step needs (no network there)."""
++    plex_user_id: int
++    tmdb_id: int
 +    season: int
 +    episode: int
-+    watched_at: float
-+    tautulli_row_id: int | None = None
++    stopped: float
++    row_id: int
++    plex_key: str
++    title: str | None
++    threshold_if_new: dict[str, Any]          # the TMDB details, for the threshold at first sight
++    finished: bool                            # the season's final (or last aired) episode
++    rec_id: int | None
++    kids: bool
++    history: list[ss.Episode] | None = None   # first sight: the pair's earlier plays from Tautulli
 +
 +
-+def add_episodes(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, episodes: Iterable[Episode]) -> int:
-+    """Insert counted episodes; the earliest play of an episode wins. Returns how many were new."""
-+    n = 0
-+    for e in episodes:
-+        if not e.season or e.season <= 0 or not e.episode or e.episode <= 0:   # specials, unmatched items
-+            continue
-+        key = (plex_user_id, tmdb_id, e.season, e.episode)
-+        if conn.execute("INSERT INTO episode_watch (plex_user_id, tmdb_id, season, episode, watched_at,"
-+                        " tautulli_row_id) VALUES (?, ?, ?, ?, ?, ?)"
-+                        " ON CONFLICT (plex_user_id, tmdb_id, season, episode) DO NOTHING",
-+                        (*key, e.watched_at, e.tautulli_row_id)).rowcount == 1:
-+            n += 1
++def apply_episode(c: sqlite3.Connection, e: EpisodeRow, tv_launch: float, now: float, rep: "PollReport") -> None:
++    """The write step for one episode play (inside the pass's `write_now`; plan §2.3 steps 2-5)."""
++    this = ss.Episode(e.season, e.episode, e.stopped, e.row_id)
++    prev = ss.get_progress(c, e.plex_user_id, e.tmdb_id)
++    if prev is None and e.history:
++        ss.add_episodes(c, e.plex_user_id, e.tmdb_id, e.history)
++    # a rewatch counts once and has no live effects (no live_at, no finish signal): only a new episode does
++    new_play = ss.add_episodes(c, e.plex_user_id, e.tmdb_id, [this]) == 1
++    live = e.stopped >= tv_launch and new_play
++    eps = c.execute("SELECT season, episode, watched_at FROM episode_watch WHERE plex_user_id = ? AND tmdb_id = ?",
++                    (e.plex_user_id, e.tmdb_id)).fetchall()
++    pre = sum(1 for r in eps if r[2] < tv_launch)          # after add_episodes: includes this row
++    if prev is None:
++        start = shows.start_season_of((r[0], r[1], r[2]) for r in eps) or e.season
++        threshold = shows.threshold(e.threshold_if_new, start)
++    else:
++        start, threshold = prev["start_season"], prev["threshold"]
++    row = ss.upsert_progress(c, plex_user_id=e.plex_user_id, tmdb_id=e.tmdb_id, start_season=start,
++                             threshold=threshold, plex_key=e.plex_key, title=e.title, rec_id=e.rec_id, kids=e.kids,
++                             live_at=e.stopped if live else None)
++    step = shows.progress_step(state=prev["state"] if prev else None, episodes=row["episodes"],
++                               threshold=row["threshold"], live=live, pre_launch_episodes=pre)
++    if step.state == "past_at_launch" and row["state"] == "watching":
++        ss.set_state(c, e.plex_user_id, e.tmdb_id, "past_at_launch", expect="watching")
++    elif step.state == "reached" and (moved_from := ss.mark_reached(c, e.plex_user_id, e.tmdb_id, e.stopped)):
++        prompt = shows.ASK_AFTER_COMEBACK if moved_from == "abandoned" else step.prompt
++        if prompt and not ss.show_prompt_blocked(c, e.plex_user_id, e.tmdb_id):
++            if record_watch(c, plex_user_id=e.plex_user_id, media_type="tv", tmdb_id=e.tmdb_id, season=0,
++                            finished_at=e.stopped, tautulli_row_id=e.row_id, rec_id=e.rec_id, kids=e.kids,
++                            state="ineligible" if e.kids else "new"):
++                rep.show_prompts += 1
++                rep.recorded += 1
++                rep.kids += int(e.kids)
++    if live and e.finished:
++        if ss.record_quiet(c, plex_user_id=e.plex_user_id, tmdb_id=e.tmdb_id, kind=ss.FINISHED, season=e.season,
++                           at=e.stopped, recorded_at=now, rec_id=e.rec_id, kids=e.kids):
++            rep.season_finishes += 1
+ 
+ 
+ @dataclass
+@@ -226,6 +303,13 @@ class WatchPoller:
+             log.info("watch poller: first run; finishes from now on count (no backfill)")
+         else:
+             launch = float(launch_raw)
++        tv_raw = kv_get(conn, TV_LAUNCH_KEY)
++        if tv_raw is None:               # tv-feedback go-live: old season finishes become quiet signals
++            copied = self.store.write_now(lambda c: (kv_set(c, TV_LAUNCH_KEY, repr(now)), ss.switchover_copy(c, now))[1])
++            tv_launch = now
++            log.info("watch poller: per-show TV feedback live; %d earlier season finishes kept as signals", copied)
 +        else:
-+            conn.execute("UPDATE episode_watch SET watched_at = ?, tautulli_row_id = ? WHERE plex_user_id = ?"
-+                         " AND tmdb_id = ? AND season = ? AND episode = ? AND watched_at > ?",
-+                         (e.watched_at, e.tautulli_row_id, *key, e.watched_at))
-+    return n
-+
-+
-+def watched_episodes(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, season: int) -> set[int]:
-+    return {r[0] for r in conn.execute(
-+        "SELECT episode FROM episode_watch WHERE plex_user_id = ? AND tmdb_id = ? AND season = ?",
-+        (plex_user_id, tmdb_id, season))}
-+
-+
-+def get_progress(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int) -> sqlite3.Row | None:
-+    return conn.execute("SELECT * FROM show_progress WHERE plex_user_id = ? AND tmdb_id = ?",
-+                        (plex_user_id, tmdb_id)).fetchone()
-+
-+
-+def upsert_progress(conn: sqlite3.Connection, *, plex_user_id: int, tmdb_id: int, start_season: int, threshold: int,
-+                    state: str = "watching", plex_key: str | None = None, title: str | None = None,
-+                    rec_id: int | None = None, kids: bool = False, live_at: float | None = None) -> sqlite3.Row:
-+    """Create the pair's row if it's new (start_season, threshold and state are only used then), then
-+    recompute its counts from `episode_watch`. `plex_key` and `rec_id` are refreshed when given; `live_at`
-+    keeps the earliest live play seen. Returns the row. The pair must have at least one episode."""
-+    agg = conn.execute(
-+        "SELECT COUNT(*), MIN(watched_at), MAX(watched_at) FROM episode_watch WHERE plex_user_id = ? AND tmdb_id = ?",
-+        (plex_user_id, tmdb_id)).fetchone()
-+    if not agg[0]:
-+        raise ValueError("upsert_progress: the pair has no counted episodes")
-+    conn.execute(
-+        "INSERT INTO show_progress (plex_user_id, tmdb_id, plex_key, title, start_season, threshold, episodes,"
-+        " start_episodes, first_at, last_at, live_at, state, rec_id, kids)"
-+        " VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)"
-+        " ON CONFLICT (plex_user_id, tmdb_id) DO UPDATE SET"
-+        " plex_key = COALESCE(excluded.plex_key, show_progress.plex_key),"
-+        " title = COALESCE(show_progress.title, excluded.title),"
-+        " rec_id = COALESCE(excluded.rec_id, show_progress.rec_id),"
-+        " live_at = MIN(COALESCE(show_progress.live_at, excluded.live_at),"
-+        "               COALESCE(excluded.live_at, show_progress.live_at))",
-+        (plex_user_id, tmdb_id, plex_key, title, start_season, threshold, agg[1], agg[2], live_at, state, rec_id,
-+         int(kids)))
-+    conn.execute(
-+        "UPDATE show_progress SET episodes = ?, first_at = ?, last_at = ?,"
-+        " start_episodes = (SELECT COUNT(*) FROM episode_watch e WHERE e.plex_user_id = show_progress.plex_user_id"
-+        "   AND e.tmdb_id = show_progress.tmdb_id AND e.season = show_progress.start_season)"
-+        " WHERE plex_user_id = ? AND tmdb_id = ?",
-+        (agg[0], agg[1], agg[2], plex_user_id, tmdb_id))
-+    return get_progress(conn, plex_user_id, tmdb_id)
-+
-+
-+def set_state(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, state: str, *, expect: str,
-+              reached_at: float | None = None) -> bool:
-+    """Compare-and-set: move the pair from `expect` to `state`. False if its state had changed meanwhile."""
-+    return conn.execute("UPDATE show_progress SET state = ?, reached_at = COALESCE(?, reached_at)"
-+                        " WHERE plex_user_id = ? AND tmdb_id = ? AND state = ?",
-+                        (state, reached_at, plex_user_id, tmdb_id, expect)).rowcount == 1
-+
-+
-+def mark_reached(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, at: float) -> bool:
-+    """The pair reached its threshold at `at` (poller). Accepts `watching` or `abandoned`, whatever the
-+    abandoned pass did meanwhile, and always withdraws an abandoned signal (idempotent). True if moved."""
-+    moved = conn.execute("UPDATE show_progress SET state = 'reached', reached_at = ?"
-+                         " WHERE plex_user_id = ? AND tmdb_id = ? AND state IN ('watching', 'abandoned')",
-+                         (at, plex_user_id, tmdb_id)).rowcount == 1
-+    if moved:
-+        withdraw_abandoned(conn, plex_user_id, tmdb_id, at)
-+    return moved
-+
-+
-+def mark_abandoned(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, *, expect_last_at: float,
-+                   expect_episodes: int, recorded_at: float) -> bool:
-+    """The abandoned pass's write: only if the pair is still `watching` with the same last episode and
-+    count it checked (no episode arrived during its network calls). Records the abandoned signal in the
-+    same transaction. True if recorded."""
-+    row = conn.execute("SELECT * FROM show_progress WHERE plex_user_id = ? AND tmdb_id = ? AND state = 'watching'"
-+                       " AND last_at = ? AND episodes = ?",
-+                       (plex_user_id, tmdb_id, expect_last_at, expect_episodes)).fetchone()
-+    if row is None:
-+        return False
-+    conn.execute("UPDATE show_progress SET state = 'abandoned' WHERE plex_user_id = ? AND tmdb_id = ?",
-+                 (plex_user_id, tmdb_id))
-+    record_quiet(conn, plex_user_id=plex_user_id, tmdb_id=tmdb_id, kind=ABANDONED, season=row["start_season"],
-+                 at=row["last_at"], recorded_at=recorded_at, episodes=row["episodes"], threshold=row["threshold"],
-+                 rec_id=row["rec_id"], kids=bool(row["kids"]))
-+    return True
-+
-+
-+def record_quiet(conn: sqlite3.Connection, *, plex_user_id: int, tmdb_id: int, kind: str, season: int, at: float,
-+                 recorded_at: float, origin: str = "live", episodes: int | None = None,
-+                 threshold: int | None = None, rec_id: int | None = None, kids: bool = False,
-+                 media_type: str = "tv") -> bool:
-+    """Insert one quiet signal; True if new, False if that person/show/kind/season already has one."""
-+    cur = conn.execute(
-+        "INSERT INTO quiet_signal (plex_user_id, media_type, tmdb_id, kind, season, at, recorded_at, episodes,"
-+        " threshold, rec_id, kids, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-+        " ON CONFLICT (plex_user_id, media_type, tmdb_id, kind, season) DO NOTHING",
-+        (plex_user_id, media_type, tmdb_id, kind, season, at, recorded_at, episodes, threshold, rec_id, int(kids),
-+         origin))
-+    return cur.rowcount == 1
-+
-+
-+def withdraw_abandoned(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, at: float) -> int:
-+    """Mark the pair's abandoned signal withdrawn (the viewer came back). Returns rows changed."""
-+    return conn.execute(
-+        "UPDATE quiet_signal SET withdrawn_at = ? WHERE plex_user_id = ? AND media_type = 'tv' AND tmdb_id = ?"
-+        " AND kind = ? AND withdrawn_at IS NULL", (at, plex_user_id, tmdb_id, ABANDONED)).rowcount
-+
-+
-+def switchover_copy(conn: sqlite3.Connection, recorded_at: float) -> int:
-+    """Copy the old per-season finishes (TV `watch_event` rows, season > 0) into `quiet_signal` as
-+    finished-a-season signals (TF7.3). Idempotent. Returns rows copied."""
-+    return conn.execute(
-+        "INSERT INTO quiet_signal (plex_user_id, media_type, tmdb_id, kind, season, at, recorded_at, rec_id, kids,"
-+        " origin) SELECT plex_user_id, media_type, tmdb_id, ?, season, finished_at, ?, rec_id, kids, 'switchover'"
-+        " FROM watch_event WHERE media_type = 'tv' AND season > 0"
-+        " ON CONFLICT (plex_user_id, media_type, tmdb_id, kind, season) DO NOTHING",
-+        (FINISHED, recorded_at)).rowcount
-+
-+
-+def show_prompt_blocked(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int) -> bool:
-+    """True if this person already has any prompt or watch event for this TV show, in any season or
-+    state: the show's one prompt is used (TF2.1, TF7.1, TF7.2)."""
-+    q = "SELECT 1 FROM {} WHERE plex_user_id = ? AND media_type = 'tv' AND tmdb_id = ? LIMIT 1"
-+    return any(conn.execute(q.format(t), (plex_user_id, tmdb_id)).fetchone() for t in ("prompt", "watch_event"))
-diff --git a/tests/test_ask_store.py b/tests/test_ask_store.py
-index f183c63..f887b21 100644
---- a/tests/test_ask_store.py
-+++ b/tests/test_ask_store.py
-@@ -52,7 +52,7 @@ def test_v6_to_v7_on_fixture_db(tmp_path):
-     p = tmp_path / "e.db"
-     _v6_db(p)
-     d = DB(p)
--    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 7 == len(SCHEMA)
-+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) >= 7
-     tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-     assert V7_TABLES <= tables
-     assert d.conn.execute("SELECT COUNT(*) FROM explanation_attempt").fetchone()[0] == 1     # v6 data kept
-@@ -91,7 +91,7 @@ def test_engine_v6_code_runs_on_v7(tmp_path, monkeypatch):
-     DB(p).conn.close()
-     monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:6])
-     old = DB(p)                                                   # the deployed 65b652f engine
--    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 7
-+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)
-     rid = old.start_run("run")
-     assert old.conn.execute("SELECT COUNT(*) FROM run WHERE id = ?", (rid,)).fetchone()[0] == 1
++            tv_launch = float(tv_raw)
+         cursor = int(kv_get(conn, CURSOR_KEY) or 0)
+         gen, kids = self._kids_gen, self.kids          # one consistent view for this pass
+         # Sections are fetched one after another, so a row written between two fetches can have a
+@@ -247,11 +331,20 @@ class WatchPoller:
+         new = sorted((r for r in rows if wanted(r)), key=lambda r: int(r["row_id"]))
+         rep.new_rows = sum(1 for r in new if int(r["row_id"]) > cursor)   # re-checked rows aren't new
+         events: list[dict[str, Any]] = []
++        episodes: list[EpisodeRow] = []
++        seen_pairs: set[tuple[int, int]] = set()
++        pass_rows = {str(x["row_id"]) for x in new}     # rows this pass writes itself (never via history)
+         new_cursor, failure, first_skipped = cursor, None, None
+         for r in new:
+             fresh = int(r["row_id"]) > cursor
+             try:
+-                ev = self._finish(r, launch, rep)
++                if r.get("media_type") == "episode":
++                    ep = self._episode(r, rep, seen_pairs, pass_rows)
++                    if ep is not None:
++                        episodes.append(ep)
++                    ev = None
++                else:
++                    ev = self._finish(r, launch, rep)
+             except Exception as e:  # noqa: BLE001 - classified below
+                 if _transient(e):        # keep what's done; retry from this row next pass
+                     failure = e
+@@ -270,16 +363,20 @@ class WatchPoller:
+         if rep.errors > MAX_ROW_ERRORS and first_skipped is not None:
+             new_cursor = min(new_cursor, first_skipped - 1)   # systematic: stall like an outage, don't discard
+         reflag = self._reflag
+-        if events or new_cursor != cursor or reflag:
++        if events or episodes or new_cursor != cursor or reflag:
+             def write(c: Any) -> None:
+                 for ev in events:
+                     if record_watch(c, **ev):
+                         rep.recorded += 1
+                         rep.kids += int(ev["kids"])
++                for ep in episodes:
++                    apply_episode(c, ep, tv_launch, now, rep)
+                 if reflag:
+                     before = c.total_changes
+                     c.executemany(REFLAG, sorted(kids or ()))
+                     rep.reflagged = c.total_changes - before
++                    c.executemany(REFLAG_PROGRESS, sorted(kids or ()))
++                    c.executemany(REFLAG_QUIET, sorted(kids or ()))
+                 kv_set(c, CURSOR_KEY, str(new_cursor))
  
-diff --git a/tests/test_shows.py b/tests/test_shows.py
-new file mode 100644
-index 0000000..080664f
---- /dev/null
-+++ b/tests/test_shows.py
-@@ -0,0 +1,253 @@
-+"""tv-feedback T2: the pure show rules (threshold, caught up, abandon clock). No DB, clock or network."""
-+
-+import datetime as dt
-+
-+import pytest
-+
-+from recommender.feedback import shows as sh
-+from recommender.feedback.shows import TZ
-+
-+DAY = 86400
-+
-+
-+def details(seasons, last=None):
-+    d = {"seasons": [{"season_number": s, "episode_count": n} for s, n in seasons.items()]}
-+    if last:
-+        d["last_episode_to_air"] = {"season_number": last[0], "episode_number": last[1]}
-+    return d
-+
-+
-+ENDED = details({0: 4, 1: 10, 2: 6, 3: 8}, last=(3, 8))
-+
-+
-+def ts(y, m, d, h=12):
-+    return dt.datetime(y, m, d, h, tzinfo=TZ).timestamp()
-+
-+
-+def test_threshold_3():
-+    assert sh.threshold(ENDED, 1) == 3
-+    assert sh.threshold(ENDED, 3) == 3
-+
-+
-+def test_threshold_2_short_season():
-+    assert sh.threshold(ENDED, 2) == 2
-+
-+
-+def test_threshold_airing_fewer_aired_min_2():
-+    airing = details({1: 10, 2: 10}, last=(2, 1))
-+    assert sh.threshold(airing, 2) == 2                         # 1 aired, but never below 2
-+    assert sh.threshold(details({1: 10}, last=(1, 2)), 1) == 2
-+    assert sh.threshold(details({1: 10}, last=(1, 5)), 1) == 3
-+    assert sh.threshold(details({1: 10, 2: 8}, last=(1, 10)), 2) == 2   # announced, nothing aired yet
-+
-+
-+def test_threshold_default_when_season_unknown():
-+    assert sh.threshold(ENDED, 7) == 3
-+    assert sh.threshold({}, 1) == 3
-+
-+
-+def test_aired_uses_last_episode_to_air_not_episode_count():
-+    d = details({1: 10, 2: 8}, last=(2, 5))
-+    assert sh.aired_in_season(d, 2) == 5
-+    assert sh.aired_in_season(d, 1) == 10
-+    assert sh.aired_in_season(d, 3) == 0
-+    assert sh.aired_in_season({}, 1) is None
-+
-+
-+def test_caught_up_start_season():
-+    d = details({1: 10, 2: 8}, last=(2, 5))
-+    assert sh.caught_up(d, 2, 5) and sh.caught_up(d, 2, 6)
-+    assert not sh.caught_up(d, 2, 4)
-+    assert not sh.caught_up(d, 1, 9)
-+
-+
-+def test_never_caught_up_when_season_unknown():
-+    assert not sh.caught_up({}, 1, 50)
-+    assert not sh.caught_up(ENDED, 9, 50)
-+
-+
-+def test_start_season_from_earliest():
-+    assert sh.start_season_of([(2, 1, 50.0), (1, 1, 60.0), (0, 1, 10.0)]) == 2
-+    assert sh.start_season_of([(3, 2, 5.0), (3, 1, 5.0), (1, 1, 5.0)]) == 1   # same time: lowest season
-+    assert sh.start_season_of([(0, 1, 1.0)]) is None
-+
-+
-+def test_s1e1_s2e1_s2e2_is_3():
-+    eps = {(1, 1), (2, 1), (2, 2)}
-+    start = sh.start_season_of([(1, 1, 1.0), (2, 1, 2.0), (2, 2, 3.0)])
-+    assert start == 1 and len(eps) >= sh.threshold(ENDED, start)
-+
-+
-+def season_eps(*air_dates):
-+    return [{"episode_number": i + 1, "air_date": a} for i, a in enumerate(air_dates)]
-+
-+
-+def test_abandon_clock_ended_season_starts_at_last_episode():
-+    eps = season_eps("2024-01-01", "2024-01-08", "2024-01-15")
-+    last = ts(2026, 11, 1)
-+    assert sh.abandon_clock(last, eps, {1}, now=ts(2026, 12, 1)) == last
-+
-+
-+def test_abandon_clock_starts_at_next_air_date():
-+    eps = season_eps("2026-11-01", "2026-11-08", "2026-11-29")
-+    last = ts(2026, 11, 9)
-+    start = sh.abandon_clock(last, eps, {1, 2}, now=ts(2026, 12, 5))
-+    assert start == dt.datetime(2026, 11, 29, tzinfo=TZ).timestamp()
-+    assert not sh.abandon_due(episodes=2, threshold=3, live=True, clock_start=start, now=ts(2026, 12, 15))
-+    assert sh.abandon_due(episodes=2, threshold=3, live=True, clock_start=start, now=ts(2026, 12, 20))
-+
-+
-+def test_not_abandoned_during_midseason_break():
-+    eps = season_eps("2026-10-01", "2026-10-08", "2027-02-01")
-+    assert sh.abandon_clock(ts(2026, 10, 9), eps, {1, 2}, now=ts(2026, 12, 5)) is None
-+    eps = season_eps("2026-10-01", "2026-10-08", None)
-+    assert sh.abandon_clock(ts(2026, 10, 9), eps, {1, 2}, now=ts(2026, 12, 5)) is None
-+    assert sh.abandon_clock(ts(2026, 10, 9), eps[:2], {1, 2}, now=ts(2026, 12, 5)) is None   # nothing left
-+
-+
-+def test_abandon_clock_unknown_season_falls_back_to_last():
-+    assert sh.abandon_clock(123.0, None, {1}, now=1e10) == 123.0
-+
-+
-+def test_abandon_clock_skipped_episode_counts_as_next():
-+    eps = season_eps("2024-01-01", "2024-01-08", "2024-01-15")
-+    last = ts(2026, 11, 1)
-+    assert sh.abandon_clock(last, eps, {2, 3}, now=ts(2026, 12, 1)) == last   # ep 1 unwatched, aired long ago
-+
-+
-+@pytest.mark.parametrize("episodes,threshold,live,offset,due", [
-+    (1, 3, True, 21 * DAY, True),           # exactly 21 days
-+    (1, 3, True, 21 * DAY - 1, False),
-+    (0, 3, True, 30 * DAY, False),          # nothing counted
-+    (3, 3, True, 30 * DAY, False),          # at threshold
-+    (2, 3, False, 30 * DAY, False),         # no episode after go-live
-+])
-+def test_abandon_due_boundaries(episodes, threshold, live, offset, due):
-+    assert sh.abandon_due(episodes=episodes, threshold=threshold, live=live, clock_start=1000.0,
-+                          now=1000.0 + offset) is due
-+
-+
-+def test_abandon_due_no_clock():
-+    assert not sh.abandon_due(episodes=1, threshold=3, live=True, clock_start=None, now=1e10)
-+
-+
-+def test_comeback_flag_documented():
-+    assert sh.ASK_AFTER_COMEBACK is True
-+
-+
-+# --- Phase A probes (tester) -------------------------------------------------------------------------
-+
-+def test_abandon_clock_last_episode_when_later():
-+    eps = season_eps("2026-11-01", "2026-11-08", "2026-11-15")
-+    last = ts(2026, 11, 20)
-+    assert sh.abandon_clock(last, eps, {1, 2}, now=ts(2026, 12, 5)) == last      # next aired before last watch
-+
-+
-+def test_abandon_clock_unsorted_episode_list():
-+    eps = list(reversed(season_eps("2024-01-01", "2024-01-08", "2024-01-15")))
-+    last = ts(2026, 11, 1)
-+    # lowest unwatched is ep 2 (aired long ago) whatever the list order
-+    assert sh.abandon_clock(last, eps, {1}, now=ts(2026, 12, 1)) == last
-+    eps = [{"episode_number": 3, "air_date": "2024-01-15"}, {"episode_number": 1, "air_date": "2026-12-30"},
-+           {"episode_number": 2, "air_date": "2024-01-08"}]
-+    assert sh.abandon_clock(last, eps, set(), now=ts(2026, 12, 1)) is None       # ep 1 is the next and unaired
-+
-+
-+def test_abandon_clock_empty_list_means_nothing_pending():
-+    assert sh.abandon_clock(5.0, [], {1}, now=1e10) is None
-+
-+
-+def test_abandon_clock_bad_air_date_is_no_clock():
-+    for bad in ("", "not-a-date", None, "2026-13-45"):
-+        assert sh.abandon_clock(5.0, [{"episode_number": 1, "air_date": bad}], set(), now=1e10) is None
-+
-+
-+def test_abandon_clock_air_date_today_counts_as_aired():
-+    now = ts(2026, 12, 5)
-+    eps = [{"episode_number": 1, "air_date": "2026-12-05"}]
-+    assert sh.abandon_clock(0.0, eps, set(), now=now) == dt.datetime(2026, 12, 5, tzinfo=TZ).timestamp()
-+
-+
-+def test_abandon_clock_episode_without_number_does_not_crash():
-+    eps = [{"air_date": "2024-01-01"}, {"episode_number": 2, "air_date": "2024-01-08"}]
-+    sh.abandon_clock(9.0, eps, {1, 2}, now=1e10)           # a numberless TMDB row must not raise
-+
-+
-+@pytest.mark.parametrize("count", [0, None])
-+def test_threshold_season_with_zero_or_none_episode_count(count):
-+    d = {"seasons": [{"season_number": 1, "episode_count": count}], "last_episode_to_air": {"season_number": 1, "episode_number": 1}}
-+    assert sh.threshold(d, 1) == sh.BASE_THRESHOLD         # unknown size: base, not the airing cap
-+
-+
-+def test_caught_up_false_when_zero_episodes_aired():
-+    d = details({1: 0})
-+    assert sh.caught_up(d, 1, 0) is False
-+    assert sh.caught_up(details({1: 8}, last=(0, 1)), 1, 0) is False   # airing an earlier season only
-+
-+
-+def test_threshold_empty_details_and_missing_keys():
-+    assert sh.threshold({}, 1) == 3
-+    assert sh.threshold({"seasons": None}, 1) == 3
-+    assert sh.aired_in_season({}, 1) is None
-+    assert sh.aired_in_season({"last_episode_to_air": {}}, 1) is None
-+
-+
-+def test_threshold_future_start_season_not_yet_aired_floors_at_min():
-+    d = details({1: 10, 2: 8}, last=(1, 10))
-+    assert sh.aired_in_season(d, 2) == 0
-+    assert sh.threshold(d, 2) == sh.MIN_THRESHOLD
-+
-+
-+def test_threshold_airing_one_episode_aired_floors_at_two():
-+    d = details({1: 12}, last=(1, 1))
-+    assert sh.threshold(d, 1) == 2
-+
-+
-+def test_threshold_short_season_boundary_six_vs_seven():
-+    assert sh.threshold(details({1: 6}, last=(1, 6)), 1) == 2
-+    assert sh.threshold(details({1: 7}, last=(1, 7)), 1) == 3
-+
-+
-+def test_start_season_ignores_specials_and_ties_pick_lowest_season():
-+    assert sh.start_season_of([(0, 1, 1.0), (2, 1, 5.0), (1, 4, 5.0)]) == 1
-+    assert sh.start_season_of([(0, 1, 1.0)]) is None
-+    assert sh.start_season_of([]) is None
-+
-+
-+def test_special_aired_last_does_not_break_regular_seasons():
-+    d = details({0: 3, 1: 10, 2: 10}, last=(0, 3))
-+    assert sh.aired_in_season(d, 1) == 10 and sh.threshold(d, 2) == 3
-+    assert sh.caught_up(d, 2, 10)
-+
-+
-+def test_abandon_clock_ignores_numberless_entries():
-+    eps = [{"episode_number": None, "air_date": "2020-01-01"}, {"air_date": "2020-01-01"},
-+           {"episode_number": 1, "air_date": "2026-11-01"}, {"episode_number": 2, "air_date": "2027-06-01"}]
-+    assert sh.abandon_clock(ts(2026, 11, 2), eps, {1}, now=ts(2026, 12, 5)) is None   # next real ep unaired
-+
-+
-+@pytest.mark.parametrize("date", ["2026-11-01", "2027-03-14"])        # DST fall back / spring forward
-+def test_abandon_clock_day_start_is_chicago_midnight_across_dst(date):
-+    eps = [{"episode_number": 1, "air_date": date}]
-+    start = sh.abandon_clock(0.0, eps, set(), now=ts(2027, 6, 1))
-+    local = dt.datetime.fromtimestamp(start, TZ)
-+    assert (local.isoformat()[:10], local.hour, local.minute) == (date, 0, 0)
-+
-+
-+@pytest.mark.parametrize("state,episodes,live,pre,flag,want", [
-+    (None, 1, True, 0, True, sh.Step("watching")),
-+    (None, 3, True, 2, True, sh.Step("reached", prompt=True)),            # crossed after go-live
-+    (None, 4, True, 3, True, sh.Step("past_at_launch")),                  # TF1.5
-+    (None, 3, False, 0, True, sh.Step("watching")),                       # pre-launch row: never prompts
-+    ("watching", 3, True, 0, True, sh.Step("reached", prompt=True)),
-+    ("watching", 2, True, 0, True, sh.Step("watching")),
-+    ("watching", 3, False, 0, True, sh.Step("watching")),
-+    ("abandoned", 3, True, 0, True, sh.Step("reached", prompt=True, withdraw=True)),
-+    ("abandoned", 3, True, 0, False, sh.Step("reached", prompt=False, withdraw=True)),
-+    ("abandoned", 2, True, 0, True, sh.Step("abandoned")),
-+    ("reached", 9, True, 0, True, sh.Step("reached")),
-+    ("past_at_launch", 9, True, 0, True, sh.Step("past_at_launch")),
-+])
-+def test_comeback_decision_follows_flag(state, episodes, live, pre, flag, want):
-+    assert sh.progress_step(state=state, episodes=episodes, threshold=3, live=live, pre_launch_episodes=pre,
-+                            ask_after_comeback=flag) == want
+             self.store.write_now(write)
+@@ -291,7 +388,7 @@ class WatchPoller:
+         if rep.errors > MAX_ROW_ERRORS:
+             raise RuntimeError(f"watch poller: {rep.errors} history rows failed this pass (see the log)")
+         self._last_pass_start = now
+-        if rep.new_rows or rep.reflagged:
++        if rep.new_rows or rep.reflagged or rep.show_prompts or rep.season_finishes:
+             log.info("watch poller: %s", rep.summary())
+         return rep
+ 
+@@ -300,15 +397,61 @@ class WatchPoller:
+             "SELECT 1 FROM watch_event WHERE plex_user_id = ? AND media_type = ? AND tmdb_id = ? AND season = ?",
+             (ev["plex_user_id"], ev["media_type"], ev["tmdb_id"], ev["season"])).fetchone() is not None
+ 
++    def _episode(self, r: dict[str, Any], rep: PollReport, seen: set[tuple[int, int]],
++                 pass_rows: set[str] = frozenset()) -> EpisodeRow | None:  # type: ignore[assignment]
++        """A counted TV/anime episode play with what its write step needs, or None (plan §2.3 steps 1-2).
++        Network calls (resolver, TMDB, the first-sight Tautulli lookup) happen here, outside the write."""
++        if r.get("live") or r.get("watched_status") != 1:
++            return None
++        season, episode = int(r.get("parent_media_index") or 0), int(r.get("media_index") or 0)
++        if season <= 0 or episode <= 0:  # specials; unmatched items without numbers
++            return None
++        assert self.resolver is not None and self.kids is not None
++        res = self.resolver.resolve_play(r)
++        if res is None:
++            rep.unresolved += 1
++            return None
++        details = self.tmdb.tv_status(res.tmdb_id)
++        if not details:                  # TMDB doesn't know the show (any more)
++            rep.unresolved += 1
++            return None
++        user, stopped = int(r["user_id"]), float(r.get("stopped") or r.get("date") or 0)
++        plex_key = str(r.get("grandparent_rating_key"))
++        finished = season_finished(details, season, episode)
++        history = None
++        pair = (user, res.tmdb_id)
++        known = pair in seen or ss.get_progress(self.db.conn, *pair) is not None
++        if known and pair not in seen and self.db.conn.execute(
++                "SELECT 1 FROM episode_watch WHERE plex_user_id = ? AND tmdb_id = ? AND season = ? AND episode = ?",
++                (user, res.tmdb_id, season, episode)).fetchone():
++            return None                  # a rescanned or repeated play already counted: nothing to write
++        if not known:
++            history = [ss.Episode(int(h.get("parent_media_index") or 0), int(h.get("media_index") or 0),
++                                  float(h.get("stopped") or h.get("date") or 0), int(h["row_id"]) if h.get("row_id") else None)
++                       for h in self.tautulli.show_history(user, plex_key)
++                       if h.get("watched_status") == 1 and not h.get("live") and h.get("media_type") == "episode"
++                       # only plays up to this one: later rows are counted when the pass reaches them, so the
++                       # threshold is crossed (and dated) by the right episode
++                       and float(h.get("stopped") or h.get("date") or 0) <= stopped
++                       # rows of this pass get their own write step (and live effects) when the loop reaches them
++                       and str(h.get("row_id")) not in pass_rows and str(h.get("row_id")) != str(r["row_id"])]
++            rep.new_pairs += 1
++        seen.add(pair)
++        rep.episodes += 1
++        rep.finishes += int(finished)
++        rec = self.db.conn.execute("SELECT id FROM recommendation WHERE media_type = 'tv' AND tmdb_id = ?",
++                                   (res.tmdb_id,)).fetchone()
++        kids = ("tv", res.tmdb_id) in self.kids or plex_key in self.kids_keys
++        return EpisodeRow(plex_user_id=user, tmdb_id=res.tmdb_id, season=season, episode=episode, stopped=stopped,
++                          row_id=int(r["row_id"]), plex_key=plex_key, title=details.get("name"),
++                          threshold_if_new=details, finished=finished, rec_id=rec["id"] if rec else None,
++                          kids=kids, history=history)
++
+     def _finish(self, r: dict[str, Any], launch: float, rep: PollReport) -> dict[str, Any] | None:
+-        """The watch_event for a history row, or None if it isn't a counted finish."""
+-        if r.get("live") or r.get("watched_status") != 1 or r.get("media_type") not in ("movie", "episode"):
++        """The watch_event for a movie history row, or None if it isn't a counted finish. Episodes go
++        through `_episode` (tv-feedback): a finished season is a quiet signal, never a DM event."""
++        if r.get("live") or r.get("watched_status") != 1 or r.get("media_type") != "movie":
+             return None
+-        season = 0
+-        if r["media_type"] == "episode":
+-            season = int(r.get("parent_media_index") or 0)
+-            if season == 0:              # specials: not a season anyone "finishes"
+-                return None
+         finished_at = float(r.get("stopped") or r.get("date") or 0)
+         if finished_at < launch:
+             rep.before_launch += 1
+@@ -318,19 +461,12 @@ class WatchPoller:
+         if res is None:
+             rep.unresolved += 1
+             return None
+-        if r["media_type"] == "episode":
+-            details = self.tmdb.tv_status(res.tmdb_id)
+-            if not details:              # TMDB doesn't know the show (any more)
+-                rep.unresolved += 1
+-                return None
+-            if not season_finished(details, season, int(r.get("media_index") or 0)):
+-                return None
+         rep.finishes += 1
+         rec = self.db.conn.execute("SELECT id FROM recommendation WHERE media_type = ? AND tmdb_id = ?",
+                                    (res.media_type, res.tmdb_id)).fetchone()
+-        plex_key = str(r.get("rating_key") if r["media_type"] == "movie" else r.get("grandparent_rating_key"))
++        plex_key = str(r.get("rating_key"))
+         kids = (res.media_type, res.tmdb_id) in self.kids or plex_key in self.kids_keys
+         return {"plex_user_id": int(r["user_id"]), "media_type": res.media_type, "tmdb_id": res.tmdb_id,
+-                "season": season, "finished_at": finished_at, "tautulli_row_id": int(r["row_id"]),
++                "season": 0, "finished_at": finished_at, "tautulli_row_id": int(r["row_id"]),
+                 "rec_id": rec["id"] if rec else None, "kids": kids,
+                 "state": "ineligible" if kids else "new"}
 diff --git a/tests/test_shows_store.py b/tests/test_shows_store.py
-new file mode 100644
-index 0000000..3a5da81
---- /dev/null
+index df64262..7ee51c4 100644
+--- a/tests/test_shows_store.py
 +++ b/tests/test_shows_store.py
-@@ -0,0 +1,374 @@
-+"""tv-feedback T1: schema v8 and the show-progress / quiet-signal store. No network."""
-+
-+import re
-+import sqlite3
-+
-+import pytest
-+
-+import recommender.db as dbmod
-+from recommender.db import DB, SCHEMA
-+from recommender.feedback import shows_store as ss
-+from recommender.feedback.shows_store import Episode
-+from recommender.feedback.store import FeedbackStore
-+
-+V8_TABLES = {"episode_watch", "show_progress", "quiet_signal"}
-+U, W, SHOW = 11, 12, 500
-+
-+
-+def _v7_db(p):
-+    c = sqlite3.connect(p)
-+    for script in SCHEMA[:7]:
-+        c.executescript(script)
-+    c.execute("PRAGMA user_version = 7")
-+    c.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, rec_id, kids, state)"
-+              " VALUES (11, 'tv', 500, 1, 100.0, 9, 0, 'prompted'), (11, 'tv', 500, 2, 200.0, NULL, 1, 'dropped'),"
-+              " (12, 'movie', 7, 0, 50.0, NULL, 0, 'prompted'), (12, 'tv', 501, 0, 60.0, NULL, 0, 'new')")
-+    c.commit()
-+    c.close()
-+
-+
-+@pytest.fixture
-+def fs(tmp_path):
-+    return FeedbackStore(DB(tmp_path / "e.db"))
-+
-+
-+def w(fs, fn):
-+    return fs.write_now(fn)
-+
-+
-+def test_v7_to_v8_on_fixture_db(tmp_path):
-+    p = tmp_path / "e.db"
-+    _v7_db(p)
-+    d = DB(p)
-+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) == 8
-+    tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-+    assert V8_TABLES <= tables
-+    idx = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-+    assert {"show_progress_state", "quiet_signal_once", "quiet_signal_recorded"} <= idx
-+    assert d.conn.execute("SELECT COUNT(*) FROM watch_event").fetchone()[0] == 4
-+    assert sqlite3.connect(tmp_path / "e.db.pre-v8").execute("PRAGMA user_version").fetchone()[0] == 7
-+
-+
-+def test_v8_additive_and_no_checks(tmp_path):
-+    p = tmp_path / "e.db"
-+    _v7_db(p)
-+    before = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
-+    DB(p).conn.close()
-+    after = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
-+    assert all(after[k] == v for k, v in before.items())
-+    assert not any(re.search(r"\bCHECK\s*\(", dbmod._COMMENTS.sub("", after[t]), re.I) for t in V8_TABLES)
-+
-+
-+def test_v8_idempotent(tmp_path):
-+    p = tmp_path / "e.db"
-+    _v7_db(p)
-+    DB(p).conn.close()
-+    q = "SELECT type, name, sql FROM sqlite_master ORDER BY name"
-+    before = sqlite3.connect(p).execute(q).fetchall()
-+    mtime = (tmp_path / "e.db.pre-v8").stat().st_mtime
-+    for _ in range(3):
-+        DB(p).conn.close()
-+    assert sqlite3.connect(p).execute(q).fetchall() == before
-+    assert (tmp_path / "e.db.pre-v8").stat().st_mtime == mtime
-+
-+
-+@pytest.mark.parametrize("n", [6, 7])
-+def test_engine_v7_code_runs_on_v8(tmp_path, monkeypatch, n):
-+    p = tmp_path / "e.db"
-+    _v7_db(p)
-+    DB(p).conn.close()
-+    monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:n])
-+    old = DB(p)                                   # 6: the deployed engine 65b652f; 7: rollback console 1458878
-+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 8
-+    rid = old.start_run("run")
-+    assert old.conn.execute("SELECT COUNT(*) FROM run WHERE id = ?", (rid,)).fetchone()[0] == 1
-+
-+
-+@pytest.mark.parametrize("table,cols", [
-+    ("episode_watch", ["plex_user_id", "tmdb_id", "season", "episode", "watched_at"]),
-+    ("show_progress", ["plex_user_id", "tmdb_id", "start_season", "threshold", "episodes", "state"]),
-+    ("quiet_signal", ["plex_user_id", "media_type", "tmdb_id", "kind", "season", "at", "origin"]),
-+])
-+def test_key_columns_not_null(fs, table, cols):
-+    info = {r[1]: r[3] for r in fs.db.conn.execute(f"PRAGMA table_info({table})")}
-+    assert all(info[c] == 1 for c in cols)
-+
-+
-+def test_add_episodes_rewatch_once_and_earliest_wins(fs):
-+    n = w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 50.0, 1), Episode(1, 2, 60.0, 2),
-+                                                     Episode(0, 1, 10.0, 3)]))
-+    assert n == 2                                                       # season 0 (specials) ignored
-+    n = w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 90.0, 4), Episode(1, 2, 40.0, 5)]))
-+    assert n == 0
-+    rows = fs.db.conn.execute("SELECT episode, watched_at, tautulli_row_id FROM episode_watch ORDER BY episode").fetchall()
-+    assert [tuple(r) for r in rows] == [(1, 50.0, 1), (2, 40.0, 5)]
-+
-+
-+def test_upsert_progress_recomputes_counts_and_fixes_first_sight(fs):
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(2, 1, 100.0), Episode(2, 2, 110.0)]))
-+    r = w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=2, threshold=3,
-+                                           plex_key="k1", title="Show", rec_id=None, live_at=None))
-+    assert (r["episodes"], r["start_episodes"], r["first_at"], r["last_at"], r["state"]) == (2, 2, 100.0, 110.0, "watching")
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(3, 1, 120.0), Episode(1, 1, 90.0)]))
-+    r = w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=2,
-+                                           plex_key="k2", title="Other", rec_id=9, live_at=115.0, state="reached"))
-+    assert (r["start_season"], r["threshold"], r["state"], r["title"]) == (2, 3, "watching", "Show")  # fixed
-+    assert (r["episodes"], r["start_episodes"], r["first_at"], r["last_at"]) == (4, 2, 90.0, 120.0)
-+    assert (r["plex_key"], r["rec_id"], r["live_at"]) == ("k2", 9, 115.0)
-+    r = w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=2, threshold=3, live_at=200.0))
-+    assert r["live_at"] == 115.0 and r["plex_key"] == "k2" and r["rec_id"] == 9
-+
-+
-+def test_upsert_progress_needs_episodes(fs):
-+    with pytest.raises(ValueError):
-+        w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3))
-+
-+
-+def test_set_state_keeps_reached_at(fs):
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 1.0)]))
-+    w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3))
-+    assert w(fs, lambda c: ss.set_state(c, U, SHOW, "reached", expect="watching", reached_at=5.0))
-+    assert not w(fs, lambda c: ss.set_state(c, U, SHOW, "abandoned", expect="watching"))   # CAS: state moved
-+    assert w(fs, lambda c: ss.set_state(c, U, SHOW, "abandoned", expect="reached"))
-+    r = ss.get_progress(fs.db.conn, U, SHOW)
-+    assert (r["state"], r["reached_at"]) == ("abandoned", 5.0)
-+
-+
-+def test_quiet_signal_unique_and_withdraw(fs):
-+    kw = dict(plex_user_id=U, tmdb_id=SHOW, season=1, at=10.0, recorded_at=11.0)
-+    assert w(fs, lambda c: ss.record_quiet(c, kind=ss.FINISHED, **kw)) is True
-+    assert w(fs, lambda c: ss.record_quiet(c, kind=ss.FINISHED, **kw)) is False
-+    assert w(fs, lambda c: ss.record_quiet(c, kind=ss.FINISHED, **{**kw, "season": 2})) is True
-+    assert w(fs, lambda c: ss.record_quiet(c, kind=ss.ABANDONED, episodes=1, threshold=3, **kw)) is True
-+    assert w(fs, lambda c: ss.withdraw_abandoned(c, U, SHOW, 50.0)) == 1
-+    assert w(fs, lambda c: ss.withdraw_abandoned(c, U, SHOW, 60.0)) == 0          # already withdrawn
-+    rows = fs.db.conn.execute("SELECT kind, withdrawn_at FROM quiet_signal ORDER BY id").fetchall()
-+    assert [tuple(r) for r in rows] == [(ss.FINISHED, None), (ss.FINISHED, None), (ss.ABANDONED, 50.0)]
-+
-+
-+def test_switchover_copies_tv_watch_events_once(tmp_path):
-+    p = tmp_path / "e.db"
-+    _v7_db(p)
-+    fs = FeedbackStore(DB(p))
-+    assert w(fs, lambda c: ss.switchover_copy(c, 300.0)) == 2
-+    assert w(fs, lambda c: ss.switchover_copy(c, 400.0)) == 0
-+    rows = fs.db.conn.execute("SELECT plex_user_id, tmdb_id, kind, season, at, recorded_at, rec_id, kids, origin"
-+                              " FROM quiet_signal ORDER BY season").fetchall()
-+    assert [tuple(r) for r in rows] == [(11, 500, ss.FINISHED, 1, 100.0, 300.0, 9, 0, "switchover"),
-+                                        (11, 500, ss.FINISHED, 2, 200.0, 300.0, None, 1, "switchover")]
-+
-+
-+def test_show_prompt_blocked_any_prompt_or_event(tmp_path):
-+    p = tmp_path / "e.db"
-+    _v7_db(p)
-+    d = DB(p)
-+    c = d.conn
-+    assert ss.show_prompt_blocked(c, 11, 500)                # old season events (prompted, dropped)
-+    assert ss.show_prompt_blocked(c, 12, 501)                # a season-0 show event already exists
-+    assert not ss.show_prompt_blocked(c, 12, 500)            # someone else's events don't block
-+    assert not ss.show_prompt_blocked(c, 12, 7)              # a movie isn't a show
-+    c.execute("INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, status)"
-+              " VALUES (13, '100000000000000003', 'tv', 600, 3, 'undeliverable')")
-+    assert ss.show_prompt_blocked(c, 13, 600)
-+
-+
-+# --- Phase A probes (tester) -------------------------------------------------------------------------
-+
-+def _eps(fs):
-+    return [tuple(r) for r in fs.db.conn.execute(
-+        "SELECT season, episode, watched_at, tautulli_row_id FROM episode_watch ORDER BY season, episode")]
-+
-+
-+def test_add_episodes_tie_keeps_first_row_id(fs):
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 50.0, 1)]))
-+    assert w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 50.0, 2)])) == 0
-+    assert _eps(fs) == [(1, 1, 50.0, 1)]                  # equal time: the first stays
-+
-+
-+def test_add_episodes_duplicates_within_one_batch_earliest_wins(fs):
-+    n = w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 90.0, 1), Episode(1, 1, 40.0, 2),
-+                                                     Episode(1, 1, 40.0, 3), Episode(1, 1, 70.0, 4)]))
-+    assert n == 1
-+    assert _eps(fs) == [(1, 1, 40.0, 2)]
-+
-+
-+def test_add_episodes_earlier_play_with_no_row_id_clears_row_id(fs):
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 50.0, 7)]))
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 10.0, None)]))
-+    assert _eps(fs) == [(1, 1, 10.0, None)]               # row id travels with the winning play
-+
-+
-+def test_add_episodes_people_and_shows_independent(fs):
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 5.0)]))
-+    assert w(fs, lambda c: ss.add_episodes(c, W, SHOW, [Episode(1, 1, 5.0)])) == 1
-+    assert w(fs, lambda c: ss.add_episodes(c, U, SHOW + 1, [Episode(1, 1, 5.0)])) == 1
-+
-+
-+def test_add_episodes_negative_season_and_empty_ignored(fs):
-+    assert w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(-1, 1, 5.0)])) == 0
-+    assert w(fs, lambda c: ss.add_episodes(c, U, SHOW, [])) == 0
-+    assert _eps(fs) == []
-+
-+
-+def test_watched_episodes_scoped_to_season_and_pair(fs):
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 1.0), Episode(1, 3, 2.0), Episode(2, 1, 3.0)]))
-+    w(fs, lambda c: ss.add_episodes(c, W, SHOW, [Episode(1, 9, 1.0)]))
-+    assert ss.watched_episodes(fs.db.conn, U, SHOW, 1) == {1, 3}
-+    assert ss.watched_episodes(fs.db.conn, U, SHOW, 5) == set()
-+
-+
-+def test_upsert_progress_concurrent_writes_in_write_now(tmp_path):
-+    """Two threads each add episodes and upsert inside write_now: the counts match the rows, one progress row."""
-+    import threading
-+    fs = FeedbackStore(DB(tmp_path / "e.db"))
-+    errs = []
-+
-+    def worker(base):
-+        try:
-+            for i in range(10):
-+                def fn(c, i=i):
-+                    ss.add_episodes(c, U, SHOW, [Episode(1, base + i + 1, 100.0 + base + i)])
-+                    ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3)
-+                fs.write_now(fn)
-+        except Exception as e:                            # noqa: BLE001
-+            errs.append(e)
-+
-+    ts_ = [threading.Thread(target=worker, args=(b,)) for b in (0, 100)]
-+    [t.start() for t in ts_]
-+    [t.join() for t in ts_]
-+    assert not errs
-+    r = ss.get_progress(fs.db.conn, U, SHOW)
-+    assert (r["episodes"], r["start_episodes"]) == (20, 20)
-+    assert fs.db.conn.execute("SELECT COUNT(*) FROM show_progress").fetchone()[0] == 1
-+
-+
-+def test_write_now_rolls_back_all_helper_writes_on_error(fs):
-+    def fn(c):
-+        ss.add_episodes(c, U, SHOW, [Episode(1, 1, 1.0)])
-+        ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3)
-+        ss.record_quiet(c, plex_user_id=U, tmdb_id=SHOW, kind=ss.FINISHED, season=1, at=1.0, recorded_at=2.0)
-+        raise RuntimeError("boom")
-+    with pytest.raises(RuntimeError):
-+        w(fs, fn)
-+    for t in V8_TABLES:
-+        assert fs.db.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] == 0
-+
-+
-+def test_write_now_busy_raises_and_leaves_nothing(tmp_path):
-+    p = tmp_path / "e.db"
-+    fs = FeedbackStore(DB(p))
-+    blocker = sqlite3.connect(p, isolation_level=None)
-+    blocker.execute("BEGIN IMMEDIATE")
-+    try:
-+        with pytest.raises(sqlite3.OperationalError):
-+            fs.write_now(lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 1.0)]), busy_ms=50)
-+    finally:
-+        blocker.execute("ROLLBACK")
-+        blocker.close()
-+    assert fs.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 0
-+
-+
-+def test_upsert_progress_title_not_overwritten_and_kids_fixed_at_creation(fs):
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 1.0)]))
-+    w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3, kids=True))
-+    r = w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3, kids=False))
-+    assert r["kids"] == 1                                 # reflag is a separate path (T5), not upsert
-+
-+
-+def test_upsert_progress_isolated_per_person(fs):
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 1, 1.0), Episode(1, 2, 2.0)]))
-+    w(fs, lambda c: ss.add_episodes(c, W, SHOW, [Episode(2, 1, 9.0)]))
-+    w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3))
-+    r = w(fs, lambda c: ss.upsert_progress(c, plex_user_id=W, tmdb_id=SHOW, start_season=2, threshold=2))
-+    assert (r["episodes"], r["start_episodes"]) == (1, 1)
-+    assert ss.get_progress(fs.db.conn, U, SHOW)["episodes"] == 2
-+
-+
-+def test_record_quiet_kind_and_season_distinct_and_withdraw_scoped(fs):
-+    kw = dict(plex_user_id=U, tmdb_id=SHOW, at=1.0, recorded_at=2.0)
-+    w(fs, lambda c: ss.record_quiet(c, kind=ss.ABANDONED, season=1, **kw))
-+    w(fs, lambda c: ss.record_quiet(c, kind=ss.FINISHED, season=1, **kw))
-+    w(fs, lambda c: ss.record_quiet(c, kind=ss.ABANDONED, season=1, **{**kw, "plex_user_id": W}))
-+    assert w(fs, lambda c: ss.withdraw_abandoned(c, U, SHOW, 9.0)) == 1       # not the finish, not W's
-+    rows = fs.db.conn.execute("SELECT plex_user_id, kind, withdrawn_at FROM quiet_signal ORDER BY id").fetchall()
-+    assert [tuple(r) for r in rows] == [(U, ss.ABANDONED, 9.0), (U, ss.FINISHED, None), (W, ss.ABANDONED, None)]
-+
-+
-+def test_switchover_does_not_clobber_existing_signal(tmp_path):
-+    p = tmp_path / "e.db"
-+    _v7_db(p)
-+    fs = FeedbackStore(DB(p))
-+    w(fs, lambda c: ss.record_quiet(c, plex_user_id=11, tmdb_id=500, kind=ss.FINISHED, season=1, at=1.0,
-+                                    recorded_at=2.0, origin="live"))
-+    assert w(fs, lambda c: ss.switchover_copy(c, 300.0)) == 1                 # season 1 already has a live row
-+    origin = fs.db.conn.execute("SELECT origin FROM quiet_signal WHERE season = 1").fetchone()[0]
-+    assert origin == "live"
-+
-+
-+def _pair(fs, eps=((1, 1, 10.0), (1, 2, 20.0)), threshold=3):
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(*e) for e in eps]))
-+    return w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=threshold,
-+                                              live_at=10.0))
-+
-+
-+def test_add_episodes_skips_unmatched_episode_numbers(fs):
-+    assert w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, None, 1.0), Episode(None, 2, 1.0),
-+                                                         Episode(1, 0, 1.0), Episode(1, 3, 1.0)])) == 1
-+
-+
-+def test_live_at_keeps_earliest_live_play(fs):
-+    _pair(fs)
-+    r = w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3, live_at=5.0))
-+    assert r["live_at"] == 5.0
-+    r = w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3, live_at=None))
-+    assert r["live_at"] == 5.0
-+
-+
-+def test_mark_abandoned_then_poller_reaches_withdraws():
-+    """Interleaving B: the abandoned pass commits first; the poller's later reach withdraws the signal."""
-+    import tempfile, pathlib
-+    fs = FeedbackStore(DB(pathlib.Path(tempfile.mkdtemp()) / "e.db"))
-+    _pair(fs)
-+    assert w(fs, lambda c: ss.mark_abandoned(c, U, SHOW, expect_last_at=20.0, expect_episodes=2, recorded_at=99.0))
-+    r = fs.db.conn.execute("SELECT kind, season, at, episodes, threshold, withdrawn_at FROM quiet_signal").fetchone()
-+    assert tuple(r) == (ss.ABANDONED, 1, 20.0, 2, 3, None)
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 3, 30.0)]))
-+    w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3))
-+    assert w(fs, lambda c: ss.mark_reached(c, U, SHOW, 30.0))
-+    assert ss.get_progress(fs.db.conn, U, SHOW)["state"] == "reached"
-+    assert fs.db.conn.execute("SELECT withdrawn_at FROM quiet_signal").fetchone()[0] == 30.0
-+
-+
-+def test_mark_abandoned_refused_when_an_episode_arrived_meanwhile(fs):
-+    """Interleaving A: the poller writes episode 3 and reaches during the pass's network calls."""
-+    _pair(fs)
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 3, 30.0)]))
-+    w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3))
-+    w(fs, lambda c: ss.mark_reached(c, U, SHOW, 30.0))
-+    assert not w(fs, lambda c: ss.mark_abandoned(c, U, SHOW, expect_last_at=20.0, expect_episodes=2, recorded_at=99.0))
-+    assert fs.db.conn.execute("SELECT COUNT(*) FROM quiet_signal").fetchone()[0] == 0
-+    assert ss.get_progress(fs.db.conn, U, SHOW)["state"] == "reached"
-+
-+
-+def test_mark_abandoned_refused_on_new_episode_still_below_threshold(fs):
-+    _pair(fs, eps=((1, 1, 10.0),))
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 2, 40.0)]))
-+    w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3))
-+    assert not w(fs, lambda c: ss.mark_abandoned(c, U, SHOW, expect_last_at=10.0, expect_episodes=1, recorded_at=99.0))
-+
-+
-+def test_mark_reached_not_from_past_at_launch_or_reached(fs):
-+    _pair(fs)
-+    w(fs, lambda c: ss.set_state(c, U, SHOW, "past_at_launch", expect="watching"))
-+    assert not w(fs, lambda c: ss.mark_reached(c, U, SHOW, 30.0))
-+    assert ss.get_progress(fs.db.conn, U, SHOW)["reached_at"] is None
-+
-+
-+def test_counting_s1e1_s2e1_s2e2_reaches_3(fs):
-+    from recommender.feedback import shows as sh
-+    eps = [(1, 1, 1.0), (2, 1, 2.0), (2, 2, 3.0)]
-+    w(fs, lambda c: ss.add_episodes(c, U, SHOW, [Episode(*e) for e in eps]))
-+    start = sh.start_season_of(eps)
-+    r = w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=start, threshold=3))
-+    assert (r["start_season"], r["episodes"], r["start_episodes"]) == (1, 3, 1)
-+    assert sh.progress_step(state="watching", episodes=r["episodes"], threshold=r["threshold"], live=True).prompt
-diff --git a/tests/test_tautulli.py b/tests/test_tautulli.py
-index 0e0eef4..bbe4c94 100644
---- a/tests/test_tautulli.py
-+++ b/tests/test_tautulli.py
-@@ -14,3 +14,53 @@ def test_history_paginates():
+@@ -370,3 +370,4 @@ def test_counting_s1e1_s2e1_s2e2_reaches_3(fs):
+     r = w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=start, threshold=3))
+     assert (r["start_season"], r["episodes"], r["start_episodes"]) == (1, 3, 1)
+     assert sh.progress_step(state="watching", episodes=r["episodes"], threshold=r["threshold"], live=True).prompt
++
+diff --git a/tests/test_watch.py b/tests/test_watch.py
+index c8d2b2a..828162a 100644
+--- a/tests/test_watch.py
++++ b/tests/test_watch.py
+@@ -51,6 +51,9 @@ class World:
+         self.plex_down = plex_down
+         self.tmdb_calls = []
+         self.history_sections = []
++        self.past = []                  # older plays only the per-pair history lookup returns
++        self.show_calls = []
++        self.show_history_down = False
+         run = self.db.start_run("collect")
+         self.db.save_snapshot(run, {"library": {
+             "movies": [{"rating_key": "m1", "tmdb_id": 100}, {"rating_key": "m2", "tmdb_id": 101},
+@@ -63,6 +66,15 @@ class World:
+         def handler(req):
+             q = req.url.params
+             assert q["cmd"] == "get_history" and q["grouping"] == "0" and q["include_activity"] == "0"
++            if "grandparent_rating_key" in q:          # tv-feedback first-sight lookup for one pair
++                if self.show_history_down:
++                    return httpx.Response(503)
++                self.show_calls.append((q["user_id"], q["grandparent_rating_key"]))
++                mine = [r for r in self.rows + self.past if str(r.get("user_id")) == q["user_id"]
++                        and str(r.get("grandparent_rating_key")) == q["grandparent_rating_key"]]
++                start, length = int(q["start"]), int(q["length"])
++                return httpx.Response(200, json={"response": {"result": "success", "data": {
++                    "recordsFiltered": len(mine), "data": mine[start:start + length]}}})
+             self.history_sections.append(q["section_id"])
+             mine = [r for r in self.rows if str(r.get("section_id") or
+                                                  ("1" if r.get("media_type") == "movie" else "2")) == q["section_id"]]
+@@ -100,6 +112,13 @@ class World:
+     def launch(self, at=NOW - 3600):
+         self.store.write_now(lambda c: kv_set(c, wm.LAUNCH_KEY, repr(at)))
  
-     t = Tautulli("http://t", "k", transport=httpx.MockTransport(handler))
-     assert len(t.history("1", "2025-01-01")) == total
++    def signals(self, kind="finished_season"):
++        return {(r["plex_user_id"], r["tmdb_id"], r["season"]): dict(r)
++                for r in self.db.conn.execute("SELECT * FROM quiet_signal WHERE kind = ?", (kind,))}
++
++    def progress(self):
++        return {(r["plex_user_id"], r["tmdb_id"]): dict(r) for r in self.db.conn.execute("SELECT * FROM show_progress")}
++
+     def events(self):
+         return {(r["plex_user_id"], r["media_type"], r["tmdb_id"], r["season"]): dict(r)
+                 for r in self.db.conn.execute("SELECT * FROM watch_event")}
+@@ -132,11 +151,13 @@ def test_season_final_and_last_aired(tmp_path):
+     w = World(tmp_path)
+     w.launch()
+     w.poller().poll()
+-    ev = w.events()
+-    assert (8, "tv", 200, 1) in ev                      # S1E10 of an ended show: the season's final
+-    assert (8, "tv", 200, 2) not in ev                  # S2E4: mid-season
+-    assert (8, "tv", 300, 3) in ev                      # S3E6 of an airing show: the last aired
+-    assert all(k[3] != 0 for k in ev if k[1] == "tv")   # specials never count
++    sig = w.signals()                                   # tv-feedback: a finished season is a quiet signal
++    assert (8, 200, 1) in sig                           # S1E10 of an ended show: the season's final
++    assert (8, 200, 2) not in sig                       # S2E4: mid-season
++    assert (8, 300, 3) in sig                           # S3E6 of an airing show: the last aired
++    assert all(k[2] != 0 for k in sig)                  # specials never count
++    assert not [k for k in w.events() if k[1] == "tv"]  # and no season DM event any more (TF1.7)
++    assert all(r["origin"] == "live" for r in sig.values())
+ 
+ 
+ def test_once_per_season_ever(tmp_path):
+@@ -144,9 +165,10 @@ def test_once_per_season_ever(tmp_path):
+     w = World(tmp_path, rows=rows_at(rows=FIXTURE + [rewatch]))
+     w.launch()
+     w.poller().poll()
+-    ev = w.events()
+-    assert ev[(8, "tv", 200, 1)]["tautulli_row_id"] == 103        # the first finish stays the only one
+-    assert sum(1 for k in ev if k[:3] == (8, "tv", 200)) == 1
++    sig = w.signals()
++    assert sig[(8, 200, 1)]["at"] == NOW + 180                    # the first finish stays the only one
++    assert sum(1 for k in sig if k[:2] == (8, 200)) == 1
++    assert w.progress()[(8, 200)]["episodes"] == 2                # the rewatch counts once
+ 
+ 
+ def test_kids_label_never_prompted(tmp_path):
+@@ -175,7 +197,9 @@ def test_before_launch_ignored(tmp_path):
+     w = World(tmp_path, rows=rows_at(now=NOW - 7200))   # all finishes two hours before the first run
+     rep = w.poller().poll()                              # first run sets the launch time to now
+     assert float(kv_get(w.db.conn, wm.LAUNCH_KEY)) == NOW
+-    assert w.events() == {} and rep.before_launch >= 5
++    assert w.events() == {} and rep.before_launch >= 3   # movies
++    assert w.signals() == {}                             # episodes count toward progress only (TF1.5)
++    assert all(p["live_at"] is None for p in w.progress().values()) and w.progress()
+     assert rep.cursor == 108                             # ...and moves past them for good
+ 
+ 
+@@ -201,7 +225,8 @@ def test_pick_linked_via_recommendation_table(tmp_path):
+     w.launch()
+     w.poller().poll()
+     rec_id = w.db.conn.execute("SELECT id FROM recommendation").fetchone()[0]
+-    assert w.events()[(8, "tv", 300, 3)]["rec_id"] == rec_id
++    assert w.signals()[(8, 300, 3)]["rec_id"] == rec_id
++    assert w.progress()[(8, 300)]["rec_id"] == rec_id
+     assert w.events()[(7, "movie", 100, 0)]["rec_id"] is None
+ 
+ 
+@@ -273,9 +298,10 @@ def test_events_and_cursor_written_together(tmp_path, monkeypatch):
+     with pytest.raises(RuntimeError):
+         w.poller().poll()
+     assert w.events() == {} and kv_get(w.db.conn, wm.CURSOR_KEY) is None
++    assert w.progress() == {} and w.signals() == {}            # episodes roll back with the events
+     monkeypatch.setattr(wm, "record_watch", real)
+     w.poller().poll()
+-    assert len(w.events()) == 4
++    assert len(w.events()) == 2 and len(w.signals()) == 2
+ 
+ 
+ def test_console_registers_poller_loops(tmp_path):
+@@ -340,8 +366,8 @@ def test_several_users_finishing_same_title(tmp_path):
+     w = World(tmp_path, rows=rows)
+     w.launch()
+     w.poller().poll()
+-    ev = w.events()
+-    assert {(7, "movie", 100, 0), (8, "movie", 100, 0), (7, "tv", 200, 1), (8, "tv", 200, 1)} == set(ev)
++    assert {(7, "movie", 100, 0), (8, "movie", 100, 0)} == set(w.events())
++    assert {(7, 200, 1), (8, 200, 1)} == set(w.signals())
+ 
+ 
+ def test_earlier_season_of_airing_show_uses_episode_count(tmp_path):
+@@ -353,7 +379,7 @@ def test_earlier_season_of_airing_show_uses_episode_count(tmp_path):
+         w = World(tmp_path, rows=rows)
+         w.launch()
+         w.poller().poll()
+-        assert list(w.events()) == [(8, "tv", 300, 2)]
++        assert list(w.signals()) == [(8, 300, 2)]
+     finally:
+         TV[300]["seasons"].pop()
+ 
+@@ -406,7 +432,7 @@ def test_kids_label_on_tv_section_keys_by_tv(tmp_path):
+     p = w.poller()
+     p.poll()
+     assert ("tv", 200) in p.kids
+-    assert w.events()[(8, "tv", 200, 1)]["state"] == "ineligible"
++    assert w.signals()[(8, 200, 1)]["kids"] == 1 and w.progress()[(8, 200)]["kids"] == 1
+ 
+ 
+ def test_busy_database_leaves_cursor_and_next_pass_has_no_duplicates(tmp_path):
+@@ -475,9 +501,10 @@ def test_tmdb_outage_keeps_earlier_finishes_and_retries_from_the_failing_row(tmp
+         p.poll()
+     assert set(w.events()) == {(7, "movie", 100, 0)}            # row 101 (before the failure) kept
+     assert int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 102          # stopped just before row 103
++    assert w.progress() == {}
+     down["on"] = False
+     p.poll()
+-    assert (8, "tv", 200, 1) in w.events() and int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 108
++    assert (8, 200, 1) in w.signals() and int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 108
+ 
+ 
+ def test_resolver_failure_mid_pass_and_failure_on_first_row(tmp_path):
+@@ -556,7 +583,7 @@ def test_kids_item_without_tmdb_guid_still_counts(tmp_path):
+     assert ("movie", 100) in p.kids and "s2" in p.kids_keys
+     p.poll()
+     ev = w.events()
+-    assert ev[(8, "tv", 300, 3)]["state"] == "ineligible"       # matched by Plex key (show s2)
++    assert w.progress()[(8, 300)]["kids"] == 1                   # matched by Plex key (show s2)
+     assert ev[(7, "movie", 100, 0)]["state"] == "ineligible"    # matched via IMDb → TMDB
+ 
+ 
+@@ -690,7 +717,7 @@ def test_row_written_between_section_fetches_isnt_skipped(tmp_path):
+                                                                                  if r["row_id"] != 501]
+     p.tautulli.recent_history = racing
+     p.poll()
+-    assert (21, "tv", 300, 3) in w.events() and (20, "movie", 100, 0) not in w.events()
++    assert (21, 300, 3) in w.signals() and (20, "movie", 100, 0) not in w.events()
+     assert kv_get(w.db.conn, wm.CURSOR_KEY) == "502"
+     p.tautulli.recent_history = orig
+     p.poll()                                             # next pass re-checks recent rows: 501 found
+@@ -702,7 +729,7 @@ def test_key_only_kids_item_labelled_later_is_reflagged(tmp_path):
+     w.launch()
+     p = w.poller()
+     p.poll()
+-    assert w.events()[(8, "tv", 300, 3)]["state"] == "new"
++    assert w.progress()[(8, 300)]["kids"] == 0 and w.signals()[(8, 300, 3)]["kids"] == 0
+ 
+     def plex_handler(req):
+         sid = req.url.path.split("/")[3]
+@@ -713,7 +740,7 @@ def test_key_only_kids_item_labelled_later_is_reflagged(tmp_path):
+     p.refresh()                                          # no Guids: mapped via the snapshot library
+     assert ("tv", 300) in p.kids
+     p.poll()
+-    assert w.events()[(8, "tv", 300, 3)]["state"] == "ineligible"
++    assert w.progress()[(8, 300)]["kids"] == 1 and w.signals()[(8, 300, 3)]["kids"] == 1
+ 
+ 
+ def test_kids_tmdb_lookup_failure_keeps_plex_key_matching(tmp_path):
+@@ -807,3 +834,477 @@ def test_systematic_errors_stall_the_cursor_instead_of_discarding(tmp_path):
+     p.resolver.resolve_play = real
+     p.poll()
+     assert len(w.events()) == 6
 +
 +
-+def _show_handler(total, seen, empty_after=None):
-+    def handler(req):
-+        seen.append(dict(req.url.params))
-+        start, length = int(req.url.params["start"]), int(req.url.params["length"])
-+        stop = min(start + length, total) if empty_after is None or start < empty_after else start
-+        rows = [{"i": i, "user_id": int(req.url.params["user_id"]),
-+                 "grandparent_rating_key": req.url.params["grandparent_rating_key"]} for i in range(start, stop)]
-+        return httpx.Response(200, json={"response": {"result": "success", "data": {
-+            "recordsFiltered": total, "data": rows}}})
-+    return handler
++# --- tv-feedback T4/T5: episode progress, the show prompt, go-live -------------------------------------
++from recommender.feedback import shows_store as ss   # noqa: E402
++
++LIVE = NOW - 3600            # tv-feedback go-live in these tests
 +
 +
-+def test_show_history_filters_and_pages():
-+    seen = []
-+    t = Tautulli("http://t", "k", transport=httpx.MockTransport(_show_handler(2500, seen)))
-+    assert len(t.show_history(42, "9001")) == 2500
-+    assert len(seen) == 3
-+    p = seen[0]
-+    assert (p["user_id"], p["grandparent_rating_key"], p["grouping"], p["include_activity"]) == ("42", "9001", "0", "0")
-+    assert [int(s["start"]) for s in seen] == [0, 1000, 2000]
++def tvw(tmp_path, rows, past=(), kids=(), tv_launch=LIVE):
++    w = World(tmp_path, rows=rows, kids=kids)
++    w.launch(at=LIVE - 86400)
++    if tv_launch is not None:
++        w.store.write_now(lambda c: kv_set(c, wm.TV_LAUNCH_KEY, repr(tv_launch)))
++    w.past = list(past)
++    return w
 +
 +
-+def test_show_history_stops_on_empty_page():
-+    seen = []
-+    t = Tautulli("http://t", "k", transport=httpx.MockTransport(_show_handler(5000, seen, empty_after=1000)))
-+    assert len(t.show_history(1, "2")) == 1000 and len(seen) == 2
++def ep(row_id, n, at, user=8, show="s1", season=1, **kw):
++    return _ep(row_id, show=show, season=season, ep=n, user=user, stopped=at, **kw)
 +
 +
-+def test_show_history_error_raises_api_error():
-+    import pytest
-+    from recommender.clients.base import ApiError
++def show_events(w):
++    return {k: v for k, v in w.events().items() if k[1] == "tv" and k[3] == 0}
 +
-+    def handler(req):
-+        return httpx.Response(200, json={"response": {"result": "error", "message": "nope"}})
-+    t = Tautulli("http://t", "k", transport=httpx.MockTransport(handler))
++
++def test_threshold_creates_season0_event(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
++    w.db.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
++                      " added_at, status) VALUES (1, 'tv', 'tv', 200, 'Ended Show', 0.9, '[]', '{}', 0, 'imported')")
++    w.db.conn.commit()
++    rep = w.poller().poll()
++    ev = show_events(w)[(8, "tv", 200, 0)]
++    assert (ev["finished_at"], ev["state"], ev["tautulli_row_id"]) == (NOW - 400, "new", 3)
++    assert ev["rec_id"] == w.db.conn.execute("SELECT id FROM recommendation").fetchone()[0]
++    pr = w.progress()[(8, 200)]
++    assert (pr["state"], pr["episodes"], pr["threshold"], pr["reached_at"]) == ("reached", 3, 3, NOW - 400)
++    assert rep.show_prompts == 1 and rep.new_pairs == 1 and rep.episodes == 3
++
++
++def test_below_threshold_no_event(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500)])
++    w.poller().poll()
++    assert show_events(w) == {} and w.progress()[(8, 200)]["state"] == "watching"
++
++
++def test_short_season_threshold_2(tmp_path):
++    TV[200]["seasons"].append({"season_number": 3, "episode_count": 6})
++    try:
++        w = tvw(tmp_path, [ep(1, 1, NOW - 600, season=3), ep(2, 2, NOW - 500, season=3)])
++        w.poller().poll()
++        assert (8, "tv", 200, 0) in show_events(w) and w.progress()[(8, 200)]["threshold"] == 2
++    finally:
++        TV[200]["seasons"].pop()
++
++
++def test_first_sight_history_ignores_plays_after_this_row(tmp_path):
++    """Tautulli's per-pair history includes the pass's later rows; they mustn't count early."""
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400), ep(4, 4, NOW - 300)])
++    w.poller().poll()
++    assert show_events(w)[(8, "tv", 200, 0)]["tautulli_row_id"] == 3
++    assert w.progress()[(8, 200)]["episodes"] == 4
++
++
++def test_first_sight_reads_pair_history_once(tmp_path):
++    past = [ep(50, 1, LIVE - 9000), ep(51, 2, LIVE - 8000), ep(52, 1, LIVE - 7000, user=9),
++            ep(53, 4, LIVE - 6000, show="s2", season=3)]
++    w = tvw(tmp_path, [ep(1, 3, NOW - 600), ep(2, 4, NOW - 500)], past=past)
++    rep = w.poller().poll()
++    assert w.show_calls == [("8", "s1")] and rep.new_pairs == 1     # one lookup per new pair, not per row
++    pr = w.progress()[(8, 200)]
++    assert pr["episodes"] == 4 and pr["first_at"] == LIVE - 9000
++    assert show_events(w)[(8, "tv", 200, 0)]["finished_at"] == NOW - 600   # crossed at episode 3, after go-live
++
++
++def test_rewatch_and_rescan_count_once(tmp_path):
++    rows = [ep(1, 1, NOW - 600), ep(2, 1, NOW - 500), ep(3, 2, NOW - 400)]
++    w = tvw(tmp_path, rows)
++    p = w.poller()
++    p.poll()
++    p.poll()                                                         # the rescan window sees them again
++    assert w.progress()[(8, 200)]["episodes"] == 2
++    assert w.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 2
++
++
++def test_specials_live_partial_ignored(tmp_path):
++    rows = [ep(1, 1, NOW - 600, season=0), ep(2, 2, NOW - 500, live=1), ep(3, 3, NOW - 400, watched_status=0.75),
++            ep(4, 4, NOW - 300)]
++    w = tvw(tmp_path, rows)
++    w.poller().poll()
++    assert w.progress()[(8, 200)]["episodes"] == 1
++
++
++def test_threshold_fixed_at_first_sight(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600)])
++    p = w.poller()
++    p.poll()
++    TV[200]["seasons"][1]["episode_count"] = 4                       # TMDB changes its mind later
++    try:
++        w.rows = w.rows + [ep(2, 2, NOW + 10)]
++        p.clock = lambda: NOW + 700
++        p.poll()
++        assert w.progress()[(8, 200)]["threshold"] == 3 and show_events(w) == {}
++    finally:
++        TV[200]["seasons"][1]["episode_count"] = 10
++
++
++def test_past_threshold_at_launch_never_prompted_but_finishes_recorded(tmp_path):
++    past = [ep(50, 1, LIVE - 9000), ep(51, 2, LIVE - 8000), ep(52, 3, LIVE - 7000)]
++    w = tvw(tmp_path, [ep(1, 10, NOW - 600)], past=past)
++    w.poller().poll()
++    assert w.progress()[(8, 200)]["state"] == "past_at_launch"
++    assert show_events(w) == {} and (8, 200, 1) in w.signals()       # TF1.5 and TF4
++
++
++def test_crossing_threshold_after_launch_prompts(tmp_path):
++    past = [ep(50, 1, LIVE - 9000), ep(51, 2, LIVE - 8000)]
++    w = tvw(tmp_path, [ep(1, 3, NOW - 600)], past=past)
++    w.poller().poll()
++    assert (8, "tv", 200, 0) in show_events(w)
++
++
++def test_pre_launch_rows_count_but_record_nothing(tmp_path):
++    w = tvw(tmp_path, [ep(1, 9, LIVE - 600), ep(2, 10, LIVE - 500)])
++    w.poller().poll()
++    pr = w.progress()[(8, 200)]
++    assert pr["episodes"] == 2 and pr["live_at"] is None and w.signals() == {} and show_events(w) == {}
++
++
++def test_late_pre_launch_row_makes_pair_past_at_launch(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, LIVE - 900), ep(2, 2, LIVE - 800)])
++    p = w.poller()
++    p.poll()
++    w.rows = w.rows + [ep(3, 3, LIVE - 700)]                        # written late, played before go-live
++    p.poll()
++    assert w.progress()[(8, 200)]["state"] == "past_at_launch"
++    w.rows = w.rows + [ep(4, 4, NOW + 5)]
++    p.clock = lambda: NOW + 600
++    p.poll()
++    assert show_events(w) == {}
++
++
++def test_go_live_boundary(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, LIVE - 3), ep(2, 2, LIVE - 2), ep(3, 3, LIVE - 1)])
++    w.poller().poll()
++    assert w.progress()[(8, 200)]["state"] == "past_at_launch" and show_events(w) == {}   # just before: not live
++    (tmp_path / "b").mkdir()
++    w2 = tvw(tmp_path / "b", [ep(1, 1, LIVE - 2), ep(2, 2, LIVE - 1), ep(3, 3, LIVE)])
++    w2.poller().poll()
++    assert show_events(w2)[(8, "tv", 200, 0)]["finished_at"] == LIVE  # exactly at go-live counts as live
++
++
++def test_go_live_sets_kv_and_switchover_once(tmp_path):
++    w = tvw(tmp_path, [], tv_launch=None)
++    from recommender.feedback.store import record_watch
++    w.store.write_now(lambda c: record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=200, season=1,
++                                             finished_at=1.0, tautulli_row_id=1, rec_id=None, kids=False))
++    p = w.poller()
++    p.poll()
++    assert float(kv_get(w.db.conn, wm.TV_LAUNCH_KEY)) == NOW
++    assert w.signals()[(8, 200, 1)]["origin"] == "switchover"
++    p.clock = lambda: NOW + 700
++    p.poll()
++    assert float(kv_get(w.db.conn, wm.TV_LAUNCH_KEY)) == NOW and len(w.signals()) == 1
++
++
++def test_tautulli_outage_on_first_sight_stops_cursor_no_partial_progress(tmp_path):
++    w = tvw(tmp_path, [_row(1, user_id=7), ep(2, 1, NOW - 600), ep(3, 2, NOW - 500)])
++    w.show_history_down = True
++    with pytest.raises(Exception):
++        w.poller().poll()
++    assert w.progress() == {} and int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 1
++    assert (7, "movie", 100, 0) in w.events()
++    w.show_history_down = False
++    w.poller().poll()
++    assert w.progress()[(8, 200)]["episodes"] == 2 and int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 3
++
++
++def test_busy_db_no_half_write(tmp_path, monkeypatch):
++    import sqlite3
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
++    real = wm.apply_episode
++    calls = {"n": 0}
++
++    def busy(*a, **kw):
++        calls["n"] += 1
++        if calls["n"] == 2:
++            raise sqlite3.OperationalError("database is locked")
++        return real(*a, **kw)
++    monkeypatch.setattr(wm, "apply_episode", busy)
++    with pytest.raises(sqlite3.OperationalError):
++        w.poller().poll()
++    assert w.progress() == {} and w.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 0
++    monkeypatch.setattr(wm, "apply_episode", real)
++    w.poller().poll()
++    assert (8, "tv", 200, 0) in show_events(w)
++
++
++def test_old_season_prompt_blocks(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600, season=2), ep(2, 2, NOW - 500, season=2), ep(3, 3, NOW - 400, season=2)])
++    w.store.write_now(lambda c: c.execute(
++        "INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, status)"
++        " VALUES (8, '100000000000000008', 'tv', 200, 1, 'sent')"))
++    w.poller().poll()
++    assert show_events(w) == {} and w.progress()[(8, 200)]["state"] == "reached"
++
++
++def test_old_dropped_event_blocks(tmp_path):
++    from recommender.feedback.store import record_watch
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600, season=2), ep(2, 2, NOW - 500, season=2), ep(3, 3, NOW - 400, season=2)])
++    w.store.write_now(lambda c: record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=200, season=1,
++                                             finished_at=1.0, tautulli_row_id=1, rec_id=None, kids=False,
++                                             state="dropped"))
++    w.poller().poll()
++    assert show_events(w) == {}
++
++
++def test_show_event_dropped_by_cap_never_recreated(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
++    p = w.poller()
++    p.poll()
++    w.store.write_now(lambda c: c.execute("UPDATE watch_event SET state = 'dropped' WHERE season = 0"))
++    w.rows = w.rows + [ep(4, 4, NOW + 5)]
++    p.clock = lambda: NOW + 700
++    p.poll()
++    assert show_events(w)[(8, "tv", 200, 0)]["state"] == "dropped"
++
++
++def test_household_accounts_independent(tmp_path):
++    rows = [ep(i, i, NOW - 700 + i) for i in (1, 2, 3)] + [ep(10 + i, i, NOW - 600 + i, user=9) for i in (1, 2, 3)]
++    w = tvw(tmp_path, rows)
++    w.poller().poll()
++    assert {(8, "tv", 200, 0), (9, "tv", 200, 0)} == set(show_events(w))
++
++
++def test_non_pick_show_prompts(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
++    w.poller().poll()
++    assert show_events(w)[(8, "tv", 200, 0)]["rec_id"] is None
++
++
++def _abandon(w):
++    w.store.write_now(lambda c: (ss.set_state(c, 8, 200, "abandoned", expect="watching"),
++                                 ss.record_quiet(c, plex_user_id=8, tmdb_id=200, kind=ss.ABANDONED, season=1,
++                                                 at=NOW - 500, recorded_at=NOW, episodes=2, threshold=3)))
++
++
++@pytest.mark.parametrize("flag", [True, False])
++def test_comeback_withdraws_and_follows_flag(tmp_path, monkeypatch, flag):
++    from recommender.feedback import shows
++    monkeypatch.setattr(shows, "ASK_AFTER_COMEBACK", flag)
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500)])
++    p = w.poller()
++    p.poll()
++    _abandon(w)
++    w.rows = w.rows + [ep(3, 3, NOW + 5)]
++    p.clock = lambda: NOW + 700
++    p.poll()
++    assert w.progress()[(8, 200)]["state"] == "reached"
++    assert w.signals(ss.ABANDONED)[(8, 200, 1)]["withdrawn_at"] == NOW + 5
++    assert ((8, "tv", 200, 0) in show_events(w)) is flag
++
++
++def test_kids_show_event_ineligible(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)], kids=(("2", 200),))
++    rep = w.poller().poll()
++    assert show_events(w)[(8, "tv", 200, 0)]["state"] == "ineligible" and rep.kids == 1
++
++
++def test_reflag_marks_progress_signals_and_show_event(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 10, NOW - 400)])
++    p = w.poller()
++    p.poll()
++    assert show_events(w)[(8, "tv", 200, 0)]["state"] == "new"
++    w.kids = (("2", 200),)
++    p.refresh()
++    p.poll()
++    assert show_events(w)[(8, "tv", 200, 0)]["state"] == "ineligible"
++    assert w.progress()[(8, 200)]["kids"] == 1 and w.signals()[(8, 200, 1)]["kids"] == 1
++
++
++def test_movies_unchanged_by_tv_rules(tmp_path):
++    w = tvw(tmp_path, [_row(1, user_id=7)])
++    w.poller().poll()
++    assert set(w.events()) == {(7, "movie", 100, 0)} and w.progress() == {}
++
++
++def test_summary_has_counts_without_ids(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
++    rep = w.poller().poll()
++    text = rep.summary()
++    assert "3 episodes" in text and "1 show prompts" in text and "200" not in text
++
++
++# --- tv-feedback Phase B: tester edge cases ------------------------------------------------------------
++def test_several_pairs_and_shows_in_one_pass(tmp_path):
++    rows = ([ep(i, i, NOW - 900 + i) for i in (1, 2, 3)]                              # user 8, show 200
++            + [ep(10 + i, i, NOW - 800 + i, user=9) for i in (1, 2, 3)]               # user 9, show 200
++            + [ep(20 + i, i, NOW - 700 + i, show="s2", season=3) for i in (1, 2)]     # user 8, show 300: 2 eps
++            + [ep(30 + i, i, NOW - 600 + i, user=9, show="s2", season=3) for i in (1, 2, 3)])
++    w = tvw(tmp_path, rows)
++    rep = w.poller().poll()
++    assert set(show_events(w)) == {(8, "tv", 200, 0), (9, "tv", 200, 0), (9, "tv", 300, 0)}
++    assert {k: v["episodes"] for k, v in w.progress().items()} == {(8, 200): 3, (9, 200): 3, (8, 300): 2, (9, 300): 3}
++    assert w.progress()[(8, 300)]["state"] == "watching"
++    assert sorted(w.show_calls) == [("8", "s1"), ("8", "s2"), ("9", "s1"), ("9", "s2")]
++    assert (rep.new_pairs, rep.show_prompts, rep.episodes) == (4, 3, 11)
++
++
++def test_first_sight_same_timestamp_history_counts_each_play_once(tmp_path):
++    past = [ep(50, 1, NOW - 600), ep(51, 2, NOW - 600)]            # same stopped time as the pass's row
++    w = tvw(tmp_path, [ep(1, 3, NOW - 600)], past=past)
++    w.poller().poll()
++    assert w.progress()[(8, 200)]["episodes"] == 3
++    assert list(show_events(w)) == [(8, "tv", 200, 0)]
++    assert w.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 3
++
++
++def test_same_timestamp_rows_in_one_pass_one_event_no_double_count(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 600), ep(3, 3, NOW - 600)])
++    rep = w.poller().poll()
++    assert w.progress()[(8, 200)]["episodes"] == 3 and len(show_events(w)) == 1
++    assert rep.show_prompts == 1 and rep.new_pairs == 1
++    assert w.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 3
++
++
++def test_show_readded_under_new_plex_key_makes_no_second_lookup(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500)])
++    p = w.poller()
++    p.poll()
++    assert w.show_calls == [("8", "s1")]
++    run = w.db.start_run("collect")                                  # the re-added show has a new library key
++    w.db.save_snapshot(run, {"library": {"movies": [], "tv": [{"rating_key": "s1b", "tmdb_id": 200}]},
++                             "radarr": [], "sonarr": []})
++    w.rows = w.rows + [ep(3, 3, NOW + 10, show="s1b")]
++    p.clock = lambda: NOW + 700
++    p.refresh()
++    rep = p.poll()
++    assert w.show_calls == [("8", "s1")] and rep.new_pairs == 0       # progress exists: no second lookup
++    pr = w.progress()[(8, 200)]
++    assert pr["episodes"] == 3 and len(w.progress()) == 1
++    assert (8, "tv", 200, 0) in show_events(w)
++
++
++def test_pending_old_season1_event_at_go_live_blocks_show_prompt(tmp_path):
++    from recommender.feedback.store import record_watch
++    w = tvw(tmp_path, [ep(1, 1, NOW + 5, season=2), ep(2, 2, NOW + 6, season=2), ep(3, 3, NOW + 7, season=2)],
++            tv_launch=None)
++    w.store.write_now(lambda c: record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=200, season=1,
++                                             finished_at=1.0, tautulli_row_id=1, rec_id=None, kids=False))
++    w.poller().poll()                                                # first pass of this code: go-live switchover
++    assert (8, "tv", 200, 1) in w.events() and w.events()[(8, "tv", 200, 1)]["state"] == "new"
++    assert show_events(w) == {}
++    assert w.progress()[(8, 200)]["state"] == "reached"
++    assert w.signals()[(8, 200, 1)]["origin"] == "switchover"
++
++
++def test_kids_label_added_after_season0_event_prompted_keeps_event_flags_progress(tmp_path):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
++    p = w.poller()
++    p.poll()
++    w.store.write_now(lambda c: c.execute("UPDATE watch_event SET state = 'prompted' WHERE season = 0"))
++    w.kids = (("2", 200),)
++    p.refresh()
++    rep = p.poll()
++    ev = show_events(w)[(8, "tv", 200, 0)]
++    assert ev["state"] == "prompted" and ev["kids"] == 0              # a DM already went: not rewritten
++    assert w.progress()[(8, 200)]["kids"] == 1 and rep.reflagged == 0
++
++
++def test_two_users_sharing_a_plex_key_history_is_per_user(tmp_path):
++    past = [ep(50, 1, LIVE - 9000), ep(51, 2, LIVE - 8000)]          # only user 8 watched before
++    w = tvw(tmp_path, [ep(1, 3, NOW - 600), ep(2, 3, NOW - 500, user=9)], past=past)
++    w.poller().poll()
++    assert sorted(w.show_calls) == [("8", "s1"), ("9", "s1")]
++    assert {k: v["episodes"] for k, v in w.progress().items()} == {(8, 200): 3, (9, 200): 1}
++    assert set(show_events(w)) == {(8, "tv", 200, 0)}
++
++
++def test_failed_busy_pass_leaves_next_report_counting_once(tmp_path, monkeypatch):
++    import sqlite3
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
++    real = wm.apply_episode
++
++    def busy(*a, **kw):
++        real(*a, **kw)
++        if a[1].row_id == 3:                 # fails after counting this row's prompt in the pass's report
++            raise sqlite3.OperationalError("database is locked")
++    monkeypatch.setattr(wm, "apply_episode", busy)
++    with pytest.raises(sqlite3.OperationalError):
++        w.poller().poll()
++    assert show_events(w) == {} and w.progress() == {}
++    monkeypatch.setattr(wm, "apply_episode", real)
++    rep = w.poller().poll()
++    assert (rep.episodes, rep.new_pairs, rep.show_prompts, rep.recorded) == (3, 1, 1, 1)
++
++
++def test_transient_failure_midpass_keeps_earlier_rows_and_counts_later_once(tmp_path, monkeypatch):
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
++    p = w.poller()
++    real = p._episode
++
++    def flaky(r, rep, seen, pass_rows=frozenset()):
++        if int(r["row_id"]) == 3:
++            raise ApiError("tmdb: HTTP 503", status=503)
++        return real(r, rep, seen, pass_rows)
++    monkeypatch.setattr(p, "_episode", flaky)
 +    with pytest.raises(ApiError):
-+        t.show_history(1, "2")
++        p.poll()
++    assert w.progress()[(8, 200)]["episodes"] == 2 and show_events(w) == {}
++    assert int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 2
++    monkeypatch.setattr(p, "_episode", real)
++    rep = p.poll()
++    assert w.progress()[(8, 200)]["episodes"] == 3 and (8, "tv", 200, 0) in show_events(w)
++    assert (rep.new_pairs, rep.show_prompts) == (0, 1)               # the pair was seen last pass: no second lookup
++    assert w.show_calls == [("8", "s1")]
 +
 +
-+def test_show_history_drops_rows_outside_the_filter():
-+    """A Tautulli that ignored the filter must not attribute other shows or people to this pair."""
-+    def handler(req):
-+        rows = [{"user_id": 1, "grandparent_rating_key": "2"}, {"user_id": 1, "grandparent_rating_key": 3},
-+                {"user_id": "9", "grandparent_rating_key": "2"}, {"user_id": "1", "grandparent_rating_key": 2}]
-+        return httpx.Response(200, json={"response": {"result": "success", "data": {
-+            "recordsFiltered": 4, "data": rows}}})
-+    t = Tautulli("http://t", "k", transport=httpx.MockTransport(handler))
-+    assert len(t.show_history(1, "2")) == 2
++
++# --- Phase B review fixes ------------------------------------------------------------------------------------
++def test_pending_old_event_blocks_show_prompt(tmp_path):
++    """TF7.2: an old season event still `new` (no prompt yet) is the show's prompt; it's left to send."""
++    from recommender.feedback.store import record_watch
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600, season=2), ep(2, 2, NOW - 500, season=2), ep(3, 3, NOW - 400, season=2)])
++    w.store.write_now(lambda c: record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=200, season=1,
++                                             finished_at=NOW - 7200, tautulli_row_id=None, rec_id=None, kids=False))
++    w.poller().poll()
++    assert show_events(w) == {} and w.progress()[(8, 200)]["state"] == "reached"
++    assert w.events()[(8, "tv", 200, 1)]["state"] == "new"
++
++
++def test_late_in_pass_finale_not_swallowed_by_first_sight_history(tmp_path, monkeypatch):
++    """Row 2 (a finale written late, earlier `stopped`) is in row 1's per-pair history; a transient failure on
++    row 2 must not leave its finish signal unwritten."""
++    rows = [ep(1, 2, NOW - 400), ep(2, 10, NOW - 500)]
++    w = tvw(tmp_path, rows)
++    p = w.poller()
++    real = p._episode
++
++    def flaky(r, rep, seen, pass_rows=frozenset()):
++        if int(r["row_id"]) == 2:
++            raise ApiError("tmdb: HTTP 503", status=503)
++        return real(r, rep, seen, pass_rows)
++    monkeypatch.setattr(p, "_episode", flaky)
++    with pytest.raises(ApiError):
++        p.poll()
++    assert w.progress()[(8, 200)]["episodes"] == 1                   # row 2 not counted via history
++    monkeypatch.setattr(p, "_episode", real)
++    p.poll()
++    assert (8, 200, 1) in w.signals() and w.progress()[(8, 200)]["episodes"] == 2
++
++
++def test_rewatch_in_first_sight_pass_has_no_live_effects(tmp_path):
++    """A finale first watched before go-live and rewatched after: counted once, no live_at, no finish signal."""
++    w = tvw(tmp_path, [ep(1, 10, NOW - 600)], past=[ep(50, 10, LIVE - 9000)])
++    w.poller().poll()
++    pr = w.progress()[(8, 200)]
++    assert pr["episodes"] == 1 and pr["live_at"] is None and w.signals() == {}
++
++
++def test_episode_row_never_makes_a_watch_event_via_finish(tmp_path):
++    w = tvw(tmp_path, [])
++    p = w.poller()
++    p.refresh()
++    assert p._finish(ep(1, 10, NOW), LIVE, wm.PollReport()) is None
++
++
++def test_full_pass_logs_carry_no_ids_or_titles(tmp_path, caplog):
++    import logging
++    w = tvw(tmp_path, [ep(1, 1, NOW - 600, user=4242), ep(2, 2, NOW - 500, user=4242), ep(3, 10, NOW - 400, user=4242)],
++            tv_launch=None)
++    with caplog.at_level(logging.DEBUG, logger="recommender.feedback.watch"):
++        w.poller().poll()
++    text = caplog.text
++    assert "4242" not in text and "Ended Show" not in text and "tmdb" not in text.lower().replace("tmdb lookup", "")

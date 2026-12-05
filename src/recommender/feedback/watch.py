@@ -1,13 +1,22 @@
-"""Finished movies and seasons, from Tautulli, as `watch_event` rows (M5.1, M5.2, M5.4).
+"""Finished movies, and TV/anime episode progress, from Tautulli (M5.1, M5.2, M5.4; tv-feedback TF1-TF4, TF7).
 
 Every 10 minutes the console reads recent Tautulli history (the last 2 days, so a long session
 that's written late is still seen) and takes the rows past its `row_id` cursor:
 
-- a movie counts when Tautulli marks it watched (`watched_status` 1, the Activity Feed's threshold);
-- a TV/anime episode counts when it's watched and it's the season's last episode, or the last aired
-  one if the season is still airing (TMDB, at most a day old). Specials (season 0) don't count;
-- only finishes after the launch time (`kv` dm_launch_at, set on the first pass): no backfill;
-- one event per person per movie or season, ever (`watch_event`'s key);
+- a movie counts when Tautulli marks it watched (`watched_status` 1, the Activity Feed's threshold),
+  only after the launch time (`kv` dm_launch_at, set on the first pass: no backfill), once per person
+  per movie, ever (`watch_event`'s key);
+- a TV/anime episode counts when it's watched (specials, live TV and partial plays don't). Each counted
+  episode goes to `episode_watch`, and the person's `show_progress` for that show is recomputed. The
+  first time a (person, show) pair is seen, one Tautulli call reads their earlier plays of it, so the
+  starting season, the threshold (3, or 2 for a season of 6 or fewer: `shows.threshold`) and the count
+  are right from the start. Plays before go-live (`kv` tv_feedback_launch_at) count toward progress only;
+- reaching the threshold after go-live writes the show's one prompt event: a `watch_event` with
+  season 0, unless the person already has any prompt or event for that show (`show_prompt_blocked`).
+  A viewer already past the threshold at go-live is never asked (`past_at_launch`);
+- finishing a season (its final episode, or its last aired one if still airing) after go-live writes a
+  "finished a season" `quiet_signal` (owner-only), not a DM. On the first pass of this code, earlier
+  season finishes are copied into `quiet_signal` (`switchover_copy`);
 - titles labelled `maintainerr_keep_kids` are recorded as kids and never prompted. They're matched
   by TMDB id and by Plex rating key (so a labelled item without a TMDB Guid still counts). The
   label list is refreshed every 6 h, and events recorded before a title got its label are
@@ -39,6 +48,8 @@ from ..clients.tmdb import ConsoleCacheView, Tmdb
 from ..db import DB
 from ..collect import YEAR_SUFFIX
 from ..ids import LEGACY, Resolver, norm_title
+from . import shows
+from . import shows_store as ss
 from .store import FeedbackStore, kv_get, kv_set, record_watch
 
 log = logging.getLogger(__name__)
@@ -48,6 +59,7 @@ LOOKBACK_DAYS = 2
 RESCAN_MARGIN_S = 600
 CURSOR_KEY = "tautulli_row_cursor"
 LAUNCH_KEY = "dm_launch_at"
+TV_LAUNCH_KEY = "tv_feedback_launch_at"     # go-live of per-show TV feedback (tv-feedback)
 MOVIE_ROLES = {"movies", "anime_movies"}
 
 
@@ -63,11 +75,17 @@ class PollReport:
     errors: int = 0
     reflagged: int = 0
     cursor: int = 0
+    episodes: int = 0          # counted TV/anime episode rows looked at
+    new_pairs: int = 0         # (person, show) pairs seen for the first time (one Tautulli lookup each)
+    season_finishes: int = 0   # finished-a-season signals recorded
+    show_prompts: int = 0      # show-level prompt events recorded
 
     def summary(self) -> str:
         return (f"{self.new_rows} new history rows: {self.finishes} finishes, {self.recorded} recorded "
                 f"({self.kids} kids), {self.unresolved} unresolved, {self.before_launch} before launch, "
-                f"{self.errors} skipped on errors, {self.reflagged} re-flagged as kids")
+                f"{self.errors} skipped on errors, {self.reflagged} re-flagged as kids; "
+                f"{self.episodes} episodes, {self.new_pairs} new viewer-show pairs, "
+                f"{self.season_finishes} season finishes, {self.show_prompts} show prompts")
 
 
 def season_finished(details: dict[str, Any], season: int, episode: int) -> bool:
@@ -125,6 +143,65 @@ def _transient(e: BaseException) -> bool:
 
 REFLAG = ("UPDATE watch_event SET kids = 1, state = 'ineligible'"
           " WHERE state = 'new' AND media_type = ? AND tmdb_id = ?")
+REFLAG_PROGRESS = "UPDATE show_progress SET kids = 1 WHERE kids = 0 AND 'tv' = ? AND tmdb_id = ?"
+REFLAG_QUIET = "UPDATE quiet_signal SET kids = 1 WHERE kids = 0 AND media_type = ? AND tmdb_id = ?"
+
+
+@dataclass
+class EpisodeRow:
+    """A counted TV/anime episode play, resolved, with what the write step needs (no network there)."""
+    plex_user_id: int
+    tmdb_id: int
+    season: int
+    episode: int
+    stopped: float
+    row_id: int
+    plex_key: str
+    title: str | None
+    threshold_if_new: dict[str, Any]          # the TMDB details, for the threshold at first sight
+    finished: bool                            # the season's final (or last aired) episode
+    rec_id: int | None
+    kids: bool
+    history: list[ss.Episode] | None = None   # first sight: the pair's earlier plays from Tautulli
+
+
+def apply_episode(c: sqlite3.Connection, e: EpisodeRow, tv_launch: float, now: float, rep: "PollReport") -> None:
+    """The write step for one episode play (inside the pass's `write_now`; plan §2.3 steps 2-5)."""
+    this = ss.Episode(e.season, e.episode, e.stopped, e.row_id)
+    prev = ss.get_progress(c, e.plex_user_id, e.tmdb_id)
+    if prev is None and e.history:
+        ss.add_episodes(c, e.plex_user_id, e.tmdb_id, e.history)
+    # a rewatch counts once and has no live effects (no live_at, no finish signal): only a new episode does
+    new_play = ss.add_episodes(c, e.plex_user_id, e.tmdb_id, [this]) == 1
+    live = e.stopped >= tv_launch and new_play
+    eps = c.execute("SELECT season, episode, watched_at FROM episode_watch WHERE plex_user_id = ? AND tmdb_id = ?",
+                    (e.plex_user_id, e.tmdb_id)).fetchall()
+    pre = sum(1 for r in eps if r[2] < tv_launch)          # after add_episodes: includes this row
+    if prev is None:
+        start = shows.start_season_of((r[0], r[1], r[2]) for r in eps) or e.season
+        threshold = shows.threshold(e.threshold_if_new, start)
+    else:
+        start, threshold = prev["start_season"], prev["threshold"]
+    row = ss.upsert_progress(c, plex_user_id=e.plex_user_id, tmdb_id=e.tmdb_id, start_season=start,
+                             threshold=threshold, plex_key=e.plex_key, title=e.title, rec_id=e.rec_id, kids=e.kids,
+                             live_at=e.stopped if live else None)
+    step = shows.progress_step(state=prev["state"] if prev else None, episodes=row["episodes"],
+                               threshold=row["threshold"], live=live, pre_launch_episodes=pre)
+    if step.state == "past_at_launch" and row["state"] == "watching":
+        ss.set_state(c, e.plex_user_id, e.tmdb_id, "past_at_launch", expect="watching")
+    elif step.state == "reached" and (moved_from := ss.mark_reached(c, e.plex_user_id, e.tmdb_id, e.stopped)):
+        prompt = shows.ASK_AFTER_COMEBACK if moved_from == "abandoned" else step.prompt
+        if prompt and not ss.show_prompt_blocked(c, e.plex_user_id, e.tmdb_id):
+            if record_watch(c, plex_user_id=e.plex_user_id, media_type="tv", tmdb_id=e.tmdb_id, season=0,
+                            finished_at=e.stopped, tautulli_row_id=e.row_id, rec_id=e.rec_id, kids=e.kids,
+                            state="ineligible" if e.kids else "new"):
+                rep.show_prompts += 1
+                rep.recorded += 1
+                rep.kids += int(e.kids)
+    if live and e.finished:
+        if ss.record_quiet(c, plex_user_id=e.plex_user_id, tmdb_id=e.tmdb_id, kind=ss.FINISHED, season=e.season,
+                           at=e.stopped, recorded_at=now, rec_id=e.rec_id, kids=e.kids):
+            rep.season_finishes += 1
 
 
 @dataclass
@@ -226,6 +303,13 @@ class WatchPoller:
             log.info("watch poller: first run; finishes from now on count (no backfill)")
         else:
             launch = float(launch_raw)
+        tv_raw = kv_get(conn, TV_LAUNCH_KEY)
+        if tv_raw is None:               # tv-feedback go-live: old season finishes become quiet signals
+            copied = self.store.write_now(lambda c: (kv_set(c, TV_LAUNCH_KEY, repr(now)), ss.switchover_copy(c, now))[1])
+            tv_launch = now
+            log.info("watch poller: per-show TV feedback live; %d earlier season finishes kept as signals", copied)
+        else:
+            tv_launch = float(tv_raw)
         cursor = int(kv_get(conn, CURSOR_KEY) or 0)
         gen, kids = self._kids_gen, self.kids          # one consistent view for this pass
         # Sections are fetched one after another, so a row written between two fetches can have a
@@ -247,11 +331,20 @@ class WatchPoller:
         new = sorted((r for r in rows if wanted(r)), key=lambda r: int(r["row_id"]))
         rep.new_rows = sum(1 for r in new if int(r["row_id"]) > cursor)   # re-checked rows aren't new
         events: list[dict[str, Any]] = []
+        episodes: list[EpisodeRow] = []
+        seen_pairs: set[tuple[int, int]] = set()
+        pass_rows = {str(x["row_id"]) for x in new}     # rows this pass writes itself (never via history)
         new_cursor, failure, first_skipped = cursor, None, None
         for r in new:
             fresh = int(r["row_id"]) > cursor
             try:
-                ev = self._finish(r, launch, rep)
+                if r.get("media_type") == "episode":
+                    ep = self._episode(r, rep, seen_pairs, pass_rows)
+                    if ep is not None:
+                        episodes.append(ep)
+                    ev = None
+                else:
+                    ev = self._finish(r, launch, rep)
             except Exception as e:  # noqa: BLE001 - classified below
                 if _transient(e):        # keep what's done; retry from this row next pass
                     failure = e
@@ -270,16 +363,20 @@ class WatchPoller:
         if rep.errors > MAX_ROW_ERRORS and first_skipped is not None:
             new_cursor = min(new_cursor, first_skipped - 1)   # systematic: stall like an outage, don't discard
         reflag = self._reflag
-        if events or new_cursor != cursor or reflag:
+        if events or episodes or new_cursor != cursor or reflag:
             def write(c: Any) -> None:
                 for ev in events:
                     if record_watch(c, **ev):
                         rep.recorded += 1
                         rep.kids += int(ev["kids"])
+                for ep in episodes:
+                    apply_episode(c, ep, tv_launch, now, rep)
                 if reflag:
                     before = c.total_changes
                     c.executemany(REFLAG, sorted(kids or ()))
                     rep.reflagged = c.total_changes - before
+                    c.executemany(REFLAG_PROGRESS, sorted(kids or ()))
+                    c.executemany(REFLAG_QUIET, sorted(kids or ()))
                 kv_set(c, CURSOR_KEY, str(new_cursor))
 
             self.store.write_now(write)
@@ -291,7 +388,7 @@ class WatchPoller:
         if rep.errors > MAX_ROW_ERRORS:
             raise RuntimeError(f"watch poller: {rep.errors} history rows failed this pass (see the log)")
         self._last_pass_start = now
-        if rep.new_rows or rep.reflagged:
+        if rep.new_rows or rep.reflagged or rep.show_prompts or rep.season_finishes:
             log.info("watch poller: %s", rep.summary())
         return rep
 
@@ -300,15 +397,61 @@ class WatchPoller:
             "SELECT 1 FROM watch_event WHERE plex_user_id = ? AND media_type = ? AND tmdb_id = ? AND season = ?",
             (ev["plex_user_id"], ev["media_type"], ev["tmdb_id"], ev["season"])).fetchone() is not None
 
-    def _finish(self, r: dict[str, Any], launch: float, rep: PollReport) -> dict[str, Any] | None:
-        """The watch_event for a history row, or None if it isn't a counted finish."""
-        if r.get("live") or r.get("watched_status") != 1 or r.get("media_type") not in ("movie", "episode"):
+    def _episode(self, r: dict[str, Any], rep: PollReport, seen: set[tuple[int, int]],
+                 pass_rows: set[str] = frozenset()) -> EpisodeRow | None:  # type: ignore[assignment]
+        """A counted TV/anime episode play with what its write step needs, or None (plan §2.3 steps 1-2).
+        Network calls (resolver, TMDB, the first-sight Tautulli lookup) happen here, outside the write."""
+        if r.get("live") or r.get("watched_status") != 1:
             return None
-        season = 0
-        if r["media_type"] == "episode":
-            season = int(r.get("parent_media_index") or 0)
-            if season == 0:              # specials: not a season anyone "finishes"
-                return None
+        season, episode = int(r.get("parent_media_index") or 0), int(r.get("media_index") or 0)
+        if season <= 0 or episode <= 0:  # specials; unmatched items without numbers
+            return None
+        assert self.resolver is not None and self.kids is not None
+        res = self.resolver.resolve_play(r)
+        if res is None:
+            rep.unresolved += 1
+            return None
+        details = self.tmdb.tv_status(res.tmdb_id)
+        if not details:                  # TMDB doesn't know the show (any more)
+            rep.unresolved += 1
+            return None
+        user, stopped = int(r["user_id"]), float(r.get("stopped") or r.get("date") or 0)
+        plex_key = str(r.get("grandparent_rating_key"))
+        finished = season_finished(details, season, episode)
+        history = None
+        pair = (user, res.tmdb_id)
+        known = pair in seen or ss.get_progress(self.db.conn, *pair) is not None
+        if known and pair not in seen and self.db.conn.execute(
+                "SELECT 1 FROM episode_watch WHERE plex_user_id = ? AND tmdb_id = ? AND season = ? AND episode = ?",
+                (user, res.tmdb_id, season, episode)).fetchone():
+            return None                  # a rescanned or repeated play already counted: nothing to write
+        if not known:
+            history = [ss.Episode(int(h.get("parent_media_index") or 0), int(h.get("media_index") or 0),
+                                  float(h.get("stopped") or h.get("date") or 0), int(h["row_id"]) if h.get("row_id") else None)
+                       for h in self.tautulli.show_history(user, plex_key)
+                       if h.get("watched_status") == 1 and not h.get("live") and h.get("media_type") == "episode"
+                       # only plays up to this one: later rows are counted when the pass reaches them, so the
+                       # threshold is crossed (and dated) by the right episode
+                       and float(h.get("stopped") or h.get("date") or 0) <= stopped
+                       # rows of this pass get their own write step (and live effects) when the loop reaches them
+                       and str(h.get("row_id")) not in pass_rows and str(h.get("row_id")) != str(r["row_id"])]
+            rep.new_pairs += 1
+        seen.add(pair)
+        rep.episodes += 1
+        rep.finishes += int(finished)
+        rec = self.db.conn.execute("SELECT id FROM recommendation WHERE media_type = 'tv' AND tmdb_id = ?",
+                                   (res.tmdb_id,)).fetchone()
+        kids = ("tv", res.tmdb_id) in self.kids or plex_key in self.kids_keys
+        return EpisodeRow(plex_user_id=user, tmdb_id=res.tmdb_id, season=season, episode=episode, stopped=stopped,
+                          row_id=int(r["row_id"]), plex_key=plex_key, title=details.get("name"),
+                          threshold_if_new=details, finished=finished, rec_id=rec["id"] if rec else None,
+                          kids=kids, history=history)
+
+    def _finish(self, r: dict[str, Any], launch: float, rep: PollReport) -> dict[str, Any] | None:
+        """The watch_event for a movie history row, or None if it isn't a counted finish. Episodes go
+        through `_episode` (tv-feedback): a finished season is a quiet signal, never a DM event."""
+        if r.get("live") or r.get("watched_status") != 1 or r.get("media_type") != "movie":
+            return None
         finished_at = float(r.get("stopped") or r.get("date") or 0)
         if finished_at < launch:
             rep.before_launch += 1
@@ -318,19 +461,12 @@ class WatchPoller:
         if res is None:
             rep.unresolved += 1
             return None
-        if r["media_type"] == "episode":
-            details = self.tmdb.tv_status(res.tmdb_id)
-            if not details:              # TMDB doesn't know the show (any more)
-                rep.unresolved += 1
-                return None
-            if not season_finished(details, season, int(r.get("media_index") or 0)):
-                return None
         rep.finishes += 1
         rec = self.db.conn.execute("SELECT id FROM recommendation WHERE media_type = ? AND tmdb_id = ?",
                                    (res.media_type, res.tmdb_id)).fetchone()
-        plex_key = str(r.get("rating_key") if r["media_type"] == "movie" else r.get("grandparent_rating_key"))
+        plex_key = str(r.get("rating_key"))
         kids = (res.media_type, res.tmdb_id) in self.kids or plex_key in self.kids_keys
         return {"plex_user_id": int(r["user_id"]), "media_type": res.media_type, "tmdb_id": res.tmdb_id,
-                "season": season, "finished_at": finished_at, "tautulli_row_id": int(r["row_id"]),
+                "season": 0, "finished_at": finished_at, "tautulli_row_id": int(r["row_id"]),
                 "rec_id": rec["id"] if rec else None, "kids": kids,
                 "state": "ineligible" if kids else "new"}

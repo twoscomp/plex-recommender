@@ -36,3 +36,37 @@ Addendum (same day): a second full run, started in the background while the main
 ## Phase A re-check after review fixes (main session, 2026-12-05)
 
 `uv run pytest -q`: 3324 passed, 1 xfailed (pre-existing `test_explain_check.py`). New tests: `test_comeback_decision_follows_flag` (12 cases), `mark_abandoned`/`mark_reached` interleavings, unmatched episode numbers, earliest live_at, special aired last, numberless TMDB entries, Chicago midnight across DST, Tautulli rows outside the filter, counting S1E1/S2E1/S2E2 through the store, engine (6) and rollback console (7) on v8.
+
+
+## Phase B (T4-T5)
+
+Task: T4, T5    Date: 2026-12-05    Result: PASS
+Suite: 3358 passed, 1 xfailed (pre-existing), 0 failed  (command: uv run pytest -q, about 4m30s)
+
+Named tests in tasks.md: all present or covered by an equivalent (tests/test_watch.py, "tv-feedback T4/T5" section).
+- T4: `test_first_sight_reads_pair_history_once` (= `test_first_sight_reads_pair_history`), `test_rewatch_and_rescan_count_once`, `test_specials_live_partial_ignored`, `test_threshold_fixed_at_first_sight`, `test_past_threshold_at_launch_never_prompted_but_finishes_recorded` (= `test_past_threshold_at_launch_state`), `test_season_final_and_last_aired` (= `test_season_finish_writes_quiet_signal_not_watch_event`), `test_pre_launch_rows_count_but_record_nothing`, `test_go_live_boundary`, `test_go_live_sets_kv_and_switchover_once`, `test_tautulli_outage_on_first_sight_stops_cursor_no_partial_progress`, `test_busy_db_no_half_write`, `test_movies_unchanged_by_tv_rules` (= `test_movies_unchanged`).
+- T5: `test_threshold_creates_season0_event`, `test_non_pick_show_prompts`, `test_crossing_threshold_after_launch_prompts`, `test_old_season_prompt_blocks`, `test_old_dropped_event_blocks`, `test_pending_old_event_blocks_show_prompt` (covered by the new test below), `test_show_event_dropped_by_cap_never_recreated`, `test_household_accounts_independent`, `test_comeback_withdraws_and_follows_flag` (= both comeback tests, parametrized on the flag), `test_kids_show_event_ineligible`, `test_reflag_marks_progress_signals_and_show_event` (= `test_reflag_marks_progress_and_signals`).
+
+New tests (tests/test_watch.py, end of file)
+- `test_several_pairs_and_shows_in_one_pass` - 2 users x 2 shows in one pass: right episode counts, three prompts, one lookup per new pair (4), a below-threshold pair stays `watching`.
+- `test_first_sight_same_timestamp_history_counts_each_play_once` - history plays with the same `stopped` as the pass's row count once each; one event.
+- `test_same_timestamp_rows_in_one_pass_one_event_no_double_count` - three rows with identical timestamps: 3 episodes, one event, one prompt in the report.
+- `test_show_readded_under_new_plex_key_makes_no_second_lookup` - re-added show under a new library key resolves to the same pair; no second Tautulli lookup, counts continue, prompt still raised.
+- `test_pending_old_season1_event_at_go_live_blocks_show_prompt` - a `new` season-1 event at the switchover blocks the season-0 prompt; the finish is copied as a switchover signal.
+- `test_kids_label_added_after_season0_event_prompted_keeps_event_flags_progress` - a label added after the event was DM'd (`prompted`) leaves the event alone and flags `show_progress.kids`.
+- `test_two_users_sharing_a_plex_key_history_is_per_user` - same show key, two users: history is looked up per user and doesn't leak plays across them.
+- `test_failed_busy_pass_leaves_next_report_counting_once` - busy DB after a row's prompt was counted in the report: nothing persisted, the retry's report counts episodes, new pairs and prompts once.
+- `test_transient_failure_midpass_keeps_earlier_rows_and_counts_later_once` - TMDB 503 on row 3: rows 1-2 saved, cursor at 2, the retry makes no second lookup and prompts once.
+
+Failures: none. No xfail added; no source bugs found.
+
+Observations (not bugs):
+- With identical timestamps on several rows of one new pair, the first-sight history (`<= stopped`) already includes the later same-timestamp rows. The prompt then fires at the first row of the pass (its `tautulli_row_id`), with the same `finished_at`. Harmless, pinned only by count and one-event assertions.
+- A `prompted` season-0 event is not re-flagged as kids (REFLAG only touches `new`), consistent with the existing movie rule; the progress row is flagged.
+- `rep` is lost when a pass raises, so counters can't leak into a retry; the tests above pin that the retry's report is clean.
+
+Untested criteria (and why): none known.
+
+## Phase B re-check after review fixes (main session, 2026-12-05)
+
+`uv run pytest -q`: 3395 passed, 1 xfailed (pre-existing). The working tree also holds the Phase C code (T6–T8, not yet gated). New Phase B tests: `test_pending_old_event_blocks_show_prompt`, `test_late_in_pass_finale_not_swallowed_by_first_sight_history`, `test_rewatch_in_first_sight_pass_has_no_live_effects`, `test_episode_row_never_makes_a_watch_event_via_finish`, `test_full_pass_logs_carry_no_ids_or_titles`; `test_go_live_boundary` tightened (`finished_at == LIVE`).

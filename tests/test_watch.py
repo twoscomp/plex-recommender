@@ -51,6 +51,9 @@ class World:
         self.plex_down = plex_down
         self.tmdb_calls = []
         self.history_sections = []
+        self.past = []                  # older plays only the per-pair history lookup returns
+        self.show_calls = []
+        self.show_history_down = False
         run = self.db.start_run("collect")
         self.db.save_snapshot(run, {"library": {
             "movies": [{"rating_key": "m1", "tmdb_id": 100}, {"rating_key": "m2", "tmdb_id": 101},
@@ -63,6 +66,15 @@ class World:
         def handler(req):
             q = req.url.params
             assert q["cmd"] == "get_history" and q["grouping"] == "0" and q["include_activity"] == "0"
+            if "grandparent_rating_key" in q:          # tv-feedback first-sight lookup for one pair
+                if self.show_history_down:
+                    return httpx.Response(503)
+                self.show_calls.append((q["user_id"], q["grandparent_rating_key"]))
+                mine = [r for r in self.rows + self.past if str(r.get("user_id")) == q["user_id"]
+                        and str(r.get("grandparent_rating_key")) == q["grandparent_rating_key"]]
+                start, length = int(q["start"]), int(q["length"])
+                return httpx.Response(200, json={"response": {"result": "success", "data": {
+                    "recordsFiltered": len(mine), "data": mine[start:start + length]}}})
             self.history_sections.append(q["section_id"])
             mine = [r for r in self.rows if str(r.get("section_id") or
                                                  ("1" if r.get("media_type") == "movie" else "2")) == q["section_id"]]
@@ -100,6 +112,13 @@ class World:
     def launch(self, at=NOW - 3600):
         self.store.write_now(lambda c: kv_set(c, wm.LAUNCH_KEY, repr(at)))
 
+    def signals(self, kind="finished_season"):
+        return {(r["plex_user_id"], r["tmdb_id"], r["season"]): dict(r)
+                for r in self.db.conn.execute("SELECT * FROM quiet_signal WHERE kind = ?", (kind,))}
+
+    def progress(self):
+        return {(r["plex_user_id"], r["tmdb_id"]): dict(r) for r in self.db.conn.execute("SELECT * FROM show_progress")}
+
     def events(self):
         return {(r["plex_user_id"], r["media_type"], r["tmdb_id"], r["season"]): dict(r)
                 for r in self.db.conn.execute("SELECT * FROM watch_event")}
@@ -132,11 +151,13 @@ def test_season_final_and_last_aired(tmp_path):
     w = World(tmp_path)
     w.launch()
     w.poller().poll()
-    ev = w.events()
-    assert (8, "tv", 200, 1) in ev                      # S1E10 of an ended show: the season's final
-    assert (8, "tv", 200, 2) not in ev                  # S2E4: mid-season
-    assert (8, "tv", 300, 3) in ev                      # S3E6 of an airing show: the last aired
-    assert all(k[3] != 0 for k in ev if k[1] == "tv")   # specials never count
+    sig = w.signals()                                   # tv-feedback: a finished season is a quiet signal
+    assert (8, 200, 1) in sig                           # S1E10 of an ended show: the season's final
+    assert (8, 200, 2) not in sig                       # S2E4: mid-season
+    assert (8, 300, 3) in sig                           # S3E6 of an airing show: the last aired
+    assert all(k[2] != 0 for k in sig)                  # specials never count
+    assert not [k for k in w.events() if k[1] == "tv"]  # and no season DM event any more (TF1.7)
+    assert all(r["origin"] == "live" for r in sig.values())
 
 
 def test_once_per_season_ever(tmp_path):
@@ -144,9 +165,10 @@ def test_once_per_season_ever(tmp_path):
     w = World(tmp_path, rows=rows_at(rows=FIXTURE + [rewatch]))
     w.launch()
     w.poller().poll()
-    ev = w.events()
-    assert ev[(8, "tv", 200, 1)]["tautulli_row_id"] == 103        # the first finish stays the only one
-    assert sum(1 for k in ev if k[:3] == (8, "tv", 200)) == 1
+    sig = w.signals()
+    assert sig[(8, 200, 1)]["at"] == NOW + 180                    # the first finish stays the only one
+    assert sum(1 for k in sig if k[:2] == (8, 200)) == 1
+    assert w.progress()[(8, 200)]["episodes"] == 2                # the rewatch counts once
 
 
 def test_kids_label_never_prompted(tmp_path):
@@ -175,7 +197,9 @@ def test_before_launch_ignored(tmp_path):
     w = World(tmp_path, rows=rows_at(now=NOW - 7200))   # all finishes two hours before the first run
     rep = w.poller().poll()                              # first run sets the launch time to now
     assert float(kv_get(w.db.conn, wm.LAUNCH_KEY)) == NOW
-    assert w.events() == {} and rep.before_launch >= 5
+    assert w.events() == {} and rep.before_launch >= 3   # movies
+    assert w.signals() == {}                             # episodes count toward progress only (TF1.5)
+    assert all(p["live_at"] is None for p in w.progress().values()) and w.progress()
     assert rep.cursor == 108                             # ...and moves past them for good
 
 
@@ -201,7 +225,8 @@ def test_pick_linked_via_recommendation_table(tmp_path):
     w.launch()
     w.poller().poll()
     rec_id = w.db.conn.execute("SELECT id FROM recommendation").fetchone()[0]
-    assert w.events()[(8, "tv", 300, 3)]["rec_id"] == rec_id
+    assert w.signals()[(8, 300, 3)]["rec_id"] == rec_id
+    assert w.progress()[(8, 300)]["rec_id"] == rec_id
     assert w.events()[(7, "movie", 100, 0)]["rec_id"] is None
 
 
@@ -273,9 +298,10 @@ def test_events_and_cursor_written_together(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         w.poller().poll()
     assert w.events() == {} and kv_get(w.db.conn, wm.CURSOR_KEY) is None
+    assert w.progress() == {} and w.signals() == {}            # episodes roll back with the events
     monkeypatch.setattr(wm, "record_watch", real)
     w.poller().poll()
-    assert len(w.events()) == 4
+    assert len(w.events()) == 2 and len(w.signals()) == 2
 
 
 def test_console_registers_poller_loops(tmp_path):
@@ -340,8 +366,8 @@ def test_several_users_finishing_same_title(tmp_path):
     w = World(tmp_path, rows=rows)
     w.launch()
     w.poller().poll()
-    ev = w.events()
-    assert {(7, "movie", 100, 0), (8, "movie", 100, 0), (7, "tv", 200, 1), (8, "tv", 200, 1)} == set(ev)
+    assert {(7, "movie", 100, 0), (8, "movie", 100, 0)} == set(w.events())
+    assert {(7, 200, 1), (8, 200, 1)} == set(w.signals())
 
 
 def test_earlier_season_of_airing_show_uses_episode_count(tmp_path):
@@ -353,7 +379,7 @@ def test_earlier_season_of_airing_show_uses_episode_count(tmp_path):
         w = World(tmp_path, rows=rows)
         w.launch()
         w.poller().poll()
-        assert list(w.events()) == [(8, "tv", 300, 2)]
+        assert list(w.signals()) == [(8, 300, 2)]
     finally:
         TV[300]["seasons"].pop()
 
@@ -406,7 +432,7 @@ def test_kids_label_on_tv_section_keys_by_tv(tmp_path):
     p = w.poller()
     p.poll()
     assert ("tv", 200) in p.kids
-    assert w.events()[(8, "tv", 200, 1)]["state"] == "ineligible"
+    assert w.signals()[(8, 200, 1)]["kids"] == 1 and w.progress()[(8, 200)]["kids"] == 1
 
 
 def test_busy_database_leaves_cursor_and_next_pass_has_no_duplicates(tmp_path):
@@ -475,9 +501,10 @@ def test_tmdb_outage_keeps_earlier_finishes_and_retries_from_the_failing_row(tmp
         p.poll()
     assert set(w.events()) == {(7, "movie", 100, 0)}            # row 101 (before the failure) kept
     assert int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 102          # stopped just before row 103
+    assert w.progress() == {}
     down["on"] = False
     p.poll()
-    assert (8, "tv", 200, 1) in w.events() and int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 108
+    assert (8, 200, 1) in w.signals() and int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 108
 
 
 def test_resolver_failure_mid_pass_and_failure_on_first_row(tmp_path):
@@ -556,7 +583,7 @@ def test_kids_item_without_tmdb_guid_still_counts(tmp_path):
     assert ("movie", 100) in p.kids and "s2" in p.kids_keys
     p.poll()
     ev = w.events()
-    assert ev[(8, "tv", 300, 3)]["state"] == "ineligible"       # matched by Plex key (show s2)
+    assert w.progress()[(8, 300)]["kids"] == 1                   # matched by Plex key (show s2)
     assert ev[(7, "movie", 100, 0)]["state"] == "ineligible"    # matched via IMDb → TMDB
 
 
@@ -690,7 +717,7 @@ def test_row_written_between_section_fetches_isnt_skipped(tmp_path):
                                                                                  if r["row_id"] != 501]
     p.tautulli.recent_history = racing
     p.poll()
-    assert (21, "tv", 300, 3) in w.events() and (20, "movie", 100, 0) not in w.events()
+    assert (21, 300, 3) in w.signals() and (20, "movie", 100, 0) not in w.events()
     assert kv_get(w.db.conn, wm.CURSOR_KEY) == "502"
     p.tautulli.recent_history = orig
     p.poll()                                             # next pass re-checks recent rows: 501 found
@@ -702,7 +729,7 @@ def test_key_only_kids_item_labelled_later_is_reflagged(tmp_path):
     w.launch()
     p = w.poller()
     p.poll()
-    assert w.events()[(8, "tv", 300, 3)]["state"] == "new"
+    assert w.progress()[(8, 300)]["kids"] == 0 and w.signals()[(8, 300, 3)]["kids"] == 0
 
     def plex_handler(req):
         sid = req.url.path.split("/")[3]
@@ -713,7 +740,7 @@ def test_key_only_kids_item_labelled_later_is_reflagged(tmp_path):
     p.refresh()                                          # no Guids: mapped via the snapshot library
     assert ("tv", 300) in p.kids
     p.poll()
-    assert w.events()[(8, "tv", 300, 3)]["state"] == "ineligible"
+    assert w.progress()[(8, 300)]["kids"] == 1 and w.signals()[(8, 300, 3)]["kids"] == 1
 
 
 def test_kids_tmdb_lookup_failure_keeps_plex_key_matching(tmp_path):
@@ -807,3 +834,477 @@ def test_systematic_errors_stall_the_cursor_instead_of_discarding(tmp_path):
     p.resolver.resolve_play = real
     p.poll()
     assert len(w.events()) == 6
+
+
+# --- tv-feedback T4/T5: episode progress, the show prompt, go-live -------------------------------------
+from recommender.feedback import shows_store as ss   # noqa: E402
+
+LIVE = NOW - 3600            # tv-feedback go-live in these tests
+
+
+def tvw(tmp_path, rows, past=(), kids=(), tv_launch=LIVE):
+    w = World(tmp_path, rows=rows, kids=kids)
+    w.launch(at=LIVE - 86400)
+    if tv_launch is not None:
+        w.store.write_now(lambda c: kv_set(c, wm.TV_LAUNCH_KEY, repr(tv_launch)))
+    w.past = list(past)
+    return w
+
+
+def ep(row_id, n, at, user=8, show="s1", season=1, **kw):
+    return _ep(row_id, show=show, season=season, ep=n, user=user, stopped=at, **kw)
+
+
+def show_events(w):
+    return {k: v for k, v in w.events().items() if k[1] == "tv" and k[3] == 0}
+
+
+def test_threshold_creates_season0_event(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
+    w.db.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
+                      " added_at, status) VALUES (1, 'tv', 'tv', 200, 'Ended Show', 0.9, '[]', '{}', 0, 'imported')")
+    w.db.conn.commit()
+    rep = w.poller().poll()
+    ev = show_events(w)[(8, "tv", 200, 0)]
+    assert (ev["finished_at"], ev["state"], ev["tautulli_row_id"]) == (NOW - 400, "new", 3)
+    assert ev["rec_id"] == w.db.conn.execute("SELECT id FROM recommendation").fetchone()[0]
+    pr = w.progress()[(8, 200)]
+    assert (pr["state"], pr["episodes"], pr["threshold"], pr["reached_at"]) == ("reached", 3, 3, NOW - 400)
+    assert rep.show_prompts == 1 and rep.new_pairs == 1 and rep.episodes == 3
+
+
+def test_below_threshold_no_event(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500)])
+    w.poller().poll()
+    assert show_events(w) == {} and w.progress()[(8, 200)]["state"] == "watching"
+
+
+def test_short_season_threshold_2(tmp_path):
+    TV[200]["seasons"].append({"season_number": 3, "episode_count": 6})
+    try:
+        w = tvw(tmp_path, [ep(1, 1, NOW - 600, season=3), ep(2, 2, NOW - 500, season=3)])
+        w.poller().poll()
+        assert (8, "tv", 200, 0) in show_events(w) and w.progress()[(8, 200)]["threshold"] == 2
+    finally:
+        TV[200]["seasons"].pop()
+
+
+def test_first_sight_history_ignores_plays_after_this_row(tmp_path):
+    """Tautulli's per-pair history includes the pass's later rows; they mustn't count early."""
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400), ep(4, 4, NOW - 300)])
+    w.poller().poll()
+    assert show_events(w)[(8, "tv", 200, 0)]["tautulli_row_id"] == 3
+    assert w.progress()[(8, 200)]["episodes"] == 4
+
+
+def test_first_sight_reads_pair_history_once(tmp_path):
+    past = [ep(50, 1, LIVE - 9000), ep(51, 2, LIVE - 8000), ep(52, 1, LIVE - 7000, user=9),
+            ep(53, 4, LIVE - 6000, show="s2", season=3)]
+    w = tvw(tmp_path, [ep(1, 3, NOW - 600), ep(2, 4, NOW - 500)], past=past)
+    rep = w.poller().poll()
+    assert w.show_calls == [("8", "s1")] and rep.new_pairs == 1     # one lookup per new pair, not per row
+    pr = w.progress()[(8, 200)]
+    assert pr["episodes"] == 4 and pr["first_at"] == LIVE - 9000
+    assert show_events(w)[(8, "tv", 200, 0)]["finished_at"] == NOW - 600   # crossed at episode 3, after go-live
+
+
+def test_rewatch_and_rescan_count_once(tmp_path):
+    rows = [ep(1, 1, NOW - 600), ep(2, 1, NOW - 500), ep(3, 2, NOW - 400)]
+    w = tvw(tmp_path, rows)
+    p = w.poller()
+    p.poll()
+    p.poll()                                                         # the rescan window sees them again
+    assert w.progress()[(8, 200)]["episodes"] == 2
+    assert w.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 2
+
+
+def test_specials_live_partial_ignored(tmp_path):
+    rows = [ep(1, 1, NOW - 600, season=0), ep(2, 2, NOW - 500, live=1), ep(3, 3, NOW - 400, watched_status=0.75),
+            ep(4, 4, NOW - 300)]
+    w = tvw(tmp_path, rows)
+    w.poller().poll()
+    assert w.progress()[(8, 200)]["episodes"] == 1
+
+
+def test_threshold_fixed_at_first_sight(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600)])
+    p = w.poller()
+    p.poll()
+    TV[200]["seasons"][1]["episode_count"] = 4                       # TMDB changes its mind later
+    try:
+        w.rows = w.rows + [ep(2, 2, NOW + 10)]
+        p.clock = lambda: NOW + 700
+        p.poll()
+        assert w.progress()[(8, 200)]["threshold"] == 3 and show_events(w) == {}
+    finally:
+        TV[200]["seasons"][1]["episode_count"] = 10
+
+
+def test_past_threshold_at_launch_never_prompted_but_finishes_recorded(tmp_path):
+    past = [ep(50, 1, LIVE - 9000), ep(51, 2, LIVE - 8000), ep(52, 3, LIVE - 7000)]
+    w = tvw(tmp_path, [ep(1, 10, NOW - 600)], past=past)
+    w.poller().poll()
+    assert w.progress()[(8, 200)]["state"] == "past_at_launch"
+    assert show_events(w) == {} and (8, 200, 1) in w.signals()       # TF1.5 and TF4
+
+
+def test_crossing_threshold_after_launch_prompts(tmp_path):
+    past = [ep(50, 1, LIVE - 9000), ep(51, 2, LIVE - 8000)]
+    w = tvw(tmp_path, [ep(1, 3, NOW - 600)], past=past)
+    w.poller().poll()
+    assert (8, "tv", 200, 0) in show_events(w)
+
+
+def test_pre_launch_rows_count_but_record_nothing(tmp_path):
+    w = tvw(tmp_path, [ep(1, 9, LIVE - 600), ep(2, 10, LIVE - 500)])
+    w.poller().poll()
+    pr = w.progress()[(8, 200)]
+    assert pr["episodes"] == 2 and pr["live_at"] is None and w.signals() == {} and show_events(w) == {}
+
+
+def test_late_pre_launch_row_makes_pair_past_at_launch(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, LIVE - 900), ep(2, 2, LIVE - 800)])
+    p = w.poller()
+    p.poll()
+    w.rows = w.rows + [ep(3, 3, LIVE - 700)]                        # written late, played before go-live
+    p.poll()
+    assert w.progress()[(8, 200)]["state"] == "past_at_launch"
+    w.rows = w.rows + [ep(4, 4, NOW + 5)]
+    p.clock = lambda: NOW + 600
+    p.poll()
+    assert show_events(w) == {}
+
+
+def test_go_live_boundary(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, LIVE - 3), ep(2, 2, LIVE - 2), ep(3, 3, LIVE - 1)])
+    w.poller().poll()
+    assert w.progress()[(8, 200)]["state"] == "past_at_launch" and show_events(w) == {}   # just before: not live
+    (tmp_path / "b").mkdir()
+    w2 = tvw(tmp_path / "b", [ep(1, 1, LIVE - 2), ep(2, 2, LIVE - 1), ep(3, 3, LIVE)])
+    w2.poller().poll()
+    assert show_events(w2)[(8, "tv", 200, 0)]["finished_at"] == LIVE  # exactly at go-live counts as live
+
+
+def test_go_live_sets_kv_and_switchover_once(tmp_path):
+    w = tvw(tmp_path, [], tv_launch=None)
+    from recommender.feedback.store import record_watch
+    w.store.write_now(lambda c: record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=200, season=1,
+                                             finished_at=1.0, tautulli_row_id=1, rec_id=None, kids=False))
+    p = w.poller()
+    p.poll()
+    assert float(kv_get(w.db.conn, wm.TV_LAUNCH_KEY)) == NOW
+    assert w.signals()[(8, 200, 1)]["origin"] == "switchover"
+    p.clock = lambda: NOW + 700
+    p.poll()
+    assert float(kv_get(w.db.conn, wm.TV_LAUNCH_KEY)) == NOW and len(w.signals()) == 1
+
+
+def test_tautulli_outage_on_first_sight_stops_cursor_no_partial_progress(tmp_path):
+    w = tvw(tmp_path, [_row(1, user_id=7), ep(2, 1, NOW - 600), ep(3, 2, NOW - 500)])
+    w.show_history_down = True
+    with pytest.raises(Exception):
+        w.poller().poll()
+    assert w.progress() == {} and int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 1
+    assert (7, "movie", 100, 0) in w.events()
+    w.show_history_down = False
+    w.poller().poll()
+    assert w.progress()[(8, 200)]["episodes"] == 2 and int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 3
+
+
+def test_busy_db_no_half_write(tmp_path, monkeypatch):
+    import sqlite3
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
+    real = wm.apply_episode
+    calls = {"n": 0}
+
+    def busy(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*a, **kw)
+    monkeypatch.setattr(wm, "apply_episode", busy)
+    with pytest.raises(sqlite3.OperationalError):
+        w.poller().poll()
+    assert w.progress() == {} and w.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 0
+    monkeypatch.setattr(wm, "apply_episode", real)
+    w.poller().poll()
+    assert (8, "tv", 200, 0) in show_events(w)
+
+
+def test_old_season_prompt_blocks(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600, season=2), ep(2, 2, NOW - 500, season=2), ep(3, 3, NOW - 400, season=2)])
+    w.store.write_now(lambda c: c.execute(
+        "INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, status)"
+        " VALUES (8, '100000000000000008', 'tv', 200, 1, 'sent')"))
+    w.poller().poll()
+    assert show_events(w) == {} and w.progress()[(8, 200)]["state"] == "reached"
+
+
+def test_old_dropped_event_blocks(tmp_path):
+    from recommender.feedback.store import record_watch
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600, season=2), ep(2, 2, NOW - 500, season=2), ep(3, 3, NOW - 400, season=2)])
+    w.store.write_now(lambda c: record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=200, season=1,
+                                             finished_at=1.0, tautulli_row_id=1, rec_id=None, kids=False,
+                                             state="dropped"))
+    w.poller().poll()
+    assert show_events(w) == {}
+
+
+def test_show_event_dropped_by_cap_never_recreated(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
+    p = w.poller()
+    p.poll()
+    w.store.write_now(lambda c: c.execute("UPDATE watch_event SET state = 'dropped' WHERE season = 0"))
+    w.rows = w.rows + [ep(4, 4, NOW + 5)]
+    p.clock = lambda: NOW + 700
+    p.poll()
+    assert show_events(w)[(8, "tv", 200, 0)]["state"] == "dropped"
+
+
+def test_household_accounts_independent(tmp_path):
+    rows = [ep(i, i, NOW - 700 + i) for i in (1, 2, 3)] + [ep(10 + i, i, NOW - 600 + i, user=9) for i in (1, 2, 3)]
+    w = tvw(tmp_path, rows)
+    w.poller().poll()
+    assert {(8, "tv", 200, 0), (9, "tv", 200, 0)} == set(show_events(w))
+
+
+def test_non_pick_show_prompts(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
+    w.poller().poll()
+    assert show_events(w)[(8, "tv", 200, 0)]["rec_id"] is None
+
+
+def _abandon(w):
+    w.store.write_now(lambda c: (ss.set_state(c, 8, 200, "abandoned", expect="watching"),
+                                 ss.record_quiet(c, plex_user_id=8, tmdb_id=200, kind=ss.ABANDONED, season=1,
+                                                 at=NOW - 500, recorded_at=NOW, episodes=2, threshold=3)))
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_comeback_withdraws_and_follows_flag(tmp_path, monkeypatch, flag):
+    from recommender.feedback import shows
+    monkeypatch.setattr(shows, "ASK_AFTER_COMEBACK", flag)
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500)])
+    p = w.poller()
+    p.poll()
+    _abandon(w)
+    w.rows = w.rows + [ep(3, 3, NOW + 5)]
+    p.clock = lambda: NOW + 700
+    p.poll()
+    assert w.progress()[(8, 200)]["state"] == "reached"
+    assert w.signals(ss.ABANDONED)[(8, 200, 1)]["withdrawn_at"] == NOW + 5
+    assert ((8, "tv", 200, 0) in show_events(w)) is flag
+
+
+def test_kids_show_event_ineligible(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)], kids=(("2", 200),))
+    rep = w.poller().poll()
+    assert show_events(w)[(8, "tv", 200, 0)]["state"] == "ineligible" and rep.kids == 1
+
+
+def test_reflag_marks_progress_signals_and_show_event(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 10, NOW - 400)])
+    p = w.poller()
+    p.poll()
+    assert show_events(w)[(8, "tv", 200, 0)]["state"] == "new"
+    w.kids = (("2", 200),)
+    p.refresh()
+    p.poll()
+    assert show_events(w)[(8, "tv", 200, 0)]["state"] == "ineligible"
+    assert w.progress()[(8, 200)]["kids"] == 1 and w.signals()[(8, 200, 1)]["kids"] == 1
+
+
+def test_movies_unchanged_by_tv_rules(tmp_path):
+    w = tvw(tmp_path, [_row(1, user_id=7)])
+    w.poller().poll()
+    assert set(w.events()) == {(7, "movie", 100, 0)} and w.progress() == {}
+
+
+def test_summary_has_counts_without_ids(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
+    rep = w.poller().poll()
+    text = rep.summary()
+    assert "3 episodes" in text and "1 show prompts" in text and "200" not in text
+
+
+# --- tv-feedback Phase B: tester edge cases ------------------------------------------------------------
+def test_several_pairs_and_shows_in_one_pass(tmp_path):
+    rows = ([ep(i, i, NOW - 900 + i) for i in (1, 2, 3)]                              # user 8, show 200
+            + [ep(10 + i, i, NOW - 800 + i, user=9) for i in (1, 2, 3)]               # user 9, show 200
+            + [ep(20 + i, i, NOW - 700 + i, show="s2", season=3) for i in (1, 2)]     # user 8, show 300: 2 eps
+            + [ep(30 + i, i, NOW - 600 + i, user=9, show="s2", season=3) for i in (1, 2, 3)])
+    w = tvw(tmp_path, rows)
+    rep = w.poller().poll()
+    assert set(show_events(w)) == {(8, "tv", 200, 0), (9, "tv", 200, 0), (9, "tv", 300, 0)}
+    assert {k: v["episodes"] for k, v in w.progress().items()} == {(8, 200): 3, (9, 200): 3, (8, 300): 2, (9, 300): 3}
+    assert w.progress()[(8, 300)]["state"] == "watching"
+    assert sorted(w.show_calls) == [("8", "s1"), ("8", "s2"), ("9", "s1"), ("9", "s2")]
+    assert (rep.new_pairs, rep.show_prompts, rep.episodes) == (4, 3, 11)
+
+
+def test_first_sight_same_timestamp_history_counts_each_play_once(tmp_path):
+    past = [ep(50, 1, NOW - 600), ep(51, 2, NOW - 600)]            # same stopped time as the pass's row
+    w = tvw(tmp_path, [ep(1, 3, NOW - 600)], past=past)
+    w.poller().poll()
+    assert w.progress()[(8, 200)]["episodes"] == 3
+    assert list(show_events(w)) == [(8, "tv", 200, 0)]
+    assert w.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 3
+
+
+def test_same_timestamp_rows_in_one_pass_one_event_no_double_count(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 600), ep(3, 3, NOW - 600)])
+    rep = w.poller().poll()
+    assert w.progress()[(8, 200)]["episodes"] == 3 and len(show_events(w)) == 1
+    assert rep.show_prompts == 1 and rep.new_pairs == 1
+    assert w.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 3
+
+
+def test_show_readded_under_new_plex_key_makes_no_second_lookup(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500)])
+    p = w.poller()
+    p.poll()
+    assert w.show_calls == [("8", "s1")]
+    run = w.db.start_run("collect")                                  # the re-added show has a new library key
+    w.db.save_snapshot(run, {"library": {"movies": [], "tv": [{"rating_key": "s1b", "tmdb_id": 200}]},
+                             "radarr": [], "sonarr": []})
+    w.rows = w.rows + [ep(3, 3, NOW + 10, show="s1b")]
+    p.clock = lambda: NOW + 700
+    p.refresh()
+    rep = p.poll()
+    assert w.show_calls == [("8", "s1")] and rep.new_pairs == 0       # progress exists: no second lookup
+    pr = w.progress()[(8, 200)]
+    assert pr["episodes"] == 3 and len(w.progress()) == 1
+    assert (8, "tv", 200, 0) in show_events(w)
+
+
+def test_pending_old_season1_event_at_go_live_blocks_show_prompt(tmp_path):
+    from recommender.feedback.store import record_watch
+    w = tvw(tmp_path, [ep(1, 1, NOW + 5, season=2), ep(2, 2, NOW + 6, season=2), ep(3, 3, NOW + 7, season=2)],
+            tv_launch=None)
+    w.store.write_now(lambda c: record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=200, season=1,
+                                             finished_at=1.0, tautulli_row_id=1, rec_id=None, kids=False))
+    w.poller().poll()                                                # first pass of this code: go-live switchover
+    assert (8, "tv", 200, 1) in w.events() and w.events()[(8, "tv", 200, 1)]["state"] == "new"
+    assert show_events(w) == {}
+    assert w.progress()[(8, 200)]["state"] == "reached"
+    assert w.signals()[(8, 200, 1)]["origin"] == "switchover"
+
+
+def test_kids_label_added_after_season0_event_prompted_keeps_event_flags_progress(tmp_path):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
+    p = w.poller()
+    p.poll()
+    w.store.write_now(lambda c: c.execute("UPDATE watch_event SET state = 'prompted' WHERE season = 0"))
+    w.kids = (("2", 200),)
+    p.refresh()
+    rep = p.poll()
+    ev = show_events(w)[(8, "tv", 200, 0)]
+    assert ev["state"] == "prompted" and ev["kids"] == 0              # a DM already went: not rewritten
+    assert w.progress()[(8, 200)]["kids"] == 1 and rep.reflagged == 0
+
+
+def test_two_users_sharing_a_plex_key_history_is_per_user(tmp_path):
+    past = [ep(50, 1, LIVE - 9000), ep(51, 2, LIVE - 8000)]          # only user 8 watched before
+    w = tvw(tmp_path, [ep(1, 3, NOW - 600), ep(2, 3, NOW - 500, user=9)], past=past)
+    w.poller().poll()
+    assert sorted(w.show_calls) == [("8", "s1"), ("9", "s1")]
+    assert {k: v["episodes"] for k, v in w.progress().items()} == {(8, 200): 3, (9, 200): 1}
+    assert set(show_events(w)) == {(8, "tv", 200, 0)}
+
+
+def test_failed_busy_pass_leaves_next_report_counting_once(tmp_path, monkeypatch):
+    import sqlite3
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
+    real = wm.apply_episode
+
+    def busy(*a, **kw):
+        real(*a, **kw)
+        if a[1].row_id == 3:                 # fails after counting this row's prompt in the pass's report
+            raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(wm, "apply_episode", busy)
+    with pytest.raises(sqlite3.OperationalError):
+        w.poller().poll()
+    assert show_events(w) == {} and w.progress() == {}
+    monkeypatch.setattr(wm, "apply_episode", real)
+    rep = w.poller().poll()
+    assert (rep.episodes, rep.new_pairs, rep.show_prompts, rep.recorded) == (3, 1, 1, 1)
+
+
+def test_transient_failure_midpass_keeps_earlier_rows_and_counts_later_once(tmp_path, monkeypatch):
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
+    p = w.poller()
+    real = p._episode
+
+    def flaky(r, rep, seen, pass_rows=frozenset()):
+        if int(r["row_id"]) == 3:
+            raise ApiError("tmdb: HTTP 503", status=503)
+        return real(r, rep, seen, pass_rows)
+    monkeypatch.setattr(p, "_episode", flaky)
+    with pytest.raises(ApiError):
+        p.poll()
+    assert w.progress()[(8, 200)]["episodes"] == 2 and show_events(w) == {}
+    assert int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 2
+    monkeypatch.setattr(p, "_episode", real)
+    rep = p.poll()
+    assert w.progress()[(8, 200)]["episodes"] == 3 and (8, "tv", 200, 0) in show_events(w)
+    assert (rep.new_pairs, rep.show_prompts) == (0, 1)               # the pair was seen last pass: no second lookup
+    assert w.show_calls == [("8", "s1")]
+
+
+
+# --- Phase B review fixes ------------------------------------------------------------------------------------
+def test_pending_old_event_blocks_show_prompt(tmp_path):
+    """TF7.2: an old season event still `new` (no prompt yet) is the show's prompt; it's left to send."""
+    from recommender.feedback.store import record_watch
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600, season=2), ep(2, 2, NOW - 500, season=2), ep(3, 3, NOW - 400, season=2)])
+    w.store.write_now(lambda c: record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=200, season=1,
+                                             finished_at=NOW - 7200, tautulli_row_id=None, rec_id=None, kids=False))
+    w.poller().poll()
+    assert show_events(w) == {} and w.progress()[(8, 200)]["state"] == "reached"
+    assert w.events()[(8, "tv", 200, 1)]["state"] == "new"
+
+
+def test_late_in_pass_finale_not_swallowed_by_first_sight_history(tmp_path, monkeypatch):
+    """Row 2 (a finale written late, earlier `stopped`) is in row 1's per-pair history; a transient failure on
+    row 2 must not leave its finish signal unwritten."""
+    rows = [ep(1, 2, NOW - 400), ep(2, 10, NOW - 500)]
+    w = tvw(tmp_path, rows)
+    p = w.poller()
+    real = p._episode
+
+    def flaky(r, rep, seen, pass_rows=frozenset()):
+        if int(r["row_id"]) == 2:
+            raise ApiError("tmdb: HTTP 503", status=503)
+        return real(r, rep, seen, pass_rows)
+    monkeypatch.setattr(p, "_episode", flaky)
+    with pytest.raises(ApiError):
+        p.poll()
+    assert w.progress()[(8, 200)]["episodes"] == 1                   # row 2 not counted via history
+    monkeypatch.setattr(p, "_episode", real)
+    p.poll()
+    assert (8, 200, 1) in w.signals() and w.progress()[(8, 200)]["episodes"] == 2
+
+
+def test_rewatch_in_first_sight_pass_has_no_live_effects(tmp_path):
+    """A finale first watched before go-live and rewatched after: counted once, no live_at, no finish signal."""
+    w = tvw(tmp_path, [ep(1, 10, NOW - 600)], past=[ep(50, 10, LIVE - 9000)])
+    w.poller().poll()
+    pr = w.progress()[(8, 200)]
+    assert pr["episodes"] == 1 and pr["live_at"] is None and w.signals() == {}
+
+
+def test_episode_row_never_makes_a_watch_event_via_finish(tmp_path):
+    w = tvw(tmp_path, [])
+    p = w.poller()
+    p.refresh()
+    assert p._finish(ep(1, 10, NOW), LIVE, wm.PollReport()) is None
+
+
+def test_full_pass_logs_carry_no_ids_or_titles(tmp_path, caplog):
+    import logging
+    w = tvw(tmp_path, [ep(1, 1, NOW - 600, user=4242), ep(2, 2, NOW - 500, user=4242), ep(3, 10, NOW - 400, user=4242)],
+            tv_launch=None)
+    with caplog.at_level(logging.DEBUG, logger="recommender.feedback.watch"):
+        w.poller().poll()
+    text = caplog.text
+    assert "4242" not in text and "Ended Show" not in text and "tmdb" not in text.lower().replace("tmdb lookup", "")

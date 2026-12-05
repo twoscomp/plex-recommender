@@ -103,15 +103,18 @@ def set_state(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, state: 
                         (state, reached_at, plex_user_id, tmdb_id, expect)).rowcount == 1
 
 
-def mark_reached(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, at: float) -> bool:
+def mark_reached(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, at: float) -> str | None:
     """The pair reached its threshold at `at` (poller). Accepts `watching` or `abandoned`, whatever the
-    abandoned pass did meanwhile, and always withdraws an abandoned signal (idempotent). True if moved."""
-    moved = conn.execute("UPDATE show_progress SET state = 'reached', reached_at = ?"
-                         " WHERE plex_user_id = ? AND tmdb_id = ? AND state IN ('watching', 'abandoned')",
-                         (at, plex_user_id, tmdb_id)).rowcount == 1
-    if moved:
-        withdraw_abandoned(conn, plex_user_id, tmdb_id, at)
-    return moved
+    abandoned pass did meanwhile, and withdraws an abandoned signal. Returns the state it moved from
+    (so the caller applies the comeback rule to the state actually found), or None if it didn't move."""
+    row = conn.execute("SELECT state FROM show_progress WHERE plex_user_id = ? AND tmdb_id = ?"
+                       " AND state IN ('watching', 'abandoned')", (plex_user_id, tmdb_id)).fetchone()
+    if row is None:
+        return None
+    conn.execute("UPDATE show_progress SET state = 'reached', reached_at = ? WHERE plex_user_id = ? AND tmdb_id = ?",
+                 (at, plex_user_id, tmdb_id))
+    withdraw_abandoned(conn, plex_user_id, tmdb_id, at)
+    return row["state"]
 
 
 def mark_abandoned(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, *, expect_last_at: float,
@@ -169,3 +172,4 @@ def show_prompt_blocked(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: in
     state: the show's one prompt is used (TF2.1, TF7.1, TF7.2)."""
     q = "SELECT 1 FROM {} WHERE plex_user_id = ? AND media_type = 'tv' AND tmdb_id = ? LIMIT 1"
     return any(conn.execute(q.format(t), (plex_user_id, tmdb_id)).fetchone() for t in ("prompt", "watch_event"))
+

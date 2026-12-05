@@ -121,10 +121,10 @@ def progress_step(*, state: str | None, episodes: int, threshold: int, live: boo
 
     `state` is the pair's state before this episode (None: first sight), `episodes` the count including
     it, `live` whether this episode was played at/after go-live, and `pre_launch_episodes` how many of
-    the pair's episodes were played before go-live (first sight only)."""
+    the pair's counted episodes were played before go-live (a late pre-launch row can raise it)."""
+    if state in (None, "watching") and pre_launch_episodes >= threshold:
+        return Step("past_at_launch")                  # TF1.5: past the threshold at go-live, never asked
     if state is None:
-        if pre_launch_episodes >= threshold:
-            return Step("past_at_launch")              # TF1.5: never asked about this show
         state = "watching"
     if state in ("watching", "abandoned") and live and episodes >= threshold:
         if state == "abandoned":                       # TF3.4: came back

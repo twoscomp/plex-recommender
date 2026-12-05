@@ -370,3 +370,4 @@ def test_counting_s1e1_s2e1_s2e2_reaches_3(fs):
     r = w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=start, threshold=3))
     assert (r["start_season"], r["episodes"], r["start_episodes"]) == (1, 3, 1)
     assert sh.progress_step(state="watching", episodes=r["episodes"], threshold=r["threshold"], live=True).prompt
+
