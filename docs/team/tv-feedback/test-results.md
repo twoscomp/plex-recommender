@@ -70,3 +70,31 @@ Untested criteria (and why): none known.
 ## Phase B re-check after review fixes (main session, 2026-12-05)
 
 `uv run pytest -q`: 3395 passed, 1 xfailed (pre-existing). The working tree also holds the Phase C code (T6–T8, not yet gated). New Phase B tests: `test_pending_old_event_blocks_show_prompt`, `test_late_in_pass_finale_not_swallowed_by_first_sight_history`, `test_rewatch_in_first_sight_pass_has_no_live_effects`, `test_episode_row_never_makes_a_watch_event_via_finish`, `test_full_pass_logs_carry_no_ids_or_titles`; `test_go_live_boundary` tightened (`finished_at == LIVE`).
+
+## Phase C (T6–T8)
+
+Task: T6, T7, T8    Date: 2026-12-05    Result: PASS
+Suite: 3402 passed, 1 xfailed (pre-existing), 0 failed  (command: uv run pytest -q, about 4m37s)
+
+Named tests in tasks.md: all present or covered by an equivalent.
+- T6: `test_show_prompt_text`, `test_show_buttons_present_tense_same_ids`, `test_movie_and_old_season_text_unchanged`, `test_first_contact_and_ask_hint_unchanged_on_show_prompt`, `test_show_prompt_sent_answered_and_closed_with_show_labels` (= `test_answer_note_and_closing_note_use_show_labels`), `test_claim_guard_drops_second_show_prompt` (parametrized, both orders), `test_asklog_show_answer_label`.
+- T7: all listed tests present in tests/test_quiet.py (`test_tv_season_cached_and_404_empty` is covered by `test_season_list_cached_a_day` plus the new 404 test below; `test_not_abandoned_if_caught_up_unknown_season_falls_back` = `test_season_unknown_uses_literal_rule`).
+- T8: `test_quiet_inputs_one_finish_per_show`, `test_quiet_inputs_withdrawn_excluded_and_abandoned_zero`, `test_quiet_inputs_answer_wins`, `test_quiet_inputs_scope_linked`; graph and ask-history tests exist (tests/test_graph.py, tests/test_ask_history.py, tv-feedback sections).
+
+New tests
+- tests/test_dm.py::test_claim_guard_old_season_after_show_prompt_answered - show prompt sent and answered, a later season-2 event for the same show is dropped, one prompt total (TF2.1/TF7.2).
+- tests/test_ask_log.py::test_feedback_stream_season0_show_answer_uses_show_label_no_s0 - #ask-log feedback stream: season-0 TV answer reads "Loving it" with no "S0"; a season-2 answer keeps "Loved it" and "S2" (TF6.4).
+- tests/test_shows_store.py::test_quiet_inputs_withdrawn_abandoned_plus_finish_same_show - the withdrawn abandoned signal is excluded, the finish for the same show remains (TF3.4/TF4.2).
+- tests/test_quiet.py::test_tv_season_404_is_empty_and_cached - 404 gives {} and a second call makes no request.
+- tests/test_quiet.py::test_episodes_without_air_date_means_no_clock - next episode with null/missing air_date: waiting, no signal.
+- tests/test_quiet.py::test_season_404_then_literal_rule_and_cached - season 404 through a QuietPass: literal 21-day rule applies, season fetched once across passes.
+- tests/test_quiet.py::test_candidate_without_plex_key_is_abandoned_without_plex_call - NULL plex_key: no Plex check, not counted as gone, still abandoned.
+
+Failures: none. No xfail added; no source bugs found.
+
+Untested criteria: none known.
+
+## Phase C re-check after review fixes (main session, 2026-12-05)
+
+(Full-suite result appended below.) New tests: `test_candidate_without_usable_plex_key_is_skipped` (replaces the tester's fail-open test, per review finding 2), `test_gone_shows_cost_no_tmdb_call`, `test_plex_check_failure_fails_the_pass_even_with_waiting_rows`, `test_not_abandoned_after_finishing_a_season`, `test_not_abandoned_if_caught_up_known_season`, `test_quiet_inputs_abandoned_dropped_when_a_season_was_finished`, `test_once_per_show_drop_is_counted`; the guard test also asserts there's no prompt row for the drop.
+`uv run pytest -q`: 3416 passed, 1 xfailed (the tree also holds the T9 console-page code, gated next).

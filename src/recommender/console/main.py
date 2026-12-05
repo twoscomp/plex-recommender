@@ -1,7 +1,7 @@
 """`recommender console`: one asyncio loop running the web server and the supervised background loops.
 
 The Discord client runs on this loop too (off without a token). Background loops:
-feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
+feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), show_quiet (tv-feedback), dm_send and
 dm_expire (T8), digest_post (T19), digest_edit (T20) and digest_status (T21), with a bot token;
 explain_work, explain_batch and explain_prune (pick-explainer T9), only when `explain.enabled`, `urls.litellm`
 and LITELLM_API_KEY are all set; ask_prune, ask_warm, ask_followup, ask_log and ask_log_prune (discord-ask) when the ask handlers are wired (a bot token
@@ -31,6 +31,7 @@ from ..feedback.store import FeedbackStore
 from ..feedback.digest import DigestService
 from ..feedback.dm import DmService
 from ..feedback.watch import WatchPoller
+from ..feedback.quiet import QuietPass
 from ..explainer import store as explain_store
 from ..explainer.client import LiteLlm, explainer_active
 from ..explainer.service import ExplainService
@@ -67,6 +68,8 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
                          tmdb=tmdb, sections=dict(cfg.plex_sections))
     supervisor.every("tautulli_poll", 600, poller.poll, initial_delay=30)
     supervisor.every("kids_refresh", 6 * 3600, poller.refresh, initial_delay=6 * 3600)
+    quiet = QuietPass(db=db, store=store, tmdb=tmdb, plex=poller.plex)
+    supervisor.every("show_quiet", 6 * 3600, quiet.run, initial_delay=20 * 60)   # tv-feedback: abandoned shows
     token = secrets.discord_bot_token
     bot_state = BotState(enabled=bool(token)) if token else None
     health = Health(db=db, supervisor=supervisor, store=store, discord_enabled=bool(token), bot=bot_state)

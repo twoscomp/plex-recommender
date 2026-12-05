@@ -767,3 +767,24 @@ def test_digest_unlinked_viewer_is_anonymous_and_no_discord_id(tmp_path):
     assert "anonymous (not linked)" in t and "viewer one" in t
     assert DISCORD_ID not in t and all(DISCORD_ID not in str(kw) for kw in ch.kw)
     assert all(kw.get("allowed_mentions") is not None for kw in ch.kw)
+
+
+def test_asklog_show_answer_label():
+    from recommender.ask.asklog import feedback_entry
+    r = {"id": 4, "source": "dm", "answer": "loved", "media_type": "tv", "season": 0, "rec_id": None,
+         "updated_at": 100.0, "created_at": 100.0}
+    line = feedback_entry(r, "viewer", "The Capture")
+    assert "**Loving it**" in line and "S0" not in line
+    old = feedback_entry({**r, "season": 2}, "viewer", "The Capture")
+    assert "**Loved it**" in old and "S2" in old
+
+
+def test_feedback_stream_season0_show_answer_uses_show_label_no_s0(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    seed_title(db, title="The Capture", year=2019, tmdb_id=777, media_type="tv")
+    fb_row(db, answer="loved", media_type="tv", tmdb_id=777, season=0)
+    fb_row(db, answer="loved", media_type="tv", tmdb_id=777, season=2, plex=502, ref_id=99)
+    run(lg.post_pass())
+    t = "\n".join(ch.sent)
+    assert "**Loving it**" in t and "**Loved it**" in t and "S0" not in t and "S2" in t

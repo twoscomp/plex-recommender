@@ -852,3 +852,107 @@ def test_same_pair_relink_after_not_me_is_a_first_contact_again(tmp_path):
     w.finish(tmdb=102, ago=600)
     w.run(w.svc.send_pass())
     assert "Not me" not in _labels(w.sent[0].view)
+
+
+# --- tv-feedback T6: show-level prompts (tv, season 0) ------------------------------------------------
+def _content(**kw):
+    base = dict(prompt_id=5, title="The Capture", media_type="tv", season=0, is_pick=False, plex_name="alex",
+                first_contact=False)
+    return Content(**{**base, **kw})
+
+
+def test_show_prompt_text():
+    assert prompt_text(_content()) == "You've started *The Capture* on twosclub. How is it so far?"
+    assert prompt_text(_content(is_pick=True)).endswith("How is it so far? (a twosclub Collection pick)")
+    assert "S0" not in prompt_text(_content()) and "finished" not in prompt_text(_content())
+
+
+def test_show_buttons_present_tense_same_ids():
+    v = build_view(_content(first_contact=True))
+    assert _labels(v) == ["Loving it", "It's OK", "Not for me", "Stop these", "Not me"]
+    ids = [i.item.custom_id for i in v.walk_children() if isinstance(i, DmButton)]
+    assert ids == ["dm:5:loved", "dm:5:ok", "dm:5:not_for_me", "dm:5:stop", "dm:5:not_me"]
+
+
+def test_movie_and_old_season_text_unchanged():
+    assert prompt_text(_content(media_type="tv", season=2)) == "You finished *The Capture* S2 on twosclub. How was it?"
+    assert _labels(build_view(_content(season=2)))[:3] == ["Loved it", "It was OK", "Not for me"]
+    assert prompt_text(_content(media_type="movie", title="M")) == "You finished *M* on twosclub. How was it?"
+    assert dmmod.labels_for("movie", 0) is dmmod.ANSWERS and dmmod.labels_for("tv", 0) is dmmod.SHOW_ANSWERS
+
+
+def test_first_contact_and_ask_hint_unchanged_on_show_prompt():
+    t = prompt_text(_content(first_contact=True, ask_hint=True))
+    assert "twosclub server's recommender" in t and "**alex**" in t and dmmod.ASK_HINT in t
+    assert "You've started *The Capture*" in t
+
+
+def test_show_prompt_sent_answered_and_closed_with_show_labels(tmp_path):
+    w = World(tmp_path)
+    w.finish(tmdb=200, mt="tv", season=0)
+    w.run(w.svc.send_pass())
+    assert "How is it so far?" in _text(w.sent[0].view) and "Loving it" in _labels(w.sent[0].view)
+    pid = w.prompts()[0]["id"]
+    it = Interaction(ALEX)
+    w.run(w.svc.handle(it, f"{pid}:loved"))
+    assert "Your answer: **Loving it**" in _text(it.edits[-1])
+    assert w.db.conn.execute("SELECT answer, season FROM feedback").fetchone()[:] == ("loved", 0)
+    w.now += 7 * 86400 + 60
+    it = Interaction(ALEX)
+    w.run(w.svc.handle(it, f"{pid}:ok"))
+    assert "Answers have closed" in _text(it.edits[-1])
+    note, _ = w.svc._closing_note(w.db.conn.execute("SELECT * FROM prompt WHERE id = ?", (pid,)).fetchone())
+    assert note.startswith("Your answer: **Loving it**.")
+
+
+@pytest.mark.parametrize("first_season", [1, 0])
+def test_claim_guard_drops_second_show_prompt(tmp_path, first_season):
+    """An old season event and the new show event both pending: whichever is sent first, the other drops."""
+    w = World(tmp_path)
+    other = 0 if first_season == 1 else 1
+    w.finish(tmdb=200, mt="tv", season=first_season, ago=7200)
+    w.run(w.svc.send_pass())
+    assert len(w.sent) == 1
+    w.finish(tmdb=200, mt="tv", season=other, ago=600)
+    w.run(w.svc.send_pass())
+    assert len(w.sent) == 1
+    st = w.db.conn.execute("SELECT state FROM watch_event WHERE season = ?", (other,)).fetchone()[0]
+    assert st == "dropped"
+    assert w.prompts()[0]["season"] == first_season and len(w.prompts()) == 1   # no prompt row for the drop
+
+
+def test_claim_guard_ignores_other_shows_and_movies(tmp_path):
+    w = World(tmp_path)
+    w.finish(tmdb=200, mt="tv", season=1, ago=7200)
+    w.run(w.svc.send_pass())
+    w.now += 4 * 86400                                       # past quiet spacing, inside the cap
+    w.finish(tmdb=201, mt="tv", season=0, ago=600)
+    w.run(w.svc.send_pass())
+    assert len(w.sent) == 2
+
+
+def test_claim_guard_old_season_after_show_prompt_answered(tmp_path):
+    """The show prompt was sent and answered; a later old-season event for the same show is dropped, not sent."""
+    w = World(tmp_path)
+    w.finish(tmdb=200, mt="tv", season=0, ago=7200)
+    w.run(w.svc.send_pass())
+    pid = w.prompts()[0]["id"]
+    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:loved"))
+    w.now += 4 * 86400
+    w.finish(tmdb=200, mt="tv", season=2, ago=600)
+    w.run(w.svc.send_pass())
+    assert len(w.sent) == 1 and len(w.prompts()) == 1
+    assert w.db.conn.execute("SELECT state FROM watch_event WHERE season = 2").fetchone()[0] == "dropped"
+
+
+def test_once_per_show_drop_is_counted(tmp_path, caplog):
+    import logging
+    w = World(tmp_path)
+    w.finish(tmdb=200, mt="tv", season=1, ago=7200)
+    w.run(w.svc.send_pass())
+    w.finish(tmdb=200, mt="tv", season=0, ago=600)
+    with caplog.at_level(logging.INFO, logger="recommender.feedback.dm"):
+        rep = w.run(w.svc.send_pass())
+    assert rep.drops["once_per_show"] == 1 and rep.skipped == 0
+    msgs = " ".join(r.getMessage() for r in caplog.records)
+    assert "already had a prompt for this show" in msgs and "200" not in msgs

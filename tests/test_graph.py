@@ -469,3 +469,23 @@ def test_trimming_drops_fed_picks_oldest_first_and_keeps_own_picks(tmp_path, mon
     linked = {x for e in g["edges"] for x in (e["data"]["source"], e["data"]["target"])}
     assert linked <= ids                                            # closed: no edge to a dropped node
     assert g["more_feeds"] >= 15 - len(kept)
+
+
+def test_graph_finished_edges_from_signals_not_season0(tmp_path):
+    """tv-feedback: a finished-a-season signal draws "finished"; a show-level prompt event (season 0) doesn't."""
+    d, run, _ = recorded_run(tmp_path)
+    rid = with_recs(d, run)[0]
+    for pid, name in ((5, "Sam"), (6, "Kai"), (7, "Lee")):
+        d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, source) VALUES (?, ?, 'seerr')", (pid, name))
+    now = time.time()
+    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, rec_id, state)"
+                   " VALUES (5, 'tv', 1, 0, ?, ?, 'new')", (now, rid))                  # started only
+    d.conn.execute("INSERT INTO quiet_signal (plex_user_id, media_type, tmdb_id, kind, season, at, recorded_at, rec_id,"
+                   " origin) VALUES (6, 'tv', 1, 'finished_season', 1, ?, ?, ?, 'live'),"
+                   " (6, 'tv', 1, 'finished_season', 2, ?, ?, ?, 'live'),"
+                   " (7, 'tv', 1, 'abandoned', 1, ?, ?, ?, 'live')", (now, now, rid) * 3)
+    d.conn.commit()
+    g = gr.pick_graph(d, rid)
+    label = {n["data"]["id"]: n["data"]["label"] for n in g["nodes"]}
+    watchers = [label[e["source"]] for e in kinds(g, "edges") if e["kind"] == "finished" and e["target"] == f"p:{rid}"]
+    assert watchers == ["Kai"]                                       # once, despite two seasons; abandoned not drawn

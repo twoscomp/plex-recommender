@@ -534,3 +534,13 @@ def test_warm_gone_ids_remembered_not_an_outage(tmp_path):
     assert all(v == {} for v in w.details.values()) and len(w.details) == len(idx.library)
     again = h.warm_details(idx, lambda mt, tid: w.details.get((mt, tid)), lambda *_: pytest.fail("retried a gone id"))
     assert again.attempted == 0
+
+
+def test_ask_history_season0_event_counts_as_engagement_not_finish(tmp_path):
+    """tv-feedback: a show-level prompt event (tv, season 0) means "started", so it's recent taste, not a finish."""
+    db = make_db(tmp_path, BASE)
+    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
+                    " VALUES (?, 'tv', 101, 0, ?, 0, 'new')", (ALICE, T0 + 900))
+    db.conn.commit()
+    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
+    assert v.history[0] == ("tv", 101) and ("tv", 101) not in v.finished

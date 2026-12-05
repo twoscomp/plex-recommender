@@ -100,6 +100,18 @@ class Tmdb(BaseClient):
             self.db.cache_put(self.cache_key(f"/tv/{tmdb_id}"), {})
             return {}
 
+    def tv_season(self, tmdb_id: int, season: int) -> dict:
+        """One season's episodes (`episode_number`, `air_date`), at most a day old (tv-feedback's abandoned
+        check). Returns {} for a season or show TMDB doesn't know; that answer is cached too."""
+        path = f"/tv/{int(tmdb_id)}/season/{int(season)}"
+        try:
+            return self.cached(path, 1 * DAY)
+        except ApiError as e:
+            if e.status != 404:
+                raise
+            self.db.cache_put(self.cache_key(path), {})
+            return {}
+
     def search(self, media_type: str, query: str, year: int | None = None, max_age_s: float = 30 * DAY) -> list[dict]:
         params = {"query": query}
         if year:

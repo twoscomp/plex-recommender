@@ -1,1021 +1,1010 @@
-diff --git a/src/recommender/feedback/shows.py b/src/recommender/feedback/shows.py
-index 2a80951..5abb69f 100644
---- a/src/recommender/feedback/shows.py
-+++ b/src/recommender/feedback/shows.py
-@@ -121,10 +121,10 @@ def progress_step(*, state: str | None, episodes: int, threshold: int, live: boo
+diff --git a/src/recommender/ask/asklog.py b/src/recommender/ask/asklog.py
+index b7b727d..e1be2ba 100644
+--- a/src/recommender/ask/asklog.py
++++ b/src/recommender/ask/asklog.py
+@@ -31,7 +31,7 @@ import discord
  
-     `state` is the pair's state before this episode (None: first sight), `episodes` the count including
-     it, `live` whether this episode was played at/after go-live, and `pre_launch_episodes` how many of
--    the pair's episodes were played before go-live (first sight only)."""
-+    the pair's counted episodes were played before go-live (a late pre-launch row can raise it)."""
-+    if state in (None, "watching") and pre_launch_episodes >= threshold:
-+        return Step("past_at_launch")                  # TF1.5: past the threshold at go-live, never asked
-     if state is None:
--        if pre_launch_episodes >= threshold:
--            return Step("past_at_launch")              # TF1.5: never asked about this show
-         state = "watching"
-     if state in ("watching", "abandoned") and live and episodes >= threshold:
-         if state == "abandoned":                       # TF3.4: came back
-diff --git a/src/recommender/feedback/shows_store.py b/src/recommender/feedback/shows_store.py
-index 1553262..13691cb 100644
---- a/src/recommender/feedback/shows_store.py
-+++ b/src/recommender/feedback/shows_store.py
-@@ -103,15 +103,18 @@ def set_state(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, state:
-                         (state, reached_at, plex_user_id, tmdb_id, expect)).rowcount == 1
+ from ..clients.tmdb import cached_details
+ from ..feedback.digest_render import ANSWER_LABEL as DIGEST_LABEL
+-from ..feedback.dm import ANSWERS as DM_LABEL
++from ..feedback.dm import labels_for
+ from ..feedback.schedule import TZ
+ from .render import safe
+ from ..feedback.store import kv_get, kv_set
+@@ -114,7 +114,7 @@ def _title_of(c: Any, media_type: str | None, tmdb_id: int | None, rec_id: int |
  
+ def feedback_entry(r: dict, viewer: str | None, title: str) -> str:
+     what = title + (f" S{r['season']}" if r["media_type"] == "tv" and r["season"] else "")
+-    labels = DM_LABEL if r["source"] == "dm" else DIGEST_LABEL
++    labels = labels_for(r["media_type"], r["season"]) if r["source"] == "dm" else DIGEST_LABEL
+     answer = _safe(labels.get(r["answer"], r["answer"]))
+     changed = r["updated_at"] > r["created_at"]
+     parts = [f"**#f{r['id']}** {_hhmm(r['updated_at'])}", _safe(viewer) if viewer else "anonymous (not linked)",
+diff --git a/src/recommender/clients/tmdb.py b/src/recommender/clients/tmdb.py
+index 0840793..b083aea 100644
+--- a/src/recommender/clients/tmdb.py
++++ b/src/recommender/clients/tmdb.py
+@@ -100,6 +100,18 @@ class Tmdb(BaseClient):
+             self.db.cache_put(self.cache_key(f"/tv/{tmdb_id}"), {})
+             return {}
  
--def mark_reached(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, at: float) -> bool:
-+def mark_reached(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, at: float) -> str | None:
-     """The pair reached its threshold at `at` (poller). Accepts `watching` or `abandoned`, whatever the
--    abandoned pass did meanwhile, and always withdraws an abandoned signal (idempotent). True if moved."""
--    moved = conn.execute("UPDATE show_progress SET state = 'reached', reached_at = ?"
--                         " WHERE plex_user_id = ? AND tmdb_id = ? AND state IN ('watching', 'abandoned')",
--                         (at, plex_user_id, tmdb_id)).rowcount == 1
--    if moved:
--        withdraw_abandoned(conn, plex_user_id, tmdb_id, at)
--    return moved
-+    abandoned pass did meanwhile, and withdraws an abandoned signal. Returns the state it moved from
-+    (so the caller applies the comeback rule to the state actually found), or None if it didn't move."""
-+    row = conn.execute("SELECT state FROM show_progress WHERE plex_user_id = ? AND tmdb_id = ?"
-+                       " AND state IN ('watching', 'abandoned')", (plex_user_id, tmdb_id)).fetchone()
-+    if row is None:
-+        return None
-+    conn.execute("UPDATE show_progress SET state = 'reached', reached_at = ? WHERE plex_user_id = ? AND tmdb_id = ?",
-+                 (at, plex_user_id, tmdb_id))
-+    withdraw_abandoned(conn, plex_user_id, tmdb_id, at)
-+    return row["state"]
- 
- 
- def mark_abandoned(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: int, *, expect_last_at: float,
-@@ -169,3 +172,4 @@ def show_prompt_blocked(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: in
-     state: the show's one prompt is used (TF2.1, TF7.1, TF7.2)."""
-     q = "SELECT 1 FROM {} WHERE plex_user_id = ? AND media_type = 'tv' AND tmdb_id = ? LIMIT 1"
-     return any(conn.execute(q.format(t), (plex_user_id, tmdb_id)).fetchone() for t in ("prompt", "watch_event"))
++    def tv_season(self, tmdb_id: int, season: int) -> dict:
++        """One season's episodes (`episode_number`, `air_date`), at most a day old (tv-feedback's abandoned
++        check). Returns {} for a season or show TMDB doesn't know; that answer is cached too."""
++        path = f"/tv/{int(tmdb_id)}/season/{int(season)}"
++        try:
++            return self.cached(path, 1 * DAY)
++        except ApiError as e:
++            if e.status != 404:
++                raise
++            self.db.cache_put(self.cache_key(path), {})
++            return {}
 +
-diff --git a/src/recommender/feedback/watch.py b/src/recommender/feedback/watch.py
-index 873e25d..a43b5af 100644
---- a/src/recommender/feedback/watch.py
-+++ b/src/recommender/feedback/watch.py
-@@ -1,13 +1,22 @@
--"""Finished movies and seasons, from Tautulli, as `watch_event` rows (M5.1, M5.2, M5.4).
-+"""Finished movies, and TV/anime episode progress, from Tautulli (M5.1, M5.2, M5.4; tv-feedback TF1-TF4, TF7).
+     def search(self, media_type: str, query: str, year: int | None = None, max_age_s: float = 30 * DAY) -> list[dict]:
+         params = {"query": query}
+         if year:
+diff --git a/src/recommender/console/graph.py b/src/recommender/console/graph.py
+index 08f4d57..fdbc8cd 100644
+--- a/src/recommender/console/graph.py
++++ b/src/recommender/console/graph.py
+@@ -114,8 +114,11 @@ def _add_pick(g: _G, rec: dict[str, Any], seeds_cap: int) -> None:
+             g.edge(g.viewer(v["plex_user_id"], v["user_name"]), sid, "finished")
+     oid = g.node(f"o:{rec['id']}", rec["status"].replace("_", " "), "outcome")
+     g.edge(pid, oid, "outcome")
+-    for w in db.conn.execute("SELECT DISTINCT plex_user_id FROM watch_event WHERE rec_id = ? ORDER BY plex_user_id",
+-                             (rec["id"],)):
++    # finished: a movie or (old rule) a season event, or a finished-a-season signal; a show-level prompt
++    # (tv, season 0) means "started", not finished (tv-feedback)
++    for w in db.conn.execute("SELECT plex_user_id FROM watch_event WHERE rec_id = ? AND NOT (media_type = 'tv'"
++                             " AND season = 0) UNION SELECT plex_user_id FROM quiet_signal WHERE rec_id = ?"
++                             " AND kind = 'finished_season' ORDER BY plex_user_id", (rec["id"], rec["id"])):
+         g.edge(g.viewer(w[0]), pid, "finished")
+     for f in db.conn.execute("SELECT plex_user_id, answer FROM feedback WHERE rec_id = ? ORDER BY updated_at, id",
+                              (rec["id"],)):
+diff --git a/src/recommender/console/health.py b/src/recommender/console/health.py
+index 46670d1..83d3357 100644
+--- a/src/recommender/console/health.py
++++ b/src/recommender/console/health.py
+@@ -43,6 +43,7 @@ ASK_SEERR_HOLD_S = 24 * 3600
+ ASK_SEERR_MIN_HOLD_S = 15 * 60       # a success clears only after this, so the 60 s heartbeat sees the 503
+ LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a problem
+                 "kids_refresh": 13 * 3600,   # two 6-hourly refreshes missed: the kids list is going stale
++                "show_quiet": 13 * 3600,     # tv-feedback: two 6-hourly abandoned checks missed
+                 "dm_send": 30 * 60,          # DMs stuck (only when the bot token is set)
+                 "digest_post": 30 * 60,      # a digest pass failing every time (only with the bot token)
+                 "digest_edit": 30 * 60,      # the edit pass itself failing (DB-level); Discord errors use the sticky
+diff --git a/src/recommender/console/main.py b/src/recommender/console/main.py
+index a0271da..b37165a 100644
+--- a/src/recommender/console/main.py
++++ b/src/recommender/console/main.py
+@@ -1,7 +1,7 @@
+ """`recommender console`: one asyncio loop running the web server and the supervised background loops.
  
- Every 10 minutes the console reads recent Tautulli history (the last 2 days, so a long session
- that's written late is still seen) and takes the rows past its `row_id` cursor:
+ The Discord client runs on this loop too (off without a token). Background loops:
+-feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), dm_send and
++feedback_retry (T3), identity_sync (T4), tautulli_poll and kids_refresh (T6), show_quiet (tv-feedback), dm_send and
+ dm_expire (T8), digest_post (T19), digest_edit (T20) and digest_status (T21), with a bot token;
+ explain_work, explain_batch and explain_prune (pick-explainer T9), only when `explain.enabled`, `urls.litellm`
+ and LITELLM_API_KEY are all set; ask_prune, ask_warm, ask_followup, ask_log and ask_log_prune (discord-ask) when the ask handlers are wired (a bot token
+@@ -31,6 +31,7 @@ from ..feedback.store import FeedbackStore
+ from ..feedback.digest import DigestService
+ from ..feedback.dm import DmService
+ from ..feedback.watch import WatchPoller
++from ..feedback.quiet import QuietPass
+ from ..explainer import store as explain_store
+ from ..explainer.client import LiteLlm, explainer_active
+ from ..explainer.service import ExplainService
+@@ -67,6 +68,8 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
+                          tmdb=tmdb, sections=dict(cfg.plex_sections))
+     supervisor.every("tautulli_poll", 600, poller.poll, initial_delay=30)
+     supervisor.every("kids_refresh", 6 * 3600, poller.refresh, initial_delay=6 * 3600)
++    quiet = QuietPass(db=db, store=store, tmdb=tmdb, plex=poller.plex)
++    supervisor.every("show_quiet", 6 * 3600, quiet.run, initial_delay=20 * 60)   # tv-feedback: abandoned shows
+     token = secrets.discord_bot_token
+     bot_state = BotState(enabled=bool(token)) if token else None
+     health = Health(db=db, supervisor=supervisor, store=store, discord_enabled=bool(token), bot=bot_state)
+diff --git a/src/recommender/feedback/dm.py b/src/recommender/feedback/dm.py
+index 3eafb41..a83a3d5 100644
+--- a/src/recommender/feedback/dm.py
++++ b/src/recommender/feedback/dm.py
+@@ -6,15 +6,18 @@ Every minute, if `discord.dm_enabled` and the bot can send right now:
+    recent prompts, and let `schedule.decide` choose (the allowlist is passed explicitly);
+ 2. write its drops (`watch_event.state = 'dropped'`, counted in the log);
+ 3. for each send: re-check the poller's in-memory kids list; **claim** it in one transaction (compare-
+-   and-set the event `new → prompted`, re-count the viewer's prompts in the 7-day window so two
+-   deciders can't both send, upsert the prompt row as `sending`); fetch the user and open the DM
++   and-set the event `new → prompted`; drop a TV event if the person already has a prompt for another
++   season of that show (once per show, tv-feedback TF2.1); re-count the viewer's prompts in the 7-day
++   window so two deciders can't both send; upsert the prompt row as `sending`); fetch the user and open the DM
+    (a failure here reverts the claim: nothing was sent); then `send`, the point of no return:
+    Forbidden/NotFound → `undeliverable`, never retried (M5.9); any other failure → stays `sending`
+    (unknown outcome: counted, never retried); success → `sent`, answerable for 7 days.
  
--- a movie counts when Tautulli marks it watched (`watched_status` 1, the Activity Feed's threshold);
--- a TV/anime episode counts when it's watched and it's the season's last episode, or the last aired
--  one if the season is still airing (TMDB, at most a day old). Specials (season 0) don't count;
--- only finishes after the launch time (`kv` dm_launch_at, set on the first pass): no backfill;
--- one event per person per movie or season, ever (`watch_event`'s key);
-+- a movie counts when Tautulli marks it watched (`watched_status` 1, the Activity Feed's threshold),
-+  only after the launch time (`kv` dm_launch_at, set on the first pass: no backfill), once per person
-+  per movie, ever (`watch_event`'s key);
-+- a TV/anime episode counts when it's watched (specials, live TV and partial plays don't). Each counted
-+  episode goes to `episode_watch`, and the person's `show_progress` for that show is recomputed. The
-+  first time a (person, show) pair is seen, one Tautulli call reads their earlier plays of it, so the
-+  starting season, the threshold (3, or 2 for a season of 6 or fewer: `shows.threshold`) and the count
-+  are right from the start. Plays before go-live (`kv` tv_feedback_launch_at) count toward progress only;
-+- reaching the threshold after go-live writes the show's one prompt event: a `watch_event` with
-+  season 0, unless the person already has any prompt or event for that show (`show_prompt_blocked`).
-+  A viewer already past the threshold at go-live is never asked (`past_at_launch`);
-+- finishing a season (its final episode, or its last aired one if still airing) after go-live writes a
-+  "finished a season" `quiet_signal` (owner-only), not a DM. On the first pass of this code, earlier
-+  season finishes are copied into `quiet_signal` (`switchover_copy`);
- - titles labelled `maintainerr_keep_kids` are recorded as kids and never prompted. They're matched
-   by TMDB id and by Plex rating key (so a labelled item without a TMDB Guid still counts). The
-   label list is refreshed every 6 h, and events recorded before a title got its label are
-@@ -39,6 +48,8 @@ from ..clients.tmdb import ConsoleCacheView, Tmdb
- from ..db import DB
- from ..collect import YEAR_SUFFIX
- from ..ids import LEGACY, Resolver, norm_title
+ The DM (M5.5/M5.6) is a Components V2 message: a section with the text and the TMDB poster, and one
+ row of buttons (Loved it, It was OK, Not for me, Stop these, plus Not me on the first DM to that
+-Discord user for that Plex account). Handlers defer, write, then edit the message:
++Discord user for that Plex account). A show-level prompt (TV, season 0: asked a few episodes in,
++tv-feedback) says "You've started *X*... How is it so far?" and labels the same buttons Loving it /
++It's OK / Not for me (`labels_for`); the stored answers are the same. Handlers defer, write, then edit the message:
+ - answers go through `save_or_queue` (the latest replaces the earlier one, M5.8);
+ - Stop / Not me / turning DMs back on write their opt-out state and `dm_event` together in one
+   `write_now`, and are confirmed only if that saved (M5.7). "Turn back on" only undoes a Stop:
+@@ -51,6 +54,20 @@ from .watch import ROW_SPECIFIC_STATUS
+ log = logging.getLogger(__name__)
+ 
+ ANSWERS = {"loved": "Loved it", "ok": "It was OK", "not_for_me": "Not for me"}
++# tv-feedback TF6.3: a show-level prompt (tv, season 0) is asked mid-show, so its labels are present
++# tense. The button ids and stored answers are the same (open question 2's switch is `labels_for`).
++SHOW_ANSWERS = {"loved": "Loving it", "ok": "It's OK", "not_for_me": "Not for me"}
++
++
++def show_level(media_type: str | None, season: int | None) -> bool:
++    """A tv-feedback show prompt: TV with season 0 (season 0 is never a real TV key: specials don't count)."""
++    return media_type == "tv" and season == 0
++
++
++def labels_for(media_type: str | None, season: int | None) -> dict[str, str]:
++    return SHOW_ANSWERS if show_level(media_type, season) else ANSWERS
++
++
+ ASK_HINT = "-# You can also ask me about films and shows: DM me `help`, or use `/ask` in the server."
+ ASK_HINT_KEY = "ask_dm_hint:"          # + Discord id: the hint was shown to this person
+ POSTER_BASE = "https://image.tmdb.org/t/p/w342"
+@@ -82,8 +99,11 @@ def _safe(text: str) -> str:
+ 
+ 
+ def prompt_text(c: Content) -> str:
+-    what = f"*{_safe(c.title)}*" + (f" S{c.season}" if c.media_type == "tv" else "")
+-    line = f"You finished {what} on twosclub. How was it?"
++    if show_level(c.media_type, c.season):           # TF6.1: asked a few episodes in
++        line = f"You've started *{_safe(c.title)}* on twosclub. How is it so far?"
++    else:                                            # movies, and season prompts left from the old rule
++        what = f"*{_safe(c.title)}*" + (f" S{c.season}" if c.media_type == "tv" else "")
++        line = f"You finished {what} on twosclub. How was it?"
+     if c.is_pick:
+         line += " (a twosclub Collection pick)"
+     if c.first_contact:
+@@ -113,9 +133,10 @@ def build_view(c: Content, *, note: str | None = None, buttons: bool = True, res
+     if resume:
+         row = [DmButton(f"{pid}:resume", label="Turn DMs back on", style=discord.ButtonStyle.primary)]
+     elif buttons:
+-        row = [DmButton(f"{pid}:loved", label="Loved it", style=discord.ButtonStyle.success),
+-               DmButton(f"{pid}:ok", label="It was OK"),
+-               DmButton(f"{pid}:not_for_me", label="Not for me"),
++        labels = labels_for(c.media_type, c.season)
++        row = [DmButton(f"{pid}:loved", label=labels["loved"], style=discord.ButtonStyle.success),
++               DmButton(f"{pid}:ok", label=labels["ok"]),
++               DmButton(f"{pid}:not_for_me", label=labels["not_for_me"]),
+                DmButton(f"{pid}:stop", label="Stop these")]
+         if c.first_contact:
+             row.append(DmButton(f"{pid}:not_me", label="Not me", style=discord.ButtonStyle.danger))
+@@ -232,6 +253,10 @@ class DmService:
+             log.warning("dm: a first-contact DM skipped: the Plex account has no name")
+             rep.drops["no_name"] += 1
+             return
++        if claim == "once_per_show":                 # tv-feedback TF2.1: the show's one prompt is used
++            log.info("dm: a TV event dropped: the person already had a prompt for this show")
++            rep.drops["once_per_show"] += 1
++            return
+         if claim is None:
+             rep.skipped += 1
+             return
+@@ -296,6 +321,7 @@ class DmService:
+ 
+     def _claim(self, c: sqlite3.Connection, ev: Event, discord_id: str, now: float,
+                has_name: bool = True) -> tuple[int, bool] | str | None:
++        """Claim an event for sending: (prompt id, first contact), "no_name", "once_per_show", or None."""
+         cur = c.execute("UPDATE watch_event SET state = 'prompted' WHERE plex_user_id = ? AND media_type = ?"
+                         " AND tmdb_id = ? AND season = ? AND state = 'new' AND kids = 0", ev.key)
+         if cur.rowcount != 1:
+@@ -310,6 +336,12 @@ class DmService:
+             c.execute("UPDATE watch_event SET state = 'dropped' WHERE plex_user_id = ? AND media_type = ?"
+                       " AND tmdb_id = ? AND season = ?", ev.key)
+             return None                              # a Stop or Not me since the decision
++        if ev.media_type == "tv" and c.execute(   # TF2.1/TF7.2: one prompt per person per show, any season
++                "SELECT 1 FROM prompt WHERE plex_user_id = ? AND media_type = 'tv' AND tmdb_id = ? AND season != ?",
++                (ev.plex_user_id, ev.tmdb_id, ev.season)).fetchone():
++            c.execute("UPDATE watch_event SET state = 'dropped' WHERE plex_user_id = ? AND media_type = ?"
++                      " AND tmdb_id = ? AND season = ?", ev.key)
++            return "once_per_show"
+         statuses = sorted(COUNTED_STATUSES)
+         n = c.execute(f"SELECT COUNT(*) FROM prompt WHERE discord_user_id = ? AND status IN"
+                       f" ({','.join('?' * len(statuses))}) AND COALESCE(sent_at, due_at) > ?",
+@@ -401,7 +433,8 @@ class DmService:
+                 return
+             deadline = self._deadline(prompt)
+             until = f" You can change it until {_until(deadline)}." if deadline else ""
+-            await self._reply(interaction, prompt, f"Your answer: **{ANSWERS[action]}**.{until} Thanks!")
++            label = labels_for(prompt["media_type"], prompt["season"])[action]
++            await self._reply(interaction, prompt, f"Your answer: **{label}**.{until} Thanks!")
+             return
+         try:
+             outcome = await asyncio.to_thread(self.store.write_now, lambda c: self._optout(c, prompt, action, now))
+@@ -485,7 +518,8 @@ class DmService:
+         ans = conn.execute("SELECT answer FROM feedback WHERE source = 'dm' AND ref_id = ?", (p["id"],)).fetchone()
+         stop = conn.execute("SELECT reason FROM discord_optout WHERE discord_user_id = ?",
+                             (p["discord_user_id"],)).fetchone()
+-        note = (f"Your answer: **{ANSWERS.get(ans[0], ans[0])}**. " if ans else "") + "Answers have closed."
++        labels = labels_for(p["media_type"], p["season"])
++        note = (f"Your answer: **{labels.get(ans[0], ans[0])}**. " if ans else "") + "Answers have closed."
+         if stop and stop[0] == "stop":
+             note += " DMs are off; you can turn them back on any time."
+         return note, bool(stop and stop[0] == "stop")
+@@ -514,4 +548,4 @@ class DmService:
+         return done
+ 
+ 
+-__all__ = ["ANSWERS", "Content", "DmService", "build_view", "prompt_text"]
++__all__ = ["ANSWERS", "SHOW_ANSWERS", "Content", "DmService", "build_view", "labels_for", "prompt_text", "show_level"]
+diff --git a/src/recommender/feedback/quiet.py b/src/recommender/feedback/quiet.py
+new file mode 100644
+index 0000000..c6defbb
+--- /dev/null
++++ b/src/recommender/feedback/quiet.py
+@@ -0,0 +1,120 @@
++"""The abandoned check (tv-feedback TF3; plan §2.5): a supervised console loop, `show_quiet`, every 6 h.
++
++A (person, show) pair is recorded as **abandoned** (an owner-only `quiet_signal`, no DM, no effect on the
++DM limits) when:
++- it's `watching` with 1 to threshold-1 counted episodes, at least one of them after go-live (TF3.5);
++- the abandon clock has run 21 days (`shows.abandon_clock`, owner decision 3): it starts at the later of
++  the last counted episode and the air date of the first starting-season episode the viewer hasn't
++  watched. A viewer who is caught up, or whose next episode hasn't aired, has no clock (TF3.2);
++- the show is still on the Plex server (TF3.2), checked first, in one batch, before any TMDB call. A pair
++  with no usable Plex key can't be checked and is skipped (fails closed);
++- the viewer hasn't finished a season of it (a finish means they're waiting for more, not dropping it).
++
++TMDB season lists come from a cached call (a day). If TMDB doesn't know the starting season, the clock
++falls back to the last episode, and a viewer who is caught up per the show's details is skipped.
++The write is a compare-and-set (`mark_abandoned`): an episode that arrives during the network calls
++wins. One candidate's failure skips it until the next pass; if every candidate failed, the pass raises,
++so the supervisor backs off and `/healthz` reports the loop stale; a failed Plex check fails the whole
++pass the same way. Logs carry counts only.
++"""
++
++from __future__ import annotations
++
++import logging
++import time
++from dataclasses import dataclass
++from typing import Any, Callable
++
++from ..clients.plex import Plex
++from ..clients.tmdb import ConsoleCacheView, Tmdb
++from ..db import DB
 +from . import shows
 +from . import shows_store as ss
- from .store import FeedbackStore, kv_get, kv_set, record_watch
- 
- log = logging.getLogger(__name__)
-@@ -48,6 +59,7 @@ LOOKBACK_DAYS = 2
- RESCAN_MARGIN_S = 600
- CURSOR_KEY = "tautulli_row_cursor"
- LAUNCH_KEY = "dm_launch_at"
-+TV_LAUNCH_KEY = "tv_feedback_launch_at"     # go-live of per-show TV feedback (tv-feedback)
- MOVIE_ROLES = {"movies", "anime_movies"}
- 
- 
-@@ -63,11 +75,17 @@ class PollReport:
-     errors: int = 0
-     reflagged: int = 0
-     cursor: int = 0
-+    episodes: int = 0          # counted TV/anime episode rows looked at
-+    new_pairs: int = 0         # (person, show) pairs seen for the first time (one Tautulli lookup each)
-+    season_finishes: int = 0   # finished-a-season signals recorded
-+    show_prompts: int = 0      # show-level prompt events recorded
- 
-     def summary(self) -> str:
-         return (f"{self.new_rows} new history rows: {self.finishes} finishes, {self.recorded} recorded "
-                 f"({self.kids} kids), {self.unresolved} unresolved, {self.before_launch} before launch, "
--                f"{self.errors} skipped on errors, {self.reflagged} re-flagged as kids")
-+                f"{self.errors} skipped on errors, {self.reflagged} re-flagged as kids; "
-+                f"{self.episodes} episodes, {self.new_pairs} new viewer-show pairs, "
-+                f"{self.season_finishes} season finishes, {self.show_prompts} show prompts")
- 
- 
- def season_finished(details: dict[str, Any], season: int, episode: int) -> bool:
-@@ -125,6 +143,65 @@ def _transient(e: BaseException) -> bool:
- 
- REFLAG = ("UPDATE watch_event SET kids = 1, state = 'ineligible'"
-           " WHERE state = 'new' AND media_type = ? AND tmdb_id = ?")
-+REFLAG_PROGRESS = "UPDATE show_progress SET kids = 1 WHERE kids = 0 AND 'tv' = ? AND tmdb_id = ?"
-+REFLAG_QUIET = "UPDATE quiet_signal SET kids = 1 WHERE kids = 0 AND media_type = ? AND tmdb_id = ?"
++from .store import FeedbackStore
++
++log = logging.getLogger(__name__)
 +
 +
 +@dataclass
-+class EpisodeRow:
-+    """A counted TV/anime episode play, resolved, with what the write step needs (no network there)."""
-+    plex_user_id: int
-+    tmdb_id: int
-+    season: int
-+    episode: int
-+    stopped: float
-+    row_id: int
-+    plex_key: str
-+    title: str | None
-+    threshold_if_new: dict[str, Any]          # the TMDB details, for the threshold at first sight
-+    finished: bool                            # the season's final (or last aired) episode
-+    rec_id: int | None
-+    kids: bool
-+    history: list[ss.Episode] | None = None   # first sight: the pair's earlier plays from Tautulli
++class QuietReport:
++    candidates: int = 0
++    abandoned: int = 0
++    waiting: int = 0          # caught up, in a break, or the clock hasn't run out yet
++    gone: int = 0             # the show left the server
++    unverified: int = 0       # no usable Plex key, so "still on the server" can't be checked: skipped
++    failed: int = 0
++
++    def summary(self) -> str:
++        return (f"{self.candidates} candidates: {self.abandoned} abandoned, {self.waiting} waiting, "
++                f"{self.gone} left the server, {self.unverified} unverified, {self.failed} failed")
 +
 +
-+def apply_episode(c: sqlite3.Connection, e: EpisodeRow, tv_launch: float, now: float, rep: "PollReport") -> None:
-+    """The write step for one episode play (inside the pass's `write_now`; plan §2.3 steps 2-5)."""
-+    this = ss.Episode(e.season, e.episode, e.stopped, e.row_id)
-+    prev = ss.get_progress(c, e.plex_user_id, e.tmdb_id)
-+    if prev is None and e.history:
-+        ss.add_episodes(c, e.plex_user_id, e.tmdb_id, e.history)
-+    # a rewatch counts once and has no live effects (no live_at, no finish signal): only a new episode does
-+    new_play = ss.add_episodes(c, e.plex_user_id, e.tmdb_id, [this]) == 1
-+    live = e.stopped >= tv_launch and new_play
-+    eps = c.execute("SELECT season, episode, watched_at FROM episode_watch WHERE plex_user_id = ? AND tmdb_id = ?",
-+                    (e.plex_user_id, e.tmdb_id)).fetchall()
-+    pre = sum(1 for r in eps if r[2] < tv_launch)          # after add_episodes: includes this row
-+    if prev is None:
-+        start = shows.start_season_of((r[0], r[1], r[2]) for r in eps) or e.season
-+        threshold = shows.threshold(e.threshold_if_new, start)
-+    else:
-+        start, threshold = prev["start_season"], prev["threshold"]
-+    row = ss.upsert_progress(c, plex_user_id=e.plex_user_id, tmdb_id=e.tmdb_id, start_season=start,
-+                             threshold=threshold, plex_key=e.plex_key, title=e.title, rec_id=e.rec_id, kids=e.kids,
-+                             live_at=e.stopped if live else None)
-+    step = shows.progress_step(state=prev["state"] if prev else None, episodes=row["episodes"],
-+                               threshold=row["threshold"], live=live, pre_launch_episodes=pre)
-+    if step.state == "past_at_launch" and row["state"] == "watching":
-+        ss.set_state(c, e.plex_user_id, e.tmdb_id, "past_at_launch", expect="watching")
-+    elif step.state == "reached" and (moved_from := ss.mark_reached(c, e.plex_user_id, e.tmdb_id, e.stopped)):
-+        prompt = shows.ASK_AFTER_COMEBACK if moved_from == "abandoned" else step.prompt
-+        if prompt and not ss.show_prompt_blocked(c, e.plex_user_id, e.tmdb_id):
-+            if record_watch(c, plex_user_id=e.plex_user_id, media_type="tv", tmdb_id=e.tmdb_id, season=0,
-+                            finished_at=e.stopped, tautulli_row_id=e.row_id, rec_id=e.rec_id, kids=e.kids,
-+                            state="ineligible" if e.kids else "new"):
-+                rep.show_prompts += 1
-+                rep.recorded += 1
-+                rep.kids += int(e.kids)
-+    if live and e.finished:
-+        if ss.record_quiet(c, plex_user_id=e.plex_user_id, tmdb_id=e.tmdb_id, kind=ss.FINISHED, season=e.season,
-+                           at=e.stopped, recorded_at=now, rec_id=e.rec_id, kids=e.kids):
-+            rep.season_finishes += 1
- 
- 
- @dataclass
-@@ -226,6 +303,13 @@ class WatchPoller:
-             log.info("watch poller: first run; finishes from now on count (no backfill)")
-         else:
-             launch = float(launch_raw)
-+        tv_raw = kv_get(conn, TV_LAUNCH_KEY)
-+        if tv_raw is None:               # tv-feedback go-live: old season finishes become quiet signals
-+            copied = self.store.write_now(lambda c: (kv_set(c, TV_LAUNCH_KEY, repr(now)), ss.switchover_copy(c, now))[1])
-+            tv_launch = now
-+            log.info("watch poller: per-show TV feedback live; %d earlier season finishes kept as signals", copied)
-+        else:
-+            tv_launch = float(tv_raw)
-         cursor = int(kv_get(conn, CURSOR_KEY) or 0)
-         gen, kids = self._kids_gen, self.kids          # one consistent view for this pass
-         # Sections are fetched one after another, so a row written between two fetches can have a
-@@ -247,11 +331,20 @@ class WatchPoller:
-         new = sorted((r for r in rows if wanted(r)), key=lambda r: int(r["row_id"]))
-         rep.new_rows = sum(1 for r in new if int(r["row_id"]) > cursor)   # re-checked rows aren't new
-         events: list[dict[str, Any]] = []
-+        episodes: list[EpisodeRow] = []
-+        seen_pairs: set[tuple[int, int]] = set()
-+        pass_rows = {str(x["row_id"]) for x in new}     # rows this pass writes itself (never via history)
-         new_cursor, failure, first_skipped = cursor, None, None
-         for r in new:
-             fresh = int(r["row_id"]) > cursor
-             try:
--                ev = self._finish(r, launch, rep)
-+                if r.get("media_type") == "episode":
-+                    ep = self._episode(r, rep, seen_pairs, pass_rows)
-+                    if ep is not None:
-+                        episodes.append(ep)
-+                    ev = None
++@dataclass
++class QuietPass:
++    db: DB
++    store: FeedbackStore
++    tmdb: Tmdb                       # over a ConsoleCacheView
++    plex: Plex
++    clock: Callable[[], float] = time.time
++
++    def __post_init__(self) -> None:
++        if not isinstance(getattr(self.tmdb, "db", None), ConsoleCacheView):
++            raise TypeError("the console's TMDB client must use a ConsoleCacheView (never engine cache rows)")
++
++    def run(self) -> QuietReport:
++        now = self.clock()
++        rep = QuietReport()
++        rows = self.db.conn.execute(
++            "SELECT * FROM show_progress WHERE state = 'watching' AND live_at IS NOT NULL AND episodes >= 1"
++            " AND episodes < threshold AND last_at <= ?"
++            " AND NOT EXISTS (SELECT 1 FROM quiet_signal q WHERE q.plex_user_id = show_progress.plex_user_id"
++            "   AND q.media_type = 'tv' AND q.tmdb_id = show_progress.tmdb_id AND q.kind = 'finished_season')"
++            " ORDER BY last_at",
++            (now - shows.ABANDON_DAYS * 86400,)).fetchall()
++        rep.candidates = len(rows)
++        if not rows:
++            return rep
++        keyed = [r for r in rows if r["plex_key"] and str(r["plex_key"]).isdigit()]
++        rep.unverified = len(rows) - len(keyed)
++        present = self.plex.existing_keys([str(r["plex_key"]) for r in keyed]) if keyed else set()  # raises: pass fails
++        due: list[Any] = []
++        for r in keyed:
++            if str(r["plex_key"]) not in present:
++                rep.gone += 1                # no TMDB call for a show that left the server
++                continue
++            try:
++                if self._due(r, now):
++                    due.append(r)
 +                else:
-+                    ev = self._finish(r, launch, rep)
-             except Exception as e:  # noqa: BLE001 - classified below
-                 if _transient(e):        # keep what's done; retry from this row next pass
-                     failure = e
-@@ -270,16 +363,20 @@ class WatchPoller:
-         if rep.errors > MAX_ROW_ERRORS and first_skipped is not None:
-             new_cursor = min(new_cursor, first_skipped - 1)   # systematic: stall like an outage, don't discard
-         reflag = self._reflag
--        if events or new_cursor != cursor or reflag:
-+        if events or episodes or new_cursor != cursor or reflag:
-             def write(c: Any) -> None:
-                 for ev in events:
-                     if record_watch(c, **ev):
-                         rep.recorded += 1
-                         rep.kids += int(ev["kids"])
-+                for ep in episodes:
-+                    apply_episode(c, ep, tv_launch, now, rep)
-                 if reflag:
-                     before = c.total_changes
-                     c.executemany(REFLAG, sorted(kids or ()))
-                     rep.reflagged = c.total_changes - before
-+                    c.executemany(REFLAG_PROGRESS, sorted(kids or ()))
-+                    c.executemany(REFLAG_QUIET, sorted(kids or ()))
-                 kv_set(c, CURSOR_KEY, str(new_cursor))
- 
-             self.store.write_now(write)
-@@ -291,7 +388,7 @@ class WatchPoller:
-         if rep.errors > MAX_ROW_ERRORS:
-             raise RuntimeError(f"watch poller: {rep.errors} history rows failed this pass (see the log)")
-         self._last_pass_start = now
--        if rep.new_rows or rep.reflagged:
-+        if rep.new_rows or rep.reflagged or rep.show_prompts or rep.season_finishes:
-             log.info("watch poller: %s", rep.summary())
-         return rep
- 
-@@ -300,15 +397,61 @@ class WatchPoller:
-             "SELECT 1 FROM watch_event WHERE plex_user_id = ? AND media_type = ? AND tmdb_id = ? AND season = ?",
-             (ev["plex_user_id"], ev["media_type"], ev["tmdb_id"], ev["season"])).fetchone() is not None
- 
-+    def _episode(self, r: dict[str, Any], rep: PollReport, seen: set[tuple[int, int]],
-+                 pass_rows: set[str] = frozenset()) -> EpisodeRow | None:  # type: ignore[assignment]
-+        """A counted TV/anime episode play with what its write step needs, or None (plan §2.3 steps 1-2).
-+        Network calls (resolver, TMDB, the first-sight Tautulli lookup) happen here, outside the write."""
-+        if r.get("live") or r.get("watched_status") != 1:
-+            return None
-+        season, episode = int(r.get("parent_media_index") or 0), int(r.get("media_index") or 0)
-+        if season <= 0 or episode <= 0:  # specials; unmatched items without numbers
-+            return None
-+        assert self.resolver is not None and self.kids is not None
-+        res = self.resolver.resolve_play(r)
-+        if res is None:
-+            rep.unresolved += 1
-+            return None
-+        details = self.tmdb.tv_status(res.tmdb_id)
-+        if not details:                  # TMDB doesn't know the show (any more)
-+            rep.unresolved += 1
-+            return None
-+        user, stopped = int(r["user_id"]), float(r.get("stopped") or r.get("date") or 0)
-+        plex_key = str(r.get("grandparent_rating_key"))
-+        finished = season_finished(details, season, episode)
-+        history = None
-+        pair = (user, res.tmdb_id)
-+        known = pair in seen or ss.get_progress(self.db.conn, *pair) is not None
-+        if known and pair not in seen and self.db.conn.execute(
-+                "SELECT 1 FROM episode_watch WHERE plex_user_id = ? AND tmdb_id = ? AND season = ? AND episode = ?",
-+                (user, res.tmdb_id, season, episode)).fetchone():
-+            return None                  # a rescanned or repeated play already counted: nothing to write
-+        if not known:
-+            history = [ss.Episode(int(h.get("parent_media_index") or 0), int(h.get("media_index") or 0),
-+                                  float(h.get("stopped") or h.get("date") or 0), int(h["row_id"]) if h.get("row_id") else None)
-+                       for h in self.tautulli.show_history(user, plex_key)
-+                       if h.get("watched_status") == 1 and not h.get("live") and h.get("media_type") == "episode"
-+                       # only plays up to this one: later rows are counted when the pass reaches them, so the
-+                       # threshold is crossed (and dated) by the right episode
-+                       and float(h.get("stopped") or h.get("date") or 0) <= stopped
-+                       # rows of this pass get their own write step (and live effects) when the loop reaches them
-+                       and str(h.get("row_id")) not in pass_rows and str(h.get("row_id")) != str(r["row_id"])]
-+            rep.new_pairs += 1
-+        seen.add(pair)
-+        rep.episodes += 1
-+        rep.finishes += int(finished)
-+        rec = self.db.conn.execute("SELECT id FROM recommendation WHERE media_type = 'tv' AND tmdb_id = ?",
-+                                   (res.tmdb_id,)).fetchone()
-+        kids = ("tv", res.tmdb_id) in self.kids or plex_key in self.kids_keys
-+        return EpisodeRow(plex_user_id=user, tmdb_id=res.tmdb_id, season=season, episode=episode, stopped=stopped,
-+                          row_id=int(r["row_id"]), plex_key=plex_key, title=details.get("name"),
-+                          threshold_if_new=details, finished=finished, rec_id=rec["id"] if rec else None,
-+                          kids=kids, history=history)
++                    rep.waiting += 1
++            except Exception as e:  # noqa: BLE001 - one show's TMDB trouble mustn't block the others
++                rep.failed += 1
++                log.warning("show_quiet: a candidate failed (%s); retried next pass", type(e).__name__)
 +
-     def _finish(self, r: dict[str, Any], launch: float, rep: PollReport) -> dict[str, Any] | None:
--        """The watch_event for a history row, or None if it isn't a counted finish."""
--        if r.get("live") or r.get("watched_status") != 1 or r.get("media_type") not in ("movie", "episode"):
-+        """The watch_event for a movie history row, or None if it isn't a counted finish. Episodes go
-+        through `_episode` (tv-feedback): a finished season is a quiet signal, never a DM event."""
-+        if r.get("live") or r.get("watched_status") != 1 or r.get("media_type") != "movie":
-             return None
--        season = 0
--        if r["media_type"] == "episode":
--            season = int(r.get("parent_media_index") or 0)
--            if season == 0:              # specials: not a season anyone "finishes"
--                return None
-         finished_at = float(r.get("stopped") or r.get("date") or 0)
-         if finished_at < launch:
-             rep.before_launch += 1
-@@ -318,19 +461,12 @@ class WatchPoller:
-         if res is None:
-             rep.unresolved += 1
-             return None
--        if r["media_type"] == "episode":
--            details = self.tmdb.tv_status(res.tmdb_id)
--            if not details:              # TMDB doesn't know the show (any more)
--                rep.unresolved += 1
--                return None
--            if not season_finished(details, season, int(r.get("media_index") or 0)):
--                return None
-         rep.finishes += 1
-         rec = self.db.conn.execute("SELECT id FROM recommendation WHERE media_type = ? AND tmdb_id = ?",
-                                    (res.media_type, res.tmdb_id)).fetchone()
--        plex_key = str(r.get("rating_key") if r["media_type"] == "movie" else r.get("grandparent_rating_key"))
-+        plex_key = str(r.get("rating_key"))
-         kids = (res.media_type, res.tmdb_id) in self.kids or plex_key in self.kids_keys
-         return {"plex_user_id": int(r["user_id"]), "media_type": res.media_type, "tmdb_id": res.tmdb_id,
--                "season": season, "finished_at": finished_at, "tautulli_row_id": int(r["row_id"]),
-+                "season": 0, "finished_at": finished_at, "tautulli_row_id": int(r["row_id"]),
-                 "rec_id": rec["id"] if rec else None, "kids": kids,
-                 "state": "ineligible" if kids else "new"}
++        def write(c: Any) -> int:
++            return sum(ss.mark_abandoned(c, r["plex_user_id"], r["tmdb_id"], expect_last_at=r["last_at"],
++                                         expect_episodes=r["episodes"], recorded_at=now) for r in due)
++        if due:
++            rep.abandoned = self.store.write_now(write)
++        checked = rep.candidates - rep.gone - rep.unverified
++        if rep.failed and rep.failed >= checked:
++            raise RuntimeError(f"show_quiet: all {checked} checked candidates failed")
++        if rep.abandoned or rep.failed:
++            log.info("show_quiet: %s", rep.summary())
++        return rep
++
++    def _due(self, r: Any, now: float) -> bool:
++        season = self.tmdb.tv_season(r["tmdb_id"], r["start_season"])
++        eps = season.get("episodes") if season else None
++        # no season list (a 404, or TMDB has no episodes for it) means "unknown": the literal rule (plan §2.5
++        # step 2). That's not `abandon_clock([])`, which would mean "every episode watched".
++        if not eps:
++            details = self.tmdb.tv_status(r["tmdb_id"])
++            if shows.caught_up(details, r["start_season"], r["start_episodes"]):
++                return False
++            start = shows.abandon_clock(r["last_at"], None, set(), now)
++        else:
++            watched = ss.watched_episodes(self.db.conn, r["plex_user_id"], r["tmdb_id"], r["start_season"])
++            start = shows.abandon_clock(r["last_at"], eps, watched, now)
++        return shows.abandon_due(episodes=r["episodes"], threshold=r["threshold"], live=True, clock_start=start,
++                                 now=now)
+diff --git a/src/recommender/feedback/shows_store.py b/src/recommender/feedback/shows_store.py
+index 13691cb..7bd7414 100644
+--- a/src/recommender/feedback/shows_store.py
++++ b/src/recommender/feedback/shows_store.py
+@@ -173,3 +173,50 @@ def show_prompt_blocked(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: in
+     q = "SELECT 1 FROM {} WHERE plex_user_id = ? AND media_type = 'tv' AND tmdb_id = ? LIMIT 1"
+     return any(conn.execute(q.format(t), (plex_user_id, tmdb_id)).fetchone() for t in ("prompt", "watch_event"))
+ 
++
++# --- reading quiet signals for scoring (plan §2.7; consumed by console-feedback T35) ------------------------
++
++@dataclass(frozen=True)
++class QuietInput:
++    plex_user_id: int
++    media_type: str
++    tmdb_id: int
++    kind: str           # finished_season | abandoned
++    value: float        # 1.0 finished a season, 0.0 abandoned (T35 applies the weight, TF5.1)
++
++
++def quiet_inputs(conn: sqlite3.Connection, *, scope: str = "all") -> list[QuietInput]:
++    """Quiet signals ready for T35's genre multipliers, with the rules that need only these tables:
++
++    - finishing seasons counts once per person per show (TF4.2), value 1;
++    - abandoned has value 0; a withdrawn one (the viewer came back) is left out (TF3.4), and so is one for a
++      show the person also finished a season of (they were waiting, not dropping it);
++    - a person's signals for a title they answered in a DM are left out: the answer wins (TF5.5);
++    - `scope` (open question 1): "all" (default, every Plex account) or "linked" (only accounts with a
++      link that isn't held, whose Discord user hasn't opted out of DMs).
++
++    T35 owns the weight, buckets, minimums, caps and the kids rule from the run's labels (TF5.1-TF5.7).
++    Nothing in scoring calls this yet."""
++    if scope not in ("all", "linked"):
++        raise ValueError(f"quiet_inputs: unknown scope {scope!r}")
++    rows = conn.execute(
++        "SELECT q.plex_user_id, q.media_type, q.tmdb_id, q.kind FROM quiet_signal q"
++        " WHERE NOT (q.kind = ? AND q.withdrawn_at IS NOT NULL)"
++        " AND NOT (q.kind = ? AND EXISTS (SELECT 1 FROM quiet_signal f WHERE f.plex_user_id = q.plex_user_id"
++        "   AND f.media_type = q.media_type AND f.tmdb_id = q.tmdb_id AND f.kind = ?))"
++        " AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.source = 'dm' AND f.plex_user_id = q.plex_user_id"
++        "   AND f.media_type = q.media_type AND f.tmdb_id = q.tmdb_id)"
++        " GROUP BY q.plex_user_id, q.media_type, q.tmdb_id, q.kind"
++        " ORDER BY q.plex_user_id, q.media_type, q.tmdb_id, q.kind", (ABANDONED, ABANDONED, FINISHED)).fetchall()
++    allowed: set[int] | None = None
++    if scope == "linked":
++        from . import identity
++        allowed = set()
++        for r in conn.execute("SELECT i.plex_user_id, i.flagged FROM identity i WHERE i.discord_user_id IS NOT NULL"
++                              " AND NOT EXISTS (SELECT 1 FROM discord_optout o"
++                              "   WHERE o.discord_user_id = i.discord_user_id)"):
++            if not identity.has_flag(r[1], identity.HELD):
++                allowed.add(int(r[0]))
++    return [QuietInput(int(r[0]), r[1], int(r[2]), r[3], 1.0 if r[3] == FINISHED else 0.0)
++            for r in rows if allowed is None or int(r[0]) in allowed]
++
+diff --git a/tests/test_ask_history.py b/tests/test_ask_history.py
+index 63b13c3..854b987 100644
+--- a/tests/test_ask_history.py
++++ b/tests/test_ask_history.py
+@@ -534,3 +534,13 @@ def test_warm_gone_ids_remembered_not_an_outage(tmp_path):
+     assert all(v == {} for v in w.details.values()) and len(w.details) == len(idx.library)
+     again = h.warm_details(idx, lambda mt, tid: w.details.get((mt, tid)), lambda *_: pytest.fail("retried a gone id"))
+     assert again.attempted == 0
++
++
++def test_ask_history_season0_event_counts_as_engagement_not_finish(tmp_path):
++    """tv-feedback: a show-level prompt event (tv, season 0) means "started", so it's recent taste, not a finish."""
++    db = make_db(tmp_path, BASE)
++    db.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, kids, state)"
++                    " VALUES (?, 'tv', 101, 0, ?, 0, 'new')", (ALICE, T0 + 900))
++    db.conn.commit()
++    v = h.asker_view(db, h.snapshot_index(db), ALICE, details)
++    assert v.history[0] == ("tv", 101) and ("tv", 101) not in v.finished
+diff --git a/tests/test_ask_log.py b/tests/test_ask_log.py
+index 7bd756f..05ac73c 100644
+--- a/tests/test_ask_log.py
++++ b/tests/test_ask_log.py
+@@ -767,3 +767,24 @@ def test_digest_unlinked_viewer_is_anonymous_and_no_discord_id(tmp_path):
+     assert "anonymous (not linked)" in t and "viewer one" in t
+     assert DISCORD_ID not in t and all(DISCORD_ID not in str(kw) for kw in ch.kw)
+     assert all(kw.get("allowed_mentions") is not None for kw in ch.kw)
++
++
++def test_asklog_show_answer_label():
++    from recommender.ask.asklog import feedback_entry
++    r = {"id": 4, "source": "dm", "answer": "loved", "media_type": "tv", "season": 0, "rec_id": None,
++         "updated_at": 100.0, "created_at": 100.0}
++    line = feedback_entry(r, "viewer", "The Capture")
++    assert "**Loving it**" in line and "S0" not in line
++    old = feedback_entry({**r, "season": 2}, "viewer", "The Capture")
++    assert "**Loved it**" in old and "S2" in old
++
++
++def test_feedback_stream_season0_show_answer_uses_show_label_no_s0(tmp_path):
++    lg, db, ch, _ = make(tmp_path)
++    run(lg.post_pass())
++    seed_title(db, title="The Capture", year=2019, tmdb_id=777, media_type="tv")
++    fb_row(db, answer="loved", media_type="tv", tmdb_id=777, season=0)
++    fb_row(db, answer="loved", media_type="tv", tmdb_id=777, season=2, plex=502, ref_id=99)
++    run(lg.post_pass())
++    t = "\n".join(ch.sent)
++    assert "**Loving it**" in t and "**Loved it**" in t and "S0" not in t and "S2" in t
+diff --git a/tests/test_dm.py b/tests/test_dm.py
+index 846854c..ee62bfc 100644
+--- a/tests/test_dm.py
++++ b/tests/test_dm.py
+@@ -852,3 +852,107 @@ def test_same_pair_relink_after_not_me_is_a_first_contact_again(tmp_path):
+     w.finish(tmdb=102, ago=600)
+     w.run(w.svc.send_pass())
+     assert "Not me" not in _labels(w.sent[0].view)
++
++
++# --- tv-feedback T6: show-level prompts (tv, season 0) ------------------------------------------------
++def _content(**kw):
++    base = dict(prompt_id=5, title="The Capture", media_type="tv", season=0, is_pick=False, plex_name="alex",
++                first_contact=False)
++    return Content(**{**base, **kw})
++
++
++def test_show_prompt_text():
++    assert prompt_text(_content()) == "You've started *The Capture* on twosclub. How is it so far?"
++    assert prompt_text(_content(is_pick=True)).endswith("How is it so far? (a twosclub Collection pick)")
++    assert "S0" not in prompt_text(_content()) and "finished" not in prompt_text(_content())
++
++
++def test_show_buttons_present_tense_same_ids():
++    v = build_view(_content(first_contact=True))
++    assert _labels(v) == ["Loving it", "It's OK", "Not for me", "Stop these", "Not me"]
++    ids = [i.item.custom_id for i in v.walk_children() if isinstance(i, DmButton)]
++    assert ids == ["dm:5:loved", "dm:5:ok", "dm:5:not_for_me", "dm:5:stop", "dm:5:not_me"]
++
++
++def test_movie_and_old_season_text_unchanged():
++    assert prompt_text(_content(media_type="tv", season=2)) == "You finished *The Capture* S2 on twosclub. How was it?"
++    assert _labels(build_view(_content(season=2)))[:3] == ["Loved it", "It was OK", "Not for me"]
++    assert prompt_text(_content(media_type="movie", title="M")) == "You finished *M* on twosclub. How was it?"
++    assert dmmod.labels_for("movie", 0) is dmmod.ANSWERS and dmmod.labels_for("tv", 0) is dmmod.SHOW_ANSWERS
++
++
++def test_first_contact_and_ask_hint_unchanged_on_show_prompt():
++    t = prompt_text(_content(first_contact=True, ask_hint=True))
++    assert "twosclub server's recommender" in t and "**alex**" in t and dmmod.ASK_HINT in t
++    assert "You've started *The Capture*" in t
++
++
++def test_show_prompt_sent_answered_and_closed_with_show_labels(tmp_path):
++    w = World(tmp_path)
++    w.finish(tmdb=200, mt="tv", season=0)
++    w.run(w.svc.send_pass())
++    assert "How is it so far?" in _text(w.sent[0].view) and "Loving it" in _labels(w.sent[0].view)
++    pid = w.prompts()[0]["id"]
++    it = Interaction(ALEX)
++    w.run(w.svc.handle(it, f"{pid}:loved"))
++    assert "Your answer: **Loving it**" in _text(it.edits[-1])
++    assert w.db.conn.execute("SELECT answer, season FROM feedback").fetchone()[:] == ("loved", 0)
++    w.now += 7 * 86400 + 60
++    it = Interaction(ALEX)
++    w.run(w.svc.handle(it, f"{pid}:ok"))
++    assert "Answers have closed" in _text(it.edits[-1])
++    note, _ = w.svc._closing_note(w.db.conn.execute("SELECT * FROM prompt WHERE id = ?", (pid,)).fetchone())
++    assert note.startswith("Your answer: **Loving it**.")
++
++
++@pytest.mark.parametrize("first_season", [1, 0])
++def test_claim_guard_drops_second_show_prompt(tmp_path, first_season):
++    """An old season event and the new show event both pending: whichever is sent first, the other drops."""
++    w = World(tmp_path)
++    other = 0 if first_season == 1 else 1
++    w.finish(tmdb=200, mt="tv", season=first_season, ago=7200)
++    w.run(w.svc.send_pass())
++    assert len(w.sent) == 1
++    w.finish(tmdb=200, mt="tv", season=other, ago=600)
++    w.run(w.svc.send_pass())
++    assert len(w.sent) == 1
++    st = w.db.conn.execute("SELECT state FROM watch_event WHERE season = ?", (other,)).fetchone()[0]
++    assert st == "dropped"
++    assert w.prompts()[0]["season"] == first_season and len(w.prompts()) == 1   # no prompt row for the drop
++
++
++def test_claim_guard_ignores_other_shows_and_movies(tmp_path):
++    w = World(tmp_path)
++    w.finish(tmdb=200, mt="tv", season=1, ago=7200)
++    w.run(w.svc.send_pass())
++    w.now += 4 * 86400                                       # past quiet spacing, inside the cap
++    w.finish(tmdb=201, mt="tv", season=0, ago=600)
++    w.run(w.svc.send_pass())
++    assert len(w.sent) == 2
++
++
++def test_claim_guard_old_season_after_show_prompt_answered(tmp_path):
++    """The show prompt was sent and answered; a later old-season event for the same show is dropped, not sent."""
++    w = World(tmp_path)
++    w.finish(tmdb=200, mt="tv", season=0, ago=7200)
++    w.run(w.svc.send_pass())
++    pid = w.prompts()[0]["id"]
++    w.run(w.svc.handle(Interaction(ALEX), f"{pid}:loved"))
++    w.now += 4 * 86400
++    w.finish(tmdb=200, mt="tv", season=2, ago=600)
++    w.run(w.svc.send_pass())
++    assert len(w.sent) == 1 and len(w.prompts()) == 1
++    assert w.db.conn.execute("SELECT state FROM watch_event WHERE season = 2").fetchone()[0] == "dropped"
++
++
++def test_once_per_show_drop_is_counted(tmp_path, caplog):
++    import logging
++    w = World(tmp_path)
++    w.finish(tmdb=200, mt="tv", season=1, ago=7200)
++    w.run(w.svc.send_pass())
++    w.finish(tmdb=200, mt="tv", season=0, ago=600)
++    with caplog.at_level(logging.INFO, logger="recommender.feedback.dm"):
++        rep = w.run(w.svc.send_pass())
++    assert rep.drops["once_per_show"] == 1 and rep.skipped == 0
++    msgs = " ".join(r.getMessage() for r in caplog.records)
++    assert "already had a prompt for this show" in msgs and "200" not in msgs
+diff --git a/tests/test_graph.py b/tests/test_graph.py
+index c8baed2..98e3f91 100644
+--- a/tests/test_graph.py
++++ b/tests/test_graph.py
+@@ -469,3 +469,23 @@ def test_trimming_drops_fed_picks_oldest_first_and_keeps_own_picks(tmp_path, mon
+     linked = {x for e in g["edges"] for x in (e["data"]["source"], e["data"]["target"])}
+     assert linked <= ids                                            # closed: no edge to a dropped node
+     assert g["more_feeds"] >= 15 - len(kept)
++
++
++def test_graph_finished_edges_from_signals_not_season0(tmp_path):
++    """tv-feedback: a finished-a-season signal draws "finished"; a show-level prompt event (season 0) doesn't."""
++    d, run, _ = recorded_run(tmp_path)
++    rid = with_recs(d, run)[0]
++    for pid, name in ((5, "Sam"), (6, "Kai"), (7, "Lee")):
++        d.conn.execute("INSERT INTO identity (plex_user_id, plex_name, source) VALUES (?, ?, 'seerr')", (pid, name))
++    now = time.time()
++    d.conn.execute("INSERT INTO watch_event (plex_user_id, media_type, tmdb_id, season, finished_at, rec_id, state)"
++                   " VALUES (5, 'tv', 1, 0, ?, ?, 'new')", (now, rid))                  # started only
++    d.conn.execute("INSERT INTO quiet_signal (plex_user_id, media_type, tmdb_id, kind, season, at, recorded_at, rec_id,"
++                   " origin) VALUES (6, 'tv', 1, 'finished_season', 1, ?, ?, ?, 'live'),"
++                   " (6, 'tv', 1, 'finished_season', 2, ?, ?, ?, 'live'),"
++                   " (7, 'tv', 1, 'abandoned', 1, ?, ?, ?, 'live')", (now, now, rid) * 3)
++    d.conn.commit()
++    g = gr.pick_graph(d, rid)
++    label = {n["data"]["id"]: n["data"]["label"] for n in g["nodes"]}
++    watchers = [label[e["source"]] for e in kinds(g, "edges") if e["kind"] == "finished" and e["target"] == f"p:{rid}"]
++    assert watchers == ["Kai"]                                       # once, despite two seasons; abandoned not drawn
+diff --git a/tests/test_quiet.py b/tests/test_quiet.py
+new file mode 100644
+index 0000000..9188143
+--- /dev/null
++++ b/tests/test_quiet.py
+@@ -0,0 +1,303 @@
++"""tv-feedback T7: the abandoned check (QuietPass). TMDB over MockTransport, Plex faked; no network."""
++
++import datetime as dt
++import re
++
++import httpx
++import pytest
++
++from recommender.clients.tmdb import ConsoleCacheView, Tmdb
++from recommender.db import DB
++from recommender.feedback import shows_store as ss
++from recommender.feedback.quiet import QuietPass
++from recommender.feedback.schedule import TZ
++from recommender.feedback.shows_store import Episode
++from recommender.feedback.store import FeedbackStore
++
++DAY = 86400
++NOW = dt.datetime(2026, 12, 20, 12, tzinfo=TZ).timestamp()
++U, SHOW = 8, 200
++
++
++class FakePlex:
++    def __init__(self, present=None, fail=False):
++        self.present, self.fail, self.calls = present, fail, []
++
++    def existing_keys(self, keys):
++        self.calls.append(list(keys))
++        if self.fail:
++            raise RuntimeError("plex down")
++        return set(keys) if self.present is None else set(self.present)
++
++
++class World:
++    def __init__(self, tmp_path, seasons=None, details=None, tmdb_status=200):
++        self.db = DB(tmp_path / "e.db")
++        self.store = FeedbackStore(self.db)
++        self.seasons = seasons if seasons is not None else {}
++        self.details = details or {}
++        self.tmdb_status = tmdb_status
++        self.calls = []
++        self.plex = FakePlex()
++
++    def tmdb(self):
++        def handler(req):
++            self.calls.append(req.url.path)
++            if self.tmdb_status != 200:
++                return httpx.Response(self.tmdb_status, json={})
++            m = re.fullmatch(r"/3/tv/(\d+)/season/(\d+)", req.url.path)
++            if m:
++                key = (int(m.group(1)), int(m.group(2)))
++                return (httpx.Response(200, json={"episodes": self.seasons[key]}) if key in self.seasons
++                        else httpx.Response(404, json={}))
++            m = re.fullmatch(r"/3/tv/(\d+)", req.url.path)
++            return httpx.Response(200, json=self.details.get(int(m.group(1)), {}))
++        return Tmdb("k", ConsoleCacheView(self.db), transport=httpx.MockTransport(handler), retries=0)
++
++    def pass_(self, now=NOW):
++        return QuietPass(db=self.db, store=self.store, tmdb=self.tmdb(), plex=self.plex, clock=lambda: now)
++
++    def pair(self, eps, user=U, show=SHOW, threshold=3, live=True, key="9001", start=1):
++        self.store.write_now(lambda c: ss.add_episodes(c, user, show, [Episode(start, n, at) for n, at in eps]))
++        self.store.write_now(lambda c: ss.upsert_progress(
++            c, plex_user_id=user, tmdb_id=show, start_season=start, threshold=threshold, plex_key=key,
++            live_at=min(at for _, at in eps) if live else None))
++
++    def state(self, user=U, show=SHOW):
++        return ss.get_progress(self.db.conn, user, show)["state"]
++
++    def signal(self):
++        r = self.db.conn.execute("SELECT * FROM quiet_signal WHERE kind = 'abandoned'").fetchone()
++        return dict(r) if r else None
++
++
++def aired(*dates):
++    return [{"episode_number": i + 1, "air_date": d} for i, d in enumerate(dates)]
++
++
++ENDED = aired("2024-01-01", "2024-01-08", "2024-01-15", "2024-01-22")
++
++
++def test_abandoned_after_21_days(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): ENDED})
++    w.pair([(1, NOW - 22 * DAY)])
++    rep = w.pass_().run()
++    assert rep.abandoned == 1 and w.state() == "abandoned"
++
++
++def test_not_yet_21_days(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): ENDED})
++    w.pair([(1, NOW - 20 * DAY)])
++    rep = w.pass_().run()
++    assert rep.candidates == 0 and w.state() == "watching"
++
++
++def test_abandoned_row_fields(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): ENDED})
++    w.pair([(1, NOW - 40 * DAY), (2, NOW - 30 * DAY)])
++    w.pass_().run()
++    s = w.signal()
++    assert (s["season"], s["at"], s["episodes"], s["threshold"], s["origin"], s["recorded_at"]) == \
++        (1, NOW - 30 * DAY, 2, 3, "live", NOW)
++    assert s["withdrawn_at"] is None
++
++
++def test_abandon_clock_starts_at_next_air_date(tmp_path):
++    eps = aired("2026-10-01", "2026-10-08", "2026-12-10")            # ep 3 aired 10 days ago
++    w = World(tmp_path, seasons={(SHOW, 1): eps})
++    w.pair([(1, NOW - 70 * DAY), (2, NOW - 60 * DAY)])
++    assert w.pass_().run().waiting == 1 and w.state() == "watching"
++    later = dt.datetime(2026, 12, 31, 12, tzinfo=TZ).timestamp()      # 21 days after Dec 10
++    assert w.pass_(now=later).run().abandoned == 1
++
++
++def test_not_abandoned_during_midseason_break(tmp_path):
++    eps = aired("2026-10-01", "2026-10-08", "2027-02-01")
++    w = World(tmp_path, seasons={(SHOW, 1): eps})
++    w.pair([(1, NOW - 70 * DAY), (2, NOW - 60 * DAY)])
++    rep = w.pass_().run()
++    assert rep.waiting == 1 and w.signal() is None
++
++
++def test_not_abandoned_if_caught_up_unknown_season_falls_back(tmp_path):
++    details = {SHOW: {"seasons": [{"season_number": 1, "episode_count": 2}],
++                      "last_episode_to_air": {"season_number": 1, "episode_number": 2}}}
++    w = World(tmp_path, details=details)                              # no season list: 404
++    w.pair([(1, NOW - 70 * DAY), (2, NOW - 60 * DAY)])
++    assert w.pass_().run().waiting == 1
++    w2_details = {SHOW: {"seasons": [{"season_number": 1, "episode_count": 10}],
++                         "last_episode_to_air": {"season_number": 1, "episode_number": 10}}}
++    w.details = w2_details
++    w.db.conn.execute("DELETE FROM http_cache")
++    w.db.conn.commit()
++    assert w.pass_().run().abandoned == 1                             # literal rule: 21 days from the last
++
++
++def test_not_abandoned_if_show_gone(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): ENDED})
++    w.plex = FakePlex(present=set())
++    w.pair([(1, NOW - 30 * DAY)])
++    rep = w.pass_().run()
++    assert rep.gone == 1 and w.state() == "watching" and w.signal() is None
++
++
++def test_pre_launch_only_never_abandoned(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): ENDED})
++    w.pair([(1, NOW - 30 * DAY)], live=False)
++    assert w.pass_().run().candidates == 0
++
++
++def test_at_threshold_or_other_states_not_candidates(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): ENDED})
++    w.pair([(1, NOW - 30 * DAY), (2, NOW - 29 * DAY)], threshold=2)
++    w.pair([(1, NOW - 30 * DAY)], show=201)
++    w.store.write_now(lambda c: ss.set_state(c, U, 201, "past_at_launch", expect="watching"))
++    assert w.pass_().run().candidates == 0
++
++
++def test_no_dm_no_watch_event_no_cap_effect(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): ENDED})
++    w.pair([(1, NOW - 30 * DAY)])
++    w.pass_().run()
++    c = w.db.conn
++    assert c.execute("SELECT COUNT(*) FROM watch_event").fetchone()[0] == 0
++    assert c.execute("SELECT COUNT(*) FROM prompt").fetchone()[0] == 0
++
++
++def test_one_failure_skips_that_row(tmp_path, monkeypatch):
++    w = World(tmp_path, seasons={(SHOW, 1): ENDED, (201, 1): ENDED})
++    w.pair([(1, NOW - 30 * DAY)])
++    w.pair([(1, NOW - 30 * DAY)], show=201)
++    qp = w.pass_()
++    real = qp.tmdb.tv_season
++
++    def flaky(tmdb_id, season):
++        if tmdb_id == 201:
++            raise RuntimeError("boom")
++        return real(tmdb_id, season)
++    qp.tmdb.tv_season = flaky
++    rep = qp.run()
++    assert (rep.abandoned, rep.failed) == (1, 1) and w.state(show=201) == "watching"
++
++
++def test_all_failed_raises(tmp_path):
++    w = World(tmp_path, tmdb_status=503)
++    w.pair([(1, NOW - 30 * DAY)])
++    with pytest.raises(RuntimeError):
++        w.pass_().run()
++
++
++def test_plex_failure_fails_the_pass_before_any_write(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): ENDED})
++    w.plex = FakePlex(fail=True)
++    w.pair([(1, NOW - 30 * DAY)])
++    with pytest.raises(RuntimeError):
++        w.pass_().run()
++    assert w.state() == "watching"
++
++
++def test_episode_arriving_during_pass_wins(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): ENDED})
++    w.pair([(1, NOW - 30 * DAY)])
++    qp = w.pass_()
++    real = qp.plex.existing_keys
++
++    def racing(keys):
++        w.store.write_now(lambda c: ss.add_episodes(c, U, SHOW, [Episode(1, 2, NOW - 60)]))
++        w.store.write_now(lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=1, threshold=3))
++        return real(keys)
++    qp.plex.existing_keys = racing
++    rep = qp.run()
++    assert rep.abandoned == 0 and w.signal() is None and w.state() == "watching"
++
++
++def test_season_list_cached_a_day(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): aired("2026-10-01", "2027-02-01")})
++    w.pair([(1, NOW - 30 * DAY)])
++    w.pass_().run()
++    w.pass_(now=NOW + 6 * 3600).run()
++    assert w.calls.count(f"/3/tv/{SHOW}/season/1") == 1
++
++
++def test_refuses_engine_cache_tmdb(tmp_path):
++    w = World(tmp_path)
++    with pytest.raises(TypeError):
++        QuietPass(db=w.db, store=w.store, tmdb=Tmdb("k", w.db), plex=w.plex)
++
++
++def test_show_quiet_loop_registered_and_age_limit():
++    from recommender.console.health import LOOP_MAX_AGE
++    assert LOOP_MAX_AGE["show_quiet"] == 13 * 3600
++
++
++def test_tv_season_404_is_empty_and_cached(tmp_path):
++    calls = []
++
++    def handler(req):
++        calls.append(req.url.path)
++        return httpx.Response(404, json={})
++    db = DB(tmp_path / "e.db")
++    t = Tmdb("k", ConsoleCacheView(db), transport=httpx.MockTransport(handler), retries=0)
++    assert t.tv_season(1, 1) == {} and t.tv_season(1, 1) == {}
++    assert len(calls) == 1
++
++
++def test_episodes_without_air_date_means_no_clock(tmp_path):
++    eps = [{"episode_number": 1, "air_date": "2026-10-01"}, {"episode_number": 2, "air_date": "2026-10-08"},
++           {"episode_number": 3, "air_date": None}, {"episode_number": 4}]
++    w = World(tmp_path, seasons={(SHOW, 1): eps})
++    w.pair([(1, NOW - 70 * DAY), (2, NOW - 60 * DAY)])
++    rep = w.pass_().run()
++    assert rep.waiting == 1 and rep.abandoned == 0 and w.signal() is None
++
++
++def test_season_404_then_literal_rule_and_cached(tmp_path):
++    w = World(tmp_path, details={SHOW: {"seasons": [{"season_number": 1, "episode_count": 10}],
++                                        "last_episode_to_air": {"season_number": 1, "episode_number": 10}}})
++    w.pair([(1, NOW - 30 * DAY)])
++    assert w.pass_().run().abandoned == 1
++    assert w.calls.count(f"/3/tv/{SHOW}/season/1") == 1
++    w.pass_(now=NOW + 3600).run()
++    assert w.calls.count(f"/3/tv/{SHOW}/season/1") == 1
++
++
++@pytest.mark.parametrize("key", [None, "plex://show/abc"])
++def test_candidate_without_usable_plex_key_is_skipped(tmp_path, key):
++    """TF3.2 can't be checked without a Plex key: fail closed (review finding 2)."""
++    w = World(tmp_path, seasons={(SHOW, 1): ENDED})
++    w.pair([(1, NOW - 60 * DAY)], key=key)
++    rep = w.pass_().run()
++    assert (rep.abandoned, rep.unverified) == (0, 1) and w.plex.calls == [] and w.calls == []
++
++
++def test_gone_shows_cost_no_tmdb_call(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): ENDED})
++    w.plex = FakePlex(present=set())
++    w.pair([(1, NOW - 30 * DAY)])
++    rep = w.pass_().run()
++    assert rep.gone == 1 and w.calls == []
++
++
++def test_plex_check_failure_fails_the_pass_even_with_waiting_rows(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): aired("2026-10-01", "2027-02-01"), (201, 1): ENDED})
++    w.plex = FakePlex(fail=True)
++    w.pair([(1, NOW - 30 * DAY)])
++    w.pair([(1, NOW - 30 * DAY)], show=201)
++    with pytest.raises(RuntimeError):
++        w.pass_().run()
++
++
++def test_not_abandoned_after_finishing_a_season(tmp_path):
++    """Resumed at S2E9, watched E9-E10 (a finale): waiting for S3, not dropping it (review finding 4)."""
++    w = World(tmp_path, seasons={(SHOW, 2): aired(*["2024-01-01"] * 10)})
++    w.pair([(9, NOW - 30 * DAY), (10, NOW - 29 * DAY)], start=2)
++    w.store.write_now(lambda c: ss.record_quiet(c, plex_user_id=U, tmdb_id=SHOW, kind=ss.FINISHED, season=2,
++                                                at=NOW - 29 * DAY, recorded_at=NOW - 29 * DAY))
++    assert w.pass_().run().candidates == 0
++
++
++def test_not_abandoned_if_caught_up_known_season(tmp_path):
++    w = World(tmp_path, seasons={(SHOW, 1): aired("2024-01-01", "2024-01-08")})
++    w.pair([(1, NOW - 40 * DAY), (2, NOW - 30 * DAY)])
++    rep = w.pass_().run()
++    assert rep.waiting == 1 and w.signal() is None
 diff --git a/tests/test_shows_store.py b/tests/test_shows_store.py
-index df64262..7ee51c4 100644
+index 7ee51c4..3347259 100644
 --- a/tests/test_shows_store.py
 +++ b/tests/test_shows_store.py
-@@ -370,3 +370,4 @@ def test_counting_s1e1_s2e1_s2e2_reaches_3(fs):
-     r = w(fs, lambda c: ss.upsert_progress(c, plex_user_id=U, tmdb_id=SHOW, start_season=start, threshold=3))
+@@ -371,3 +371,78 @@ def test_counting_s1e1_s2e1_s2e2_reaches_3(fs):
      assert (r["start_season"], r["episodes"], r["start_episodes"]) == (1, 3, 1)
      assert sh.progress_step(state="watching", episodes=r["episodes"], threshold=r["threshold"], live=True).prompt
+ 
 +
++# --- T8: quiet_inputs, the reader for console-feedback T35 ------------------------------------------------
++def _sig(fs, user, show, kind, season=1, withdrawn=None):
++    w(fs, lambda c: ss.record_quiet(c, plex_user_id=user, tmdb_id=show, kind=kind, season=season, at=1.0,
++                                    recorded_at=2.0))
++    if withdrawn:
++        w(fs, lambda c: ss.withdraw_abandoned(c, user, show, withdrawn))
++
++
++def test_quiet_inputs_one_finish_per_show(fs):
++    for season in (1, 2, 3):
++        _sig(fs, U, SHOW, ss.FINISHED, season)
++    got = ss.quiet_inputs(fs.db.conn)
++    assert got == [ss.QuietInput(U, "tv", SHOW, ss.FINISHED, 1.0)]
++
++
++def test_quiet_inputs_withdrawn_excluded_and_abandoned_zero(fs):
++    _sig(fs, U, SHOW, ss.ABANDONED, withdrawn=5.0)
++    _sig(fs, U, 501, ss.ABANDONED)
++    assert ss.quiet_inputs(fs.db.conn) == [ss.QuietInput(U, "tv", 501, ss.ABANDONED, 0.0)]
++
++
++def test_quiet_inputs_answer_wins(fs):
++    _sig(fs, U, SHOW, ss.FINISHED)
++    _sig(fs, W, SHOW, ss.FINISHED)
++    fs.db.conn.execute("INSERT INTO feedback (source, ref_id, discord_user_id, plex_user_id, media_type, tmdb_id, season,"
++                       " answer, created_at, updated_at) VALUES ('dm', 1, '100000000000000001', ?, 'tv', ?, 0,"
++                       " 'loved', 1, 1)", (U, SHOW))
++    fs.db.conn.execute("INSERT INTO feedback (source, ref_id, discord_user_id, plex_user_id, media_type, tmdb_id,"
++                       " answer, created_at, updated_at) VALUES ('digest', 1, '100000000000000002', ?, 'tv', ?,"
++                       " 'seen', 1, 1)", (W, SHOW))                     # a digest answer doesn't replace it
++    fs.db.conn.commit()
++    assert [q.plex_user_id for q in ss.quiet_inputs(fs.db.conn)] == [W]
++
++
++def test_quiet_inputs_scope_linked(fs):
++    from recommender.feedback import identity
++    for user in (11, 12, 13, 14):
++        _sig(fs, user, SHOW, ss.FINISHED)
++    c = fs.db.conn
++    c.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, flagged) VALUES"
++              " (11, 'a', '100000000000000011', 'seerr', NULL), (12, 'b', '100000000000000012', 'seerr', ?),"
++              " (13, 'c', '100000000000000013', 'seerr', NULL)", (identity.HELD,))
++    c.execute("INSERT INTO discord_optout (discord_user_id, reason, at) VALUES ('100000000000000013', 'stop', 1)")
++    c.commit()
++    assert [q.plex_user_id for q in ss.quiet_inputs(c)] == [11, 12, 13, 14]
++    assert [q.plex_user_id for q in ss.quiet_inputs(c, scope="linked")] == [11]
++    with pytest.raises(ValueError):
++        ss.quiet_inputs(c, scope="nobody")
++
++
++def test_quiet_inputs_withdrawn_abandoned_plus_finish_same_show(fs):
++    _sig(fs, U, SHOW, ss.ABANDONED, withdrawn=5.0)
++    _sig(fs, U, SHOW, ss.FINISHED, season=1)
++    assert ss.quiet_inputs(fs.db.conn) == [ss.QuietInput(U, "tv", SHOW, ss.FINISHED, 1.0)]
++
++
++def test_quiet_inputs_abandoned_dropped_when_a_season_was_finished(fs):
++    _sig(fs, U, SHOW, ss.ABANDONED)
++    _sig(fs, U, SHOW, ss.FINISHED, season=2)
++    _sig(fs, W, SHOW, ss.ABANDONED)                                   # someone else's stays
++    assert ss.quiet_inputs(fs.db.conn) == [ss.QuietInput(U, "tv", SHOW, ss.FINISHED, 1.0),
++                                           ss.QuietInput(W, "tv", SHOW, ss.ABANDONED, 0.0)]
++
++
++def test_quiet_signals_never_reach_discord():
++    """Spec §5: quiet signals are owner-only. Nothing that renders for Discord (DMs, the digest, the #ask-log,
++    the ask bot), the explainer's facts or reason text may read the table or its helpers."""
++    import pathlib
++    root = pathlib.Path(__file__).resolve().parents[1] / "src" / "recommender"
++    discord_side = [*root.glob("ask/*.py"), *root.glob("explainer/*.py"), root / "feedback" / "dm.py",
++                    *root.glob("feedback/digest*.py"), root / "reasons.py", root / "explain.py", root / "console" / "bot.py"]
++    for f in discord_side:
++        text = f.read_text()
++        assert "quiet_signal" not in text and "quiet_rows" not in text and "quiet_inputs" not in text, f.name
 diff --git a/tests/test_watch.py b/tests/test_watch.py
-index c8d2b2a..828162a 100644
+index 828162a..8addd53 100644
 --- a/tests/test_watch.py
 +++ b/tests/test_watch.py
-@@ -51,6 +51,9 @@ class World:
-         self.plex_down = plex_down
-         self.tmdb_calls = []
-         self.history_sections = []
-+        self.past = []                  # older plays only the per-pair history lookup returns
-+        self.show_calls = []
-+        self.show_history_down = False
-         run = self.db.start_run("collect")
-         self.db.save_snapshot(run, {"library": {
-             "movies": [{"rating_key": "m1", "tmdb_id": 100}, {"rating_key": "m2", "tmdb_id": 101},
-@@ -63,6 +66,15 @@ class World:
-         def handler(req):
-             q = req.url.params
-             assert q["cmd"] == "get_history" and q["grouping"] == "0" and q["include_activity"] == "0"
-+            if "grandparent_rating_key" in q:          # tv-feedback first-sight lookup for one pair
-+                if self.show_history_down:
-+                    return httpx.Response(503)
-+                self.show_calls.append((q["user_id"], q["grandparent_rating_key"]))
-+                mine = [r for r in self.rows + self.past if str(r.get("user_id")) == q["user_id"]
-+                        and str(r.get("grandparent_rating_key")) == q["grandparent_rating_key"]]
-+                start, length = int(q["start"]), int(q["length"])
-+                return httpx.Response(200, json={"response": {"result": "success", "data": {
-+                    "recordsFiltered": len(mine), "data": mine[start:start + length]}}})
-             self.history_sections.append(q["section_id"])
-             mine = [r for r in self.rows if str(r.get("section_id") or
-                                                  ("1" if r.get("media_type") == "movie" else "2")) == q["section_id"]]
-@@ -100,6 +112,13 @@ class World:
-     def launch(self, at=NOW - 3600):
-         self.store.write_now(lambda c: kv_set(c, wm.LAUNCH_KEY, repr(at)))
- 
-+    def signals(self, kind="finished_season"):
-+        return {(r["plex_user_id"], r["tmdb_id"], r["season"]): dict(r)
-+                for r in self.db.conn.execute("SELECT * FROM quiet_signal WHERE kind = ?", (kind,))}
-+
-+    def progress(self):
-+        return {(r["plex_user_id"], r["tmdb_id"]): dict(r) for r in self.db.conn.execute("SELECT * FROM show_progress")}
-+
-     def events(self):
-         return {(r["plex_user_id"], r["media_type"], r["tmdb_id"], r["season"]): dict(r)
-                 for r in self.db.conn.execute("SELECT * FROM watch_event")}
-@@ -132,11 +151,13 @@ def test_season_final_and_last_aired(tmp_path):
-     w = World(tmp_path)
-     w.launch()
-     w.poller().poll()
--    ev = w.events()
--    assert (8, "tv", 200, 1) in ev                      # S1E10 of an ended show: the season's final
--    assert (8, "tv", 200, 2) not in ev                  # S2E4: mid-season
--    assert (8, "tv", 300, 3) in ev                      # S3E6 of an airing show: the last aired
--    assert all(k[3] != 0 for k in ev if k[1] == "tv")   # specials never count
-+    sig = w.signals()                                   # tv-feedback: a finished season is a quiet signal
-+    assert (8, 200, 1) in sig                           # S1E10 of an ended show: the season's final
-+    assert (8, 200, 2) not in sig                       # S2E4: mid-season
-+    assert (8, 300, 3) in sig                           # S3E6 of an airing show: the last aired
-+    assert all(k[2] != 0 for k in sig)                  # specials never count
-+    assert not [k for k in w.events() if k[1] == "tv"]  # and no season DM event any more (TF1.7)
-+    assert all(r["origin"] == "live" for r in sig.values())
+@@ -314,6 +314,7 @@ def test_console_registers_poller_loops(tmp_path):
+     st = sup.states()
+     assert st["tautulli_poll"].every == 600 and st["kids_refresh"].every == 6 * 3600
+     assert "tautulli_poll" in health.loop_max_age               # its silence turns /healthz 503 (T5)
++    assert st["show_quiet"].every == 6 * 3600 and "show_quiet" in health.loop_max_age   # tv-feedback T7
  
  
- def test_once_per_season_ever(tmp_path):
-@@ -144,9 +165,10 @@ def test_once_per_season_ever(tmp_path):
-     w = World(tmp_path, rows=rows_at(rows=FIXTURE + [rewatch]))
-     w.launch()
-     w.poller().poll()
--    ev = w.events()
--    assert ev[(8, "tv", 200, 1)]["tautulli_row_id"] == 103        # the first finish stays the only one
--    assert sum(1 for k in ev if k[:3] == (8, "tv", 200)) == 1
-+    sig = w.signals()
-+    assert sig[(8, 200, 1)]["at"] == NOW + 180                    # the first finish stays the only one
-+    assert sum(1 for k in sig if k[:2] == (8, 200)) == 1
-+    assert w.progress()[(8, 200)]["episodes"] == 2                # the rewatch counts once
- 
- 
- def test_kids_label_never_prompted(tmp_path):
-@@ -175,7 +197,9 @@ def test_before_launch_ignored(tmp_path):
-     w = World(tmp_path, rows=rows_at(now=NOW - 7200))   # all finishes two hours before the first run
-     rep = w.poller().poll()                              # first run sets the launch time to now
-     assert float(kv_get(w.db.conn, wm.LAUNCH_KEY)) == NOW
--    assert w.events() == {} and rep.before_launch >= 5
-+    assert w.events() == {} and rep.before_launch >= 3   # movies
-+    assert w.signals() == {}                             # episodes count toward progress only (TF1.5)
-+    assert all(p["live_at"] is None for p in w.progress().values()) and w.progress()
-     assert rep.cursor == 108                             # ...and moves past them for good
- 
- 
-@@ -201,7 +225,8 @@ def test_pick_linked_via_recommendation_table(tmp_path):
-     w.launch()
-     w.poller().poll()
-     rec_id = w.db.conn.execute("SELECT id FROM recommendation").fetchone()[0]
--    assert w.events()[(8, "tv", 300, 3)]["rec_id"] == rec_id
-+    assert w.signals()[(8, 300, 3)]["rec_id"] == rec_id
-+    assert w.progress()[(8, 300)]["rec_id"] == rec_id
-     assert w.events()[(7, "movie", 100, 0)]["rec_id"] is None
- 
- 
-@@ -273,9 +298,10 @@ def test_events_and_cursor_written_together(tmp_path, monkeypatch):
-     with pytest.raises(RuntimeError):
-         w.poller().poll()
-     assert w.events() == {} and kv_get(w.db.conn, wm.CURSOR_KEY) is None
-+    assert w.progress() == {} and w.signals() == {}            # episodes roll back with the events
-     monkeypatch.setattr(wm, "record_watch", real)
-     w.poller().poll()
--    assert len(w.events()) == 4
-+    assert len(w.events()) == 2 and len(w.signals()) == 2
- 
- 
- def test_console_registers_poller_loops(tmp_path):
-@@ -340,8 +366,8 @@ def test_several_users_finishing_same_title(tmp_path):
-     w = World(tmp_path, rows=rows)
-     w.launch()
-     w.poller().poll()
--    ev = w.events()
--    assert {(7, "movie", 100, 0), (8, "movie", 100, 0), (7, "tv", 200, 1), (8, "tv", 200, 1)} == set(ev)
-+    assert {(7, "movie", 100, 0), (8, "movie", 100, 0)} == set(w.events())
-+    assert {(7, 200, 1), (8, 200, 1)} == set(w.signals())
- 
- 
- def test_earlier_season_of_airing_show_uses_episode_count(tmp_path):
-@@ -353,7 +379,7 @@ def test_earlier_season_of_airing_show_uses_episode_count(tmp_path):
-         w = World(tmp_path, rows=rows)
-         w.launch()
-         w.poller().poll()
--        assert list(w.events()) == [(8, "tv", 300, 2)]
-+        assert list(w.signals()) == [(8, 300, 2)]
-     finally:
-         TV[300]["seasons"].pop()
- 
-@@ -406,7 +432,7 @@ def test_kids_label_on_tv_section_keys_by_tv(tmp_path):
-     p = w.poller()
-     p.poll()
-     assert ("tv", 200) in p.kids
--    assert w.events()[(8, "tv", 200, 1)]["state"] == "ineligible"
-+    assert w.signals()[(8, 200, 1)]["kids"] == 1 and w.progress()[(8, 200)]["kids"] == 1
- 
- 
- def test_busy_database_leaves_cursor_and_next_pass_has_no_duplicates(tmp_path):
-@@ -475,9 +501,10 @@ def test_tmdb_outage_keeps_earlier_finishes_and_retries_from_the_failing_row(tmp
-         p.poll()
-     assert set(w.events()) == {(7, "movie", 100, 0)}            # row 101 (before the failure) kept
-     assert int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 102          # stopped just before row 103
-+    assert w.progress() == {}
-     down["on"] = False
-     p.poll()
--    assert (8, "tv", 200, 1) in w.events() and int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 108
-+    assert (8, 200, 1) in w.signals() and int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 108
- 
- 
- def test_resolver_failure_mid_pass_and_failure_on_first_row(tmp_path):
-@@ -556,7 +583,7 @@ def test_kids_item_without_tmdb_guid_still_counts(tmp_path):
-     assert ("movie", 100) in p.kids and "s2" in p.kids_keys
-     p.poll()
-     ev = w.events()
--    assert ev[(8, "tv", 300, 3)]["state"] == "ineligible"       # matched by Plex key (show s2)
-+    assert w.progress()[(8, 300)]["kids"] == 1                   # matched by Plex key (show s2)
-     assert ev[(7, "movie", 100, 0)]["state"] == "ineligible"    # matched via IMDb → TMDB
- 
- 
-@@ -690,7 +717,7 @@ def test_row_written_between_section_fetches_isnt_skipped(tmp_path):
-                                                                                  if r["row_id"] != 501]
-     p.tautulli.recent_history = racing
-     p.poll()
--    assert (21, "tv", 300, 3) in w.events() and (20, "movie", 100, 0) not in w.events()
-+    assert (21, 300, 3) in w.signals() and (20, "movie", 100, 0) not in w.events()
-     assert kv_get(w.db.conn, wm.CURSOR_KEY) == "502"
-     p.tautulli.recent_history = orig
-     p.poll()                                             # next pass re-checks recent rows: 501 found
-@@ -702,7 +729,7 @@ def test_key_only_kids_item_labelled_later_is_reflagged(tmp_path):
-     w.launch()
-     p = w.poller()
-     p.poll()
--    assert w.events()[(8, "tv", 300, 3)]["state"] == "new"
-+    assert w.progress()[(8, 300)]["kids"] == 0 and w.signals()[(8, 300, 3)]["kids"] == 0
- 
-     def plex_handler(req):
-         sid = req.url.path.split("/")[3]
-@@ -713,7 +740,7 @@ def test_key_only_kids_item_labelled_later_is_reflagged(tmp_path):
-     p.refresh()                                          # no Guids: mapped via the snapshot library
-     assert ("tv", 300) in p.kids
-     p.poll()
--    assert w.events()[(8, "tv", 300, 3)]["state"] == "ineligible"
-+    assert w.progress()[(8, 300)]["kids"] == 1 and w.signals()[(8, 300, 3)]["kids"] == 1
- 
- 
- def test_kids_tmdb_lookup_failure_keeps_plex_key_matching(tmp_path):
-@@ -807,3 +834,477 @@ def test_systematic_errors_stall_the_cursor_instead_of_discarding(tmp_path):
-     p.resolver.resolve_play = real
-     p.poll()
-     assert len(w.events()) == 6
-+
-+
-+# --- tv-feedback T4/T5: episode progress, the show prompt, go-live -------------------------------------
-+from recommender.feedback import shows_store as ss   # noqa: E402
-+
-+LIVE = NOW - 3600            # tv-feedback go-live in these tests
-+
-+
-+def tvw(tmp_path, rows, past=(), kids=(), tv_launch=LIVE):
-+    w = World(tmp_path, rows=rows, kids=kids)
-+    w.launch(at=LIVE - 86400)
-+    if tv_launch is not None:
-+        w.store.write_now(lambda c: kv_set(c, wm.TV_LAUNCH_KEY, repr(tv_launch)))
-+    w.past = list(past)
-+    return w
-+
-+
-+def ep(row_id, n, at, user=8, show="s1", season=1, **kw):
-+    return _ep(row_id, show=show, season=season, ep=n, user=user, stopped=at, **kw)
-+
-+
-+def show_events(w):
-+    return {k: v for k, v in w.events().items() if k[1] == "tv" and k[3] == 0}
-+
-+
-+def test_threshold_creates_season0_event(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
-+    w.db.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
-+                      " added_at, status) VALUES (1, 'tv', 'tv', 200, 'Ended Show', 0.9, '[]', '{}', 0, 'imported')")
-+    w.db.conn.commit()
-+    rep = w.poller().poll()
-+    ev = show_events(w)[(8, "tv", 200, 0)]
-+    assert (ev["finished_at"], ev["state"], ev["tautulli_row_id"]) == (NOW - 400, "new", 3)
-+    assert ev["rec_id"] == w.db.conn.execute("SELECT id FROM recommendation").fetchone()[0]
-+    pr = w.progress()[(8, 200)]
-+    assert (pr["state"], pr["episodes"], pr["threshold"], pr["reached_at"]) == ("reached", 3, 3, NOW - 400)
-+    assert rep.show_prompts == 1 and rep.new_pairs == 1 and rep.episodes == 3
-+
-+
-+def test_below_threshold_no_event(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500)])
-+    w.poller().poll()
-+    assert show_events(w) == {} and w.progress()[(8, 200)]["state"] == "watching"
-+
-+
-+def test_short_season_threshold_2(tmp_path):
-+    TV[200]["seasons"].append({"season_number": 3, "episode_count": 6})
-+    try:
-+        w = tvw(tmp_path, [ep(1, 1, NOW - 600, season=3), ep(2, 2, NOW - 500, season=3)])
-+        w.poller().poll()
-+        assert (8, "tv", 200, 0) in show_events(w) and w.progress()[(8, 200)]["threshold"] == 2
-+    finally:
-+        TV[200]["seasons"].pop()
-+
-+
-+def test_first_sight_history_ignores_plays_after_this_row(tmp_path):
-+    """Tautulli's per-pair history includes the pass's later rows; they mustn't count early."""
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400), ep(4, 4, NOW - 300)])
-+    w.poller().poll()
-+    assert show_events(w)[(8, "tv", 200, 0)]["tautulli_row_id"] == 3
-+    assert w.progress()[(8, 200)]["episodes"] == 4
-+
-+
-+def test_first_sight_reads_pair_history_once(tmp_path):
-+    past = [ep(50, 1, LIVE - 9000), ep(51, 2, LIVE - 8000), ep(52, 1, LIVE - 7000, user=9),
-+            ep(53, 4, LIVE - 6000, show="s2", season=3)]
-+    w = tvw(tmp_path, [ep(1, 3, NOW - 600), ep(2, 4, NOW - 500)], past=past)
-+    rep = w.poller().poll()
-+    assert w.show_calls == [("8", "s1")] and rep.new_pairs == 1     # one lookup per new pair, not per row
-+    pr = w.progress()[(8, 200)]
-+    assert pr["episodes"] == 4 and pr["first_at"] == LIVE - 9000
-+    assert show_events(w)[(8, "tv", 200, 0)]["finished_at"] == NOW - 600   # crossed at episode 3, after go-live
-+
-+
-+def test_rewatch_and_rescan_count_once(tmp_path):
-+    rows = [ep(1, 1, NOW - 600), ep(2, 1, NOW - 500), ep(3, 2, NOW - 400)]
-+    w = tvw(tmp_path, rows)
-+    p = w.poller()
-+    p.poll()
-+    p.poll()                                                         # the rescan window sees them again
-+    assert w.progress()[(8, 200)]["episodes"] == 2
-+    assert w.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 2
-+
-+
-+def test_specials_live_partial_ignored(tmp_path):
-+    rows = [ep(1, 1, NOW - 600, season=0), ep(2, 2, NOW - 500, live=1), ep(3, 3, NOW - 400, watched_status=0.75),
-+            ep(4, 4, NOW - 300)]
-+    w = tvw(tmp_path, rows)
-+    w.poller().poll()
-+    assert w.progress()[(8, 200)]["episodes"] == 1
-+
-+
-+def test_threshold_fixed_at_first_sight(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600)])
-+    p = w.poller()
-+    p.poll()
-+    TV[200]["seasons"][1]["episode_count"] = 4                       # TMDB changes its mind later
-+    try:
-+        w.rows = w.rows + [ep(2, 2, NOW + 10)]
-+        p.clock = lambda: NOW + 700
-+        p.poll()
-+        assert w.progress()[(8, 200)]["threshold"] == 3 and show_events(w) == {}
-+    finally:
-+        TV[200]["seasons"][1]["episode_count"] = 10
-+
-+
-+def test_past_threshold_at_launch_never_prompted_but_finishes_recorded(tmp_path):
-+    past = [ep(50, 1, LIVE - 9000), ep(51, 2, LIVE - 8000), ep(52, 3, LIVE - 7000)]
-+    w = tvw(tmp_path, [ep(1, 10, NOW - 600)], past=past)
-+    w.poller().poll()
-+    assert w.progress()[(8, 200)]["state"] == "past_at_launch"
-+    assert show_events(w) == {} and (8, 200, 1) in w.signals()       # TF1.5 and TF4
-+
-+
-+def test_crossing_threshold_after_launch_prompts(tmp_path):
-+    past = [ep(50, 1, LIVE - 9000), ep(51, 2, LIVE - 8000)]
-+    w = tvw(tmp_path, [ep(1, 3, NOW - 600)], past=past)
-+    w.poller().poll()
-+    assert (8, "tv", 200, 0) in show_events(w)
-+
-+
-+def test_pre_launch_rows_count_but_record_nothing(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 9, LIVE - 600), ep(2, 10, LIVE - 500)])
-+    w.poller().poll()
-+    pr = w.progress()[(8, 200)]
-+    assert pr["episodes"] == 2 and pr["live_at"] is None and w.signals() == {} and show_events(w) == {}
-+
-+
-+def test_late_pre_launch_row_makes_pair_past_at_launch(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, LIVE - 900), ep(2, 2, LIVE - 800)])
-+    p = w.poller()
-+    p.poll()
-+    w.rows = w.rows + [ep(3, 3, LIVE - 700)]                        # written late, played before go-live
-+    p.poll()
-+    assert w.progress()[(8, 200)]["state"] == "past_at_launch"
-+    w.rows = w.rows + [ep(4, 4, NOW + 5)]
-+    p.clock = lambda: NOW + 600
-+    p.poll()
-+    assert show_events(w) == {}
-+
-+
-+def test_go_live_boundary(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, LIVE - 3), ep(2, 2, LIVE - 2), ep(3, 3, LIVE - 1)])
-+    w.poller().poll()
-+    assert w.progress()[(8, 200)]["state"] == "past_at_launch" and show_events(w) == {}   # just before: not live
-+    (tmp_path / "b").mkdir()
-+    w2 = tvw(tmp_path / "b", [ep(1, 1, LIVE - 2), ep(2, 2, LIVE - 1), ep(3, 3, LIVE)])
-+    w2.poller().poll()
-+    assert show_events(w2)[(8, "tv", 200, 0)]["finished_at"] == LIVE  # exactly at go-live counts as live
-+
-+
-+def test_go_live_sets_kv_and_switchover_once(tmp_path):
-+    w = tvw(tmp_path, [], tv_launch=None)
-+    from recommender.feedback.store import record_watch
-+    w.store.write_now(lambda c: record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=200, season=1,
-+                                             finished_at=1.0, tautulli_row_id=1, rec_id=None, kids=False))
-+    p = w.poller()
-+    p.poll()
-+    assert float(kv_get(w.db.conn, wm.TV_LAUNCH_KEY)) == NOW
-+    assert w.signals()[(8, 200, 1)]["origin"] == "switchover"
-+    p.clock = lambda: NOW + 700
-+    p.poll()
-+    assert float(kv_get(w.db.conn, wm.TV_LAUNCH_KEY)) == NOW and len(w.signals()) == 1
-+
-+
-+def test_tautulli_outage_on_first_sight_stops_cursor_no_partial_progress(tmp_path):
-+    w = tvw(tmp_path, [_row(1, user_id=7), ep(2, 1, NOW - 600), ep(3, 2, NOW - 500)])
-+    w.show_history_down = True
-+    with pytest.raises(Exception):
-+        w.poller().poll()
-+    assert w.progress() == {} and int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 1
-+    assert (7, "movie", 100, 0) in w.events()
-+    w.show_history_down = False
-+    w.poller().poll()
-+    assert w.progress()[(8, 200)]["episodes"] == 2 and int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 3
-+
-+
-+def test_busy_db_no_half_write(tmp_path, monkeypatch):
-+    import sqlite3
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
-+    real = wm.apply_episode
-+    calls = {"n": 0}
-+
-+    def busy(*a, **kw):
-+        calls["n"] += 1
-+        if calls["n"] == 2:
-+            raise sqlite3.OperationalError("database is locked")
-+        return real(*a, **kw)
-+    monkeypatch.setattr(wm, "apply_episode", busy)
-+    with pytest.raises(sqlite3.OperationalError):
-+        w.poller().poll()
-+    assert w.progress() == {} and w.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 0
-+    monkeypatch.setattr(wm, "apply_episode", real)
-+    w.poller().poll()
-+    assert (8, "tv", 200, 0) in show_events(w)
-+
-+
-+def test_old_season_prompt_blocks(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600, season=2), ep(2, 2, NOW - 500, season=2), ep(3, 3, NOW - 400, season=2)])
-+    w.store.write_now(lambda c: c.execute(
-+        "INSERT INTO prompt (plex_user_id, discord_user_id, media_type, tmdb_id, season, status)"
-+        " VALUES (8, '100000000000000008', 'tv', 200, 1, 'sent')"))
-+    w.poller().poll()
-+    assert show_events(w) == {} and w.progress()[(8, 200)]["state"] == "reached"
-+
-+
-+def test_old_dropped_event_blocks(tmp_path):
-+    from recommender.feedback.store import record_watch
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600, season=2), ep(2, 2, NOW - 500, season=2), ep(3, 3, NOW - 400, season=2)])
-+    w.store.write_now(lambda c: record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=200, season=1,
-+                                             finished_at=1.0, tautulli_row_id=1, rec_id=None, kids=False,
-+                                             state="dropped"))
-+    w.poller().poll()
-+    assert show_events(w) == {}
-+
-+
-+def test_show_event_dropped_by_cap_never_recreated(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
-+    p = w.poller()
-+    p.poll()
-+    w.store.write_now(lambda c: c.execute("UPDATE watch_event SET state = 'dropped' WHERE season = 0"))
-+    w.rows = w.rows + [ep(4, 4, NOW + 5)]
-+    p.clock = lambda: NOW + 700
-+    p.poll()
-+    assert show_events(w)[(8, "tv", 200, 0)]["state"] == "dropped"
-+
-+
-+def test_household_accounts_independent(tmp_path):
-+    rows = [ep(i, i, NOW - 700 + i) for i in (1, 2, 3)] + [ep(10 + i, i, NOW - 600 + i, user=9) for i in (1, 2, 3)]
-+    w = tvw(tmp_path, rows)
-+    w.poller().poll()
-+    assert {(8, "tv", 200, 0), (9, "tv", 200, 0)} == set(show_events(w))
-+
-+
-+def test_non_pick_show_prompts(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
-+    w.poller().poll()
-+    assert show_events(w)[(8, "tv", 200, 0)]["rec_id"] is None
-+
-+
-+def _abandon(w):
-+    w.store.write_now(lambda c: (ss.set_state(c, 8, 200, "abandoned", expect="watching"),
-+                                 ss.record_quiet(c, plex_user_id=8, tmdb_id=200, kind=ss.ABANDONED, season=1,
-+                                                 at=NOW - 500, recorded_at=NOW, episodes=2, threshold=3)))
-+
-+
-+@pytest.mark.parametrize("flag", [True, False])
-+def test_comeback_withdraws_and_follows_flag(tmp_path, monkeypatch, flag):
-+    from recommender.feedback import shows
-+    monkeypatch.setattr(shows, "ASK_AFTER_COMEBACK", flag)
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500)])
-+    p = w.poller()
-+    p.poll()
-+    _abandon(w)
-+    w.rows = w.rows + [ep(3, 3, NOW + 5)]
-+    p.clock = lambda: NOW + 700
-+    p.poll()
-+    assert w.progress()[(8, 200)]["state"] == "reached"
-+    assert w.signals(ss.ABANDONED)[(8, 200, 1)]["withdrawn_at"] == NOW + 5
-+    assert ((8, "tv", 200, 0) in show_events(w)) is flag
-+
-+
-+def test_kids_show_event_ineligible(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)], kids=(("2", 200),))
-+    rep = w.poller().poll()
-+    assert show_events(w)[(8, "tv", 200, 0)]["state"] == "ineligible" and rep.kids == 1
-+
-+
-+def test_reflag_marks_progress_signals_and_show_event(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 10, NOW - 400)])
-+    p = w.poller()
-+    p.poll()
-+    assert show_events(w)[(8, "tv", 200, 0)]["state"] == "new"
-+    w.kids = (("2", 200),)
-+    p.refresh()
-+    p.poll()
-+    assert show_events(w)[(8, "tv", 200, 0)]["state"] == "ineligible"
-+    assert w.progress()[(8, 200)]["kids"] == 1 and w.signals()[(8, 200, 1)]["kids"] == 1
-+
-+
-+def test_movies_unchanged_by_tv_rules(tmp_path):
-+    w = tvw(tmp_path, [_row(1, user_id=7)])
-+    w.poller().poll()
-+    assert set(w.events()) == {(7, "movie", 100, 0)} and w.progress() == {}
-+
-+
-+def test_summary_has_counts_without_ids(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
-+    rep = w.poller().poll()
-+    text = rep.summary()
-+    assert "3 episodes" in text and "1 show prompts" in text and "200" not in text
-+
-+
-+# --- tv-feedback Phase B: tester edge cases ------------------------------------------------------------
-+def test_several_pairs_and_shows_in_one_pass(tmp_path):
-+    rows = ([ep(i, i, NOW - 900 + i) for i in (1, 2, 3)]                              # user 8, show 200
-+            + [ep(10 + i, i, NOW - 800 + i, user=9) for i in (1, 2, 3)]               # user 9, show 200
-+            + [ep(20 + i, i, NOW - 700 + i, show="s2", season=3) for i in (1, 2)]     # user 8, show 300: 2 eps
-+            + [ep(30 + i, i, NOW - 600 + i, user=9, show="s2", season=3) for i in (1, 2, 3)])
-+    w = tvw(tmp_path, rows)
-+    rep = w.poller().poll()
-+    assert set(show_events(w)) == {(8, "tv", 200, 0), (9, "tv", 200, 0), (9, "tv", 300, 0)}
-+    assert {k: v["episodes"] for k, v in w.progress().items()} == {(8, 200): 3, (9, 200): 3, (8, 300): 2, (9, 300): 3}
-+    assert w.progress()[(8, 300)]["state"] == "watching"
-+    assert sorted(w.show_calls) == [("8", "s1"), ("8", "s2"), ("9", "s1"), ("9", "s2")]
-+    assert (rep.new_pairs, rep.show_prompts, rep.episodes) == (4, 3, 11)
-+
-+
-+def test_first_sight_same_timestamp_history_counts_each_play_once(tmp_path):
-+    past = [ep(50, 1, NOW - 600), ep(51, 2, NOW - 600)]            # same stopped time as the pass's row
-+    w = tvw(tmp_path, [ep(1, 3, NOW - 600)], past=past)
-+    w.poller().poll()
-+    assert w.progress()[(8, 200)]["episodes"] == 3
-+    assert list(show_events(w)) == [(8, "tv", 200, 0)]
-+    assert w.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 3
-+
-+
-+def test_same_timestamp_rows_in_one_pass_one_event_no_double_count(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 600), ep(3, 3, NOW - 600)])
-+    rep = w.poller().poll()
-+    assert w.progress()[(8, 200)]["episodes"] == 3 and len(show_events(w)) == 1
-+    assert rep.show_prompts == 1 and rep.new_pairs == 1
-+    assert w.db.conn.execute("SELECT COUNT(*) FROM episode_watch").fetchone()[0] == 3
-+
-+
-+def test_show_readded_under_new_plex_key_makes_no_second_lookup(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500)])
-+    p = w.poller()
-+    p.poll()
-+    assert w.show_calls == [("8", "s1")]
-+    run = w.db.start_run("collect")                                  # the re-added show has a new library key
-+    w.db.save_snapshot(run, {"library": {"movies": [], "tv": [{"rating_key": "s1b", "tmdb_id": 200}]},
-+                             "radarr": [], "sonarr": []})
-+    w.rows = w.rows + [ep(3, 3, NOW + 10, show="s1b")]
-+    p.clock = lambda: NOW + 700
-+    p.refresh()
-+    rep = p.poll()
-+    assert w.show_calls == [("8", "s1")] and rep.new_pairs == 0       # progress exists: no second lookup
-+    pr = w.progress()[(8, 200)]
-+    assert pr["episodes"] == 3 and len(w.progress()) == 1
-+    assert (8, "tv", 200, 0) in show_events(w)
-+
-+
-+def test_pending_old_season1_event_at_go_live_blocks_show_prompt(tmp_path):
-+    from recommender.feedback.store import record_watch
-+    w = tvw(tmp_path, [ep(1, 1, NOW + 5, season=2), ep(2, 2, NOW + 6, season=2), ep(3, 3, NOW + 7, season=2)],
-+            tv_launch=None)
-+    w.store.write_now(lambda c: record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=200, season=1,
-+                                             finished_at=1.0, tautulli_row_id=1, rec_id=None, kids=False))
-+    w.poller().poll()                                                # first pass of this code: go-live switchover
-+    assert (8, "tv", 200, 1) in w.events() and w.events()[(8, "tv", 200, 1)]["state"] == "new"
-+    assert show_events(w) == {}
-+    assert w.progress()[(8, 200)]["state"] == "reached"
-+    assert w.signals()[(8, 200, 1)]["origin"] == "switchover"
-+
-+
-+def test_kids_label_added_after_season0_event_prompted_keeps_event_flags_progress(tmp_path):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
-+    p = w.poller()
-+    p.poll()
-+    w.store.write_now(lambda c: c.execute("UPDATE watch_event SET state = 'prompted' WHERE season = 0"))
-+    w.kids = (("2", 200),)
-+    p.refresh()
-+    rep = p.poll()
-+    ev = show_events(w)[(8, "tv", 200, 0)]
-+    assert ev["state"] == "prompted" and ev["kids"] == 0              # a DM already went: not rewritten
-+    assert w.progress()[(8, 200)]["kids"] == 1 and rep.reflagged == 0
-+
-+
-+def test_two_users_sharing_a_plex_key_history_is_per_user(tmp_path):
-+    past = [ep(50, 1, LIVE - 9000), ep(51, 2, LIVE - 8000)]          # only user 8 watched before
-+    w = tvw(tmp_path, [ep(1, 3, NOW - 600), ep(2, 3, NOW - 500, user=9)], past=past)
-+    w.poller().poll()
-+    assert sorted(w.show_calls) == [("8", "s1"), ("9", "s1")]
-+    assert {k: v["episodes"] for k, v in w.progress().items()} == {(8, 200): 3, (9, 200): 1}
-+    assert set(show_events(w)) == {(8, "tv", 200, 0)}
-+
-+
-+def test_failed_busy_pass_leaves_next_report_counting_once(tmp_path, monkeypatch):
-+    import sqlite3
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
-+    real = wm.apply_episode
-+
-+    def busy(*a, **kw):
-+        real(*a, **kw)
-+        if a[1].row_id == 3:                 # fails after counting this row's prompt in the pass's report
-+            raise sqlite3.OperationalError("database is locked")
-+    monkeypatch.setattr(wm, "apply_episode", busy)
-+    with pytest.raises(sqlite3.OperationalError):
-+        w.poller().poll()
-+    assert show_events(w) == {} and w.progress() == {}
-+    monkeypatch.setattr(wm, "apply_episode", real)
-+    rep = w.poller().poll()
-+    assert (rep.episodes, rep.new_pairs, rep.show_prompts, rep.recorded) == (3, 1, 1, 1)
-+
-+
-+def test_transient_failure_midpass_keeps_earlier_rows_and_counts_later_once(tmp_path, monkeypatch):
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600), ep(2, 2, NOW - 500), ep(3, 3, NOW - 400)])
-+    p = w.poller()
-+    real = p._episode
-+
-+    def flaky(r, rep, seen, pass_rows=frozenset()):
-+        if int(r["row_id"]) == 3:
-+            raise ApiError("tmdb: HTTP 503", status=503)
-+        return real(r, rep, seen, pass_rows)
-+    monkeypatch.setattr(p, "_episode", flaky)
-+    with pytest.raises(ApiError):
-+        p.poll()
-+    assert w.progress()[(8, 200)]["episodes"] == 2 and show_events(w) == {}
-+    assert int(kv_get(w.db.conn, wm.CURSOR_KEY)) == 2
-+    monkeypatch.setattr(p, "_episode", real)
-+    rep = p.poll()
-+    assert w.progress()[(8, 200)]["episodes"] == 3 and (8, "tv", 200, 0) in show_events(w)
-+    assert (rep.new_pairs, rep.show_prompts) == (0, 1)               # the pair was seen last pass: no second lookup
-+    assert w.show_calls == [("8", "s1")]
-+
-+
-+
-+# --- Phase B review fixes ------------------------------------------------------------------------------------
-+def test_pending_old_event_blocks_show_prompt(tmp_path):
-+    """TF7.2: an old season event still `new` (no prompt yet) is the show's prompt; it's left to send."""
-+    from recommender.feedback.store import record_watch
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600, season=2), ep(2, 2, NOW - 500, season=2), ep(3, 3, NOW - 400, season=2)])
-+    w.store.write_now(lambda c: record_watch(c, plex_user_id=8, media_type="tv", tmdb_id=200, season=1,
-+                                             finished_at=NOW - 7200, tautulli_row_id=None, rec_id=None, kids=False))
-+    w.poller().poll()
-+    assert show_events(w) == {} and w.progress()[(8, 200)]["state"] == "reached"
-+    assert w.events()[(8, "tv", 200, 1)]["state"] == "new"
-+
-+
-+def test_late_in_pass_finale_not_swallowed_by_first_sight_history(tmp_path, monkeypatch):
-+    """Row 2 (a finale written late, earlier `stopped`) is in row 1's per-pair history; a transient failure on
-+    row 2 must not leave its finish signal unwritten."""
-+    rows = [ep(1, 2, NOW - 400), ep(2, 10, NOW - 500)]
-+    w = tvw(tmp_path, rows)
-+    p = w.poller()
-+    real = p._episode
-+
-+    def flaky(r, rep, seen, pass_rows=frozenset()):
-+        if int(r["row_id"]) == 2:
-+            raise ApiError("tmdb: HTTP 503", status=503)
-+        return real(r, rep, seen, pass_rows)
-+    monkeypatch.setattr(p, "_episode", flaky)
-+    with pytest.raises(ApiError):
-+        p.poll()
-+    assert w.progress()[(8, 200)]["episodes"] == 1                   # row 2 not counted via history
-+    monkeypatch.setattr(p, "_episode", real)
-+    p.poll()
-+    assert (8, 200, 1) in w.signals() and w.progress()[(8, 200)]["episodes"] == 2
-+
-+
-+def test_rewatch_in_first_sight_pass_has_no_live_effects(tmp_path):
-+    """A finale first watched before go-live and rewatched after: counted once, no live_at, no finish signal."""
-+    w = tvw(tmp_path, [ep(1, 10, NOW - 600)], past=[ep(50, 10, LIVE - 9000)])
-+    w.poller().poll()
-+    pr = w.progress()[(8, 200)]
-+    assert pr["episodes"] == 1 and pr["live_at"] is None and w.signals() == {}
-+
-+
-+def test_episode_row_never_makes_a_watch_event_via_finish(tmp_path):
-+    w = tvw(tmp_path, [])
-+    p = w.poller()
-+    p.refresh()
-+    assert p._finish(ep(1, 10, NOW), LIVE, wm.PollReport()) is None
-+
-+
-+def test_full_pass_logs_carry_no_ids_or_titles(tmp_path, caplog):
-+    import logging
-+    w = tvw(tmp_path, [ep(1, 1, NOW - 600, user=4242), ep(2, 2, NOW - 500, user=4242), ep(3, 10, NOW - 400, user=4242)],
-+            tv_launch=None)
-+    with caplog.at_level(logging.DEBUG, logger="recommender.feedback.watch"):
-+        w.poller().poll()
-+    text = caplog.text
-+    assert "4242" not in text and "Ended Show" not in text and "tmdb" not in text.lower().replace("tmdb lookup", "")
+ # --- edge cases added by the tester (T6) --------------------------------------------------------------

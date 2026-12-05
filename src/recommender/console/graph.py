@@ -114,8 +114,11 @@ def _add_pick(g: _G, rec: dict[str, Any], seeds_cap: int) -> None:
             g.edge(g.viewer(v["plex_user_id"], v["user_name"]), sid, "finished")
     oid = g.node(f"o:{rec['id']}", rec["status"].replace("_", " "), "outcome")
     g.edge(pid, oid, "outcome")
-    for w in db.conn.execute("SELECT DISTINCT plex_user_id FROM watch_event WHERE rec_id = ? ORDER BY plex_user_id",
-                             (rec["id"],)):
+    # finished: a movie or (old rule) a season event, or a finished-a-season signal; a show-level prompt
+    # (tv, season 0) means "started", not finished (tv-feedback)
+    for w in db.conn.execute("SELECT plex_user_id FROM watch_event WHERE rec_id = ? AND NOT (media_type = 'tv'"
+                             " AND season = 0) UNION SELECT plex_user_id FROM quiet_signal WHERE rec_id = ?"
+                             " AND kind = 'finished_season' ORDER BY plex_user_id", (rec["id"], rec["id"])):
         g.edge(g.viewer(w[0]), pid, "finished")
     for f in db.conn.execute("SELECT plex_user_id, answer FROM feedback WHERE rec_id = ? ORDER BY updated_at, id",
                              (rec["id"],)):

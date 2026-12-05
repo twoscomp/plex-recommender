@@ -314,6 +314,7 @@ def test_console_registers_poller_loops(tmp_path):
     st = sup.states()
     assert st["tautulli_poll"].every == 600 and st["kids_refresh"].every == 6 * 3600
     assert "tautulli_poll" in health.loop_max_age               # its silence turns /healthz 503 (T5)
+    assert st["show_quiet"].every == 6 * 3600 and "show_quiet" in health.loop_max_age   # tv-feedback T7
 
 
 # --- edge cases added by the tester (T6) --------------------------------------------------------------

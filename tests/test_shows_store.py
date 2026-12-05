@@ -371,3 +371,78 @@ def test_counting_s1e1_s2e1_s2e2_reaches_3(fs):
     assert (r["start_season"], r["episodes"], r["start_episodes"]) == (1, 3, 1)
     assert sh.progress_step(state="watching", episodes=r["episodes"], threshold=r["threshold"], live=True).prompt
 
+
+# --- T8: quiet_inputs, the reader for console-feedback T35 ------------------------------------------------
+def _sig(fs, user, show, kind, season=1, withdrawn=None):
+    w(fs, lambda c: ss.record_quiet(c, plex_user_id=user, tmdb_id=show, kind=kind, season=season, at=1.0,
+                                    recorded_at=2.0))
+    if withdrawn:
+        w(fs, lambda c: ss.withdraw_abandoned(c, user, show, withdrawn))
+
+
+def test_quiet_inputs_one_finish_per_show(fs):
+    for season in (1, 2, 3):
+        _sig(fs, U, SHOW, ss.FINISHED, season)
+    got = ss.quiet_inputs(fs.db.conn)
+    assert got == [ss.QuietInput(U, "tv", SHOW, ss.FINISHED, 1.0)]
+
+
+def test_quiet_inputs_withdrawn_excluded_and_abandoned_zero(fs):
+    _sig(fs, U, SHOW, ss.ABANDONED, withdrawn=5.0)
+    _sig(fs, U, 501, ss.ABANDONED)
+    assert ss.quiet_inputs(fs.db.conn) == [ss.QuietInput(U, "tv", 501, ss.ABANDONED, 0.0)]
+
+
+def test_quiet_inputs_answer_wins(fs):
+    _sig(fs, U, SHOW, ss.FINISHED)
+    _sig(fs, W, SHOW, ss.FINISHED)
+    fs.db.conn.execute("INSERT INTO feedback (source, ref_id, discord_user_id, plex_user_id, media_type, tmdb_id, season,"
+                       " answer, created_at, updated_at) VALUES ('dm', 1, '100000000000000001', ?, 'tv', ?, 0,"
+                       " 'loved', 1, 1)", (U, SHOW))
+    fs.db.conn.execute("INSERT INTO feedback (source, ref_id, discord_user_id, plex_user_id, media_type, tmdb_id,"
+                       " answer, created_at, updated_at) VALUES ('digest', 1, '100000000000000002', ?, 'tv', ?,"
+                       " 'seen', 1, 1)", (W, SHOW))                     # a digest answer doesn't replace it
+    fs.db.conn.commit()
+    assert [q.plex_user_id for q in ss.quiet_inputs(fs.db.conn)] == [W]
+
+
+def test_quiet_inputs_scope_linked(fs):
+    from recommender.feedback import identity
+    for user in (11, 12, 13, 14):
+        _sig(fs, user, SHOW, ss.FINISHED)
+    c = fs.db.conn
+    c.execute("INSERT INTO identity (plex_user_id, plex_name, discord_user_id, source, flagged) VALUES"
+              " (11, 'a', '100000000000000011', 'seerr', NULL), (12, 'b', '100000000000000012', 'seerr', ?),"
+              " (13, 'c', '100000000000000013', 'seerr', NULL)", (identity.HELD,))
+    c.execute("INSERT INTO discord_optout (discord_user_id, reason, at) VALUES ('100000000000000013', 'stop', 1)")
+    c.commit()
+    assert [q.plex_user_id for q in ss.quiet_inputs(c)] == [11, 12, 13, 14]
+    assert [q.plex_user_id for q in ss.quiet_inputs(c, scope="linked")] == [11]
+    with pytest.raises(ValueError):
+        ss.quiet_inputs(c, scope="nobody")
+
+
+def test_quiet_inputs_withdrawn_abandoned_plus_finish_same_show(fs):
+    _sig(fs, U, SHOW, ss.ABANDONED, withdrawn=5.0)
+    _sig(fs, U, SHOW, ss.FINISHED, season=1)
+    assert ss.quiet_inputs(fs.db.conn) == [ss.QuietInput(U, "tv", SHOW, ss.FINISHED, 1.0)]
+
+
+def test_quiet_inputs_abandoned_dropped_when_a_season_was_finished(fs):
+    _sig(fs, U, SHOW, ss.ABANDONED)
+    _sig(fs, U, SHOW, ss.FINISHED, season=2)
+    _sig(fs, W, SHOW, ss.ABANDONED)                                   # someone else's stays
+    assert ss.quiet_inputs(fs.db.conn) == [ss.QuietInput(U, "tv", SHOW, ss.FINISHED, 1.0),
+                                           ss.QuietInput(W, "tv", SHOW, ss.ABANDONED, 0.0)]
+
+
+def test_quiet_signals_never_reach_discord():
+    """Spec §5: quiet signals are owner-only. Nothing that renders for Discord (DMs, the digest, the #ask-log,
+    the ask bot), the explainer's facts or reason text may read the table or its helpers."""
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[1] / "src" / "recommender"
+    discord_side = [*root.glob("ask/*.py"), *root.glob("explainer/*.py"), root / "feedback" / "dm.py",
+                    *root.glob("feedback/digest*.py"), root / "reasons.py", root / "explain.py", root / "console" / "bot.py"]
+    for f in discord_side:
+        text = f.read_text()
+        assert "quiet_signal" not in text and "quiet_rows" not in text and "quiet_inputs" not in text, f.name

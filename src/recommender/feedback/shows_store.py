@@ -173,3 +173,50 @@ def show_prompt_blocked(conn: sqlite3.Connection, plex_user_id: int, tmdb_id: in
     q = "SELECT 1 FROM {} WHERE plex_user_id = ? AND media_type = 'tv' AND tmdb_id = ? LIMIT 1"
     return any(conn.execute(q.format(t), (plex_user_id, tmdb_id)).fetchone() for t in ("prompt", "watch_event"))
 
+
+# --- reading quiet signals for scoring (plan §2.7; consumed by console-feedback T35) ------------------------
+
+@dataclass(frozen=True)
+class QuietInput:
+    plex_user_id: int
+    media_type: str
+    tmdb_id: int
+    kind: str           # finished_season | abandoned
+    value: float        # 1.0 finished a season, 0.0 abandoned (T35 applies the weight, TF5.1)
+
+
+def quiet_inputs(conn: sqlite3.Connection, *, scope: str = "all") -> list[QuietInput]:
+    """Quiet signals ready for T35's genre multipliers, with the rules that need only these tables:
+
+    - finishing seasons counts once per person per show (TF4.2), value 1;
+    - abandoned has value 0; a withdrawn one (the viewer came back) is left out (TF3.4), and so is one for a
+      show the person also finished a season of (they were waiting, not dropping it);
+    - a person's signals for a title they answered in a DM are left out: the answer wins (TF5.5);
+    - `scope` (open question 1): "all" (default, every Plex account) or "linked" (only accounts with a
+      link that isn't held, whose Discord user hasn't opted out of DMs).
+
+    T35 owns the weight, buckets, minimums, caps and the kids rule from the run's labels (TF5.1-TF5.7).
+    Nothing in scoring calls this yet."""
+    if scope not in ("all", "linked"):
+        raise ValueError(f"quiet_inputs: unknown scope {scope!r}")
+    rows = conn.execute(
+        "SELECT q.plex_user_id, q.media_type, q.tmdb_id, q.kind FROM quiet_signal q"
+        " WHERE NOT (q.kind = ? AND q.withdrawn_at IS NOT NULL)"
+        " AND NOT (q.kind = ? AND EXISTS (SELECT 1 FROM quiet_signal f WHERE f.plex_user_id = q.plex_user_id"
+        "   AND f.media_type = q.media_type AND f.tmdb_id = q.tmdb_id AND f.kind = ?))"
+        " AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.source = 'dm' AND f.plex_user_id = q.plex_user_id"
+        "   AND f.media_type = q.media_type AND f.tmdb_id = q.tmdb_id)"
+        " GROUP BY q.plex_user_id, q.media_type, q.tmdb_id, q.kind"
+        " ORDER BY q.plex_user_id, q.media_type, q.tmdb_id, q.kind", (ABANDONED, ABANDONED, FINISHED)).fetchall()
+    allowed: set[int] | None = None
+    if scope == "linked":
+        from . import identity
+        allowed = set()
+        for r in conn.execute("SELECT i.plex_user_id, i.flagged FROM identity i WHERE i.discord_user_id IS NOT NULL"
+                              " AND NOT EXISTS (SELECT 1 FROM discord_optout o"
+                              "   WHERE o.discord_user_id = i.discord_user_id)"):
+            if not identity.has_flag(r[1], identity.HELD):
+                allowed.add(int(r[0]))
+    return [QuietInput(int(r[0]), r[1], int(r[2]), r[3], 1.0 if r[3] == FINISHED else 0.0)
+            for r in rows if allowed is None or int(r[0]) in allowed]
+

@@ -31,7 +31,7 @@ import discord
 
 from ..clients.tmdb import cached_details
 from ..feedback.digest_render import ANSWER_LABEL as DIGEST_LABEL
-from ..feedback.dm import ANSWERS as DM_LABEL
+from ..feedback.dm import labels_for
 from ..feedback.schedule import TZ
 from .render import safe
 from ..feedback.store import kv_get, kv_set
@@ -114,7 +114,7 @@ def _title_of(c: Any, media_type: str | None, tmdb_id: int | None, rec_id: int |
 
 def feedback_entry(r: dict, viewer: str | None, title: str) -> str:
     what = title + (f" S{r['season']}" if r["media_type"] == "tv" and r["season"] else "")
-    labels = DM_LABEL if r["source"] == "dm" else DIGEST_LABEL
+    labels = labels_for(r["media_type"], r["season"]) if r["source"] == "dm" else DIGEST_LABEL
     answer = _safe(labels.get(r["answer"], r["answer"]))
     changed = r["updated_at"] > r["created_at"]
     parts = [f"**#f{r['id']}** {_hhmm(r['updated_at'])}", _safe(viewer) if viewer else "anonymous (not linked)",

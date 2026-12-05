@@ -6,15 +6,18 @@ Every minute, if `discord.dm_enabled` and the bot can send right now:
    recent prompts, and let `schedule.decide` choose (the allowlist is passed explicitly);
 2. write its drops (`watch_event.state = 'dropped'`, counted in the log);
 3. for each send: re-check the poller's in-memory kids list; **claim** it in one transaction (compare-
-   and-set the event `new → prompted`, re-count the viewer's prompts in the 7-day window so two
-   deciders can't both send, upsert the prompt row as `sending`); fetch the user and open the DM
+   and-set the event `new → prompted`; drop a TV event if the person already has a prompt for another
+   season of that show (once per show, tv-feedback TF2.1); re-count the viewer's prompts in the 7-day
+   window so two deciders can't both send; upsert the prompt row as `sending`); fetch the user and open the DM
    (a failure here reverts the claim: nothing was sent); then `send`, the point of no return:
    Forbidden/NotFound → `undeliverable`, never retried (M5.9); any other failure → stays `sending`
    (unknown outcome: counted, never retried); success → `sent`, answerable for 7 days.
 
 The DM (M5.5/M5.6) is a Components V2 message: a section with the text and the TMDB poster, and one
 row of buttons (Loved it, It was OK, Not for me, Stop these, plus Not me on the first DM to that
-Discord user for that Plex account). Handlers defer, write, then edit the message:
+Discord user for that Plex account). A show-level prompt (TV, season 0: asked a few episodes in,
+tv-feedback) says "You've started *X*... How is it so far?" and labels the same buttons Loving it /
+It's OK / Not for me (`labels_for`); the stored answers are the same. Handlers defer, write, then edit the message:
 - answers go through `save_or_queue` (the latest replaces the earlier one, M5.8);
 - Stop / Not me / turning DMs back on write their opt-out state and `dm_event` together in one
   `write_now`, and are confirmed only if that saved (M5.7). "Turn back on" only undoes a Stop:
@@ -51,6 +54,20 @@ from .watch import ROW_SPECIFIC_STATUS
 log = logging.getLogger(__name__)
 
 ANSWERS = {"loved": "Loved it", "ok": "It was OK", "not_for_me": "Not for me"}
+# tv-feedback TF6.3: a show-level prompt (tv, season 0) is asked mid-show, so its labels are present
+# tense. The button ids and stored answers are the same (open question 2's switch is `labels_for`).
+SHOW_ANSWERS = {"loved": "Loving it", "ok": "It's OK", "not_for_me": "Not for me"}
+
+
+def show_level(media_type: str | None, season: int | None) -> bool:
+    """A tv-feedback show prompt: TV with season 0 (season 0 is never a real TV key: specials don't count)."""
+    return media_type == "tv" and season == 0
+
+
+def labels_for(media_type: str | None, season: int | None) -> dict[str, str]:
+    return SHOW_ANSWERS if show_level(media_type, season) else ANSWERS
+
+
 ASK_HINT = "-# You can also ask me about films and shows: DM me `help`, or use `/ask` in the server."
 ASK_HINT_KEY = "ask_dm_hint:"          # + Discord id: the hint was shown to this person
 POSTER_BASE = "https://image.tmdb.org/t/p/w342"
@@ -82,8 +99,11 @@ def _safe(text: str) -> str:
 
 
 def prompt_text(c: Content) -> str:
-    what = f"*{_safe(c.title)}*" + (f" S{c.season}" if c.media_type == "tv" else "")
-    line = f"You finished {what} on twosclub. How was it?"
+    if show_level(c.media_type, c.season):           # TF6.1: asked a few episodes in
+        line = f"You've started *{_safe(c.title)}* on twosclub. How is it so far?"
+    else:                                            # movies, and season prompts left from the old rule
+        what = f"*{_safe(c.title)}*" + (f" S{c.season}" if c.media_type == "tv" else "")
+        line = f"You finished {what} on twosclub. How was it?"
     if c.is_pick:
         line += " (a twosclub Collection pick)"
     if c.first_contact:
@@ -113,9 +133,10 @@ def build_view(c: Content, *, note: str | None = None, buttons: bool = True, res
     if resume:
         row = [DmButton(f"{pid}:resume", label="Turn DMs back on", style=discord.ButtonStyle.primary)]
     elif buttons:
-        row = [DmButton(f"{pid}:loved", label="Loved it", style=discord.ButtonStyle.success),
-               DmButton(f"{pid}:ok", label="It was OK"),
-               DmButton(f"{pid}:not_for_me", label="Not for me"),
+        labels = labels_for(c.media_type, c.season)
+        row = [DmButton(f"{pid}:loved", label=labels["loved"], style=discord.ButtonStyle.success),
+               DmButton(f"{pid}:ok", label=labels["ok"]),
+               DmButton(f"{pid}:not_for_me", label=labels["not_for_me"]),
                DmButton(f"{pid}:stop", label="Stop these")]
         if c.first_contact:
             row.append(DmButton(f"{pid}:not_me", label="Not me", style=discord.ButtonStyle.danger))
@@ -232,6 +253,10 @@ class DmService:
             log.warning("dm: a first-contact DM skipped: the Plex account has no name")
             rep.drops["no_name"] += 1
             return
+        if claim == "once_per_show":                 # tv-feedback TF2.1: the show's one prompt is used
+            log.info("dm: a TV event dropped: the person already had a prompt for this show")
+            rep.drops["once_per_show"] += 1
+            return
         if claim is None:
             rep.skipped += 1
             return
@@ -296,6 +321,7 @@ class DmService:
 
     def _claim(self, c: sqlite3.Connection, ev: Event, discord_id: str, now: float,
                has_name: bool = True) -> tuple[int, bool] | str | None:
+        """Claim an event for sending: (prompt id, first contact), "no_name", "once_per_show", or None."""
         cur = c.execute("UPDATE watch_event SET state = 'prompted' WHERE plex_user_id = ? AND media_type = ?"
                         " AND tmdb_id = ? AND season = ? AND state = 'new' AND kids = 0", ev.key)
         if cur.rowcount != 1:
@@ -310,6 +336,12 @@ class DmService:
             c.execute("UPDATE watch_event SET state = 'dropped' WHERE plex_user_id = ? AND media_type = ?"
                       " AND tmdb_id = ? AND season = ?", ev.key)
             return None                              # a Stop or Not me since the decision
+        if ev.media_type == "tv" and c.execute(   # TF2.1/TF7.2: one prompt per person per show, any season
+                "SELECT 1 FROM prompt WHERE plex_user_id = ? AND media_type = 'tv' AND tmdb_id = ? AND season != ?",
+                (ev.plex_user_id, ev.tmdb_id, ev.season)).fetchone():
+            c.execute("UPDATE watch_event SET state = 'dropped' WHERE plex_user_id = ? AND media_type = ?"
+                      " AND tmdb_id = ? AND season = ?", ev.key)
+            return "once_per_show"
         statuses = sorted(COUNTED_STATUSES)
         n = c.execute(f"SELECT COUNT(*) FROM prompt WHERE discord_user_id = ? AND status IN"
                       f" ({','.join('?' * len(statuses))}) AND COALESCE(sent_at, due_at) > ?",
@@ -401,7 +433,8 @@ class DmService:
                 return
             deadline = self._deadline(prompt)
             until = f" You can change it until {_until(deadline)}." if deadline else ""
-            await self._reply(interaction, prompt, f"Your answer: **{ANSWERS[action]}**.{until} Thanks!")
+            label = labels_for(prompt["media_type"], prompt["season"])[action]
+            await self._reply(interaction, prompt, f"Your answer: **{label}**.{until} Thanks!")
             return
         try:
             outcome = await asyncio.to_thread(self.store.write_now, lambda c: self._optout(c, prompt, action, now))
@@ -485,7 +518,8 @@ class DmService:
         ans = conn.execute("SELECT answer FROM feedback WHERE source = 'dm' AND ref_id = ?", (p["id"],)).fetchone()
         stop = conn.execute("SELECT reason FROM discord_optout WHERE discord_user_id = ?",
                             (p["discord_user_id"],)).fetchone()
-        note = (f"Your answer: **{ANSWERS.get(ans[0], ans[0])}**. " if ans else "") + "Answers have closed."
+        labels = labels_for(p["media_type"], p["season"])
+        note = (f"Your answer: **{labels.get(ans[0], ans[0])}**. " if ans else "") + "Answers have closed."
         if stop and stop[0] == "stop":
             note += " DMs are off; you can turn them back on any time."
         return note, bool(stop and stop[0] == "stop")
@@ -514,4 +548,4 @@ class DmService:
         return done
 
 
-__all__ = ["ANSWERS", "Content", "DmService", "build_view", "prompt_text"]
+__all__ = ["ANSWERS", "SHOW_ANSWERS", "Content", "DmService", "build_view", "labels_for", "prompt_text", "show_level"]

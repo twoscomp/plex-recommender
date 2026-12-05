@@ -46,3 +46,27 @@ All four fixed, each with a test that fails if the fix is undone:
 - `_finish` is movie-only.
 
 The rewatch rule now applies: live effects only for a play new to `episode_watch`. The log test is added.
+
+## Phase C (T6–T8): first pass, 2026-12-05: PASS with minors
+
+No blockers or majors. Minors:
+1. Shows that left the server cost a TMDB call per pass, forever.
+2. A NULL or non-numeric Plex key skipped the TF3.2 check (failed open).
+3. A Plex outage wasn't visible when some rows were waiting.
+4. A viewer could be marked abandoned right after finishing a season (resumed late in a season).
+5. The dm.py docstring didn't mention the show wording or the guard.
+
+Missing tests: caught up on a known season, the 404 cache, the guard drop count.
+
+## Phase C re-check, 2026-12-05: PASS, with one new minor
+
+The once-per-show drop was counted but not logged. Fixed: one log line with no IDs, plus a caplog test.
+
+## Phase C second re-check, 2026-12-05: PASS
+
+No open findings. Applied as build notes in plan §8:
+- Plex is checked first and gone shows cost no TMDB call;
+- no usable key fails closed (`unverified`);
+- a Plex failure fails the pass;
+- a finished season excludes the pair from the abandoned check, and `quiet_inputs` drops abandoned when a finish exists;
+- the guard drop is counted and logged.

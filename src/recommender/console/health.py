@@ -43,6 +43,7 @@ ASK_SEERR_HOLD_S = 24 * 3600
 ASK_SEERR_MIN_HOLD_S = 15 * 60       # a success clears only after this, so the 60 s heartbeat sees the 503
 LOOP_MAX_AGE = {"tautulli_poll": 30 * 60,    # loops whose silence is itself a problem
                 "kids_refresh": 13 * 3600,   # two 6-hourly refreshes missed: the kids list is going stale
+                "show_quiet": 13 * 3600,     # tv-feedback: two 6-hourly abandoned checks missed
                 "dm_send": 30 * 60,          # DMs stuck (only when the bot token is set)
                 "digest_post": 30 * 60,      # a digest pass failing every time (only with the bot token)
                 "digest_edit": 30 * 60,      # the edit pass itself failing (DB-level); Discord errors use the sticky
