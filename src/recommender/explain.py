@@ -186,7 +186,16 @@ def _replay_resurface(db: DB, run_id: int, cfg: Config, inputs: dict, snap: dict
     rr = db.conn.execute("SELECT * FROM resurface_run WHERE run_id = ?", (run_id,)).fetchone()
     if rr is None:
         return "not recorded for this run"
-    stored = json.loads(rr["inputs"] or "{}")
+    if rr["outcome"] in ("topoff", "off", "failed"):          # nothing was chosen to compare with
+        return f"not evaluated ({rr['outcome']})"
+    try:
+        stored = json.loads(rr["inputs"] or "{}")
+        stored["resurfaced"] = [list(k) for k in stored.get("resurfaced", [])] if "resurfaced" in stored else None
+        int(stored.get("cycle_start", rr["cycle_start"]))
+    except (ValueError, TypeError, KeyError) as e:
+        raise ReplayUnavailable(f"run {run_id}: its recorded resurfacing inputs don't load ({type(e).__name__})") from None
+    if stored["resurfaced"] is None:
+        del stored["resurfaced"]
     before = ({(m, int(t)) for m, t in stored["resurfaced"]} if "resurfaced" in stored else
               {(m, int(t)) for m, t in db.conn.execute(
                   "SELECT media_type, tmdb_id FROM recommendation WHERE kind = 'resurfaced' AND run_id < ?", (run_id,))})

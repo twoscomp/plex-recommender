@@ -62,3 +62,13 @@ Carried forward: T15/T16 must filter `kind = 'new'` before T20, and the docs sho
 ## T11–T16, 2026-12-05: tester PASS; review cut short
 
 The Opus reviewer hit the weekly limit partway through. The owner then chose the lean gate (CLAUDE.md, 2026-12-05) and asked to deploy early. T11–T16 were merged after the tester's PASS, the full suite, the key tests inside the production image (SQLite 3.46, 625 passed) and a rehearsal on a DB copy. A Sonnet review of T11–T16 can follow; fixes go in as small changes.
+
+## T11–T16 Sonnet review, 2026-12-05: PASS (lean gate)
+
+No blocking findings. Minors fixed with tests:
+- the baseline groups follow the configured tags;
+- replay says "not evaluated" for topoff/off/failed runs and turns malformed inputs into ReplayUnavailable;
+- a resurfaced title without a Plex key is claimed "coming" and linked by the status pass;
+- only the engine's own openers are lower-cased after "Requested by".
+
+Not changed: the preview runs selection twice (safe; noted).

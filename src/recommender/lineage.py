@@ -232,7 +232,7 @@ def record_resurface_baseline(db, snap: dict, *, window_days: int, now: float | 
     """R-S2, the concurrent baseline (owner decision 2): titles eligible but not chosen, each counted once at its
     first eligible live run; a hit = finished within `window_days` of that run by the conversion rules (movie:
     a play of 50 % or more; show: one viewer reached half of season 1). Titles resurfaced inside their window
-    are left out. Weekly, best effort: returns a message on failure, never raises."""
+    are left out. Recomputed after every live run (cheap); best effort: returns a message on failure, never raises."""
     import time
 
     from .console.metrics import RESURFACE_BASELINE_KEY
@@ -286,7 +286,8 @@ def record_resurface_baseline(db, snap: dict, *, window_days: int, now: float | 
     return None
 
 
-def record_baseline(db, snap: dict, radarr, *, window_days: int, now: float | None = None) -> str | None:
+def record_baseline(db, snap: dict, radarr, *, window_days: int, now: float | None = None,
+                    resurfaced_tags: tuple[str, ...] = ("resurfaced", "resurfaced-past")) -> str | None:
     """The scoreboard's baseline (M1.7): the watch rate of Kometa-added movies (`pmm` tag), measured
     the way picks are (within `window_days` of import). Weekly, best effort: a failure is logged and
     returned for the report, never raised (the run itself succeeded)."""
@@ -298,7 +299,7 @@ def record_baseline(db, snap: dict, radarr, *, window_days: int, now: float | No
         raw = db.conn.execute("SELECT value FROM kv WHERE key = ?", (BASELINE_KEY,)).fetchone()
         if raw and now - json.loads(raw[0]).get("at", 0) < BASELINE_EVERY_S:
             return None
-        resurfaced_tags = {"resurfaced", "resurfaced-past"}   # resurface R6.3: measured on their own
+        resurfaced_tags = set(resurfaced_tags)               # resurface R6.3: measured on their own
         pmm = [m for m in snap.get("radarr", []) if (m.get("has_file") or m.get("file_added")) and "pmm" in m.get("tags", [])]
         movies = [m for m in pmm if not resurfaced_tags & set(m.get("tags", []))]
         if not movies:

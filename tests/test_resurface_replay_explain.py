@@ -167,3 +167,20 @@ def test_cli_replay_prints_resurfaced_line(tmp_path, monkeypatch, capsys):
     assert cli.cmd_replay(SimpleNamespace(config=None, run_id=run)) == 0
     out = capsys.readouterr().out
     assert "resurfaced: same [[" in out
+
+
+@pytest.mark.parametrize("outcome", ["topoff", "off", "failed"])
+def test_replay_not_evaluated_outcomes(tmp_path, outcome):
+    d, run, res = recorded(tmp_path)
+    d.conn.execute("UPDATE resurface_run SET outcome = ? WHERE run_id = ?", (outcome, run))
+    d.conn.commit()
+    out = explain.replay(d, run)
+    assert out.identical and out.resurface == f"not evaluated ({outcome})"
+
+
+def test_replay_malformed_inputs_unavailable(tmp_path):
+    d, run, res = recorded(tmp_path)
+    d.conn.execute("UPDATE resurface_run SET inputs = '{not json' WHERE run_id = ?", (run,))
+    d.conn.commit()
+    with pytest.raises(explain.ReplayUnavailable):
+        explain.replay(d, run)

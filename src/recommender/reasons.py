@@ -87,7 +87,11 @@ MIN_TASTE = 12          # a taste part shorter than this after "Requested by ...
 
 
 def _lower_first(text: str) -> str:
-    return text[:1].lower() + text[1:] if text[:1].isupper() and not text[:2].isupper() else text
+    """Lower-case the engine's own openers ("Because ...", "Highly rated ..."), never a title or a name."""
+    for opener in ("Because ", "Highly rated "):
+        if text.startswith(opener):
+            return opener.lower() + text[len(opener):]
+    return text
 
 
 def resurfaced_display_reason(requesters: list[str], seeds, stored: str | None, *, max_len: int = 80,

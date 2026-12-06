@@ -48,12 +48,13 @@ def cmd_collect(args) -> int:
     return 0
 
 
-def baseline_groups(movies: list[dict], rec_tags: list[str]) -> dict[str, list[dict]]:
+def baseline_groups(movies: list[dict], rec_tags: list[str],
+                    resurfaced_tags: tuple[str, ...] = ("resurfaced", "resurfaced-past")) -> dict[str, list[dict]]:
     """Each movie in one group. Resurfaced titles (resurface R6.3) get their own group and are taken out of the
     Kometa and requests groups, never counted as the engine's."""
     from .act import PAST_TAG
     ours = {*rec_tags, PAST_TAG}
-    again = {"resurfaced", "resurfaced-past"}
+    again = set(resurfaced_tags)
     tags = lambda m: set(m["tags"])
     return {
         "kometa (pmm tag)": [m for m in movies if "pmm" in tags(m) and not (ours | again) & tags(m)],
@@ -70,7 +71,8 @@ def cmd_baseline(args) -> int:
         raise SystemExit("no snapshot yet: run `recommender collect` first")
     snap = db.load_snapshot(row["run_id"])
     movies = [m for m in snap["radarr"] if m["has_file"] or m["file_added"]]
-    groups = baseline_groups(movies, cfg.output.tags)
+    rz = getattr(cfg, "resurface", None)
+    groups = baseline_groups(movies, cfg.output.tags, (rz.tag, rz.past_tag) if rz else ("resurfaced", "resurfaced-past"))
     out = {name: watch_rate(ms, snap["plays"], c.radarr, db, args.window) for name, ms in groups.items() if ms}
     out["snapshot_run"] = row["run_id"]
     print(json.dumps(out, indent=2))
@@ -286,7 +288,8 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
     lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
     if not dry_run:                           # the scoreboard's weekly baseline (best effort, M1.7), after the archive
         lineage_err = "; ".join(e for e in (lineage_err, record_baseline(
-            db, snap, c.radarr, window_days=cfg.lifecycle.conversion_window_days)) if e) or None
+            db, snap, c.radarr, window_days=cfg.lifecycle.conversion_window_days,
+            resurfaced_tags=(cfg.resurface.tag, cfg.resurface.past_tag))) if e) or None
         if rz_res is not None:
             from .lineage import record_resurface_baseline
             lineage_err = "; ".join(e for e in (lineage_err, record_resurface_baseline(

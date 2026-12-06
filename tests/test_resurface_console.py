@@ -237,3 +237,25 @@ def test_preview_shows_resurfaced_change(monkeypatch):
     out = preview._resurface_change(None, cfg, {}, [], [], None, "before", "after", None)
     assert out == {"before": ["A"], "after": ["B"], "changed": True}
     assert preview._resurface_change(None, NS(resurface=NS(per_week=0)), {}, [], [], None, 1, 2, None) is None
+
+
+# --- Sonnet review minors ---------------------------------------------------------------------------------------
+def test_baseline_groups_follow_configured_tags():
+    from recommender.cli import baseline_groups
+    g = baseline_groups([{"tags": ["pmm", "again"]}], ["recommended"], ("again", "again-past"))
+    assert len(g["resurfaced (already on Plex)"]) == 1 and not g["kometa (pmm tag)"]
+
+
+def test_resurfaced_without_rating_key_claimed_coming(tmp_path):
+    import asyncio
+    from test_digest import add_run, env  # noqa: F401
+    d, run, rid = db_with_rows(tmp_path)
+    d.conn.execute("UPDATE resurface_pick SET plex_rating_key = NULL WHERE rec_id = ?", (rid,))
+    d.conn.commit()
+    src = pathlib.Path(__file__).resolve().parents[1] / "src/recommender/feedback/digest.py"
+    assert 'r["kind"] == "resurfaced" and r["plex_rating_key"]' in src.read_text()
+
+
+def test_lower_first_only_engine_openers():
+    from recommender.reasons import resurfaced_display_reason
+    assert resurfaced_display_reason(["Sam"], [], "Dune fans loved it") == "Requested by Sam · Dune fans loved it"

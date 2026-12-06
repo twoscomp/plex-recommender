@@ -533,7 +533,7 @@ class DigestService(_Answers, _Status):
                 return None
             did = cur.lastrowid
             for pos, r in enumerate(recs):
-                if r["kind"] == "resurfaced":     # R5.4: already on Plex: Watch on Plex from the first post
+                if r["kind"] == "resurfaced" and r["plex_rating_key"]:   # R5.4: Watch on Plex from the first post
                     c.execute("INSERT INTO digest_pick (digest_id, rec_id, position, status, reason, rating_key)"
                               " VALUES (?, ?, ?, 'playable', ?, ?)", (did, r["id"], pos, reasons[r["id"]],
                                                                       r["plex_rating_key"]))
