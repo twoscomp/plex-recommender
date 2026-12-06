@@ -17,6 +17,13 @@
       {% for s in statuses %}<option value="{{ s }}" {{ "selected" if s == status }}>{{ s.replace("_", " ") }}</option>{% endfor %}
     </select>
   </label>
+  <label>Kind
+    <select name="kind">
+      <option value="">All</option>
+      <option value="new" {{ "selected" if kind == "new" }}>New picks</option>
+      <option value="resurfaced" {{ "selected" if kind == "resurfaced" }}>Already on Plex</option>
+    </select>
+  </label>
   {% endif %}
   <button type="submit">Filter</button>
   {% if live %}<a href="/picks?live=0">Dry runs and previews</a>{% else %}<a href="/picks">Live picks</a>{% endif %}
@@ -31,7 +38,7 @@
     <tr class="{{ 'notlive' if r.kind != 'live' }}">
       <td>{{ r.week }}{% if r.kind != 'live' %} <span class="badge">{{ r.kind }}</span>{% endif %}</td>
       <td>{{ r.library }}</td>
-      <td><a href="{{ r.href }}">{{ r.title }}</a>{% if r.year %} ({{ r.year }}){% endif %}</td>
+      <td><a href="{{ r.href }}">{{ r.title }}</a>{% if r.year %} ({{ r.year }}){% endif %}{% if r.resurfaced %} <span class="badge">Already on Plex</span>{% endif %}</td>
       <td>{{ "%.3f"|format(r.score) if r.score is not none else "" }}</td>
       <td>{{ r.sources|join(", ") }}</td>
       <td>{{ r.reason }}</td>

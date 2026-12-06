@@ -49,14 +49,17 @@ def cmd_collect(args) -> int:
 
 
 def baseline_groups(movies: list[dict], rec_tags: list[str]) -> dict[str, list[dict]]:
-    """Kometa-added (`pmm`), the engine's own picks (its output tags plus `recommended-past`) and the rest
-    (requests). A pick that also carries `pmm` counts as the engine's."""
+    """Each movie in one group. Resurfaced titles (resurface R6.3) get their own group and are taken out of the
+    Kometa and requests groups, never counted as the engine's."""
     from .act import PAST_TAG
     ours = {*rec_tags, PAST_TAG}
+    again = {"resurfaced", "resurfaced-past"}
+    tags = lambda m: set(m["tags"])
     return {
-        "kometa (pmm tag)": [m for m in movies if "pmm" in m["tags"] and not ours & set(m["tags"])],
-        "recommended (this engine)": [m for m in movies if ours & set(m["tags"])],
-        "other (requests)": [m for m in movies if not ({"pmm"} | ours) & set(m["tags"])],
+        "kometa (pmm tag)": [m for m in movies if "pmm" in tags(m) and not (ours | again) & tags(m)],
+        "recommended (this engine)": [m for m in movies if ours & tags(m)],
+        "resurfaced (already on Plex)": [m for m in movies if again & tags(m) and not ours & tags(m)],
+        "other (requests)": [m for m in movies if not ({"pmm"} | ours | again) & tags(m)],
     }
 
 
@@ -284,6 +287,10 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
     if not dry_run:                           # the scoreboard's weekly baseline (best effort, M1.7), after the archive
         lineage_err = "; ".join(e for e in (lineage_err, record_baseline(
             db, snap, c.radarr, window_days=cfg.lifecycle.conversion_window_days)) if e) or None
+        if rz_res is not None:
+            from .lineage import record_resurface_baseline
+            lineage_err = "; ".join(e for e in (lineage_err, record_resurface_baseline(
+                db, snap, window_days=cfg.lifecycle.conversion_window_days)) if e) or None
     try:                                      # never leaves the run row "running" after titles were added
         rules_text, effects, used, rules_err = _owner_rules_after(
             cfg, snap, db, run_id, results, excl, pick, use_up_pins=not dry_run and trigger in ("schedule", "manual"))
@@ -341,7 +348,7 @@ def cmd_topoff(args) -> int:
     secrets = Secrets.from_env()
     targets = dict(t.split("=") for t in args.to)
     for lane, l in cfg.output.lanes.items():
-        have = db.conn.execute("SELECT COUNT(*) FROM recommendation WHERE lane=?", (lane,)).fetchone()[0]
+        have = db.conn.execute("SELECT COUNT(*) FROM recommendation WHERE lane=? AND kind = 'new'", (lane,)).fetchone()[0]
         want = int(targets.get(lane, have))
         l.cap = max(0, want - have)
         log.info("topoff %s: have %d, target %d -> %d more", lane, have, want, l.cap)
@@ -582,6 +589,9 @@ def cmd_replay(args) -> int:
         return 2
     for lane, v in res.lanes.items():
         print(f"{lane}: {'same' if v['recorded'] == v['replayed'] else 'DIFFERENT'} {v['replayed']}")
+    rz = res.resurface
+    print("resurfaced: " + (rz if isinstance(rz, str) else
+                            f"{'same' if rz['recorded'] == rz['replayed'] else 'DIFFERENT'} {rz['replayed']}"))
     for line in res.diff():
         print(line, file=sys.stderr)
     return 0 if res.identical else 1

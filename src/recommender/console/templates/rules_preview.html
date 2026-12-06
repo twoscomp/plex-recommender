@@ -28,6 +28,8 @@
 {% if v.seeds.titles %}<p>Seeds {{ v.seeds.verb }}: {{ v.seeds.titles|join(", ") }}{% if v.seeds.more %}, and {{ v.seeds.more }} more{% endif %}.</p>{% endif %}
 {% for n in v.notes %}<p class="gap">{{ n }}</p>{% endfor %}
 {% endfor %}
+{% if pv.resurface %}<h2>Already on Plex (resurfaced){% if not pv.resurface.changed %} <span class="muted">· no change</span>{% endif %}</h2>
+<p>Without the rule: {{ pv.resurface.before|join(", ") }} · with the rule: {{ pv.resurface.after|join(", ") }}</p>{% endif %}
 {% endif %}
 <form method="post" action="/rules/save" class="inline">{{ csrf_field() }}
   {% for k in ("kind", "media_type", "tmdb_id", "genre_id", "lane", "note") %}<input type="hidden" name="{{ k }}" value="{{ form[k] }}">{% endfor %}

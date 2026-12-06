@@ -51,15 +51,18 @@ def _sources(raw: str | None) -> list[str]:
 
 
 def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True, now: float,
-                  page: int = 1) -> dict[str, Any]:
+                  page: int = 1, kind: str = "") -> dict[str, Any]:
     lane = lane if lane in LIBRARIES else ""
     status = status if status in STATUSES and live else ""
     rows: list[dict[str, Any]] = []
     if live:
         sql = ("SELECT rec.id, rec.run_id, rec.lane, rec.title, rec.year, rec.score, rec.sources, rec.reason,"
-               " rec.status, rec.imported_at, r.started_at FROM recommendation rec JOIN run r ON r.id = rec.run_id"
+               " rec.status, rec.imported_at, r.started_at, rec.kind FROM recommendation rec JOIN run r ON r.id = rec.run_id"
                " WHERE 1 = 1")
         args: list[Any] = []
+        if kind in ("new", "resurfaced"):     # resurface R6.1: filter by kind
+            sql += " AND rec.kind = ?"
+            args.append(kind)
         if lane:
             sql += " AND rec.lane = ?"
             args.append(lane)
@@ -72,6 +75,7 @@ def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True
                          "library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
                          "score": r["score"], "sources": _sources(r["sources"]), "reason": r["reason"] or "",
                          "status": r["status"].replace("_", " "), "kind": "live",
+                         "resurfaced": r["kind"] == "resurfaced",
                          "days": int((now - r["imported_at"]) // 86400) if r["imported_at"] else None})
     else:
         sql = ("SELECT c.run_id, c.lane, c.media_type, c.tmdb_id, c.title, c.year, c.score, c.sources, c.reason,"
@@ -88,10 +92,10 @@ def picks_context(db: DB, *, lane: str = "", status: str = "", live: bool = True
                          "week": _day(r["started_at"]), "run_id": r["run_id"],
                          "library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
                          "score": r["score"], "sources": _sources(r["sources"]), "reason": r["reason"] or "",
-                         "status": "not live", "kind": r["kind"], "days": None})
+                         "status": "not live", "kind": r["kind"], "days": None, "resurfaced": False})
     more = len(rows) > PAGE                          # one extra row fetched: is there a next page?
     return {"rows": rows[:PAGE], "lane": lane, "status": status, "live": live, "libraries": LIBRARIES,
-            "statuses": STATUSES, "page": page, "more": more}
+            "statuses": STATUSES, "page": page, "more": more, "kind": kind if kind in ("new", "resurfaced") else ""}
 
 
 def why_context(db: DB, *, rec_id: int | None = None, run_id: int | None = None, media_type: str | None = None,
@@ -168,11 +172,14 @@ def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
     # every title actually added is listed, also without a candidate row: a run recorded before lineage,
     # or a backfill pick it couldn't reproduce (its candidate rows are removed on purpose)
     shown = {p["href"] for p in picks}
-    for r in db.conn.execute("SELECT id, lane, title, year, score, status FROM recommendation WHERE run_id = ?"
+    for r in db.conn.execute("SELECT id, lane, title, year, score, status, kind FROM recommendation WHERE run_id = ?"
                              " ORDER BY lane, score DESC", (run_id,)):
         if f"/picks/{r['id']}" not in shown:
             picks.append({"library": LIBRARIES.get(r["lane"], r["lane"]), "title": r["title"], "year": r["year"],
-                          "score": r["score"], "added": r["status"].replace("_", " "), "href": f"/picks/{r['id']}"})
+                          "score": r["score"], "href": f"/picks/{r['id']}",
+                          "added": "already on Plex (resurfaced)" if r["kind"] == "resurfaced"
+                          else r["status"].replace("_", " ")})
+    rr = db.conn.execute("SELECT outcome, detail FROM resurface_run WHERE run_id = ?", (run_id,)).fetchone()
     digest = db.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'digest'",
                              (run_id,)).fetchone()
     explained = db.conn.execute("SELECT status, detail FROM run_followup WHERE run_id = ? AND kind = 'explain'",
@@ -190,7 +197,9 @@ def run_context(db: DB, run_id: int) -> dict[str, Any] | None:
             "digest": ({"status": digest["status"],
                         "detail": None if digest["status"] == "posted" else digest["detail"]} if digest else None),
             # the explainer's follow-up (pick-explainer T9): "5 of 7 written; 2 not: ..."
-            "explained": dict(explained) if explained else None}
+            "explained": dict(explained) if explained else None,
+            # resurface R6.4: the week's outcome (chosen, none, shadow, off, failed), never a response body
+            "resurfaced": ({"outcome": rr["outcome"].replace("_", " "), "detail": rr["detail"]} if rr else None)}
 
 
 def register(app, templates, db: DB, clock) -> None:
@@ -210,8 +219,8 @@ def register(app, templates, db: DB, clock) -> None:
 
     @app.get("/picks")
     def picks(request: Request, lane: str = "", status: str = "", live: int = 1,
-              page: int = Query(1, ge=1, le=MAX_ID // PAGE)) -> Any:
-        ctx = picks_context(db, lane=lane, status=status, live=bool(live), now=clock(), page=page)
+              page: int = Query(1, ge=1, le=MAX_ID // PAGE), kind: str = "") -> Any:
+        ctx = picks_context(db, lane=lane, status=status, live=bool(live), now=clock(), page=page, kind=kind)
         return templates.TemplateResponse(request, "picks.html", ctx)
 
     @app.get("/picks/{rec_id}")

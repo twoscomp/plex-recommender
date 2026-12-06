@@ -238,7 +238,8 @@ def preview(db: DB, cfg, tmdb, *, add: dict[str, Any] | None = None, remove_id: 
         if p.get("rule_id") == PROPOSED_ID and p.get("effect") == "skipped:lane_not_configured":
             notes.append(f"The pin would be skipped: the {LANE_WORDS.get(p.get('lane'), p.get('lane'))} lane isn't configured.")
     out = {"lanes": lanes, "snapshot": snap["collected_at"][:10], "llm_held_from": held_from, "run_id": None,
-           "notes": notes, "seconds": round(time.monotonic() - t0, 2), "change": {"add": add, "remove_id": remove_id}}
+           "notes": notes, "seconds": round(time.monotonic() - t0, 2), "change": {"add": add, "remove_id": remove_id},
+           "resurface": _resurface_change(db, cfg, snap, cur, new, t, pick, pick2, today)}
     if persist:
         out["run_id"], err = _persist(db, cfg, new, snap_run, out)
         if err:
@@ -246,6 +247,19 @@ def preview(db: DB, cfg, tmdb, *, add: dict[str, Any] | None = None, remove_id: 
     out["seconds"] = round(time.monotonic() - t0, 2)
     log.info("preview: %s lane(s) changed in %.1f s", sum(v["changed"] for v in lanes.values()), out["seconds"])
     return out
+
+
+def _resurface_change(db: DB, cfg, snap: dict, cur: list, new: list, tmdb, pick, pick2, today) -> dict | None:
+    """resurface R7.2: the resurfaced choice before and after the change (TMDB from the cache at any age; misses
+    are fetched like the cycles' are). None when resurfacing is off (`per_week: 0`)."""
+    from . import resurface_run as rzr
+    if cfg.resurface.per_week <= 0:
+        return None
+    a = rzr.select(cfg, db, snap, cur, tmdb, pick, today=today)
+    b = rzr.select(cfg, db, snap, new, tmdb, pick2, today=today)
+    names = lambda r: [c.eligible.title for c in (r.selected.choices if r.selected else [])]
+    return {"before": names(a) or [a.outcome.replace("_", " ")], "after": names(b) or [b.outcome.replace("_", " ")],
+            "changed": names(a) != names(b) or a.outcome != b.outcome}
 
 
 def _persist(db: DB, cfg, results: list, snap_run: int, out: dict) -> tuple[int | None, str | None]:
@@ -289,7 +303,8 @@ def prune_previews(db: DB, older_than_days: float = PREVIEW_KEEP_DAYS, now: floa
         n = 0
         for rid in ids:
             n += c.execute("DELETE FROM candidate WHERE run_id = ?", (rid,)).rowcount
-            for table in ("candidate_seed", "seed_user", "seed", "profile", "run_input"):
+            for table in ("candidate_seed", "seed_user", "seed", "profile", "run_input", "resurface_candidate",
+                          "resurface_run"):
                 c.execute(f"DELETE FROM {table} WHERE run_id = ?", (rid,))
             c.execute("UPDATE run SET lineage_gaps = ? WHERE id = ?",
                       (json.dumps([f"preview details pruned after {int(older_than_days)} days"]), rid))

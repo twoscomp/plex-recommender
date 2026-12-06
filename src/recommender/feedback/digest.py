@@ -489,7 +489,7 @@ class DigestService(_Answers, _Status):
         machine = kv_get(self.db.conn, MACHINE_KEY)
         picks = []
         for p in self.db.conn.execute(
-                "SELECT dp.*, rec.lane, rec.title, rec.year, rec.score, rec.status AS rec_status"
+                "SELECT dp.*, rec.lane, rec.title, rec.year, rec.score, rec.status AS rec_status, rec.kind"
                 " FROM digest_pick dp JOIN recommendation rec ON rec.id = dp.rec_id WHERE dp.digest_id = ?"
                 " ORDER BY dp.position", (digest_id,)):
             counts = {r[0]: r[1] for r in self.db.conn.execute(
@@ -500,7 +500,7 @@ class DigestService(_Answers, _Status):
             plex = (machine, p["rating_key"]) if status == "playable" and machine and p["rating_key"] else None
             picks.append(DigestPick(rec_id=p["rec_id"], lane=p["lane"], title=p["title"] or "?", year=p["year"],
                                     score=p["score"], reason=p["reason"] or "", status=status, plex=plex,
-                                    counts=counts))
+                                    counts=counts, resurfaced=p["kind"] == "resurfaced"))
         return DigestContent(digest_id=digest_id,
                              run_date=dt.datetime.fromtimestamp(d["started_at"], TZ).date(),
                              scheduled=d["run_trigger"] == "schedule", picks=picks,
@@ -518,8 +518,10 @@ class DigestService(_Answers, _Status):
     # --- writes (worker threads) ------------------------------------------------------------------
     def _claim(self, run: sqlite3.Row, now: float) -> int | None:
         """Insert the digest and its picks in one transaction; None if another poster got there first."""
-        recs = self.db.conn.execute("SELECT id, status, reason FROM recommendation WHERE run_id = ?"
-                                    " ORDER BY score DESC, id", (run["id"],)).fetchall()
+        recs = self.db.conn.execute(
+            "SELECT r.id, r.status, r.reason, r.kind, p.plex_rating_key FROM recommendation r"
+            " LEFT JOIN resurface_pick p ON p.rec_id = r.id WHERE r.run_id = ? ORDER BY r.score DESC, r.id",
+            (run["id"],)).fetchall()
         reasons = {r["id"]: self._reason(r) for r in recs}
         closes = now + self.cfg.discord.digest_close_days * 86400
 
@@ -531,6 +533,11 @@ class DigestService(_Answers, _Status):
                 return None
             did = cur.lastrowid
             for pos, r in enumerate(recs):
+                if r["kind"] == "resurfaced":     # R5.4: already on Plex: Watch on Plex from the first post
+                    c.execute("INSERT INTO digest_pick (digest_id, rec_id, position, status, reason, rating_key)"
+                              " VALUES (?, ?, ?, 'playable', ?, ?)", (did, r["id"], pos, reasons[r["id"]],
+                                                                      r["plex_rating_key"]))
+                    continue
                 c.execute("INSERT INTO digest_pick (digest_id, rec_id, position, status, reason) VALUES (?, ?, ?, ?, ?)",
                           (did, r["id"], pos, STATUS_FROM_REC.get(r["status"], "coming"), reasons[r["id"]]))
             return did

@@ -83,9 +83,54 @@ def display_reason(seeds, stored: str | None, *, max_len: int = 80, measure=len)
     return _shorten(f"{head}{title}", max_len, measure)      # an extreme name: shorten the whole line
 
 
+MIN_TASTE = 12          # a taste part shorter than this after "Requested by ..." isn't worth showing
+
+
+def _lower_first(text: str) -> str:
+    return text[:1].lower() + text[1:] if text[:1].isupper() and not text[:2].isupper() else text
+
+
+def resurfaced_display_reason(requesters: list[str], seeds, stored: str | None, *, max_len: int = 80,
+                              measure=len) -> str:
+    """The reason line for a resurfaced title (resurface R4.2-R4.4): "Requested by Sam · because Priya finished
+    X" when someone requested it (owner decision 2026-12-05: requesters may be named), else exactly the new
+    picks' line. The taste part is shortened first, dropped below MIN_TASTE characters; the name last. Never
+    says anything about the title being unwatched."""
+    names = [_clean(n) for n in requesters if _clean(n)]
+    if not names:
+        return display_reason(seeds, stored, max_len=max_len, measure=measure)
+    who = names[0] if len(names) == 1 else f"{names[0]} and {len(names) - 1} other{'s' if len(names) > 2 else ''}"
+    prefix = f"Requested by {who}"
+    if measure(prefix) > max_len:
+        return _shorten(prefix, max_len, measure)
+    budget = max_len - measure(prefix) - measure(" · ")
+    if budget < MIN_TASTE:
+        return prefix
+    taste = display_reason(seeds, stored, max_len=budget, measure=measure)
+    if not taste or measure(taste) < MIN_TASTE and taste.endswith(ELLIPSIS):
+        return prefix
+    return f"{prefix} · {_lower_first(taste)}"
+
+
+def requester_names(db, rec_id: int) -> list[str]:
+    """A resurfaced title's requesters, in request order, by the console's one name precedence."""
+    import json
+    from .lineage import display_names
+    row = db.conn.execute("SELECT requested_by FROM resurface_pick WHERE rec_id = ?", (rec_id,)).fetchone()
+    ids = json.loads(row[0] or "[]") if row else []
+    if not ids:
+        return []
+    names = display_names(db)
+    return [names[i] for i in ids if i in names]
+
+
 def pick_reason(db, rec_id: int, *, max_len: int = 80, measure=len) -> str:
     """The display reason for a recommendation, from its lineage (explain) or its stored reason."""
     from .explain import explain
     d = explain(db, rec_id=rec_id)
     stored = d["reason"] if not str(d["reason"]).startswith(("no reason", "not recorded")) else None
+    kind = db.conn.execute("SELECT kind FROM recommendation WHERE id = ?", (rec_id,)).fetchone()
+    if kind and kind[0] == "resurfaced":
+        return resurfaced_display_reason(requester_names(db, rec_id), d["seeds"], stored, max_len=max_len,
+                                         measure=measure)
     return display_reason(d["seeds"], stored, max_len=max_len, measure=measure)

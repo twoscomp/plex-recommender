@@ -285,6 +285,7 @@ _SOURCE_MENTION = {
     "llm": r"\bllm\b",
     "anticipated": r"anticipated|sequel",
     "pin": r"\bpin",
+    "resurface": r"already on plex|resurfac",     # explanations aren't written for resurfaced titles (yet)
 }
 
 
