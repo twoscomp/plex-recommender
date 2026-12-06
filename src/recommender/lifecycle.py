@@ -6,6 +6,7 @@ import datetime as dt
 import logging
 import time
 from collections import defaultdict
+from typing import Any
 
 from .act import PAST_TAG
 from .baseline import first_import
@@ -115,7 +116,10 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
                 # promote before recording: if the process dies in between, or Sonarr refuses, the row
                 # stays 'imported' and the next lifecycle pass promotes again
                 detail = f"finished within {lc.conversion_window_days} days"
-                if r["media_type"] == "tv" and not dry_run:
+                resurfaced = (r["kind"] if "kind" in r.keys() else "new") == "resurfaced"
+                if resurfaced and r["media_type"] == "tv":   # R-S3: resurfacing never monitors or searches
+                    detail += "; not promoted: resurfaced titles are never promoted"
+                if r["media_type"] == "tv" and not dry_run and not resurfaced:
                     if r["arr_id"] not in sonarr_by_id:
                         outcome = ("permanent", "series no longer in Sonarr")
                     else:
@@ -138,7 +142,7 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
                             (rid,), at=now, detail=f"no finish within {lc.conversion_window_days} days", dry_run=dry_run)
                 stats["not_converted"] += 1
 
-    stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run, found_imports))
+    stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run, found_imports, now=now))
     return dict(stats)
 
 
@@ -179,31 +183,127 @@ def _promote(sonarr: Sonarr, series_id: int, title: str) -> tuple[str, str] | No
 
 
 def rotate(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_run: bool,
-           found_imports: dict[int, float] | None = None) -> dict:
-    """Keep the `recommended` tag on the newest N imported picks per library; older -> recommended-past.
+           found_imports: dict[int, float] | None = None, now: float | None = None) -> dict:
+    """Keep the newest N imported titles per library in the collection (new picks and resurfaced titles
+    together, R3.4); older ones move to their kind's past tag: `recommended` -> `recommended-past`,
+    `resurfaced` -> `resurfaced-past` (and `resurface_pick.unmarked_at`). Nothing is deleted.
     `found_imports` (id -> imported_at) adds imports found this pass, so a dry run reports what a live
     run would rotate (live runs have already written them)."""
-    tag = cfg.output.tags[0]
-    have_tag = {("movie", m["id"]) for m in snap["radarr"] if tag in m["tags"]} | \
-               {("tv", s["id"]) for s in snap["sonarr"] if tag in s["tags"]}
+    from . import resurface_store as rs
+    tags = {"new": (cfg.output.tags[0], PAST_TAG), "resurfaced": (cfg.resurface.tag, cfg.resurface.past_tag)}
+    have = {kind: {("movie", m["id"]) for m in snap["radarr"] if t[0] in m["tags"]} |
+            {("tv", s["id"]) for s in snap["sonarr"] if t[0] in s["tags"]} for kind, t in tags.items()}
     found_imports = found_imports or {}
-    rows = [{"lane": r["lane"], "media_type": r["media_type"], "arr_id": r["arr_id"], "title": r["title"],
-             "imported_at": r["imported_at"] or found_imports.get(r["id"])}
-            for r in db.conn.execute("SELECT id, lane, media_type, arr_id, title, imported_at FROM recommendation")]
+    rows = [{"id": r["id"], "lane": r["lane"], "media_type": r["media_type"], "arr_id": r["arr_id"], "title": r["title"],
+             "kind": r["kind"], "imported_at": r["imported_at"] or found_imports.get(r["id"])}
+            for r in db.conn.execute("SELECT id, lane, media_type, arr_id, title, imported_at, kind FROM recommendation")]
     rows = [r for r in rows if r["imported_at"] is not None]
     by_lane = defaultdict(list)
     for r in rows:
         by_lane[r["lane"]].append(r)
-    retire = {"radarr": [], "sonarr": []}
+    retire: dict[tuple[str, str], list[int]] = defaultdict(list)    # (kind, app) -> arr ids
+    unmark: dict[str, list[int]] = defaultdict(list)                 # app -> resurfaced rec ids retired
     for lane, items in by_lane.items():
-        items.sort(key=lambda r: (-r["imported_at"], r["arr_id"]))
+        items.sort(key=lambda r: (-r["imported_at"], r["arr_id"] or 0))
         for r in items[cfg.output.collection_size:]:
-            if (r["media_type"], r["arr_id"]) in have_tag:
-                retire["radarr" if r["media_type"] == "movie" else "sonarr"].append(r["arr_id"])
+            if (r["media_type"], r["arr_id"]) in have[r["kind"]]:
+                retire[(r["kind"], "radarr" if r["media_type"] == "movie" else "sonarr")].append(r["arr_id"])
+                if r["kind"] == "resurfaced":
+                    unmark["radarr" if r["media_type"] == "movie" else "sonarr"].append(r["id"])
                 log.info("rotating out of the collection: %s (%s)", r["title"], lane)
+    resurfaced_error = None
     if not dry_run:
-        for name, app in (("radarr", radarr), ("sonarr", sonarr)):
-            if retire[name]:
-                app.edit_tags(retire[name], [app.tag_id(tag)], "remove")
-                app.edit_tags(retire[name], [app.tag_id(PAST_TAG)], "add")
-    return {"rotated_out": len(retire["radarr"]) + len(retire["sonarr"])}
+        for (kind, name), ids in sorted(retire.items()):
+            app = radarr if name == "radarr" else sonarr
+            if kind == "new":                 # as before: a failure here fails the run
+                app.edit_tags(ids, [app.tag_id(tags[kind][0])], "remove")
+                app.edit_tags(ids, [app.tag_id(tags[kind][1])], "add")
+                continue
+            try:                              # resurfaced swaps never fail the run: retried next run
+                app.edit_tags(ids, [app.tag_id(tags[kind][0])], "remove")
+                app.edit_tags(ids, [app.tag_id(tags[kind][1])], "add")
+            except ApiError as e:
+                resurfaced_error = f"{name}:{e.status or 'transport'}"
+                log.error("resurface: rotating out in %s failed (HTTP %s); retried next run", name, e.status)
+                unmark.pop(name, None)        # still tagged: not unmarked; the next run tries again
+        if any(unmark.values()):
+            at = now or time.time()
+            with db.conn:
+                for rid in (x for ids in unmark.values() for x in ids):
+                    rs.mark_unmarked(db.conn, rid, at, "rotation")
+    out = {"rotated_out": sum(len(v) for v in retire.values()),
+           "resurfaced_rotated_out": sum(len(v) for (k, _), v in retire.items() if k == "resurfaced")}
+    if resurfaced_error:
+        out["resurfaced_rotation_error"] = resurfaced_error
+    return out
+
+
+def withdraw_resurfaced(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, *,
+                        kids: set[tuple[str, int]] | None, blocks: set[tuple[str, int]] | None, dry_run: bool,
+                        now: float | None = None, kids_rating_keys: set[str] | None = None) -> dict:
+    """Every live run, whatever the switch says (R1.6, R7.3: "off" only stops new ones), after the rules load:
+    - a currently resurfaced title that's now kids-labelled (by TMDB id or Plex key) or blocked by an owner rule
+      moves to the past tag early (`unmarked_why` kids / block);
+    - a recorded title whose Arr entry is gone is marked `entry_gone` (no Arr call);
+    - an entry tagged `resurfaced` with no record at all (an orphan, e.g. a mark whose DB write failed) gets
+      the tag removed, and is reported.
+    Decisions first, then the Arr calls (each app on its own: one failing keeps the other's), then one DB
+    write for what succeeded: no transaction is open during a network call. Unknown kids labels or blocks
+    (None) withdraw nothing for that reason. A dry run only counts. Raises nothing it can report instead."""
+    from . import resurface_store as rs
+    r = cfg.resurface
+    now = now or time.time()
+    radarr_ids = {m["id"]: m for m in snap["radarr"]}
+    sonarr_ids = {s["id"]: s for s in snap["sonarr"]}
+    current = rs.resurfaced_rows(db.conn, current_only=True)
+    every = rs.resurfaced_rows(db.conn)
+    out: dict[str, Any] = {"withdrawn_kids": 0, "withdrawn_block": 0, "entry_gone": 0, "orphans": 0}
+    gone: list[int] = []
+    early: dict[str, list[tuple[int, int, str]]] = defaultdict(list)   # app -> [(rec id, arr id, why)]
+    recorded = {("movie" if row["media_type"] == "movie" else "tv", row["arr_id"]) for row in every}
+    krks = kids_rating_keys or set()
+    # a title can be in two sections: a label on either Plex key counts (the pick stores only the first key)
+    labelled = {(("movie" if role in ("movies", "anime_movies") else "tv"), it.get("tmdb_id"))
+                for role, items in (snap.get("library") or {}).items() for it in items
+                if str(it.get("rating_key")) in krks and it.get("tmdb_id")}
+    for row in current:
+        key = (row["media_type"], row["tmdb_id"])
+        entries = radarr_ids if row["media_type"] == "movie" else sonarr_ids
+        if row["arr_id"] not in entries:
+            gone.append(row["id"])
+            continue
+        is_kids = kids is not None and (key in kids or (row["plex_rating_key"] or "") in krks or key in labelled)
+        why = "kids" if is_kids else "block" if blocks is not None and key in blocks else None
+        if why:
+            early["radarr" if row["media_type"] == "movie" else "sonarr"].append((row["id"], row["arr_id"], why))
+    orphans = {"radarr": [m["id"] for m in snap["radarr"] if r.tag in m["tags"] and ("movie", m["id"]) not in recorded],
+               "sonarr": [s["id"] for s in snap["sonarr"] if r.tag in s["tags"] and ("tv", s["id"]) not in recorded]}
+    out["entry_gone"] = len(gone)
+    out["withdrawn_kids"] = sum(w == "kids" for v in early.values() for _, _, w in v)
+    out["withdrawn_block"] = sum(w == "block" for v in early.values() for _, _, w in v)
+    out["orphans"] = len(orphans["radarr"]) + len(orphans["sonarr"])
+    if out["orphans"]:
+        log.warning("resurface: %d entries carry the %s tag with no record; removing the tag", out["orphans"], r.tag)
+    if dry_run:
+        return out
+    done: list[tuple[int, str]] = [(rid, "entry_gone") for rid in gone]
+    errors = []
+    for name, app in (("radarr", radarr), ("sonarr", sonarr)):
+        try:
+            ids = [a for _, a, _ in early[name]]
+            if ids:
+                app.edit_tags(ids, [app.tag_id(r.tag)], "remove")
+                app.edit_tags(ids, [app.tag_id(r.past_tag)], "add")
+                done += [(rid, why) for rid, _, why in early[name]]
+            if orphans[name]:
+                app.edit_tags(orphans[name], [app.tag_id(r.tag)], "remove")
+        except ApiError as e:
+            errors.append(f"{name}:{e.status or 'transport'}")
+            log.error("resurface: withdrawal in %s failed (HTTP %s); retried next run", name, e.status)
+    if done:
+        with db.conn:
+            for rid, why in done:
+                rs.mark_unmarked(db.conn, rid, now, why)
+    if errors:
+        out["error"] = ", ".join(errors)
+    return out

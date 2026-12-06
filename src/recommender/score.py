@@ -166,6 +166,31 @@ def reason_for(s_feats: dict, c: Candidate, seed_titles: dict[int, tuple[str, in
     return ""
 
 
+# --- quality filters shared with resurfacing (R1.7): same checks, same drop names, same order ------------
+def quality_drop_cheap(c: Candidate, lane: str, cfg: Config) -> str | None:
+    """The quality checks that need no TMDB call, in `score_lane`'s order: excluded_genre, too_few_votes,
+    low_rating. Returns the drop name, or None."""
+    f, sc = cfg.filters, cfg.scoring
+    if set(c.genre_ids) & set(f.exclude_genres):
+        return "excluded_genre"
+    min_votes = f.min_votes_movie if c.media_type == "movie" else f.min_votes_tv
+    if c.vote_count < min_votes:
+        return "too_few_votes"
+    floor = f.min_rating_anime if lane.startswith("anime") else f.min_rating
+    if c.vote_average < floor or bayes(c.vote_average, c.vote_count, 50, sc.bayes_c) < f.min_bayes:
+        return "low_rating"
+    return None
+
+
+def keyword_drop(d: dict, cfg: Config) -> str | None:
+    return "excluded_keyword" if keyword_ids(d) & set(cfg.filters.exclude_keywords) else None
+
+
+def runtime_drop(d: dict, cfg: Config) -> str | None:
+    """Movies only: shorter than `filters.min_runtime_movie` (an unknown runtime passes)."""
+    return "short" if (d.get("runtime") or 999) < cfg.filters.min_runtime_movie else None
+
+
 def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: Tmdb, ex: Exclusions,
                cfg: Config, today: dt.date, *, blocked: set[tuple[str, int]] | frozenset = frozenset(),
                out_norms: dict | None = None) -> tuple[list[Scored], Counter]:
@@ -191,14 +216,8 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
             drop(c, "recommended_before"); continue
         if c.key in ex.watched:
             drop(c, "watched"); continue
-        if set(c.genre_ids) & set(f.exclude_genres):
-            drop(c, "excluded_genre"); continue
-        min_votes = f.min_votes_movie if c.media_type == "movie" else f.min_votes_tv
-        if c.vote_count < min_votes:
-            drop(c, "too_few_votes"); continue
-        floor = f.min_rating_anime if lane.startswith("anime") else f.min_rating
-        if c.vote_average < floor or bayes(c.vote_average, c.vote_count, 50, sc.bayes_c) < f.min_bayes:
-            drop(c, "low_rating"); continue
+        if (why := quality_drop_cheap(c, lane, cfg)) is not None:
+            drop(c, why); continue
         d = tmdb.details(c.media_type, c.tmdb_id)
         if not d:
             drop(c, "tmdb_missing"); continue
@@ -206,13 +225,13 @@ def score_lane(lane: str, cands: list[Candidate], profile: TasteProfile, tmdb: T
             drop(c, "adult"); continue
         if lane_of_details(c.media_type, d) != lane:
             drop(c, "lane_mismatch"); continue
-        if keyword_ids(d) & set(f.exclude_keywords):
-            drop(c, "excluded_keyword"); continue
+        if (why := keyword_drop(d, cfg)) is not None:
+            drop(c, why); continue
         if c.media_type == "movie":
             if f.franchise_rule and not franchise_ok(d, tmdb, ex):
                 drop(c, "mid_franchise"); continue
-            if (d.get("runtime") or 999) < f.min_runtime_movie:
-                drop(c, "short"); continue
+            if (why := runtime_drop(d, cfg)) is not None:
+                drop(c, why); continue
             if not movie_released(d, today, f.theatrical_grace_days):
                 if not (f.anticipated_sequels and anticipated_sequel(d, tmdb, ex, today, f)):
                     drop(c, "not_released"); continue

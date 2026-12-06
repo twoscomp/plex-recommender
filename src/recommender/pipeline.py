@@ -36,6 +36,9 @@ class LaneResult:
     inputs: dict = field(default_factory=dict)
     # owner pins of this lane and what each did (T30; T31 records the effects): rule_id, key, effect, ...
     pins: list[dict] = field(default_factory=list)
+    # observation only (resurface T5): the lane's normalization constants from `score_lane`, so a title scored
+    # outside the candidate pool (a resurfaced one) uses the same scale and moves no other title's score
+    norms: dict = field(default_factory=dict)
 
     def outcomes(self) -> list[tuple[Candidate, str, Scored | None]]:
         """(candidate, picked | pinned | ranked | dropped, its Scored if it survived the filters or was pinned)."""
@@ -108,7 +111,8 @@ def run_cycle(cfg: Config, snap: dict, tmdb: Tmdb, db: DB, llm: LlmSource | None
         log.info("lane %s: %d candidates -> %d after filters -> %d picks", lane, len(cands), len(ranked), len(picks))
         results.append(LaneResult(lane, profile, picks, ranked, dict(drops), len(cands), llm_stats,
                                   all_candidates=cands + overflow, suggestions=sugg, inputs=inputs,
-                                  pins=[{k: v for k, v in p.items() if k not in ("scored", "orig")} for p in pins]))
+                                  pins=[{k: v for k, v in p.items() if k not in ("scored", "orig")} for p in pins],
+                                  norms=norms))
     if pick_rules is not None and results:  # pins of a lane this config doesn't run: reported, never silent
         ran = {r.lane for r in results}
         for rid, pin_lane, key in sorted(pick_rules.pins):

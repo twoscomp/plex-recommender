@@ -120,7 +120,7 @@ def _fake_run_once_env(tmp_path, monkeypatch, *, persist_error=None):
     c = cfg()
     c.data_dir = tmp_path
     d = DB(tmp_path / "engine.db")
-    monkeypatch.setattr(cli, "collect", lambda cfg_, clients, db: snapshot())
+    monkeypatch.setattr(cli, "collect", lambda cfg_, clients, db, **kw: snapshot())
     monkeypatch.setattr(act, "preflight", lambda *a: {})
     monkeypatch.setattr(act, "add_picks", lambda *a: [])
     monkeypatch.setattr(lifecycle, "update", lambda *a, **k: {})

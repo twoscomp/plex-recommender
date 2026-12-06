@@ -36,3 +36,45 @@ Untested criteria (and why): none for T1-T4. Real Plex/Tautulli response shapes 
 ## Phase A re-check after review fixes (main session, 2026-12-05)
 
 Staged Phase A tree alone: `pytest -q` 3507 passed, 1 xfailed.
+
+## T5-T10 (first pass)    Date: 2026-12-05    Result: PASS for T5-T10 (suite red from unrelated in-progress edits, see below)
+
+Suite: 3597 passed, 44 failed, 1 xfailed (3642 collected)  (command: uv run pytest -q, 4m42s). The golden fixture was not touched.
+Resurface-only files: all pass (tests/test_resurface_*.py, including the new edges file: 22 passed).
+
+Failures (none in T5-T10 code or tests):
+- tests/test_web_picks.py (38), tests/test_web_explain.py (4), tests/test_web_perf.py (2): `jinja2.exceptions.UndefinedError: 'dict object' has no attribute 'resurface'`. The working tree has uncommitted edits outside T5-T10 (`console/templates/picks_why.html`, `explain.py`, `explainer/check.py`, `reasons.py`, `feedback/digest*.py`) that read a `resurface` key which the picks-page fixtures and context builders do not supply. Likely cause: a half-finished later task (explain/console). Re-run the suite once those edits are done; if they stay red, those templates need `.get('resurface')` or the fixtures need the key.
+
+Named tests: T5, T6, T8 (all), T7 and T9 already had equivalents. Missing names were added in tests/test_resurface_edges.py:
+- T6 `test_requesters_ids_in_request_order`.
+- T10 `test_one_per_run_default_and_manual_run_resurfaces`, `test_dry_run_makes_no_arr_calls_at_all`, `test_select_inside_recorder_window`, `test_mark_crash_isolated`, `test_withdraw_crash_isolated`, `test_kuma_suffix`, `test_report_resurfaced_section_chosen_none_off_failed` (chosen, none, off, failed), `test_summary_json_has_resurface`.
+- Equivalents exist for `test_select_crash_isolated` (test_selection_exception_is_an_outcome), `test_shadow_when_disabled`, `test_per_week_zero_computes_nothing`, `test_topoff_never_resurfaces`.
+
+New edge-case tests (tests/test_resurface_edges.py):
+- `test_per_week_2_only_one_library_has_a_title`, `..._one_library_two_titles_takes_both_skipping_empty_turns`, `test_per_week_2_run_once_only_one_library_has_a_title`: one choice, no duplicate, cycle_next 1; marks once.
+- `test_rotation_wraps_past_position_6`: start 6 with two slots gives positions 6 then 0; empty slot 6 wraps to 0; start 13 is mod 7.
+- `test_second_slot_same_tmdb_collection_as_first_choice_skipped`, `test_new_pick_collection_blocks_every_member_in_pool` (the new-pick collection case already existed in test_resurface_choose).
+- `test_withdraw_row_with_kids_and_block_counted_once_as_kids`: kids wins, each id moved once, unmarked_why kids/block.
+- `test_rotate_resurfaced_rows_in_two_lanes`: one Radarr and one Sonarr retire, both rows get unmarked_at, other lanes untouched.
+- `test_show_without_season_1_in_list_not_marked` (season 0 and 2 only, empty, missing): no_file, zero Arr writes, nothing recorded.
+- `test_add_picks_raises_after_selection_nothing_marked`: run_once re-raises the same error, run row failed with {"error": ...}, no Arr writes, no recommendation, no resurface_run row, rotation unchanged.
+- `test_topoff_makes_no_resurface_reads_through_run_once`: real `collect` over fakes; top-off makes no `collections` or `history_before` calls, and a control schedule run does.
+
+Source bugs found: none in T5-T10. (Test-side slip fixed during the run: my rotate test first put a new pick in the same lane, which correctly rotated three rows.)
+Untested criteria: none of the named ones. R-S4 golden equality is covered by the existing `test_cycle_identical_on_off_matches_golden`.
+
+## T5–T10 re-check after review fixes (main session, 2026-12-05)
+
+`uv run pytest -q`: 3665 passed, 1 xfailed before the three exact-dict kids tests were updated for the new `rating_keys` field, and those pass now. The tester's 44 web failures came from in-progress T11 edits (a new `resurface` explain key) and are gone. New file tests/test_resurface_review_bc.py (16 tests) covers:
+- withdrawal leaves no open transaction after a failure;
+- no orphan alarm after a rotation;
+- kids matched by Plex key, in both eligibility and withdrawal;
+- a failed rotate swap doesn't raise;
+- requesters deduplicated;
+- `cycle_next` after a wrap and partial failures;
+- dry runs never advance the rotation;
+- marking: a 404 is entry_gone, a failed read-back is recorded with a note, an unexpected shape is isolated;
+- the real Radarr client's editor body;
+- `cmd_dry_run` shows and records the resurfaced choice.
+
+Staged T5–T10 tree alone (after the re-check minors): 3649 passed, 1 xfailed.

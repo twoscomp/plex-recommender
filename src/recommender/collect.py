@@ -59,6 +59,7 @@ def collect_kids(cfg: Config, plex: Plex, resolver: Resolver | None = None) -> t
     fails counts as unresolved, never dropping the whole list. Fail open (G1): without the list the run goes
     on without the kids rule and the report says so; an empty list means "checked, none", never "unknown"."""
     keys: set[tuple[str, int]] = set()
+    rating_keys: set[str] = set()            # resurface: labelled items match by Plex key too (fail closed)
     unresolved = 0
     try:
         for sid, role in sorted(cfg.plex_sections.items()):
@@ -66,6 +67,8 @@ def collect_kids(cfg: Config, plex: Plex, resolver: Resolver | None = None) -> t
             if mt is None:
                 continue
             for it in plex.labelled_items(sid, KIDS_LABEL):
+                if it.get("ratingKey") is not None:
+                    rating_keys.add(str(it["ratingKey"]))
                 tid = _tmdb_of(external_ids(it))
                 if tid is None and resolver is not None:
                     try:
@@ -81,7 +84,8 @@ def collect_kids(cfg: Config, plex: Plex, resolver: Resolver | None = None) -> t
         log.warning("kids labels not read (%s): the run goes on without the kids rule", type(e).__name__)
         return None, type(e).__name__
     log.info("kids labels: %d titles (%d without a TMDB id)", len(keys), unresolved)
-    return {"keys": sorted([list(k) for k in keys]), "unresolved": unresolved}, None
+    return {"keys": sorted([list(k) for k in keys]), "unresolved": unresolved,
+            "rating_keys": sorted(rating_keys)}, None
 
 
 def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None, *, resurface: bool = True) -> dict:

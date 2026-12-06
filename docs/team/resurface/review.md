@@ -26,3 +26,35 @@ Notes carried forward:
 - T6 decides `kept_collection` by title, so a Home-pinned exempt collection still counts.
 - T10 tests that a top-off makes no reads.
 - The ApiError rule is in tasks.md.
+
+## T5–T10: first pass, 2026-12-05: CHANGES REQUESTED
+
+Majors:
+1. The withdrawal held a DB transaction across Arr calls.
+2. Withdrawal only ran with the switch on (breaking R1.6 and R7.3).
+3. A withdrawal failure wasn't visible.
+4. `cmd_dry_run` wasn't wired.
+5. `cycle_next` was wrong on a `per_week: 2` wrap.
+6. The kids check failed open for unresolved labels.
+
+Minors:
+- false orphan alarms after rotation;
+- `rotate` transaction and failure path;
+- replay inputs not stored;
+- report not wrapped;
+- marking edge cases (404, read-back, shape);
+- a failed first choice skipped its turn;
+- the Kuma suffix for off outcomes;
+- duplicate requesters.
+
+The score.py three-helper split was judged sound.
+
+## T5–T10 re-check, 2026-12-05: PASS
+
+All 14 fixed, with tests (tests/test_resurface_review_bc.py, among others). Four minors applied with tests after the PASS:
+- the Kuma suffix also covers a failing resurfaced rotate-out;
+- read-back-unavailable has its own report wording;
+- a shape error after the tag went on is recorded with a note;
+- withdrawal matches a kids label on any of the title's Plex keys.
+
+Carried forward: T15/T16 must filter `kind = 'new'` before T20, and the docs should note that rotation counts withdrawn rows.

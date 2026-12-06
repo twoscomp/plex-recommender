@@ -666,6 +666,7 @@ def test_collect_kids_keys_from_plex_labels():
             return {"1": [{"Guid": [{"id": "tmdb://11"}]}, {"Guid": [{"id": "imdb://tt1"}]}],
                     "2": [{"Guid": [{"id": "tmdb://22"}, {"id": "tvdb://5"}]}]}[sid]
     kids, err = collect_kids(cfg, Plex())                       # no resolver: TMDB Guids only
+    kids = {k: v for k, v in kids.items() if k != "rating_keys"} if kids else kids   # resurface added Plex keys
     assert err is None and kids == {"keys": [["movie", 11], ["tv", 22]], "unresolved": 1}
     assert asked == [("1", KIDS_LABEL), ("2", KIDS_LABEL)]            # sections without a role skipped
 
@@ -702,6 +703,7 @@ def test_collect_kids_resolves_items_the_way_plays_do():
                 raise RuntimeError("TMDB down")                  # one item's failure: unresolved, not fatal
             return Resolved({7: 111, 9: 222}[it["ratingKey"]], mt, "library+x")
     kids, err = collect_kids(cfg, Plex(), Res())
+    kids = {k: v for k, v in kids.items() if k != "rating_keys"} if kids else kids   # resurface added Plex keys
     assert err is None and kids == {"keys": [["movie", 111], ["tv", 222]], "unresolved": 1}
 
 

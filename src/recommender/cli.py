@@ -98,6 +98,8 @@ def cmd_profile(args) -> int:
 
 
 def cmd_dry_run(args) -> int:
+    from . import resurface_run as rzr
+    from .feedback.store import FeedbackStore
     cfg, db, c = _setup(args)
     secrets = Secrets.from_env()
     if args.snapshot:
@@ -121,11 +123,17 @@ def cmd_dry_run(args) -> int:
             pick = None
             excl.notes.append(f"owner rules NOT applied: blocks and pins couldn't be loaded ({type(e).__name__})")
         results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl, pick_rules=pick)
+        rz_res = None
+        if rzr.active(cfg, None):             # inside the recorder window, like a live run
+            started = db.conn.execute("SELECT started_at FROM run WHERE id = ?", (run_id,)).fetchone()[0]
+            rz_res = rzr.select(cfg, db, snap, results, c.tmdb, pick, today=_today(results), run_ts=started)
     except Exception:
         db.finish_run(run_id, "failed")
         raise
     finally:
         c.tmdb.recorder = None
+    if rz_res is not None:                    # local rows only: no Arr client is given
+        rz_res = rzr.finish(cfg, db, FeedbackStore(db), run_id, rz_res, live=False)
     lineage_err = record_lineage(db, run_id, results, cfg=cfg, snapshot_run_id=run_snap, trigger=None)
     lineage_err = "; ".join(e for e in (lineage_err, archive.record_run(db, run_id, rec)) if e) or None
     rules_text, _, _, rules_err = _owner_rules_after(cfg, snap, db, run_id, results, excl, pick, use_up_pins=False)
@@ -134,11 +142,14 @@ def cmd_dry_run(args) -> int:
     text = render_cycle(cfg, results, when, dry_run=True) + rules_text
     if lineage_err:
         text += f"\n**{lineage_err}**\n"
+    if rz_res is not None:
+        text += "\n## Resurfaced\n\n" + "\n".join(rz_res.report) + "\n"
     out = cfg.data_dir / "reports" / f"dry-run-{when}-run{run_id}.md"
     out.parent.mkdir(exist_ok=True)
     out.write_text(text)
     db.finish_run(run_id, "ok", {
         "snapshot_run": run_snap,
+        "resurface": rz_res.summary() if rz_res is not None else None,
         "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,
                                        "sources": sorted(p.c.sources), "features": p.features, "reason": p.reason}
                                       for p in r.picks],
@@ -185,9 +196,15 @@ def _rule_notes_text(excl) -> str:
 
 
 def _rules_suffix(s: dict) -> str:
-    """For the Kuma message: owner rules or the kids rule NOT applied."""
+    """For the Kuma message: owner rules or the kids rule NOT applied; resurfacing failed."""
     bad = list(dict.fromkeys(n.split(":")[0] for n in s.get("rule_notes", []) if "NOT applied" in n))
-    return f"; {', '.join(bad)}" if bad else ""
+    o = (s.get("resurface") or {}).get("outcome")
+    rz = o in ("failed", "mark_failed") or bool((s.get("resurface_withdrawn") or {}).get("error")) or bool(
+        (s.get("lifecycle") or {}).get("resurfaced_rotation_error"))
+    off = {"inputs_missing": "inputs missing", "kids_unknown": "kids labels unknown",
+           "blocks_unknown": "owner blocks unknown"}.get(o)
+    return (f"; {', '.join(bad)}" if bad else "") + ("; resurfacing failed" if rz else "") + (
+        f"; resurface off ({off})" if off else "")
 
 
 def _kuma(url: str, status: str, msg: str) -> None:
@@ -200,14 +217,26 @@ def _kuma(url: str, status: str, msg: str) -> None:
         log.warning("could not reach Kuma: %s", e)
 
 
+def _today(results):
+    """The cycle's own date (what replay uses), else today."""
+    import datetime as dt
+    t = results[0].inputs.get("today") if results else None
+    return t if isinstance(t, dt.date) else (dt.date.fromisoformat(t) if isinstance(t, str) else dt.date.today())
+
+
 def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: str = "manual") -> dict:
     """One cycle. `trigger` (schedule | manual | topoff) is recorded for live runs; dry runs have none."""
     from . import act, lifecycle
+    from . import resurface_run as rzr
+    from .feedback.store import FeedbackStore
     kind = "dry-run" if dry_run else "run"
     run_id = db.start_run(kind)
+    resurfacing = rzr.active(cfg, trigger)
+    rz_res = None
+    rz_withdrawn: dict = {}
     try:
         pre = act.preflight(cfg, c.radarr, c.sonarr)
-        snap = collect(cfg, c, db)
+        snap = collect(cfg, c, db) if resurfacing else collect(cfg, c, db, resurface=False)   # top-off: no inputs
         db.save_snapshot(run_id, snap)
         life = lifecycle.update(cfg, db, snap, c.radarr, c.sonarr, dry_run)
         rec = archive.Recorder()              # exactly what the cycle reads, for replay (M2.3)
@@ -220,11 +249,32 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
             pick = None
             excl.notes.append(f"owner rules NOT applied: blocks couldn't be loaded ({type(e).__name__}), "
                               f"so nothing was added")
+        # withdraw kids/blocked/orphaned resurfaced titles on every run, whatever the switch says (R1.6, R7.3)
+        if db.conn.execute("SELECT 1 FROM resurface_pick LIMIT 1").fetchone() or any(
+                cfg.resurface.tag in e.get("tags", []) for e in snap.get("radarr", []) + snap.get("sonarr", [])):
+            try:
+                kids = {tuple(k) for k in snap["kids"]["keys"]} if snap.get("kids") else None
+                krks = set(snap["kids"].get("rating_keys", [])) if snap.get("kids") else None
+                rz_withdrawn = lifecycle.withdraw_resurfaced(cfg, db, snap, c.radarr, c.sonarr, kids=kids,
+                                                             blocks=None if pick is None else set(pick.blocks),
+                                                             dry_run=dry_run, kids_rating_keys=krks)
+            except Exception as e:  # noqa: BLE001 - reported; never fails the run
+                if db.conn.in_transaction:
+                    db.conn.rollback()
+                log.error("resurface: withdrawal failed (%s)", type(e).__name__)
+                rz_withdrawn = {"error": type(e).__name__}
         try:
             results = run_cycle(cfg, snap, c.tmdb, db, llm, exclusions=excl, pick_rules=pick)
+            if resurfacing:                   # while the recorder is set: replay sees the same TMDB answers
+                started = db.conn.execute("SELECT started_at FROM run WHERE id = ?", (run_id,)).fetchone()[0]
+                rz_res = rzr.select(cfg, db, snap, results, c.tmdb, pick, today=_today(results),
+                                    run_ts=started)
         finally:
             c.tmdb.recorder = None
         added = [] if dry_run or pick is None else act.add_picks(cfg, results, c.radarr, c.sonarr, db, run_id, pre)
+        if rz_res is not None:
+            rz_res = rzr.finish(cfg, db, FeedbackStore(db), run_id, rz_res, live=not dry_run, radarr=c.radarr,
+                                sonarr=c.sonarr)
     except Exception as e:
         db.finish_run(run_id, "failed", {"error": str(e)})
         raise
@@ -244,6 +294,10 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
     text = render_cycle(cfg, results, when, dry_run=dry_run) + rules_text
     if lineage_err:
         text += f"\n**{lineage_err}**\n"
+    if rz_res is not None or rz_withdrawn:
+        text += "\n## Resurfaced\n\n" + ("\n".join(rz_res.report) + "\n" if rz_res is not None else "")
+        if rz_withdrawn:
+            text += f"\nResurfaced titles withdrawn or swept: {json.dumps(rz_withdrawn)}\n"
     text += "\n## This run\n\n" + f"Lifecycle: {json.dumps(life)}\n\n" + (
         "Added: " + "; ".join(f"{a['title']} ({a['year']}) -> {a['app']} [{a['profile']}]" for a in added)
         if added else "Added: nothing") + "\n"
@@ -253,6 +307,8 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
     summary = {"added": added, "lifecycle": life, "report": str(out), "lineage": lineage_err or "recorded",
                "rule_notes": list(excl.notes), "blocks_unknown": pick is None, "pins_used_up": used,
                "rule_effects": {str(k): v[0] for k, v in sorted(effects.items())},
+               "resurface": rz_res.summary() if rz_res is not None else None,
+               "resurface_withdrawn": rz_withdrawn or None,
                "pins": [{"lane": r.lane, **{k: (list(v) if isinstance(v, tuple) else v) for k, v in p.items()}}
                         for r in results for p in r.pins],
                "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,

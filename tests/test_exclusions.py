@@ -332,6 +332,7 @@ def test_collect_kids_with_no_labelled_items_is_applied_and_empty():
         def labelled_items(self, sid, label):
             return []
     kids, err = collect_kids(cfg, Plex())
+    kids = {k: v for k, v in kids.items() if k != "rating_keys"} if kids else kids   # resurface added Plex keys
     assert err is None and kids == {"keys": [], "unresolved": 0}
     ex = load_seed_exclusions(_mem().conn, {"kids": kids})
     assert ex.kids == [] and ex.notes == [] and ex.to_inputs()["kids"] == []
