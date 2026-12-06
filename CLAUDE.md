@@ -24,4 +24,4 @@ Agents are defined in `.claude/agents/`. For a non-trivial feature:
 
 **Models:** product, technical, ops, designer and tech-writer inherit the session's model (Opus); the reviewer runs on Sonnet except for the risky changes above.
 
-Handoffs go through those files (spec, plan, task list, test results, review), not free-form chat. Each agent's final message is a short pointer to its file. Agents debate only on real design decisions. Record the disagreement and the options in `plan.md` under "Decisions for the owner"; the owner decides. Small fixes, docs and ops tasks skip the spec/plan steps, but still go through the tester and reviewer if they change code.
+Handoffs go through those files (spec, plan, task list, test results, review), not free-form chat. Each agent's final message is a short pointer to its file. Agents debate only on real design decisions. Record the disagreement and the options in `plan.md` under "Decisions for the owner"; the owner decides. Small fixes, docs and ops tasks skip the spec/plan steps; a small code fix still gets a quick Sonnet review.
