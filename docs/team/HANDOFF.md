@@ -1,6 +1,13 @@
 # Handoff: where feature work paused (2026-11-30)
 
-> **2026-12-05 evening (latest):** **tv-feedback is live**: console `afdcfeb`, schema v8 (backup `engine-backup-20261205-pre-v8.db`). The first build, `1036e4a`, gave a 500 on `/feedback` because production's SQLite 3.46 differs from dev's; it was fixed forward, and there's a checklist line. The engine is still on `65b652f`. Open: T11 step 6 (within a week, the owner checks the first show DM in Discord and reads the TF8 counts on `/feedback`). **resurface** is still waiting on 3 owner questions.
+> **2026-12-05 late (latest): resurface.**
+> - **On `main`:** T1–T10 committed (`262e71e`, `79a14e0`), each through the tester and the reviewer.
+> - **T11–T16:** on the branch `resurface-t11-t16`. The tester passed them; the reviewer couldn't finish because the weekly Opus limit resets 2026-12-07 11:00 Chicago. Resume that reviewer, fix any findings, merge to `main`.
+> - **Then:** T17 docs (tech-writer); T19 deploy of console and engine with v9, in shadow mode (`resurface.enabled: false`), after the Monday run window; the owner reads the first shadow report; T20 switch on with the owner's go-ahead.
+> - **T18 (Kometa taglists) done 2026-12-05.** Check its 03:15 run on 12-06.
+> - **T19 rehearsal passed** on a DB copy: it would resurface one 63-day-old request; Movies 34 eligible, Anime Movies 26, TV 6, Anime 5; replay identical. Details in `docs/team/resurface/test-results.md` on the branch.
+>
+> > **2026-12-05 evening:** **tv-feedback is live**: console `afdcfeb`, schema v8 (backup `engine-backup-20261205-pre-v8.db`). The first build, `1036e4a`, gave a 500 on `/feedback` because production's SQLite 3.46 differs from dev's; it was fixed forward, and there's a checklist line. The engine is still on `65b652f`. Open: T11 step 6 (within a week, the owner checks the first show DM in Discord and reads the TF8 counts on `/feedback`). **resurface** is still waiting on 3 owner questions.
 >
 > **2026-12-05:** **tv-feedback is built** (T1–T9 committed through the gate, `637561d`..`f863a2d`; schema v8, console only; T10 docs done). **Next: T11 [OPS]**, the console deploy with the v8 migration (backup first; the engine stays on `65b652f`; checklist and rollback note in `docs/team/tv-feedback/tasks.md`). The earlier caution not to deploy `main` from a commit between the TF-T5 and TF-T6 commits is moot now that both are in: deploy from the T10 commit or later. **resurface** has a draft spec (`docs/team/resurface/spec.md`) waiting on 3 owner questions (§6). Live state is unchanged from the 2026-12-04 evening note below.
 
