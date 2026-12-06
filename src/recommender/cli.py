@@ -589,6 +589,9 @@ def cmd_replay(args) -> int:
         return 2
     for lane, v in res.lanes.items():
         print(f"{lane}: {'same' if v['recorded'] == v['replayed'] else 'DIFFERENT'} {v['replayed']}")
+    rz = res.resurface
+    print("resurfaced: " + (rz if isinstance(rz, str) else
+                            f"{'same' if rz['recorded'] == rz['replayed'] else 'DIFFERENT'} {rz['replayed']}"))
     for line in res.diff():
         print(line, file=sys.stderr)
     return 0 if res.identical else 1

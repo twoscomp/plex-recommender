@@ -98,3 +98,11 @@ New file tests/test_resurface_probes_t11_16.py (23 tests, no network, golden fix
 
 Failures: none. Source bugs: none found.
 Untested criteria: none of the named ones. Note: with no new rows the scoreboard omits the "overall" row rather than showing zeros (cosmetic; asserted either way).
+
+## T19 rehearsal (read-only, main session, 2026-12-05 evening)
+
+Image `rehearsal-f1a108f` (branch resurface-t11-t16) on nuc8-2, against a copy of engine.db in `/servarrData/plex-recommender-rehearsal` with `resurface.enabled: true`, `dry_run: true`, `--no-llm`, `--memory 256m`, on the swarm network:
+- `dry-run --fresh`: exit 0 in 188 s; no errors; nothing marked.
+- Plays: 98.7% of watch time resolved. Before the window: 587 titles started, 378 plays unresolved (titles mostly gone from the server).
+- Would resurface *Leviticus* (2026): Movies, a request, 63 days on the server. Eligible: Movies 34 of 315, Anime Movies 26 of 72, TV 6 of 117, Anime 5 of 75. Close to plan §6.1.
+- `replay 7` offline: identical, the resurfaced choice included. The replay command now prints a `resurfaced:` line (tested).

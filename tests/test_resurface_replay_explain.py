@@ -156,3 +156,14 @@ def test_explain_keys_contract_and_new_pick_unchanged(tmp_path):
     d.conn.commit()
     y = explain.explain(d, rec_id=rid)
     assert set(y) == set(explain.KEYS) and "the resurfaced pool for this run isn't recorded" in y["gaps"]
+
+
+def test_cli_replay_prints_resurfaced_line(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from recommender import cli
+    d, run, res = recorded(tmp_path)
+    monkeypatch.setattr(cli, "load_config", lambda path: SimpleNamespace(db_path=tmp_path / "engine.db"))
+    assert cli.cmd_replay(SimpleNamespace(config=None, run_id=run)) == 0
+    out = capsys.readouterr().out
+    assert "resurfaced: same [[" in out
