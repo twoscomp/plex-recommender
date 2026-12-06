@@ -58,3 +58,7 @@ All 14 fixed, with tests (tests/test_resurface_review_bc.py, among others). Four
 - withdrawal matches a kids label on any of the title's Plex keys.
 
 Carried forward: T15/T16 must filter `kind = 'new'` before T20, and the docs should note that rotation counts withdrawn rows.
+
+## T11–T16, 2026-12-05: tester PASS; review cut short
+
+The Opus reviewer hit the weekly limit partway through. The owner then chose the lean gate (CLAUDE.md, 2026-12-05) and asked to deploy early. T11–T16 were merged after the tester's PASS, the full suite, the key tests inside the production image (SQLite 3.46, 625 passed) and a rehearsal on a DB copy. A Sonnet review of T11–T16 can follow; fixes go in as small changes.

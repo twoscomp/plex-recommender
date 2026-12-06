@@ -1,11 +1,14 @@
 # Handoff: where feature work paused (2026-11-30)
 
-> **2026-12-05 late (latest): resurface.**
-> - **On `main`:** T1–T10 committed (`262e71e`, `79a14e0`), each through the tester and the reviewer.
-> - **T11–T16:** on the branch `resurface-t11-t16`. The tester passed them; the reviewer couldn't finish because the weekly Opus limit resets 2026-12-07 11:00 Chicago. Resume that reviewer, fix any findings, merge to `main`.
-> - **Then:** T17 docs (tech-writer); T19 deploy of console and engine with v9, in shadow mode (`resurface.enabled: false`), after the Monday run window; the owner reads the first shadow report; T20 switch on with the owner's go-ahead.
-> - **T18 (Kometa taglists) done 2026-12-05.** Check its 03:15 run on 12-06.
-> - **T19 rehearsal passed** on a DB copy: it would resurface one 63-day-old request; Movies 34 eligible, Anime Movies 26, TV 6, Anime 5; replay identical. Details in `docs/team/resurface/test-results.md` on the branch.
+> **2026-12-05 night (latest): resurface is live.**
+> - **Deployed:** engine and console `df5cb9e`, schema v9, `resurface.enabled: true`.
+> - **Manual run 5:** added 7 picks, resurfaced *Leviticus*, posted the digest with an "Already on Plex" group.
+> - **Workflow:** lean done gate since today (CLAUDE.md).
+> - **Open:**
+>   - T17 docs (tech-writer, at the next monthly refresh);
+>   - a Sonnet review of T11–T16;
+>   - after Kometa's 03:15 run: *Leviticus* is in the Movies twosclub row;
+>   - Monday's scheduled run is the week's second.
 >
 > **2026-12-05 evening:** **tv-feedback is live**: console `afdcfeb`, schema v8 (backup `engine-backup-20261205-pre-v8.db`). The first build, `1036e4a`, gave a 500 on `/feedback` because production's SQLite 3.46 differs from dev's; it was fixed forward, and there's a checklist line. The engine is still on `65b652f`. Open: T11 step 6 (within a week, the owner checks the first show DM in Discord and reads the TF8 counts on `/feedback`). **resurface** is still waiting on 3 owner questions.
 >
