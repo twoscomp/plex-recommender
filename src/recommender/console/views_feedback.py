@@ -169,10 +169,10 @@ def digests_context(db: DB, since: float) -> list[dict[str, Any]]:
         for f in db.conn.execute("SELECT rec_id, answer, COUNT(*) FROM feedback WHERE source = 'digest' AND ref_id = ?"
                                  " GROUP BY rec_id, answer", (d["id"],)):
             counts[f[0]][f[1]] = f[2]
-        picks = [{"rec_id": p["rec_id"], "title": p["title"], "year": p["year"],
+        picks = [{"rec_id": p["rec_id"], "title": p["title"], "year": p["year"], "resurfaced": p["kind"] == "resurfaced",
                   "answers": [(label, counts[p["rec_id"]].get(key, 0)) for key, label, _ in DIGEST_ANSWERS]}
                  for p in db.conn.execute(
-                     "SELECT dp.rec_id, rec.title, rec.year FROM digest_pick dp JOIN recommendation rec ON rec.id = dp.rec_id"
+                     "SELECT dp.rec_id, rec.title, rec.year, rec.kind FROM digest_pick dp JOIN recommendation rec ON rec.id = dp.rec_id"
                      " WHERE dp.digest_id = ? ORDER BY dp.position", (d["id"],))]
         out.append({"run_id": d["run_id"], "state": d["state"],
                     "when": dt.datetime.fromtimestamp(d["posted_at"] or d["started_at"], TZ).strftime("%a %d %b %Y"),

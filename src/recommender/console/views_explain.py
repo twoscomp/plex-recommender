@@ -199,7 +199,8 @@ def explanations_context(db: DB, svc: Any, now: float) -> dict[str, Any]:  # noq
             "SELECT id, finished_at FROM run r WHERE kind = 'run' AND status = 'ok' AND finished_at IS NOT NULL"
             " AND EXISTS (SELECT 1 FROM recommendation rec WHERE rec.run_id = r.id)"
             " ORDER BY finished_at DESC LIMIT 8"):
-        picks = db.conn.execute("SELECT COUNT(*) FROM recommendation WHERE run_id = ?", (run["id"],)).fetchone()[0]
+        picks = db.conn.execute("SELECT COUNT(*) FROM recommendation WHERE run_id = ? AND kind = 'new'",
+                                (run["id"],)).fetchone()[0]
         ready = db.conn.execute(
             "SELECT COUNT(DISTINCT rec.id) FROM recommendation rec JOIN explanation e ON e.run_id = rec.run_id"
             " AND e.media_type = rec.media_type AND e.tmdb_id = rec.tmdb_id"

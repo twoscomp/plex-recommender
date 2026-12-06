@@ -44,6 +44,7 @@ class DigestPick:
     status: str = "on_its_way"                    # on_its_way | playable | not_coming | removed
     plex: tuple[str, str] | None = None           # (machineIdentifier, ratingKey) once playable
     counts: dict[str, int] = field(default_factory=dict)
+    resurfaced: bool = False                      # resurface R5: already on Plex, its own last group
 
 
 @dataclass
@@ -112,15 +113,27 @@ def counts_text(counts: dict[str, int]) -> str:
 
 def status_line(p: DigestPick) -> str:
     url = plex_url(p.plex) if p.status == "playable" else None
-    status = f"[Watch on Plex]({url})" if url else STATUS_TEXT.get(p.status, STATUS_TEXT["on_its_way"])
+    if url:
+        status = f"[Watch on Plex]({url})"
+    elif p.resurfaced and p.status == "playable":
+        status = "On Plex"                        # R5.4: never "On its way" for a title that's already there
+    else:
+        status = STATUS_TEXT.get(p.status, STATUS_TEXT["on_its_way"])
     c = counts_text(p.counts)
     return f"{status} · {c}" if c else status
 
 
+ALREADY = "Already on Plex"
+LIBRARY = dict(GROUPS)
+
+
 def shown_picks(picks: list[DigestPick]) -> tuple[list[tuple[str, DigestPick]], int]:
-    """([(group heading or '', pick)], hidden count): the top 8 by score, grouped in library order,
+    """([(group heading or '', pick)], hidden count): every resurfaced title (at most 2) in a last group,
+    "Already on Plex" (R5.3); the new picks fill the rest of the 8 by score, grouped in library order,
     highest score first within a group; the heading is on the first pick of each group."""
-    top = sorted(picks, key=lambda p: (-p.score, p.rec_id))[:MAX_PICKS]
+    again = sorted((p for p in picks if p.resurfaced), key=lambda p: (-p.score, p.rec_id))[:MAX_PICKS]
+    new = [p for p in picks if not p.resurfaced]
+    top = sorted(new, key=lambda p: (-p.score, p.rec_id))[:MAX_PICKS - len(again)]
     out: list[tuple[str, DigestPick]] = []
     for lane, heading in GROUPS:
         group = [p for p in top if p.lane == lane]
@@ -128,11 +141,13 @@ def shown_picks(picks: list[DigestPick]) -> tuple[list[tuple[str, DigestPick]], 
             out.append((heading if i == 0 else "", p))
     others = [p for p in top if p.lane not in dict(GROUPS)]       # an unknown lane still shows, last
     out += [("Other" if i == 0 else "", p) for i, p in enumerate(others)]
-    return out, len(picks) - len(top)
+    out += [(ALREADY if i == 0 else "", p) for i, p in enumerate(again)]
+    return out, len(picks) - len(top) - len(again)
 
 
 def pick_text(heading: str, p: DigestPick) -> str:
-    title = f"**{safe_cut(p.title or '?', TITLE_MAX) or '?'}**" + (f" ({p.year})" if p.year else "")
+    title = f"**{safe_cut(p.title or '?', TITLE_MAX) or '?'}**" + (f" ({p.year})" if p.year else "") + (
+        f" · {LIBRARY.get(p.lane, 'Plex')}" if p.resurfaced else "")
     lines = ([f"### {heading}"] if heading else []) + [title]
     reason = _no_list(safe_cut(p.reason, REASON_MAX)) if one_line(p.reason) else ""
     if reason:
@@ -143,8 +158,10 @@ def pick_text(heading: str, p: DigestPick) -> str:
 
 def header_text(c: DigestContent) -> str:
     when = f"week of {_day(c.run_date)}" if c.scheduled else _day(c.run_date)
-    n = len(c.picks)
-    return f"**twosclub picks** · {when} · {n} new title{'s' if n != 1 else ''}"
+    n = sum(not p.resurfaced for p in c.picks)
+    again = sum(p.resurfaced for p in c.picks)
+    return f"**twosclub picks** · {when} · {n} new title{'s' if n != 1 else ''}" + (
+        f" · {again} already on Plex" if again else "")
 
 
 def footer_text(c: DigestContent) -> str:

@@ -78,3 +78,23 @@ Untested criteria: none of the named ones. R-S4 golden equality is covered by th
 - `cmd_dry_run` shows and records the resurfaced choice.
 
 Staged T5–T10 tree alone (after the re-check minors): 3649 passed, 1 xfailed.
+
+## T11–T16 first pass (tester, 2026-12-05)
+
+Task: T11–T16    Date: 2026-12-05    Result: PASS
+Suite: 3718/3719 (3718 passed, 1 xfailed)  (command: uv run pytest -q)
+
+Named tests: all exist or have equivalents. Merged into tests/test_resurface_replay_explain.py, test_resurface_reasons.py, test_resurface_digest.py and test_resurface_console.py (for example `test_explain_keys_contract_and_new_pick_unchanged`, `test_scoreboard_excludes_resurfaced_and_has_own_rows`, and `test_kind_filter_every_reader` as the grep-backed reader list).
+
+New file tests/test_resurface_probes_t11_16.py (23 tests, no network, golden fixture untouched):
+- `test_digest_worst_case_real_reasons_two_resurfaced`: two resurfaced titles plus markdown/mention-laden long requester reasons from the real builder; <= 27 components, < 4,000 characters.
+- `test_tv_resurfaced_why_page`, `test_tv_resurfaced_through_digest_service`: a resurfaced show on the why page and through the digest claim, content and render.
+- `test_requester_names_unknown_ids`: unknown ids skipped, no pick row, NULL requested_by all give []/partial, and the reason drops the "Requested by" prefix.
+- `test_baseline_tv_s1_half_rule` (6 cases: 8/4 hit, 8/3 miss, 7/3 hit, 7/2 miss, unknown total, total 1), `test_baseline_tv_half_rule_is_per_viewer`, `test_baseline_tv_low_percent_and_other_season_ignored`.
+- `test_scoreboard_only_resurfaced_rows`: only the resurfaced rows appear (the overall row is omitted when empty); page renders.
+- `test_picks_bad_kind_value` (6 values including SQL-ish text and 500 chars): 200, unfiltered.
+- `test_replay_archive_missing_tmdb_body_is_unavailable`, `test_replay_archive_empty_is_unavailable`: ReplayUnavailable, no crash.
+- `test_explain_resurfaced_missing_pick_row`, `test_why_page_resurfaced_missing_pick_row`: exact KEYS, "not recorded" fields, page renders.
+
+Failures: none. Source bugs: none found.
+Untested criteria: none of the named ones. Note: with no new rows the scoreboard omits the "overall" row rather than showing zeros (cosmetic; asserted either way).

@@ -40,7 +40,8 @@ NO_LINEAGE_GAPS = ["seed weights not recorded for this run", "runners-up not rec
                    "drop reasons not recorded for this run"]
 SOURCE_WORDS = {"seed_recs": "recommended from a seed title", "discover": "highly rated in a favourite genre",
                 "new_release": "a new release", "trending": "trending this week", "llm": "suggested by the LLM",
-                "anticipated": "admitted as an anticipated sequel", "pin": "pinned by the owner"}
+                "anticipated": "admitted as an anticipated sequel", "pin": "pinned by the owner",
+                "resurface": "already on Plex: resurfaced"}
 # The only label maps for features and slots: the why page, the explainer's facts and its checker use these.
 # Each label names what is measured, true at any value: never a claim ("well reviewed"), never the verbs the
 # explainer's checks forbid ("similar", "watched", "finished": TMDB links are collaborative, seeds come from
@@ -66,12 +67,15 @@ class ReplayResult:
     run_id: int
     identical: bool
     lanes: dict[str, dict[str, list]] = field(default_factory=dict)   # lane -> {recorded, replayed}
+    resurface: dict[str, list] | str = "not recorded for this run"     # {recorded, replayed} chosen keys (R2.6)
 
     def diff(self) -> list[str]:
         out = []
         for lane, v in self.lanes.items():
             if v["recorded"] != v["replayed"]:
                 out.append(f"{lane}: recorded {v['recorded']} != replayed {v['replayed']}")
+        if isinstance(self.resurface, dict) and self.resurface["recorded"] != self.resurface["replayed"]:
+            out.append(f"resurfaced: recorded {self.resurface['recorded']} != replayed {self.resurface['replayed']}")
         return out
 
 
@@ -165,7 +169,38 @@ def replay(db: DB, run_id: int) -> ReplayResult:
         out.lanes[lane] = {"recorded": recorded, "replayed": replayed.get(lane, [])}
         if recorded != replayed.get(lane, []):
             out.identical = False
+    try:
+        out.resurface = _replay_resurface(db, run_id, cfg, inputs, snap, bodies, results)
+    except ArchiveMiss as e:
+        raise ReplayUnavailable(f"run {run_id}: the archive lacks a response resurfacing needed ({e})") from None
+    if isinstance(out.resurface, dict) and out.resurface["recorded"] != out.resurface["replayed"]:
+        out.identical = False
     return out
+
+
+def _replay_resurface(db: DB, run_id: int, cfg: Config, inputs: dict, snap: dict, bodies: dict,
+                      results: list) -> dict[str, list] | str:
+    """Re-run the resurfaced choice from the run's own inputs (R2.6); "not recorded" before v9 or when the run
+    didn't evaluate resurfacing."""
+    from . import resurface as rz
+    rr = db.conn.execute("SELECT * FROM resurface_run WHERE run_id = ?", (run_id,)).fetchone()
+    if rr is None:
+        return "not recorded for this run"
+    stored = json.loads(rr["inputs"] or "{}")
+    before = ({(m, int(t)) for m, t in stored["resurfaced"]} if "resurfaced" in stored else
+              {(m, int(t)) for m, t in db.conn.execute(
+                  "SELECT media_type, tmdb_id FROM recommendation WHERE kind = 'resurfaced' AND run_id < ?", (run_id,))})
+    pick = inputs.get("_pick_rules")
+    blocks = set(pick.blocks) if pick is not None else (None if rr["outcome"] == "blocks_unknown" else set())
+    started = stored.get("run_ts") or db.conn.execute("SELECT started_at FROM run WHERE id = ?", (run_id,)).fetchone()[0]
+    ctx = rz.Ctx(cfg=cfg, run_ts=started, recommended={(m, int(t)) for m, t in inputs["recommended"]} | before,
+                 resurfaced=before, blocks=blocks)
+    o = rz.select(snap, ctx, results, ArchiveTmdb(bodies), cfg, inputs["today"],
+                  start=int(stored.get("cycle_start", rr["cycle_start"])), sections=dict(cfg.plex_sections))
+    recorded = [[r[0], r[1]] for r in db.conn.execute(
+        "SELECT media_type, tmdb_id FROM resurface_candidate WHERE run_id = ? AND outcome = 'chosen'"
+        " ORDER BY media_type, tmdb_id", (run_id,))]
+    return {"recorded": recorded, "replayed": sorted([list(c.key) for c in o.choices])}
 
 
 # --- explain --------------------------------------------------------------------------------------
@@ -180,7 +215,8 @@ def replay(db: DB, run_id: int) -> ReplayResult:
 
 KEYS = ("run_id", "run_kind", "run_trigger", "run_started", "lineage", "gaps", "media_type", "tmdb_id", "rec_id",
         "title", "year", "lane", "other_lanes", "outcome", "drop_reason", "reason", "score", "sources", "features",
-        "rank", "pick", "main_genre", "genres", "seeds", "runners_up", "added", "feedback", "rules", "multipliers")
+        "rank", "pick", "main_genre", "genres", "seeds", "runners_up", "added", "feedback", "rules", "multipliers",
+        "resurface")
 
 
 def _iso(ts: float | None) -> str | None:
@@ -247,7 +283,10 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
         "feedback": _feedback(db, rec["id"] if rec else None),
         "rules": "no owner rules yet",                       # T28-T31
         "multipliers": "feedback multipliers not active yet",  # T35
+        "resurface": "not resurfaced",
     }
+    if rec is not None and "kind" in rec.keys() and rec["kind"] == "resurfaced":   # never the cycle's candidate rows
+        return _checked(_resurfaced(db, run_id, rec, out))
     if rec is not None:
         out["added"] = {"status": rec["status"], "added_at": _iso(rec["added_at"])}
     if cand is None:                            # no lineage for this title: what the stored data allows (M1.5)
@@ -329,6 +368,61 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
     if not out["runners_up"]:
         out["runners_up"] = "no runners-up in this lane (every ranked title was picked)"
     return _checked(out)
+
+
+def _resurfaced(db: DB, run_id: int, rec: sqlite3.Row, out: dict) -> dict:
+    """A resurfaced title (resurface R6.1): its `resurface_candidate` row and `resurface_pick`, never `candidate`."""
+    from .resurface import LIBRARY_NAMES
+    rc = db.conn.execute("SELECT * FROM resurface_candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ?",
+                         (run_id, rec["media_type"], rec["tmdb_id"])).fetchone()
+    rp = db.conn.execute("SELECT * FROM resurface_pick WHERE rec_id = ?", (rec["id"],)).fetchone()
+    names = display_names(db)
+    req = [names.get(i, "a Plex account (name unknown)") for i in json.loads((rp["requested_by"] if rp else None) or "[]")]
+    out["added"] = {"status": rec["status"], "added_at": _iso(rec["added_at"])}
+    out.update(title=rec["title"], lane=rec["lane"], outcome="resurfaced", score=rec["score"],
+               sources=_sources(["resurface"]), other_lanes=[],
+               pick="resurfaced: already on Plex, tagged for the collection (nothing downloaded)")
+    if rec["year"] is not None:
+        out["year"] = rec["year"]
+    if rec["reason"]:
+        out["reason"] = rec["reason"]
+    days = round((rp["marked_at"] - rp["plex_added_at"]) / 86400) if rp and rp["plex_added_at"] else None
+    out["resurface"] = {
+        "source": rp["source"] if rp else "not recorded", "requested_by": req,
+        "days_on_server": days if days is not None else "not recorded",
+        "maintainerr": (rp["maintainerr"] if rp and rp["maintainerr"] else "not recorded"),
+        "library": LIBRARY_NAMES.get(rec["lane"], rec["lane"]),
+        "library_wanted": LIBRARY_NAMES.get(rp["lane_wanted"], rp["lane_wanted"]) if rp else "not recorded",
+        "unmarked": (rp["unmarked_why"] if rp and rp["unmarked_at"] else None)}
+    if rc is None:
+        out["gaps"] = out["gaps"] + ["the resurfaced pool for this run isn't recorded"]
+        return out
+    weights = _weights(db, run_id)
+    feats = json.loads(rc["features"] or "{}")
+    total = db.conn.execute("SELECT COUNT(*) FROM resurface_candidate WHERE run_id = ? AND lane = ?",
+                            (run_id, rc["lane"])).fetchone()[0]
+    out.update(features=_features(feats, weights) if feats else out["features"],
+               rank={"rank": rc["rank"], "of": total} if rc["rank"] else out["rank"],
+               main_genre=rc["main_genre"] or "none", genres=json.loads(rc["genres"] or "[]") or "none",
+               seeds=_seed_rows(db, run_id, rc["lane"], _edges(json.loads(rc["seeds"] or "[]"))),
+               runners_up=[{"tmdb_id": r["tmdb_id"], "title": r["title"], "rank": r["rank"], "score": r["score"]}
+                           for r in db.conn.execute("SELECT tmdb_id, title, rank, score FROM resurface_candidate WHERE"
+                                                    " run_id = ? AND lane = ? AND outcome = 'eligible' ORDER BY rank LIMIT 5",
+                                                    (run_id, rc["lane"]))])
+    if rc["reason"] and not rec["reason"]:
+        out["reason"] = rc["reason"]
+    if not out["seeds"]:
+        out["seeds"] = NO_SEEDS + ": resurfaced on its quality and the library's taste"
+    if not out["runners_up"]:
+        out["runners_up"] = "no other eligible title in this library this week"
+    return out
+
+
+def _edges(rows: list[dict]) -> dict[int, dict[str, float]]:
+    edges: dict[int, dict[str, float]] = {}
+    for e in rows:
+        edges.setdefault(int(e["seed_tmdb_id"]), {})[e["direction"]] = e["weight"]
+    return edges
 
 
 def _checked(out: dict) -> dict:
@@ -418,11 +512,15 @@ def _sources(sources: list[str]) -> list[dict] | str:
 
 
 def _seeds(db: DB, run_id: int, lane: str, media_type: str, tmdb_id: int) -> list[dict]:
-    names = display_names(db)
     edges: dict[int, dict[str, float]] = {}
     for r in db.conn.execute("SELECT seed_tmdb_id, direction, weight FROM candidate_seed WHERE run_id = ? AND lane = ?"
                              " AND media_type = ? AND cand_tmdb_id = ?", (run_id, lane, media_type, tmdb_id)):
         edges.setdefault(r["seed_tmdb_id"], {})[r["direction"]] = r["weight"]
+    return _seed_rows(db, run_id, lane, edges)
+
+
+def _seed_rows(db: DB, run_id: int, lane: str, edges: dict[int, dict[str, float]]) -> list[dict]:
+    names = display_names(db)
     out = []
     for seed_id, w in edges.items():
         s = db.conn.execute("SELECT title, year, rank FROM seed WHERE run_id = ? AND lane = ? AND tmdb_id = ?",

@@ -21,6 +21,12 @@
 {% if no_slot %}<p class="gap">Slot not recorded for {{ no_slot }} picks (made before lineage was recorded): they're not in the new-release rows.</p>{% endif %}
 <p class="muted">Resolved = converted + not converted, with "too few to read" under {{ too_few }}. "Seen it" picks (answered in the digest) that weren't watched here aren't counted as misses.</p>
 
+<h2>Already on Plex (resurfaced)</h2>
+<p class="muted">Titles already on the server that nobody had started, brought back once into the collection. They're never in the engine's numbers above.
+  Compared with eligible titles that weren't chosen in the same weeks (each counted once):
+  {% if resurface_baseline.pending %}<span class="gap">pending</span>{% if resurface_baseline.readable_from %} (readable from about {{ resurface_baseline.readable_from }}){% endif %}{% else %}{{ resurface_baseline.rate_in_window_pct }}% of {{ resurface_baseline.resolved }} resolved, measured {{ resurface_baseline.measured }}{% if resurface_baseline.get("movies_pct") is not none %}; movies only {{ resurface_baseline.movies_pct }}%{% endif %}{% endif %}.
+  A resurfaced title sorts last in its row (Kometa orders by date added), so it starts at a disadvantage.</p>
+
 <h2>Disk</h2>
 {% if disk.known %}
 <p>{{ disk.total_tb }} TB of {{ disk.alert_tb }} TB ({{ disk.pct }}%){% if disk.over %} <strong class="notlive">over the alert threshold</strong>{% endif %}

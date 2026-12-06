@@ -377,7 +377,7 @@ class ExplainService:
         left = max(0, self.cfg.explain.daily_limit - store.units_today(self.db.conn, self.clock()) - self.queued())
         missing = [tuple(r) for r in self.db.conn.execute(
             "SELECT rec.run_id, rec.media_type, rec.tmdb_id FROM recommendation rec JOIN run r ON r.id = rec.run_id"
-            " WHERE r.kind = 'run' AND NOT EXISTS (SELECT 1 FROM explanation e WHERE e.run_id = rec.run_id"
+            " WHERE r.kind = 'run' AND rec.kind = 'new' AND NOT EXISTS (SELECT 1 FROM explanation e WHERE e.run_id = rec.run_id"
             " AND e.media_type = rec.media_type AND e.tmdb_id = rec.tmdb_id)"
             " ORDER BY r.started_at DESC, rec.lane, rec.score DESC, rec.id")]
         todo = [k for k in missing if not ((j := self.job(*k)) and j.state in ("queued", "writing"))]
@@ -480,13 +480,14 @@ class ExplainService:
 
     def _run_picks(self, run_id: int) -> list[Key]:
         return [tuple(r) for r in self.db.conn.execute(
-            "SELECT run_id, media_type, tmdb_id FROM recommendation WHERE run_id = ?", (run_id,))]
+            "SELECT run_id, media_type, tmdb_id FROM recommendation WHERE run_id = ? AND kind = 'new'", (run_id,))]
 
     def _batch_order(self, run_id: int) -> list[Key]:
         """That run's added picks first, then every other live pick, newest run first (the picks list's order)."""
         rows = self.db.conn.execute(
             "SELECT rec.run_id, rec.media_type, rec.tmdb_id FROM recommendation rec JOIN run r ON r.id = rec.run_id"
-            " WHERE r.kind = 'run' ORDER BY rec.run_id != ?, r.started_at DESC, rec.lane, rec.score DESC, rec.id",
+            " WHERE r.kind = 'run' AND rec.kind = 'new'"
+            " ORDER BY rec.run_id != ?, r.started_at DESC, rec.lane, rec.score DESC, rec.id",
             (run_id,)).fetchall()
         return [tuple(r) for r in rows]
 

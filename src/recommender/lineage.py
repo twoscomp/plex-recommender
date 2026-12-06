@@ -180,7 +180,8 @@ def recorded_picks(db, run_id: int) -> dict[str, list[int]]:
     if lanes:
         return {lane: [int(p["tmdb_id"]) for p in (v.get("picks") or [])] for lane, v in lanes.items()}
     out: dict[str, list[int]] = {}
-    for r in db.conn.execute("SELECT lane, tmdb_id FROM recommendation WHERE run_id = ? ORDER BY id", (run_id,)):
+    for r in db.conn.execute("SELECT lane, tmdb_id FROM recommendation WHERE run_id = ? AND kind = 'new' ORDER BY id",
+                             (run_id,)):
         out.setdefault(r["lane"], []).append(r["tmdb_id"])
     return out
 
@@ -188,7 +189,7 @@ def recorded_picks(db, run_id: int) -> dict[str, list[int]]:
 def recorded_titles(db, run_id: int) -> dict[tuple[str, int], str]:
     """(lane, tmdb_id) -> title for a run's recorded picks (summary, then recommendation rows)."""
     out = {(r["lane"], r["tmdb_id"]): r["title"] for r in db.conn.execute(
-        "SELECT lane, tmdb_id, title FROM recommendation WHERE run_id = ?", (run_id,))}
+        "SELECT lane, tmdb_id, title FROM recommendation WHERE run_id = ? AND kind = 'new'", (run_id,))}
     for lane, v in (summary_lanes(db, run_id) or {}).items():
         for p in v.get("picks") or []:
             if p.get("title"):
@@ -227,6 +228,64 @@ BASELINE_KEY = "baseline_watch_rate"
 BASELINE_EVERY_S = 6 * 86400
 
 
+def record_resurface_baseline(db, snap: dict, *, window_days: int, now: float | None = None) -> str | None:
+    """R-S2, the concurrent baseline (owner decision 2): titles eligible but not chosen, each counted once at its
+    first eligible live run; a hit = finished within `window_days` of that run by the conversion rules (movie:
+    a play of 50 % or more; show: one viewer reached half of season 1). Titles resurfaced inside their window
+    are left out. Weekly, best effort: returns a message on failure, never raises."""
+    import time
+
+    from .console.metrics import RESURFACE_BASELINE_KEY
+    from .resurface_store import eligible_history
+    now = now or time.time()
+    try:
+        day = 86400
+        marked = {(r["media_type"], r["tmdb_id"]): r["imported_at"] for r in db.conn.execute(
+            "SELECT media_type, tmdb_id, imported_at FROM recommendation WHERE kind = 'resurfaced'")}
+        s1 = {s["tmdb_id"]: s.get("s1_total") for s in snap.get("sonarr", []) if s.get("tmdb_id")}
+        movie_plays: dict[int, list[float]] = {}
+        ep_plays: dict[int, dict[str, set]] = {}
+        for p in snap.get("plays", []):
+            if (p.get("percent_complete") or 0) < 50:
+                continue
+            if p["media_type"] == "movie":
+                movie_plays.setdefault(p["tmdb_id"], []).append(p["date"])
+            elif p.get("season") == 1:
+                ep_plays.setdefault(p["tmdb_id"], {}).setdefault(p["user"], set()).add((p.get("episode_key"), p["date"]))
+        resolved = hits = m_resolved = m_hits = 0
+        for h in eligible_history(db.conn):
+            start, end = h["first_at"], h["first_at"] + window_days * day
+            if end > now:
+                continue
+            at = marked.get((h["media_type"], h["tmdb_id"]))
+            if at is not None and start <= at <= end:
+                continue
+            if h["media_type"] == "movie":
+                hit = any(start <= d <= end for d in movie_plays.get(h["tmdb_id"], []))
+            else:
+                need = max(1, (s1.get(h["tmdb_id"]) or 2) // 2)
+                hit = any(len({k for k, d in eps if start <= d <= end}) >= need
+                          for eps in ep_plays.get(h["tmdb_id"], {}).values())
+            resolved += 1
+            hits += int(hit)
+            if h["media_type"] == "movie":
+                m_resolved += 1
+                m_hits += int(hit)
+        value = json.dumps({"at": now, "window_days": window_days, "resolved": resolved, "converted": hits,
+                            "rate_in_window_pct": round(100 * hits / resolved, 1) if resolved else None,
+                            "movies_resolved": m_resolved,
+                            "movies_pct": round(100 * m_hits / m_resolved, 1) if m_resolved else None})
+        FeedbackStore(db).write_now(lambda c: c.execute(
+            "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (RESURFACE_BASELINE_KEY, value)), busy_ms=2000)
+    except Exception as e:  # noqa: BLE001 - best effort
+        if db.conn.in_transaction:
+            db.conn.rollback()
+        log.warning("resurface baseline not recorded: %s", type(e).__name__)
+        return f"resurface baseline not recorded: {type(e).__name__}"
+    return None
+
+
 def record_baseline(db, snap: dict, radarr, *, window_days: int, now: float | None = None) -> str | None:
     """The scoreboard's baseline (M1.7): the watch rate of Kometa-added movies (`pmm` tag), measured
     the way picks are (within `window_days` of import). Weekly, best effort: a failure is logged and
@@ -239,13 +298,15 @@ def record_baseline(db, snap: dict, radarr, *, window_days: int, now: float | No
         raw = db.conn.execute("SELECT value FROM kv WHERE key = ?", (BASELINE_KEY,)).fetchone()
         if raw and now - json.loads(raw[0]).get("at", 0) < BASELINE_EVERY_S:
             return None
-        movies = [m for m in snap.get("radarr", []) if (m.get("has_file") or m.get("file_added")) and "pmm" in m.get("tags", [])]
+        resurfaced_tags = {"resurfaced", "resurfaced-past"}   # resurface R6.3: measured on their own
+        pmm = [m for m in snap.get("radarr", []) if (m.get("has_file") or m.get("file_added")) and "pmm" in m.get("tags", [])]
+        movies = [m for m in pmm if not resurfaced_tags & set(m.get("tags", []))]
         if not movies:
             return None
         r = watch_rate(movies, snap["plays"], radarr, db, window_days, now=now)
         value = json.dumps({"at": now, "group": "Kometa-added movies (pmm tag)", "window_days": window_days,
                             "resolved": r["resolved"], "converted": r["converted_in_window"],
-                            "rate_in_window_pct": r["rate_in_window_pct"]})
+                            "rate_in_window_pct": r["rate_in_window_pct"], "resurfaced_moved_out": len(pmm) - len(movies)})
         FeedbackStore(db).write_now(lambda c: c.execute(
             "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             (BASELINE_KEY, value)), busy_ms=2000)

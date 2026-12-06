@@ -87,6 +87,8 @@ class _G:
 
 def _pick_node(g: _G, rec: dict[str, Any], **data: Any) -> str:
     label = f"{rec['title']} ({rec['year']})" if rec.get("year") else rec["title"]
+    if rec.get("kind") == "resurfaced":                 # resurface R6.1
+        label += " · Already on Plex"
     return g.node(f"p:{rec['id']}", label, "pick", href=f"/picks/{rec['id']}", lane=rec["lane"], **data)
 
 
@@ -139,7 +141,7 @@ def _add_pick(g: _G, rec: dict[str, Any], seeds_cap: int) -> None:
 
 
 def _rec(db: DB, rec_id: int) -> dict[str, Any] | None:
-    r = db.conn.execute("SELECT id, run_id, lane, media_type, tmdb_id, title, year, status FROM recommendation"
+    r = db.conn.execute("SELECT id, run_id, lane, media_type, tmdb_id, title, year, status, kind FROM recommendation"
                         " WHERE id = ?", (rec_id,)).fetchone()
     return dict(r) if r else None
 
@@ -185,7 +187,7 @@ def week_graph(db: DB, run_id: int, focus: str | None = None) -> dict[str, Any] 
         return None
     g = _G(db)
     for rid in runs:
-        for r in db.conn.execute("SELECT id, run_id, lane, media_type, tmdb_id, title, year, status FROM recommendation"
+        for r in db.conn.execute("SELECT id, run_id, lane, media_type, tmdb_id, title, year, status, kind FROM recommendation"
                                  " WHERE run_id = ? ORDER BY lane, score DESC, id", (rid,)):
             _add_pick(g, dict(r), WEEK_SEEDS)
     return _trim(g, view="week", focus=focus, runs=_runs_meta(db, runs))

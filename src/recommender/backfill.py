@@ -188,8 +188,10 @@ def backfill_run(src: SourceDB, target, run_id: int, trigger: str, cfg: Config, 
     snap = src.load_snapshot(run_id)
     if json.loads(t_snap["body"]) != snap:
         raise BackfillError(f"run {run_id}: the target's snapshot differs from the backup's (different database?)")
-    s_recs = {(r[0], r[1]) for r in src.conn.execute("SELECT media_type, tmdb_id FROM recommendation WHERE run_id = ?", (run_id,))}
-    t_recs = {(r[0], r[1]) for r in target.conn.execute("SELECT media_type, tmdb_id FROM recommendation WHERE run_id = ?", (run_id,))}
+    s_recs = {(r[0], r[1]) for r in src.conn.execute(
+        "SELECT media_type, tmdb_id FROM recommendation WHERE run_id = ? AND kind = 'new'", (run_id,))}
+    t_recs = {(r[0], r[1]) for r in target.conn.execute(
+        "SELECT media_type, tmdb_id FROM recommendation WHERE run_id = ? AND kind = 'new'", (run_id,))}
     if s_recs != t_recs:
         raise BackfillError(f"run {run_id}: the target's picks differ from the backup's (different database?)")
 

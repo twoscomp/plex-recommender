@@ -61,7 +61,7 @@
   <thead><tr><th>Pick</th>{% for label, _ in d.picks[0].answers %}<th>{{ label }}</th>{% endfor %}</tr></thead>
   <tbody>
   {% for p in d.picks %}
-    <tr><td><a href="/picks/{{ p.rec_id }}">{{ p.title }}{% if p.year %} ({{ p.year }}){% endif %}</a></td>{% for _, n in p.answers %}<td>{{ n }}</td>{% endfor %}</tr>
+    <tr><td><a href="/picks/{{ p.rec_id }}">{{ p.title }}{% if p.year %} ({{ p.year }}){% endif %}</a>{% if p.resurfaced %} <span class="badge">Already on Plex</span>{% endif %}</td>{% for _, n in p.answers %}<td>{{ n }}</td>{% endfor %}</tr>
   {% endfor %}
   </tbody>
 </table>

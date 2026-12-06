@@ -511,6 +511,8 @@ def test_prompt_examples_and_source_sentences_pass_the_checks():
     variant = {"seed_recs": "lineage", "discover": "discover", "new_release": "new_release", "trending": "trending",
                "llm": "llm", "anticipated": "anticipated", "pin": "pin"}
     for key, words in SOURCE_WORDS.items():
+        if key == "resurface":                # the explainer never writes for resurfaced titles (resurface T14)
+            continue
         p = F(variant[key])
         fields = {"main": f"It is {words}.", "lineage": "{pick} {seed1_link}." if p["seeds"] else None}
         assert check.check_why(fields, p, NAMES) == [], key

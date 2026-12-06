@@ -74,6 +74,14 @@
 <ul class="feedback">{% for q in quiet_signals %}<li><strong>{{ q.viewer }}</strong>: {{ q.kind }} ({{ q.when }})</li>{% endfor %}</ul>
 {% endif %}
 
+<h2>Already on Plex</h2>
+{% if x.resurface is string %}<p>{{ show(x.resurface) }}</p>{% else %}
+<p>Resurfaced: it was already on Plex and nobody had started it, so the engine tagged it for the collection instead of downloading something.
+Source: {{ {"request": "a request", "pmm": "a Kometa list", "other": "added another way"}.get(x.resurface.source, x.resurface.source) }}{% if x.resurface.requested_by %} (requested by {{ x.resurface.requested_by|join(", ") }}){% endif %}
+· {{ x.resurface.days_on_server }} days on the server · Maintainerr at the pick: {{ x.resurface.maintainerr.replace("_", " ") }}
+· library {{ x.resurface.library }}{% if x.resurface.library_wanted != x.resurface.library %} (the rotation asked for {{ x.resurface.library_wanted }}){% endif %}{% if x.resurface.unmarked %} · since moved out ({{ x.resurface.unmarked.replace("_", " ") }}){% endif %}.</p>
+<p class="muted">No written explanation is generated for resurfaced titles yet.</p>{% endif %}
+
 <h2>Owner rules and feedback multipliers</h2>
 {% if x.rules is string %}<p>{{ show(x.rules) }}</p>{% else %}
 <ul>{% for r in x.rules %}<li>{{ r.kind|capitalize }}: {{ r.target }} (saved {{ r.created }}): {{ r.effect }}</li>{% endfor %}</ul>{% endif %}

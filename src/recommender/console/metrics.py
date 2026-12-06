@@ -69,13 +69,14 @@ def scoreboard_context(db: DB, *, now: float, window_days: int, disk_alert_tb: f
 
     no_slot = 0
     for r in db.conn.execute(
-            "SELECT rec.id, rec.lane, rec.media_type, rec.sources, rec.status, rec.added_at, rec.imported_at,"
+            "SELECT rec.id, rec.lane, rec.media_type, rec.sources, rec.status, rec.added_at, rec.imported_at, rec.kind,"
             " (SELECT c.slot FROM candidate c WHERE c.run_id = rec.run_id AND c.lane = rec.lane"
             "  AND c.media_type = rec.media_type AND c.tmdb_id = rec.tmdb_id) AS slot,"
             " EXISTS (SELECT 1 FROM candidate c WHERE c.run_id = rec.run_id AND c.lane = rec.lane"
             "  AND c.media_type = rec.media_type AND c.tmdb_id = rec.tmdb_id) AS has_lineage"
             " FROM recommendation rec"):
         status = r["status"]
+        resurfaced = r["kind"] == "resurfaced"
         if status == "converted":
             outcome, when = "converted", None
         elif status == "not_converted":
@@ -86,6 +87,11 @@ def scoreboard_context(db: DB, *, now: float, window_days: int, disk_alert_tb: f
             outcome, when = "pending", r["imported_at"] + window
         else:                                       # added, not imported yet: resolves 60 days after import
             outcome, when = "pending", None
+        if resurfaced:                              # resurface R6.2: their own rows, never in the engine's numbers
+            add("resurfaced", "Already on Plex (resurfaced)", outcome, when)
+            if r["media_type"] == "movie":
+                add("resurfaced", "Already on Plex: movies only", outcome, when)
+            continue
         add("overall", "All picks", outcome, when)
         add("library", LIBRARIES.get(r["lane"], r["lane"]), outcome, when)
         for src in _sources(r["sources"]):
@@ -99,7 +105,7 @@ def scoreboard_context(db: DB, *, now: float, window_days: int, disk_alert_tb: f
         elif not r["has_lineage"]:
             no_slot += 1
     rows = {k: _rate(v, now) for k, v in groups.items()}
-    order = ("overall", "library", "new_release", "new_release_tv", "source")
+    order = ("overall", "library", "new_release", "new_release_tv", "source", "resurfaced")
     table = [{"kind": k[0], "name": k[1], **v} for k, v in sorted(rows.items(), key=lambda kv: (order.index(kv[0][0]), kv[0][1]))]
     raw = db.conn.execute("SELECT value FROM kv WHERE key = ?", (BASELINE_KEY,)).fetchone()
     baseline = DESIGN_BASELINE
@@ -112,8 +118,28 @@ def scoreboard_context(db: DB, *, now: float, window_days: int, disk_alert_tb: f
     except (ValueError, TypeError):
         pass
     return {"rows": table, "baseline": baseline, "too_few": TOO_FEW, "window_days": window_days,
-            "no_slot": no_slot,
+            "no_slot": no_slot, "resurface_baseline": resurface_baseline_context(db, window_days),
             "disk": disk_context(db, disk_alert_tb, tag)}
+
+
+RESURFACE_BASELINE_KEY = "resurface_baseline_concurrent"
+
+
+def resurface_baseline_context(db: DB, window_days: int) -> dict[str, Any]:
+    """R-S2 (owner decision 2: the concurrent baseline only): titles that were eligible but not chosen, each
+    counted once at its first eligible live run, finished within the window by the conversion rules. Written
+    weekly by the engine (kv); "pending" until enough have had their full window."""
+    raw = db.conn.execute("SELECT value FROM kv WHERE key = ?", (RESURFACE_BASELINE_KEY,)).fetchone()
+    first = db.conn.execute("SELECT MIN(r.started_at) FROM resurface_candidate c JOIN run r ON r.id = c.run_id"
+                            " WHERE r.kind = 'run' AND r.run_trigger IN ('schedule', 'manual')").fetchone()[0]
+    readable_from = _day(first + window_days * 86400) if first else None
+    try:
+        m = json.loads(raw[0]) if raw else None
+    except ValueError:
+        m = None
+    if not isinstance(m, dict) or (m.get("resolved") or 0) < TOO_FEW:
+        return {"pending": True, "readable_from": readable_from, "resolved": (m or {}).get("resolved", 0)}
+    return {"pending": False, **m, "measured": _day(m["at"]) if m.get("at") else None}
 
 
 def disk_context(db: DB, alert_tb: float, tag: str = "recommended") -> dict[str, Any]:
