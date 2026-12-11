@@ -47,7 +47,7 @@ So the label and output cleaning stay necessary. The main risk is a confident, s
 | # | Measure | Target | Source / when |
 |---|---|---|---|
 | KD1 | Discuss answers flagged "Wrong?" | Measured. If more than 1 in 5 over the first 2 weeks, the owner reviews (options: tighter prompt, facts only, switch off) | Weekly, first 4 weeks |
-| KD2 | Titles the model names in its answer that weren't in its lookups (dropped, B4.3) | Measured; near 0 expected. A rising count means the model is naming titles from memory | Audit log, weekly |
+| KD2 | Ids the model lists in final_answer that weren't in its lookups (dropped, B4.3). Titles only written in a plain-text answer aren't counted | Measured; near 0 expected. A rising count means the model is naming titles from memory | Audit log, weekly |
 | KD3 | Off-topic replies to film/TV questions | Near 0: questions marked `off_topic` are only truly off-topic ones (owner spot-check of #ask-log) | #ask-log, first 2 weeks |
 | KD4 | Discuss answer time | Median ≤ 20 s with the desktop awake; the 3-minute no-answer rule unchanged | Audit log |
 | KD5 | Lookup rounds per discuss answer | Measured. Answers that hit the round limit (B3.7) are listed for the owner | Audit log |
@@ -159,7 +159,7 @@ General:
   - **Titles it's about** are drawn as **cards** above the paragraph: title (year), Movie or Show, status on the server with the request controls as today, TMDB's overview (about 300 characters, "From TMDB"), release date, runtime or seasons, genres, certification, director/creator and top 3 cast.
   - **Mentions** are drawn as ordinary rows below the paragraph, under "Mentioned", with status and controls.
 - **B4.2** If the answer is about no title (a general question), there are no cards. The paragraph alone is the answer, under the label.
-- **B4.3** **Only looked-up titles.** An id appears as a card or row only if it came back from one of this answer's lookups. Other ids are dropped and counted (KD2), never shown. The paragraph's text is never scanned for titles, and only cards and mentions can be requested (A3.8).
+- **B4.3** **Only looked-up titles.** An id appears as a card or row only if it came back from one of this answer's lookups. Other ids are dropped and counted (KD2), never shown. The paragraph's text is never scanned for new titles. One exception, added at T11: when the final answer lists no ids at all, the paragraph is matched against the titles this answer's lookups returned, and only those can become mention rows. That needs an exact title as written, not an ordinary word, and no contradicting year. The live check that prompted it: a person question answered in plain text showed no rows. Only cards and mentions can be requested (A3.8).
 - **B4.4** **Facts on the cards are drawn by code** from TMDB, never from the model's text.
 - **B4.5** **One message** (A4.1): at most 3 cards and 5 mentions, 10 titles in all. The paragraph fits Discord's limits (the plan sets the budget).
 - **B4.6** If the title is new or unreleased (A3.6), its card says so.

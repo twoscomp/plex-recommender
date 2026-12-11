@@ -294,3 +294,83 @@ def test_name_allow_list_is_tmdb_text_only(tmp_path):
 def test_dropped_closing_bar_before_a_later_spoiler():
     p = clean_paragraph("The end: ||hero dies. Sam cries||. Later ||villain wins|| too.", ["Sam"])
     assert "villain" not in p and "hero dies" not in p and p.count("||") % 2 == 0
+
+
+# --- live check T11: person questions -----------------------------------------------------------------------------
+def test_person_credits_all_roles_and_no_self_appearances():
+    cat = catalog()
+    cat["person"][0]["cast"].append({"id": 7002, "media_type": "movie", "title": "Talk Night", "release_date": "2020-01-01",
+                                     "popularity": 99.0, "character": "Self - Guest"})
+    r = Resolver(FakeTmdb(cat).client(), today=lambda: A.dt.date(2026, 12, 10))
+    got = {t.tmdb_id: role for t, role in r.person_credits(3001)}
+    assert got[7001] == "Director, Writer" and got[8001] == "as Narrator" and 7002 not in got
+
+
+def test_named_in_recovers_looked_up_titles_only():
+    from recommender.ask.resolve import Title
+    seen = {("movie", 1): Title("movie", 1, "Dune", 2021, None), ("movie", 2): Title("movie", 2, "Dune: Part Two", 2024, None),
+            ("movie", 3): Title("movie", 3, "Enemy", 2013, None), ("movie", 4): Title("movie", 4, "Sicario", 2015, None),
+            ("movie", 5): Title("movie", 5, "Sicario", 1994, None)}
+    p = "He made Dune: Part Two (2024) and Sicario (2015), and fought an enemy."
+    assert D.named_in(p, seen) == [("movie", 2), ("movie", 4)]           # not Dune, not "enemy", the 2015 Sicario
+    assert D.named_in("Sicario is tense.", seen) == []                    # two Sicarios, no year: neither
+
+
+def test_plain_text_answer_gets_mention_rows(tmp_path):
+    bodies = [chat(PARSE), turn(None, [call("search", query="Broken Eyes")]),
+              turn("Broken Eyes (2024) is a sharp documentary.", [])]
+    d, _, _ = deps(tmp_path, bodies)
+    ans = ask(Q, d)
+    assert [r.tmdb_id for r in ans.rows] == [1268062] and ans.rows[0].source == "mention"
+
+
+def _seen(*ts):
+    from recommender.ask.resolve import Title
+    return {(mt, i): Title(mt, i, name, y, None) for mt, i, name, y in ts}
+
+
+def test_named_in_short_and_sentence_opening_titles_need_a_year():
+    seen = _seen(("movie", 1, "It", 2017), ("movie", 2, "Heat", 1995), ("movie", 3, "Enemy", 2013))
+    assert D.named_in("It is a long film. Heat is better. Enemy fire too.", seen) == []
+    assert D.named_in("He loved It (2017) and Heat, 1995, and then Enemy.", seen) == [("movie", 1), ("movie", 2), ("movie", 3)]
+
+
+def test_named_in_year_must_agree_and_later_occurrence_counts():
+    seen = _seen(("movie", 1, "Dune", 1984), ("movie", 4, "Sicario", 2015), ("movie", 5, "Sicario", 1994))
+    assert D.named_in("Villeneuve's Dune (2021) is great.", seen) == []           # only the 1984 one was looked up
+    assert D.named_in("Then Sicario mattered; see Sicario (2015).", seen) == [("movie", 4)]
+    assert D.named_in("He shot Sicario in 2015.", seen) == []                    # a year, but not right after
+
+
+def test_named_in_special_characters_case_and_cap():
+    seen = _seen(("movie", 1, "Mission: Impossible", 1996), ("movie", 2, "Airplane!", 1980),
+                 ("movie", 3, "(500) Days of Summer", 2009), ("movie", 4, "Arrival", 2016),
+                 ("movie", 5, "Prisoners", 2013), ("movie", 6, "Incendies", 2010), ("movie", 7, "Polytechnique", 2009))
+    p = ("Try Polytechnique, Incendies, Prisoners, Arrival, (500) Days of Summer, Airplane! and "
+         "Mission: Impossible, but not prisoners of war.")
+    assert D.named_in(p, seen) == [("movie", 7), ("movie", 6), ("movie", 5), ("movie", 4), ("movie", 3)]
+    assert D.named_in("the arrival of spring", seen) == []
+
+
+def test_no_fallback_when_the_model_listed_ids(tmp_path):
+    bodies = [chat(PARSE), turn(None, [call("search", query="Broken Eyes")]),
+              turn(None, [final(answer="Broken Eyes (2024) and Broken Eyes (2023) differ.", about=(("movie", 99999),))])]
+    d, _, _ = deps(tmp_path, bodies)
+    ans = ask(Q, d)
+    assert ans.rows == [] and ans.dropped == ["movie:99999"]                    # bad ids stay dropped, no recovery
+
+
+def test_person_roles_key_jobs_first_and_self_kept_out():
+    cat = catalog()
+    cat["person"][0]["crew"] = [{"id": 7001, "media_type": "movie", "title": "Paper Lanterns", "release_date": "2019-04-12",
+                                 "popularity": 9.0, "job": j} for j in ("Producer", "Executive Producer", "Story", "Editor",
+                                                                        "Director")]
+    cat["person"][0]["cast"] = [{"id": 7001, "media_type": "movie", "title": "Paper Lanterns", "release_date": "2019-04-12",
+                                 "popularity": 9.0, "character": "Himself"},
+                                {"id": 8001, "media_type": "tv", "name": "Harbour Watch", "first_air_date": "2021-03-01",
+                                 "popularity": 7.0, "character": ""},
+                                {"id": 7002, "media_type": "movie", "title": "Talk", "release_date": "2020-01-01",
+                                 "popularity": 5.0, "character": "Herself"}]
+    r = Resolver(FakeTmdb(cat).client(), today=lambda: A.dt.date(2026, 12, 10))
+    got = {t.tmdb_id: role for t, role in r.person_credits(3001)}
+    assert got[7001] == "Director, Producer, Executive Producer, Story" and got[8001] == "acting" and 7002 not in got

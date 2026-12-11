@@ -62,7 +62,7 @@ CATALOG = {
     "person": [
         {"id": 3001, "name": "Rhea Director", "known_for_department": "Directing",
          "cast": [{"id": 8001, "media_type": "tv", "name": "Harbour Watch", "first_air_date": "2021-03-01",
-                   "popularity": 7.0, "character": "Herself"}],
+                   "popularity": 7.0, "character": "Narrator"}],
          "crew": [{"id": 7001, "media_type": "movie", "title": "Paper Lanterns", "release_date": "2019-04-12",
                    "popularity": 9.0, "job": "Director"},
                   {"id": 7001, "media_type": "movie", "title": "Paper Lanterns", "release_date": "2019-04-12",

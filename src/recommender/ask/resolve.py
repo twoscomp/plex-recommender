@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import re
 import threading
 import time
 import unicodedata
@@ -38,6 +39,9 @@ from ..ids import norm_title
 MAX_LOOKUP = 5
 PARALLEL = 6
 OVERVIEW_CHARS = 600
+
+
+_KEY_JOBS = ("Director", "Creator", "Writer", "Screenplay", "Novel")
 
 
 class Unavailable(RuntimeError):
@@ -318,11 +322,14 @@ class Resolver:
         return out[:limit]
 
     def person_credits(self, person_id: int, limit: int = 15) -> list[tuple[Title, str]]:
-        """A person's best-known credits: (title, role) pairs, the most popular first, one per title (acting roles
-        and crew jobs both count), adult entries dropped."""
+        """A person's best-known credits: (title, roles) pairs, the most popular first, one per title with all its
+        roles ("Director, Writer", "as Paul Atreides"; crew jobs first), adult entries and appearances as themselves
+        (talk shows, making-ofs) dropped. Live check: one role per title let the model call a producer credit
+        "directed"."""
         body = self._get(f"/person/{int(person_id)}/combined_credits") or {}
         best: dict[tuple[str, int], tuple[float, Title, str]] = {}
-        for part, role_key in (("cast", "character"), ("crew", "job")):
+        roles: dict[tuple[str, int], list[str]] = {}
+        for part, role_key in (("crew", "job"), ("cast", "character")):
             for r in body.get(part) or []:
                 if not isinstance(r, dict) or not r.get("id") or r.get("adult"):
                     continue
@@ -332,12 +339,21 @@ class Resolver:
                 pop = r.get("popularity")
                 p = float(pop) if isinstance(pop, (int, float)) and not isinstance(pop, bool) and math.isfinite(pop) else 0.0
                 t = _title(r, mt)
-                role = r.get(role_key) if isinstance(r.get(role_key), str) else ""
+                role = r.get(role_key).strip() if isinstance(r.get(role_key), str) else ""
+                if part == "cast":
+                    if re.search(r"\b(him|her|them)?self\b", role, re.I):
+                        continue                          # an appearance as themselves, not a credit
+                    role = f"as {role}" if role else "acting"
                 key = (mt, t.tmdb_id)
+                if role and role not in roles.setdefault(key, []):
+                    roles[key].append(role)
                 if key not in best or p > best[key][0]:
-                    best[key] = (p, t, role)
+                    best[key] = (p, t, "")
         ranked = sorted(best.values(), key=lambda b: (-b[0], _release_key(b[1])))
-        return [(t, role) for _, t, role in ranked[:limit]]
+        def first(r: str) -> int:                       # the jobs a "what did they make" answer needs, first
+            return next((i for i, k in enumerate(_KEY_JOBS) if r == k), len(_KEY_JOBS))
+        return [(t, ", ".join(sorted(roles.get((t.media_type, t.tmdb_id), []), key=first)[:4]))
+                for _, t, _ in ranked[:limit]]
 
     # --- targets and collections ------------------------------------------------------------------------
     def target_facts(self, t: Title) -> Target | None:

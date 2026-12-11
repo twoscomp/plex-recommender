@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -112,6 +113,41 @@ def _ids(v: Any, limit: int) -> list[tuple[str, int]]:
     return out
 
 
+_YEAR_AFTER = re.compile(r"\s*[(,]?\s*((?:18|19|20)\d\d)\b")
+
+
+def named_in(paragraph: str, seen: dict[tuple[str, int], Title]) -> list[tuple[str, int]]:
+    """Looked-up titles the paragraph names, in the paragraph's order, for an answer that listed no ids (B4.3 as
+    amended at T11: a backstop; ids still come only from lookups). A name counts where it's written as the title
+    (case and word edges, so "Enemy" isn't "an enemy"), not inside a longer looked-up title ("Dune" in "Dune: Part
+    Two"), and not contradicted by a year written right after it. Short one-word titles ("It", "Up", "Heat") and
+    one-word titles opening a sentence count only with their year right after. When several looked-up titles share
+    the name, only the one whose year follows."""
+    by_name: dict[str, list[Title]] = {}
+    for t in seen.values():
+        if len(t.title) >= 2:
+            by_name.setdefault(t.title, []).append(t)
+    spans = {n: [m.span() for m in re.finditer(rf"(?<!\w){re.escape(n)}(?!\w)", paragraph)] for n in by_name}
+    every = [(a, b) for ss in spans.values() for a, b in ss]
+    found: list[tuple[int, tuple[str, int]]] = []
+    for name, ts in by_name.items():
+        one_word = len(name.split()) == 1
+        for start, end in spans[name]:
+            if any(a2 <= start and end <= b2 and b2 - a2 > end - start for a2, b2 in every):
+                continue                                  # part of a longer title
+            m = _YEAR_AFTER.match(paragraph, end)
+            year = int(m.group(1)) if m else None
+            opens = not paragraph[:start].strip() or paragraph[:start].rstrip()[-1] in ".!?…\"'“‘("
+            if year is None and one_word and (len(name) < 5 or opens):
+                continue                                  # "It is…", "Heat": too likely an ordinary word
+            pick = [t for t in ts if t.year == year] if year is not None else ts
+            if len(pick) != 1:
+                continue                                  # wrong year, or same-named titles without a year
+            found.append((start, (pick[0].media_type, pick[0].tmdb_id)))
+            break
+    return [k for _, k in sorted(found)][:MAX_MENTIONS]
+
+
 def loop(question: str, asker: Asker, deps: Any, deadline: float, meter: Any) -> Discussed:
     model = deps.model
     box = ToolBox(deps.resolver, _status_of(deps), _viewing(deps, asker))
@@ -162,6 +198,8 @@ def loop(question: str, asker: Asker, deps: Any, deadline: float, meter: Any) ->
     if paragraph is None:
         return done("bad_answer")
     about_ids, mention_ids = _ids(final.get("about"), MAX_ABOUT), _ids(final.get("mentions"), MAX_MENTIONS)
+    if not about_ids and not mention_ids:
+        mention_ids = named_in(paragraph, box.seen)    # it named titles but listed no ids (plain text, live check)
     dropped: list[str] = []
     about: list[Facts] = []
     mentions: list[Title] = []

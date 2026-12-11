@@ -75,3 +75,26 @@ Tests: `tests/test_discuss_review.py` (23), full suite 3897 passed, 1 xfailed.
   - With `FORCE_S = 30`, a slow parse leaves round 1 already wrapped up, with no lookups. Watch the "forced to wrap up" rows with 0 lookups in the first weeks (T11 follow-up).
   - config.example.yaml now says to keep `ask.timeout_s` well above 32.
 - Final suite: see tasks.md T10.
+
+## T11 live-check follow-up (quick Sonnet review, 2026-12-10)
+Live check: "what else has Denis Villeneuve directed?" took 7 rounds and 16 lookups, because the model searched each credit by name. It answered in plain text with no ids, so no rows were drawn, and it called a non-directing credit "directed". The fix:
+- person credits carry every role per title, key jobs first, with self-appearances dropped;
+- the prompt answers person questions from those credits and always ends with final_answer;
+- `discuss.named_in` recovers mention rows from looked-up titles the paragraph names, when no ids were listed.
+
+Spec B4.3 and KD2 are amended to match.
+
+Review (Sonnet): CHANGES REQUESTED.
+- [major] B4.3 contradicted the code. **Fixed:** spec amended.
+- [major] Common-word titles ("It") matched at sentence starts. **Fixed:** one-word titles under 5 characters, or opening a sentence, need their year right after.
+- [minor] A year written after a single looked-up title wasn't checked. **Fixed:** a contradicting year skips it.
+- [minor] Only the first occurrence was year-checked. **Fixed:** each occurrence is tried.
+- [minor] Roles were cut to 4 in TMDB's order, which could drop Director. **Fixed:** key jobs come first.
+- [minor] KD2 no longer counts titles from memory in plain-text answers. **Noted** in KD2.
+- [minor] The "Self" filter drops any role containing the word. **Accepted.**
+- Missing tests: added to the end of tests/test_discuss_review.py.
+
+Live after the fix:
+- Villeneuve and Gerwig each come back with 3 cards and 5 mentions, roles read correctly, in 2–5 rounds.
+- The other four checks are unchanged.
+- The wrap-up works on Qwen4. The Haiku `fallback-test` model isn't allowed for the bot's key (403); tool calls through the fallback were verified earlier.

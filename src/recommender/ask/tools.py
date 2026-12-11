@@ -214,7 +214,7 @@ class ToolBox:
         for t, role in self.resolver.person_credits(top["id"]):
             self._see(t)
             credits.append({"type": t.media_type, "id": t.tmdb_id, "title": t.title, "year": t.year,
-                            "role": _cut(role, 60)})
+                            "role": _cut(role, 80)})
         return {"person": top["name"], "known_for": top["known_for"], "credits": credits,
                 "others_with_similar_names": [p["name"] for p in people[1:]]}
 

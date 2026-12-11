@@ -93,7 +93,7 @@ Standing rules:
 
 ## Phase D: ship
 
-Review: PASS on re-check 2 (review.md). Full suite after fixes: 3903 passed, 1 xfailed (baseline 3726).
+Review: PASS on re-check 2 (review.md); T11 live-check follow-up reviewed (Sonnet) and fixed. Baseline 3726.
 
 - [ ] **T11 [OPS]: Live checks and deploy** (plan §4 live steps, §5 checklist)
   1. Wrap-up check on Qwen4 and on the Haiku fallback (`fallback-test`): the model answers after the wrap-up message.
