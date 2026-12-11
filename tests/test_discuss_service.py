@@ -36,7 +36,7 @@ def test_service_finishes_discuss(tmp_path):
     rows = [dict(r) for r in db.conn.execute("SELECT source, tmdb_id FROM ask_title WHERE ask_id = ?", (a["id"],))]
     assert rows == [{"source": "card", "tmdb_id": 1268062}]
     t = "\n".join(c.content for c in it.edits[-1].walk_children() if hasattr(c, "content"))
-    assert texts.DISCUSS_LABEL in t and "From TMDB:" in t
+    assert "AI model" not in t and "TMDB" not in t
 
 
 def test_routed_open_capture_recorded_as_discuss(tmp_path):
@@ -59,7 +59,7 @@ def test_share_discuss_posts_cards_and_paragraph(tmp_path):
     share(svc, asks(db)[-1]["id"], ch)
     assert len(ch.sent) == 1
     t = "\n".join(c.content for c in ch.sent[0].walk_children() if hasattr(c, "content"))
-    assert "**Broken Eyes (2024)** · Movie" in t and texts.DISCUSS_LABEL in t and "78-minute documentary" in t
+    assert "**Broken Eyes (2024)** · Movie" in t and "78-minute documentary" in t
 
 
 def test_share_refused_when_paragraph_used_viewing(tmp_path):

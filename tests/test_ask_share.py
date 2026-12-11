@@ -66,8 +66,8 @@ def test_shared_copy_holds_only_public_parts(tmp_path):
     assert it.followed[-1] == "Shared." and len(ch.sent) == 1
     t = text_of(ch.sent[0])
     assert "shared an answer from `/ask`" in t and "what do I need to watch before Reckoning?" in t
-    assert "Catching up for **Skyfall Guardians: Reckoning (2026)**" in t and texts.MODEL_LABEL in t
-    assert "Not on Plex" in t and "TMDB collection" in t
+    assert "Catching up for **Skyfall Guardians: Reckoning (2026)**" in t and "AI model" not in t
+    assert "Not on Plex" in t and "**Collection**" in t
     for private in ("Seerr quota", "Request as", "Viewer One", "season", "Watch on Plex", "@everyone"):
         assert private not in t.replace("@​everyone", "x"), private
     assert not [c for c in ch.sent[0].walk_children() if isinstance(c, (discord.ui.Button, discord.ui.Select))]

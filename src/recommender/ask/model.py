@@ -146,8 +146,8 @@ def clean_note(note: Any, names: Iterable[str]) -> str | None:
     return s
 
 
-PARAGRAPH_WORDS = 140                 # B3.1 asks for about 120; a little slack before the cut
-PARAGRAPH_CHARS = 1000
+PARAGRAPH_WORDS = 400                 # B3.1 (2026-12-10): up to about 350; a little slack before the cut
+PARAGRAPH_CHARS = 2400                # with the cards, still under Discord's 4,000 per message
 _SENTENCE_END = re.compile(r"[.!?…][\"'”’)]*(?=\s|$)")
 _HEADING = re.compile(r"^[ \t]{0,3}(#{1,6}|>+|[-*•][ \t])[ \t]*", re.M)
 _MARKS = re.compile(r"\*+|~~|`+|(?<!\w)_+|_+(?!\w)")    # emphasis, strike, code; "_" only at word edges

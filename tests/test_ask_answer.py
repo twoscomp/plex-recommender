@@ -117,7 +117,7 @@ SUGGEST = {"titles": [{"title": "Quiet Orbit", "year": 2017, "type": "movie", "n
 def test_collection_group_first_dedup(tmp_path):
     d, rec, _ = deps(tmp_path, answers=[LIST_PARSE, SUGGEST])
     ans = run("what do I need to watch before Skyfall Guardians: Reckoning?", d)
-    assert ans.kind == "list" and ans.groups[0][0] == "TMDB collection: The Skyfall Guardians Collection"
+    assert ans.kind == "list" and ans.groups[0][0] == "The Skyfall Guardians Collection"
     assert [r.tmdb_id for r in ans.groups[0][1]] == [9010, 9011, 9012]          # before the target, release order
     model_ids = [r.tmdb_id for r in ans.groups[1][1]]
     assert 9012 not in model_ids and model_ids == [9050, 8002]                  # Endtide shown once (collection)
@@ -491,7 +491,7 @@ def test_franchise_only_list(tmp_path):
     d, _, _ = deps(tmp_path, answers=[parse, {"titles": []}])
     ans = run("show me the Skyfall Guardians films", d)
     assert ans.kind == "list" and ans.header is None and ans.target_key is None
-    assert ans.groups and ans.groups[0][0].startswith("TMDB collection:")
+    assert ans.groups and ans.groups[0][0].endswith("Collection")
     ids = [r.tmdb_id for r in ans.groups[0][1]]
     assert 9010 in ids and 9011 in ids and 9012 in ids                          # whole franchise, no target to cut at
     assert texts.NEW_TITLE not in ans.lines

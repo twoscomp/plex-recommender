@@ -201,11 +201,11 @@ def test_paragraph_strips_links_mentions(tmp_path):
     assert "http" not in p and "<@" not in p and "evil" not in p and "here" in p
 
 
-def test_paragraph_cut_140_words(tmp_path):
-    long = " ".join(["Word"] * 300) + "."
+def test_paragraph_cut_400_words(tmp_path):
+    long = " ".join(["Word"] * 600) + "."
     d, _, _ = deps(tmp_path, HAPPY[:3] + [turn(None, [final(answer=long)])])
     p = ask(Q, d).paragraph
-    assert len(p.split()) <= 140 and len(p) <= 1001
+    assert len(p.split()) <= 400 and len(p) <= 2401
 
 
 def test_discuss_switch_off_is_offtopic(tmp_path):

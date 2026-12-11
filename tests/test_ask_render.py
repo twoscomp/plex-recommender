@@ -34,7 +34,7 @@ def mockup_answer():
              row(986056, "Thunderbolts*", 2025, "model", status="available", note="sets up the newest team in the lineup")]
     a = Answer("list", header=Header(Title("movie", 1003596, "Avengers: Doomsday", 2026, "2026-12-16"), "Post Production",
                                      True, row=target),
-               groups=[("TMDB collection: The Avengers Collection", coll), ("Model's suggestion", model)],
+               groups=[("The Avengers Collection", coll), ("Suggestions", model)],
                rows=[target] + coll + model, dropped=["Made Up"], controls=True, model_label=True,
                lines=[texts.NEW_TITLE, texts.DROPPED[1], "Your Seerr quota: 5 of 7 movies and 3 of 7 seasons left in the last 7 days."])
     return a
@@ -56,8 +56,8 @@ def test_mockup_shape():
     v = R.answer_view(mockup_answer(), 42, TODAY)
     t = "\n".join(texts_of(v))
     assert t.startswith("Catching up for **Avengers: Doomsday (2026)** · out 16 Dec 2026 · Not on Plex · 1 movie")
-    assert texts.MODEL_LABEL in t and texts.NEW_TITLE in t
-    assert "**TMDB collection: The Avengers Collection**" in t and "**Model's suggestion**" in t
+    assert "AI model" not in t and texts.NEW_TITLE in t
+    assert "**The Avengers Collection**" in t and "**Suggestions**" in t
     assert "**The Avengers (2012)** · Movie · On Plex · [Watch on Plex](" in t
     assert "Requested: on its way" in t
     assert "“introduces the Fantastic Four before they join the Avengers”" in t
@@ -70,7 +70,7 @@ def test_mockup_shape():
 def test_layout_fits_discord_limits():
     many = [row(i, "Long " * 30 + "*_@" * 20, 2000 + i % 20, "model", note="note " * 40, requestable=True)
             for i in range(1, 40)]
-    a = Answer("recommend", groups=[("Model's suggestion", many)], rows=many, controls=True, model_label=True,
+    a = Answer("recommend", groups=[("Suggestions", many)], rows=many, controls=True, model_label=True,
                lines=["x" * 300])
     v = R.answer_view(a, 123456789, TODAY)
     assert R.component_count(v) <= R.MAX_COMPONENTS
@@ -83,11 +83,10 @@ def test_layout_fits_discord_limits():
         assert cid is None or len(cid) <= 100
 
 
-def test_label_whenever_model_titles():
-    a = mockup_answer()
-    assert texts.MODEL_LABEL in "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
-    a.model_label = False
-    assert texts.MODEL_LABEL not in "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
+def test_no_provenance_label():
+    """2026-12-10: answers no longer say which parts are TMDB's and which the model's."""
+    t = "\n".join(texts_of(R.answer_view(mockup_answer(), 1, TODAY)))
+    assert "AI model" not in t and "TMDB" not in t and "Model's" not in t
 
 
 def test_source_label_per_row():
@@ -96,7 +95,7 @@ def test_source_label_per_row():
     rec = mockup_answer()
     rec.kind = "recommend"
     t2 = "\n".join(texts_of(R.answer_view(rec, 1, TODAY)))
-    assert "Thunderbolts\\* (2025)** · Movie · On Plex · Model's pick" in t2   # mixed sources: per-row labels
+    assert "Thunderbolts\\* (2025)** · Movie · On Plex" in t2 and "Model's pick" not in t2   # only history is labelled
     h = row(5, "Quiet Orbit", 2017, "history", status="available")
     assert "From your viewing" in R.row_line(h)
 
@@ -111,7 +110,7 @@ def test_plus_n_more():
 
 def test_mentions_escaped_budgeted():
     nasty = row(7, "@everyone **bold** _x_ " * 30, 2001, "model", note="<@123> @here " * 5)
-    a = Answer("recommend", groups=[("Model's suggestion", [nasty])], rows=[nasty], model_label=True)
+    a = Answer("recommend", groups=[("Suggestions", [nasty])], rows=[nasty], model_label=True)
     t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
     assert "@everyone" not in t.replace("@​everyone", "") and "@here" not in t.replace("@​here", "")
     assert "\\*\\*bold\\*\\*" in t
@@ -120,7 +119,7 @@ def test_mentions_escaped_budgeted():
 
 def test_only_bot_built_links():
     evil = row(8, "[click](https://evil.example)", 2001, "model", note="https://evil.example see")
-    a = Answer("recommend", groups=[("Model's suggestion", [evil])], rows=[evil], model_label=True)
+    a = Answer("recommend", groups=[("Suggestions", [evil])], rows=[evil], model_label=True)
     t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
     links = re.findall(r"(?<!\\)\[[^\]]*\]\(([^)]+)\)", t)
     assert links == []                                         # the title's markdown link is escaped
@@ -218,7 +217,7 @@ def test_safe_cut_escaping_that_doubles_length():
 
 def test_titles_of_escape_characters_stay_in_budget():
     rows = [row(i, "*_~`|>" * 40, 2000, "model", note="*_~`" * 80, requestable=True) for i in range(1, 30)]
-    a = Answer("recommend", groups=[("Model's suggestion", rows)], rows=rows, controls=True, model_label=True)
+    a = Answer("recommend", groups=[("Suggestions", rows)], rows=rows, controls=True, model_label=True)
     v = R.answer_view(a, 1, TODAY)
     _within_budget(v)
     assert R.component_count(v) <= R.MAX_COMPONENTS
@@ -226,7 +225,7 @@ def test_titles_of_escape_characters_stay_in_budget():
 
 def test_row_that_alone_exceeds_a_budget_still_fits():
     big = row(1, "x" * 5000, 2001, "model", note="y" * 5000, requestable=True)
-    a = Answer("recommend", groups=[("Model's suggestion", [big])], rows=[big], controls=True, model_label=True)
+    a = Answer("recommend", groups=[("Suggestions", [big])], rows=[big], controls=True, model_label=True)
     v = R.answer_view(a, 1, TODAY)
     _within_budget(v)
     assert len(R.row_line(big)) < 600
@@ -234,13 +233,13 @@ def test_row_that_alone_exceeds_a_budget_still_fits():
 
 def test_overlong_lines_stay_within_budget():
     r = row(1, "Quiet Orbit", 2017, "model", requestable=True)
-    a = Answer("recommend", groups=[("Model's suggestion", [r])], rows=[r], controls=True, lines=["z" * 6000])
+    a = Answer("recommend", groups=[("Suggestions", [r])], rows=[r], controls=True, lines=["z" * 6000])
     _within_budget(R.answer_view(a, 1, TODAY))
 
 
 def test_many_rows_are_cut_with_plus_n_more_and_options_follow():
     rows = [row(i, f"Title number {i} " + "w" * 60, 2000, "model", note="n" * 110, requestable=True) for i in range(1, 60)]
-    a = Answer("recommend", groups=[("Model's suggestion", rows)], rows=rows, controls=True, model_label=True)
+    a = Answer("recommend", groups=[("Suggestions", rows)], rows=rows, controls=True, model_label=True)
     v = R.answer_view(a, 1, TODAY)
     _within_budget(v)
     t = "\n".join(texts_of(v))
@@ -416,8 +415,8 @@ def test_fixed_text_with_overlong_lines_is_capped():
 def test_answer_order_matches_the_mockup():
     v = R.answer_view(mockup_answer(), 1, TODAY)
     t = "\n".join(texts_of(v))
-    order = [t.index(x) for x in ("Catching up for", texts.NEW_TITLE, texts.MODEL_LABEL, "**TMDB collection",
-                                  "**Model's suggestion**", texts.DROPPED[1], "Your Seerr quota")]
+    order = [t.index(x) for x in ("Catching up for", texts.NEW_TITLE, "**The Avengers Collection",
+                                  "**Suggestions**", texts.DROPPED[1], "Your Seerr quota")]
     assert order == sorted(order)
     kinds = [type(c).__name__ for c in v.children]
     assert kinds[-2:] == ["ActionRow", "ActionRow"] and selects_of(v) and buttons_of(v)[-1].label == "Wrong?"
@@ -427,19 +426,19 @@ def test_seerr_down_and_not_personalised_lines_on_top():
     a = mockup_answer()
     a.lines = [texts.SEERR_DOWN, texts.NOT_PERSONALISED["unlinked"], texts.LINK_HINT]
     t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
-    assert t.index(texts.SEERR_DOWN) < t.index("**TMDB collection") < t.index(texts.LINK_HINT)
-    assert t.index(texts.NOT_PERSONALISED["unlinked"]) < t.index("**TMDB collection")
+    assert t.index(texts.SEERR_DOWN) < t.index("**The Avengers Collection") < t.index(texts.LINK_HINT)
+    assert t.index(texts.NOT_PERSONALISED["unlinked"]) < t.index("**The Avengers Collection")
 
 
 def test_select_only_offers_drawn_titles_after_budget_cuts():
     many = [row(i, f"Title {i} " + "x" * 80, 2000, "model", note="n " * 40, requestable=True) for i in range(1, 40)]
-    a = Answer("recommend", groups=[("Model's suggestion", many)], rows=many, controls=True, model_label=True)
+    a = Answer("recommend", groups=[("Suggestions", many)], rows=many, controls=True, model_label=True)
     v = R.answer_view(a, 1, TODAY)
     t = "\n".join(texts_of(v))
     opts = selects_of(v)[0].options
     drawn = [r for r in many if f"Title {r.tmdb_id} " in t]
     assert len(drawn) < len(many)                                       # something was cut
-    assert {o.value for o in opts} == {f"m{r.tmdb_id}" for r in drawn}
+    assert {o.value for o in opts} == {f"m{r.tmdb_id}" for r in drawn[:R.SELECT_MAX]}
     assert f"+{len(many) - len(drawn)} more" in t
 
 
@@ -453,7 +452,7 @@ def test_target_once_in_header_and_in_select():
 def test_no_clickable_links_from_outside_text():
     url = "https://evil.example/x"
     r_ = row(9, f"Film {url}", 2001, "model", note=f"see <{url}>")
-    a = Answer("list", groups=[(f"TMDB collection: {url}", [r_])], rows=[r_], model_label=True)
+    a = Answer("list", groups=[(f"Collection: {url}", [r_])], rows=[r_], model_label=True)
     t = "\n".join(texts_of(R.answer_view(a, 1, TODAY)))
     assert "https://" not in t
     nf = R.answer_view(Answer("not_found", text=texts.NOT_FOUND.format(title=url), wrong=False), 1, TODAY)

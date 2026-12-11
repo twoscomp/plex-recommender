@@ -98,9 +98,9 @@ def test_viewer_name_in_its_own_paragraph():
 
 # --- the paragraph's budget is its escaped length ----------------------------------------------------------------
 def test_long_paragraph_with_trailing_spoiler_stays_hidden():
-    body = ("Abc_de-fgh " * 85).strip() + ". ||the narrator was dead all along, revealed at the end||."
+    body = ("a_b_c_d_e_f_g " * 160).strip() + ". ||the narrator was dead all along, revealed at the end||."
     p = clean_paragraph(body, [])
-    assert p.endswith("||.") and len(texts.DISCUSS_LABEL) + len(render.safe_paragraph(p)) > render.PARAGRAPH_MAX
+    assert p.endswith("||.") and len(render.safe_paragraph(p)) > render.PARAGRAPH_MAX
     for block, n in ((render.paragraph_block(p), render.PARAGRAPH_MAX), (render.paragraph_block(p, 400), 400)):
         assert len(block) <= n and "narrator" not in block and block.endswith("…")
         assert block.count("||") % 2 == 0                         # the cut spoiler went from its bars on
@@ -111,7 +111,7 @@ def test_paragraph_block_fits_in_answer_and_share():
     ans = A.Answer("discuss", paragraph=p, rounds=1, lookups=0)
     t = "\n".join(c.content for c in render.answer_view(ans, 0, A.dt.date(2026, 12, 10)).walk_children()
                   if hasattr(c, "content"))
-    block = t[t.index("-# " + texts.DISCUSS_LABEL):]
+    block = t[t.index("Escapes"):]
     assert len(block.split("\n\n-# ")[0]) <= render.PARAGRAPH_MAX
     s = "\n".join(c.content for c in render.share_view("V", "q", [], kind="discuss", paragraph=p).walk_children()
                   if hasattr(c, "content"))
@@ -256,7 +256,7 @@ def test_person_credits_top_15_by_popularity(tmp_path):
 
 # --- re-check: spoilers cut before render, the lookup budget, the allow list -------------------------------------
 def test_word_limit_cut_through_spoiler_drops_it():
-    p = clean_paragraph(" ".join(["word"] * 130) + " and then ||the killer turns out to be the butler who did it||.", [])
+    p = clean_paragraph(" ".join(["word"] * 390) + " and then ||the killer turns out to be the butler who did it||.", [])
     assert "killer" not in p and "butler" not in p and "||" not in p and p.endswith("…")
 
 
@@ -374,3 +374,19 @@ def test_person_roles_key_jobs_first_and_self_kept_out():
     r = Resolver(FakeTmdb(cat).client(), today=lambda: A.dt.date(2026, 12, 10))
     got = {t.tmdb_id: role for t, role in r.person_credits(3001)}
     assert got[7001] == "Director, Producer, Executive Producer, Story" and got[8001] == "acting" and 7002 not in got
+
+
+# --- 2026-12-10: no labels, longer answers --------------------------------------------------------------------------
+def test_clip_never_slices_backwards():
+    assert render._clip("abcdef", 0) == "" and render._clip("abcdef", -3) == "" and render._clip("abcdef", 1) == "…"
+
+
+def test_long_paragraph_keeps_cards_and_mentions():
+    """A ~350-word answer with 3 cards and 5 mentions: overviews shrink before any mention is dropped."""
+    from test_discuss_render import discuss, texts_of, TODAY
+    para = clean_paragraph(" ".join(["Sentence with words."] * 116), [])
+    assert 330 <= len(para.split()) <= 400
+    a = discuss(cards=3, mentions=5, paragraph=para, overview="An overview sentence. " * 20)
+    t = texts_of(render.answer_view(a, 7, TODAY))
+    assert sum(map(len, t)) <= render.TOTAL_MAX
+    assert sum("**Broken Eyes" in x for x in t) == 3 and "Mention 4" in "\n".join(t) and para[:200] in "\n".join(t)

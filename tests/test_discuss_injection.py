@@ -104,7 +104,7 @@ def test_cli_ask_prints_rendered_text(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli.ConsoleSecrets, "from_env", classmethod(lambda cls: None))
     assert cli.main(["ask", Q]) == 0
     out = capsys.readouterr().out
-    assert "**Broken Eyes (2024)**" in out and texts.DISCUSS_LABEL in out
+    assert "**Broken Eyes (2024)**" in out and "AI model" not in out
     assert "-- discuss · 4 model calls" in out and "3 rounds, 2 lookups" in out
 
 

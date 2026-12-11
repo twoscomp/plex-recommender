@@ -30,21 +30,21 @@ def discuss(cards=1, mentions=0, paragraph=PARA, used_viewing=False, overview="W
                   used_viewing=used_viewing)
 
 
-def test_discuss_order_cards_label_paragraph_mentions():
+def test_discuss_order_cards_paragraph_mentions():
     v = R.answer_view(discuss(mentions=2), 7, TODAY)
     t = texts_of(v)
     assert t[0].startswith("**Broken Eyes (2024)** · Movie · Not on Plex")
     assert "Documentary · 78 min · 14 Apr 2024 · PG-13 · Directed by Dana Conroy · With Dana Conroy" in t[0]
-    assert "From TMDB: What starts out" in t[0]
-    assert t[1].startswith(f"-# {texts.DISCUSS_LABEL}\n") and "pointed documentary" in t[1]
+    assert "\nWhat starts out" in t[0] and "TMDB" not in t[0]
+    assert "pointed documentary" in t[1] and "AI model" not in t[1]
     assert t[2].startswith("**Mentioned**") and "Mention 0" in t[2]
-    assert texts.MODEL_LABEL not in "\n".join(t)                       # the discuss label, not the list one
+    assert "AI model" not in "\n".join(t)                             # 2026-12-10: no provenance label
 
 
-def test_label_always_with_paragraph():
+def test_paragraph_shown_without_label():
     for a in (discuss(cards=0), discuss(cards=3, mentions=5)):
         t = "\n".join(texts_of(R.answer_view(a, 7, TODAY)))
-        assert texts.DISCUSS_LABEL in t and t.index(texts.DISCUSS_LABEL) < t.index("pointed documentary")
+        assert "pointed documentary" in t and "AI model" not in t
 
 
 def test_spoiler_tags_kept_balanced_only():
@@ -74,7 +74,7 @@ def test_worst_case_budget_and_components():
     t = texts_of(v)
     assert sum(map(len, t)) <= R.TOTAL_MAX and all(len(x) <= R.TEXT_MAX for x in t)
     assert R.component_count(v) <= R.MAX_COMPONENTS
-    assert any(texts.DISCUSS_LABEL in x for x in t) and sum("**Broken Eyes" in x for x in t) == 3   # cards kept
+    assert any("Word Word" in x for x in t) and sum("**Broken Eyes" in x for x in t) == 3   # cards kept
 
 
 def test_select_offers_cards_then_mentions():
@@ -85,10 +85,10 @@ def test_select_offers_cards_then_mentions():
 
 def test_same_name_rows_drawn():
     r1 = row(1, "Broken Eyes", 2024, "lookup")
-    r1.detail = "Documentary · 78 min · 14 Apr 2024 · From TMDB: What starts out"
-    a = Answer("request", rows=[r1], groups=[("TMDB matches", [r1])])
+    r1.detail = "Documentary · 78 min · 14 Apr 2024 · What starts out"
+    a = Answer("request", rows=[r1], groups=[("Matches", [r1])])
     t = "\n".join(texts_of(R.answer_view(a, 7, TODAY)))
-    assert "\n-# Documentary · 78 min · 14 Apr 2024 · From TMDB: What starts out" in t
+    assert "\n-# Documentary · 78 min · 14 Apr 2024 · What starts out" in t
 
 
 def test_dropped_line_at_bottom():
@@ -117,5 +117,5 @@ def test_share_view_discuss():
     v = R.share_view("disc", "tell me about broken eyes", rows, kind="discuss", paragraph=PARA, as_of="10 Dec 14:00")
     t = texts_of(v)
     assert "**Broken Eyes (2024)** · Movie · Requested: on its way" in t[1]
-    assert t[2].startswith(f"-# {texts.DISCUSS_LABEL}") and "||the surgery||" in t[2]
-    assert t[3].startswith("**Mentioned**") and texts.MODEL_LABEL not in "\n".join(t)
+    assert "||the surgery||" in t[2] and "AI model" not in t[2]
+    assert t[3].startswith("**Mentioned**")

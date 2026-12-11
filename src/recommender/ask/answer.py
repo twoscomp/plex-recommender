@@ -343,7 +343,7 @@ _HINT_COUNTRIES = {"british": "GB", "uk": "GB", "english": "GB", "american": "US
 
 
 def _detail(f: Any) -> str:
-    """B5.1's line: main genre · runtime or seasons · full date · "From TMDB:" overview slice (plain text)."""
+    """B5.1's line: main genre · runtime or seasons · full date · overview slice (plain text)."""
     bits = []
     if f.genres:
         bits.append(f.genres[0])
@@ -359,7 +359,7 @@ def _detail(f: Any) -> str:
             pass
     ov = " ".join((f.overview or "").split())
     if ov:
-        bits.append("From TMDB: " + (ov if len(ov) <= DETAIL_OVERVIEW else ov[:DETAIL_OVERVIEW].rstrip() + "…"))
+        bits.append((ov if len(ov) <= DETAIL_OVERVIEW else ov[:DETAIL_OVERVIEW].rstrip() + "…"))
     return " · ".join(bits)
 
 
@@ -431,7 +431,7 @@ def _lookup_answer(kind: str, found: list[Title], total: int, asker: Asker, deps
     ans.rows = [_row(t, "lookup") for t in found]
     _same_name(ans, deps, deadline, hints)
     _cut(ans, ans.rows, deps.max_titles)
-    ans.groups = [("TMDB matches", [r for r in ans.rows if r.shown])]
+    ans.groups = [("Matches", [r for r in ans.rows if r.shown])]
     if total > len(found):
         ans.lines.append(texts.LOOKUP_MORE.format(n=total - len(found)))
     _finish_rows(ans, asker, deps, deadline, link_hint_due)
@@ -576,10 +576,10 @@ def _list_answer(question: str, parsed: Parsed, asker: Asker, deps: Deps, deadli
         header.row = target_rows[0]
     ans.header = header
     if any(r.shown for r in coll_rows):
-        ans.groups.append((f"TMDB collection: {coll_name}", [r for r in coll_rows if r.shown]))
+        ans.groups.append((coll_name, [r for r in coll_rows if r.shown]))
     shown_model = sorted((r for r in model_rows if r.shown), key=_release_key)   # drawn in release order (A4.4)
     if shown_model:
-        ans.groups.append(("Model's suggestion", shown_model))
+        ans.groups.append(("Suggestions", shown_model))
     if header is not None and header.new:
         ans.lines.append(texts.NEW_TITLE_TV if header.title.media_type == "tv" else texts.NEW_TITLE)
     _model_lines(ans)

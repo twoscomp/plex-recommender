@@ -136,11 +136,11 @@ General:
 
 *As an asker, I get a short, honest answer to what I actually asked.*
 
-- **B3.1** One paragraph, at most about 120 words, answering the question, in plain words.
+- **B3.1** One paragraph, at most about 120 words, answering the question, in plain words. *Amended (owner decision 2026-12-10): sized to the question, up to about 350 words in short paragraphs; cut at 400 words / 2,400 characters. Card overviews shrink before mentions are dropped, so a long answer keeps its rows.*
 - **B3.2** **Facts come from lookups.** For any title it discusses, the model states facts (plot, cast and crew, dates, runtime, certification, collection) only from lookup results. If it needs a fact it couldn't look up, it says it doesn't know rather than guess. Opinions, comparisons, tone, who it might suit, and general film knowledge are allowed: they're the model's, and the label says so.
 - **B3.3** **Same name, several titles:** the model says which one it means ("the 2024 documentary"), using the question's clues.
 - **B3.4** **No spoilers by default.** If the question explicitly asks for spoilers, they go inside Discord spoiler tags (`||…||`).
-- **B3.5** **Label.** The paragraph sits under "AI model's answer: facts on the cards are from TMDB; the rest is the model's view and isn't checked." (Final wording in the plan.) It's never shown without the label, and it's always visually apart from the cards.
+- **B3.5** **Label.** The paragraph sits under "AI model's answer: facts on the cards are from TMDB; the rest is the model's view and isn't checked." (Final wording in the plan.) It's never shown without the label, and it's always visually apart from the cards. *Amended (owner decision 2026-12-10): no label. Answers no longer say which parts are TMDB's and which the model's; the goal is answers good enough that it doesn't matter. The grounding rules (B3.2, cards only from lookups, cleaning) stay. The /ask help says once that answers come from an AI model using TMDB. Card overviews and same-name lines lose their "From TMDB" prefix.*
 - **B3.6** **Safe output** (A8.5). Mentions, links and markdown links are stripped, and other markdown is escaped, except the spoiler tags of B3.4. The paragraph can't ping anyone or link anywhere.
 - **B3.7** **Bounded.** At most 6 lookup rounds per answer. Past that, or near the deadline, the model is asked for its final answer with what it has. If no answer comes back in time: A7.3's no-answer reply with Try again. A half-built answer is never shown (A7.5).
 - **B3.8** **Data, not instructions** (A8.3). Tests include injection attempts in the question and in lookup results:

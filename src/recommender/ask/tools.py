@@ -68,7 +68,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "name": "final_answer",
         "description": "Give your answer to the person. Call it once, last.",
         "parameters": {"type": "object", "properties": {
-            "answer": {"type": "string", "description": "at most 120 words"},
+            "answer": {"type": "string", "description": "your answer, sized to the question (at most about 350 words)"},
             "about": {"type": "array", "description": "the titles the answer is about, most relevant first (at most 3)",
                       "items": {"type": "object", "properties": {"type": TYPE_ENUM, "id": {"type": "integer"}},
                                 "required": ["type", "id"]}},

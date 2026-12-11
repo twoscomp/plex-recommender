@@ -28,8 +28,8 @@ def test_same_name_detail_line(tmp_path):
     ans = ask(REQ, d)
     assert ans.kind == "request" and order(ans) == [1197845, 1268062, 1451984]   # TMDB popularity, no hints
     doc = next(r for r in ans.rows if r.tmdb_id == 1268062)
-    assert doc.detail.startswith("Documentary · 78 min · 14 Apr 2024 · From TMDB: What starts out")
-    assert doc.detail.endswith("…") and len(doc.detail.split("From TMDB: ")[1]) <= A.DETAIL_OVERVIEW + 1
+    assert doc.detail.startswith("Documentary · 78 min · 14 Apr 2024 · What starts out")
+    assert doc.detail.endswith("…") and len(doc.detail.split("2024 · ")[1]) <= A.DETAIL_OVERVIEW + 1
     art = next(r for r in ans.rows if r.tmdb_id == 1451984)
     assert art.detail.startswith("30 min · 17 Nov 2023")                       # no genre on TMDB: skipped
     assert ans.preselect is None

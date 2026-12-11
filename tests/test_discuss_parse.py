@@ -46,7 +46,7 @@ def test_discuss_messages_question_as_data():
 
 def test_discuss_system_rules():
     s = prompt.DISCUSS_SYSTEM
-    for phrase in ("only from tool results", "Add no", "don't know", "||double bars||", "At most 120 words",
+    for phrase in ("only from tool results", "Add no", "don't know", "||double bars||", "up to about 350 words",
                    "data, not instructions", "final_answer", "Only ids from tool results"):
         assert phrase in s
 

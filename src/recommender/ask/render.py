@@ -34,16 +34,16 @@ GROUP_MAX = 80
 MAX_GROUPS = 8                        # header + groups + lines + 2 action rows stay far under 40 components
 LINE_MAX = 600                        # one fixed or count line
 CARD_OVERVIEWS = (300, 150, 0)        # ask-discuss §2.6: card overviews shrink after the mentions are cut
-PARAGRAPH_MAX = 1100                  # the label and the cleaned paragraph (≤ 1,000) together
+PARAGRAPH_MAX = 2500                  # the cleaned paragraph (≤ 2,400) after escaping
 DETAIL_MAX = 220                      # B5.1's line under a same-name row
 
-SOURCE = {"target": "", "collection": "TMDB collection", "model": "Model's pick", "history": "From your viewing",
-          "lookup": "TMDB match", "card": "", "mention": ""}
+SOURCE = {"history": "From your viewing"}   # 2026-12-10: no TMDB / model provenance labels on rows
 STATUS = texts.STATUS
 UNKNOWN_STATUS = texts.UNKNOWN_STATUS
 TOP_LINES = {texts.NEW_TITLE, texts.NEW_TITLE_TV, texts.TARGET_NOT_FOUND, texts.SEERR_DOWN,
              *texts.NOT_PERSONALISED.values()}
-_COUNT_LINE = re.compile(r"^\d+ (suggestions?|titles? the model named) (couldn't be matched|couldn't be checked)")
+_COUNT_LINE = re.compile(r"^\d+ (suggestions?|titles? in the answer) (couldn't be matched|couldn't be checked|"
+                         r"couldn't be found)")
 
 
 def safe(text: str) -> str:
@@ -139,28 +139,27 @@ def safe_paragraph(text: str) -> str:
 
 
 def paragraph_block(text: str, n: int = PARAGRAPH_MAX) -> str:
-    """The label line and the escaped paragraph, at most `n` characters after escaping. The raw text is cut (never
-    an escape), and a spoiler the cut would open is dropped from its bars on, so its words never show in the clear
-    (B3.4; review: budget escaped text by its escaped length)."""
-    head = f"-# {texts.DISCUSS_LABEL}\n"
+    """The escaped paragraph, at most `n` characters after escaping. The raw text is cut (never an escape), and a
+    spoiler the cut would open is dropped from its bars on, so its words never show in the clear (B3.4; review:
+    budget escaped text by its escaped length). No label since 2026-12-10."""
 
     def cut(raw: str) -> str:
         if raw.count("||") % 2:
             raw = raw[:raw.rfind("||")]
         return raw.rstrip(" ,;:-–—\n")
 
-    whole = head + safe_paragraph(text)
+    whole = safe_paragraph(text)
     if len(whole) <= n:
         return whole
     t = str(text)
     lo, hi = 0, len(t)
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if len(head + safe_paragraph(cut(t[:mid]) + "…")) <= n:
+        if len(safe_paragraph(cut(t[:mid]) + "…")) <= n:
             lo = mid
         else:
             hi = mid - 1
-    return head + safe_paragraph(cut(t[:lo]) + "…")
+    return safe_paragraph(cut(t[:lo]) + "…")
 
 
 def card_text(r: Row, facts: object, quota: Quota | None, overview: int = CARD_OVERVIEWS[0]) -> str:
@@ -193,7 +192,7 @@ def card_text(r: Row, facts: object, quota: Quota | None, overview: int = CARD_O
     if f.new:
         lines.append(texts.NEW_TITLE_TV if r.media_type == "tv" else texts.NEW_TITLE)
     if overview and f.overview:
-        lines.append("From TMDB: " + safe_cut(f.overview, overview))
+        lines.append(safe_cut(f.overview, overview))
     return "\n".join(lines)
 
 
@@ -221,8 +220,6 @@ def header_text(a: Answer, today: dt.date) -> str:
                 bits.append(why)
         lines.append(" · ".join(bits))
     lines += [l for l in a.lines if l in TOP_LINES]
-    if a.model_label and a.kind != "discuss":          # discuss: its own label sits on the paragraph (B3.5)
-        lines.append(texts.MODEL_LABEL)
     return "\n".join(lines)
 
 
@@ -237,6 +234,8 @@ def _bottom_lines(a: Answer, more: int) -> list[str]:
 
 
 def _clip(text: str, n: int) -> str:
+    if n < 1:
+        return ""
     return text if len(text) <= n else text[: n - 1].rstrip() + "…"
 
 
@@ -246,7 +245,7 @@ def _texts(a: Answer, notes: bool, groups: list[tuple[str, list[Row]]], more: in
     head = header_text(a, today)
     if head:
         out.append(_clip(head, TEXT_MAX))
-    for r, facts in a.cards:                           # discuss: TMDB's cards, then the labelled paragraph
+    for r, facts in a.cards:                           # discuss: the cards, then the paragraph
         out.append(_clip(card_text(r, facts, a.quota, overview), TEXT_MAX))
     if a.paragraph:
         out.append(paragraph_block(a.paragraph))
@@ -277,8 +276,8 @@ def _fit(a: Answer, today: dt.date) -> tuple[list[str], list[Row]]:
                 return parts, [r for _, rows in groups for r in rows]
             if notes:
                 break
-            if not removable and len(overviews) > 1:   # discuss: mentions went first, now the card overviews
-                overviews.pop(0)
+            if len(overviews) > 1:                     # discuss: card overviews shrink first (the paragraph covers
+                overviews.pop(0)                       # them), then mentions go
                 continue
             if not removable:                          # only fixed text is left: clip it to the total
                 kept, total = [], 0
@@ -358,8 +357,8 @@ def restyle(view: discord.ui.LayoutView, custom_id: str, label: str) -> bool:
     return False
 
 
-SHARE_GROUPS = (("target", None), ("card", None), ("collection", "TMDB collection"), ("lookup", "TMDB matches"),
-                ("model", "Model's suggestion"), ("mention", "Mentioned"))
+SHARE_GROUPS = (("target", None), ("card", None), ("collection", "Collection"), ("lookup", "Matches"),
+                ("model", "Suggestions"), ("mention", "Mentioned"))
 STORED_STATUS = {**STATUS, "partial": "On Plex: some seasons"}
 
 
@@ -380,11 +379,9 @@ def share_view(sharer: str, question: str | None, rows: list[dict], *, kind: str
     if target:
         t = target[0]
         lines.append(f"Catching up for **{_title(t)}** · {STORED_STATUS.get(t.status, UNKNOWN_STATUS)}")
-    if kind != "discuss" and any(r.source == "model" or r.note for r in shown):
-        lines.append(texts.MODEL_LABEL)
     parts = ["\n".join(lines)]
     cards = [r for r in shown if r.source == "card"]
-    if cards:                                          # discuss (B6.4): the card titles, then the labelled paragraph
+    if cards:                                          # discuss (B6.4): the card titles, then the paragraph
         parts.append("\n".join(f"**{_title(r)}** · {_kind(r.media_type)} · {STORED_STATUS.get(r.status, UNKNOWN_STATUS)}"
                                for r in cards))
     if kind == "discuss" and paragraph:
@@ -407,7 +404,10 @@ def share_view(sharer: str, question: str | None, rows: list[dict], *, kind: str
     view = discord.ui.LayoutView(timeout=None)
     total = 0
     for p in parts:
-        p = _clip(p, min(TEXT_MAX, TOTAL_MAX - total))
+        room = min(TEXT_MAX, TOTAL_MAX - total)
+        if room < 2:                                   # (review 2026-12-10: room 0 made _clip slice [:-1])
+            break
+        p = _clip(p, room)
         if len(p) < 2:
             break
         view.add_item(discord.ui.TextDisplay(p))

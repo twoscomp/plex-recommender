@@ -85,8 +85,9 @@ Rules:
 - When several titles share a name, use the question's clues to pick, and say which one you mean (for example "the
   2024 documentary").
 - No spoilers unless the person asks for them; then put each spoiler inside ||double bars||.
-- At most 120 words, plain sentences: no headings, lists, bold or links. Don't repeat the facts card by card: answer
-  what was asked.
+- Size the answer to the question: a few sentences for a simple one, up to about 350 words when it asks for depth (a
+  comparison, an explanation, a deep dive). Plain sentences in short paragraphs: no headings, lists, bold or links.
+  Don't repeat the facts card by card: answer what was asked.
 - Use my_viewing only when the question is about the person's own taste.
 - For a question about a person, their credits from the person tool are your source: don't search for each credit.
   Say someone directed, wrote or starred in a title only when that credit's role says so.
