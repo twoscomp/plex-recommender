@@ -95,7 +95,7 @@ Standing rules:
 
 Review: PASS on re-check 2 (review.md); T11 live-check follow-up reviewed (Sonnet) and fixed. Baseline 3726.
 
-- [ ] **T11 [OPS]: Live checks and deploy** (plan §4 live steps, §5 checklist)
+- [x] **T11 [OPS]: Live checks and deploy** (deployed 2026-12-10, console 46f7de8; owner Discord smoke pending) (plan §4 live steps, §5 checklist)
   1. Wrap-up check on Qwen4 and on the Haiku fallback (`fallback-test`): the model answers after the wrap-up message.
   2. Five `recommender ask` questions, each paragraph read against its cards.
   3. Back up to `engine-backup-20261210-pre-v10.db`.
