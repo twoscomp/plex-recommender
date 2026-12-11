@@ -14,6 +14,8 @@ posted once it has settled (SETTLE_S old, and no feedback write queued), because
 that can wait on a busy DB or sit in the retry queue; a later commit with an earlier time would otherwise fall behind
 the cursor. A viewer is shown by their linked Plex name, or as anonymous. `prune_pass` (daily) deletes the bot's own log messages older than `ask.question_days`, so the log keeps
 question text no longer than the database does. No channel configured → both passes do nothing.
+The owner's own questions, requests and answers (`ask.owner_plex_ids`) aren't posted (owner request 2026-12-10: "stop
+notifying me of my own usage"); their rows still move the cursors.
 """
 
 from __future__ import annotations
@@ -178,17 +180,20 @@ class AskLog:
         r0 = max(int(r0 or 0), self._mem.get(R_KEY, 0))
         now = self.clock()
         viewers = {r[0]: r[1] for r in c.execute("SELECT plex_user_id, plex_name FROM identity")}
+        own = set(getattr(self.cfg.ask, "owner_plex_ids", None) or ())   # "" entry: not posted, cursor still moves
         out: list[tuple[str, str, Any]] = []
         for r in c.execute("SELECT * FROM ask WHERE id > ? ORDER BY id LIMIT 200", (q0,)):
             r = dict(r)
             if r["outcome"] in HELD and now - r["at"] < HOLD_S:
                 break                                   # wait for it: never skip past an unfinished question
-            out.append(("q", question_entry(r, viewers.get(r["plex_user_id"])), r["id"]))
+            out.append(("q", "" if r["plex_user_id"] in own else question_entry(r, viewers.get(r["plex_user_id"])),
+                        r["id"]))
         for r in c.execute("SELECT * FROM ask_request WHERE id > ? ORDER BY id LIMIT 200", (r0,)):
             r = dict(r)
             if r["outcome"] == "filing" and now - r["at"] < HOLD_S:
                 break
-            out.append(("r", request_entry(r, viewers.get(r["plex_user_id"])), r["id"]))
+            out.append(("r", "" if r["plex_user_id"] in own else request_entry(r, viewers.get(r["plex_user_id"])),
+                        r["id"]))
         saved = _fcur(kv_get(c, F_KEY))
         if self._mem.get(F_KEY) is None and saved is not None:
             self._mem[F_KEY] = saved                    # restart: kv's cursor, read once
@@ -201,6 +206,9 @@ class AskLog:
                                " AND (updated_at > ? OR (updated_at = ? AND id > ?))"
                                " ORDER BY updated_at, id LIMIT ?", (now - SETTLE_S, f0[0], f0[0], f0[1], F_MAX)):
                 r = dict(r)
+                if r["plex_user_id"] in own:
+                    out.append(("f", "", (r["updated_at"], r["id"])))
+                    continue
                 title = _title_of(c, r["media_type"], r["tmdb_id"], r["rec_id"])
                 out.append(("f", feedback_entry(r, viewers.get(r["plex_user_id"]), title), (r["updated_at"], r["id"])))
         return out, q0, r0
@@ -240,7 +248,8 @@ class AskLog:
             return 0
         if self._mem.get(F_KEY) is None:
             await asyncio.to_thread(self._start_feedback_cursor)
-        if not items:
+        if not any(e for _, e, _ in items):             # nothing to post (or only the owner's own rows)
+            self._advance(items)
             await self._save()                          # an unsaved memory cursor catches up on a quiet pass
             return 0
         client = self.holder.ready_client()
@@ -252,23 +261,27 @@ class AskLog:
         group: list[tuple[str, str, Any]] = []
         groups: list[list[tuple[str, str, Any]]] = []
         for it in items:
-            if group and len("\n".join(e for _, e, _ in group)) + 1 + len(it[1]) > MAX_LEN:
+            if group and it[1] and len("\n".join(e for _, e, _ in group if e)) + 1 + len(it[1]) > MAX_LEN:
                 groups.append(group)
                 group = []
             group.append(it)
         if group:
             groups.append(group)
         for g in groups[:MAX_MESSAGES]:
-            text = "\n".join(_cut(e, MAX_LEN) for _, e, _ in g)
-            # a failed send raises: not advanced, the supervisor backs off and /healthz sees the loop's age
-            await channel.send(text, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
-            for k, key in (("q", Q_KEY), ("r", R_KEY), ("f", F_KEY)):
-                top = max([i for kk, _, i in g if kk == k], default=None)
-                if top is not None and _later(top, self._mem.get(key)):
-                    self._mem[key] = top
-            sent += 1
+            text = "\n".join(_cut(e, MAX_LEN) for _, e, _ in g if e)
+            if text:
+                # a failed send raises: not advanced, the supervisor backs off and /healthz sees the loop's age
+                await channel.send(text, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
+                sent += 1
+            self._advance(g)
         await self._save()
         return sent
+
+    def _advance(self, g: list[tuple[str, str, Any]]) -> None:
+        for k, key in (("q", Q_KEY), ("r", R_KEY), ("f", F_KEY)):
+            top = max([i for kk, _, i in g if kk == k], default=None)
+            if top is not None and _later(top, self._mem.get(key)):
+                self._mem[key] = top
 
     async def _save(self) -> None:
         mem = dict(self._mem)

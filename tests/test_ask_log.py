@@ -55,10 +55,11 @@ class Client:
         return self.channel
 
 
-def make(tmp_path, channel=None, log_channel="300000000000000001", ready=True, enabled=True):
+def make(tmp_path, channel=None, log_channel="300000000000000001", ready=True, enabled=True, owner=()):
     db = DB(tmp_path / "engine.db")
     cfg = Config.model_validate({"urls": {"tautulli": "", "plex": "", "seerr": "", "radarr": "", "sonarr": ""},
-                                 "ask": {"enabled": enabled, "log_channel_id": log_channel}})
+                                 "ask": {"enabled": enabled, "log_channel_id": log_channel,
+                                         "owner_plex_ids": list(owner)}})
     ch = channel or Channel()
     holder = SimpleNamespace(ready_client=lambda: Client(ch) if ready else None)
     clock = {"now": NOW}
@@ -79,11 +80,11 @@ def ask_row(db, at=NOW - 60, outcome="answered", question="what should I watch t
     return cur.lastrowid
 
 
-def request_row(db, ask_id, outcome="filed_approved", at=NOW - 30, seasons=None, title="Dune", year=2021):
+def request_row(db, ask_id, outcome="filed_approved", at=NOW - 30, seasons=None, title="Dune", year=2021, plex=501):
     cur = db.conn.execute(
         "INSERT INTO ask_request (ask_id, confirm_id, at, discord_user_id, plex_user_id, seerr_user_id, media_type, tmdb_id,"
         " title, year, seasons, source, outcome) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (ask_id, ask_id, at, DISCORD_ID, 501, 12, "tv" if seasons else "movie", 438631, title, year,
+        (ask_id, ask_id, at, DISCORD_ID, plex, 12, "tv" if seasons else "movie", 438631, title, year,
          json.dumps(seasons) if seasons else None, "model", outcome))
     db.conn.commit()
     return cur.lastrowid
@@ -788,3 +789,57 @@ def test_feedback_stream_season0_show_answer_uses_show_label_no_s0(tmp_path):
     run(lg.post_pass())
     t = "\n".join(ch.sent)
     assert "**Loving it**" in t and "**Loved it**" in t and "S0" not in t and "S2" in t
+
+
+# --- the owner's own usage isn't posted (owner request 2026-12-10) ---------------------------------------------------
+def test_owner_rows_not_posted_but_cursors_move(tmp_path):
+    lg, db, ch, _ = make(tmp_path, owner=[777])
+    run(lg.post_pass())
+    mine = ask_row(db, plex=777, question="owner question")
+    theirs = ask_row(db, question="viewer question")
+    req = request_row(db, mine, plex=777, title="Owner Pick")
+    run(lg.post_pass())
+    assert len(ch.sent) == 1 and "viewer question" in ch.sent[0]
+    assert "owner question" not in ch.sent[0] and "Owner Pick" not in ch.sent[0] and f"**#{mine}**" not in ch.sent[0]
+    assert kv_get(db.conn, Q_KEY) == str(theirs) and kv_get(db.conn, R_KEY) == str(req)
+
+
+def test_only_owner_rows_sends_nothing_and_moves_on(tmp_path):
+    lg, db, ch, _ = make(tmp_path, owner=[777])
+    run(lg.post_pass())
+    last = [ask_row(db, plex=777) for _ in range(3)][-1]
+    run(lg.post_pass())
+    assert ch.sent == [] and kv_get(db.conn, Q_KEY) == str(last)
+    run(lg.post_pass())
+    assert ch.sent == []
+
+
+def test_many_owner_rows_never_block_the_queue(tmp_path):
+    lg, db, ch, _ = make(tmp_path, owner=[777])
+    run(lg.post_pass())
+    for _ in range(250):
+        ask_row(db, plex=777)
+    other = ask_row(db, question="viewer question")
+    for _ in range(3):
+        run(lg.post_pass())
+    assert len(ch.sent) == 1 and f"**#{other}**" in ch.sent[0]
+
+
+def test_owner_feedback_not_posted(tmp_path):
+    lg, db, ch, _ = make(tmp_path, owner=[777])
+    run(lg.post_pass())
+    seed_title(db)
+    fb_row(db, plex=777, ref_id=1)
+    f = fb_row(db, plex=501, ref_id=2)
+    run(lg.post_pass())
+    assert len(ch.sent) == 1 and f"**#f{f}**" in ch.sent[0] and ch.sent[0].count("**#f") == 1
+    run(lg.post_pass())
+    assert len(ch.sent) == 1
+
+
+def test_no_owner_configured_posts_everyone(tmp_path):
+    lg, db, ch, _ = make(tmp_path)
+    run(lg.post_pass())
+    a = ask_row(db, plex=777, question="owner question")
+    run(lg.post_pass())
+    assert len(ch.sent) == 1 and f"**#{a}**" in ch.sent[0]
