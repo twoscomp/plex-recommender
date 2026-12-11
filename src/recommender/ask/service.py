@@ -227,13 +227,17 @@ class AskService:
                       message_id=message_id, expires_at=self.clock() + self.ask.answer_minutes * 60)
         if ans.rounds is not None:                     # ask-discuss (B6.2): the paragraph and the loop's counts
             fields.update(answer_text=ans.paragraph, rounds=ans.rounds, lookups=ans.lookups,
-                          used_viewing=int(ans.used_viewing), wrapped=int(ans.wrapped))
+                          used_viewing=int(ans.used_viewing), wrapped=int(ans.wrapped), web_searches=len(ans.web))
+        elif ans.web:                                  # a timeout or failure after web searches (the meter's records)
+            fields["web_searches"] = len(ans.web)
         if ans.error:
             fields["error"] = ans.error
         if not st.finish_question(c, ask_id, ans.outcome, **fields):
             return False
         if ans.rows:
             st.save_titles(c, ask_id, ans.title_rows())
+        if ans.web:
+            st.save_web(c, ask_id, self.clock(), ans.web)
         if hint_due and texts.LINK_HINT in ans.lines:
             st.mark_link_hint(c, ask_id)
         return True

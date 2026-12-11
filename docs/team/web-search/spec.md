@@ -1,6 +1,6 @@
-# web-search: a web lookup for ask-discuss (spec, draft for owner approval)
+# web-search: a web lookup for ask-discuss (spec)
 
-Status: draft, 2026-12-10. Builds on ask-discuss (`docs/team/ask-discuss/spec.md`). Owner decisions so far:
+Status: approved 2026-12-10 (own Brave key; defaults taken for 300/day and no sources line). Builds on ask-discuss (`docs/team/ask-discuss/spec.md`). Owner decisions so far:
 - use Brave's LLM Context API, the engine Open WebUI already uses (`brave_llm_context`);
 - deploy only once web search is in (owner, 2026-12-10). The label/length change (48c483d) and the #ask-log change ship with it.
 

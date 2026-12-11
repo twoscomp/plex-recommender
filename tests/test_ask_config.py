@@ -138,7 +138,8 @@ def test_console_secrets_from_env_litellm_and_bot_optional(monkeypatch):
 
 def test_no_new_secret_for_ask():
     assert set(ConsoleSecrets.model_fields) == {"tmdb_api_key", "tautulli_api_key", "plex_token", "seerr_api_key",
-                                                "discord_bot_token", "litellm_api_key"}   # decision 1 = B
+                                                "discord_bot_token", "litellm_api_key",   # decision 1 = B
+                                                "brave_search_api_key"}   # web-search W9 (owner, 2026-12-10)
 
 
 @pytest.mark.parametrize("field,value", [("per_10min", 101), ("per_day", 1001), ("owner_per_day", 1001),

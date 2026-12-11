@@ -25,6 +25,7 @@ from typing import Any
 
 from fastapi import Query, Request
 
+from ..ask.web import site
 from ..db import DB
 from ..feedback.schedule import TZ, week_start
 from ..lineage import display_names
@@ -100,6 +101,8 @@ def weekly(db: DB, now: float, owners: set[int], weeks: int = WEEKS) -> list[dic
         disc_times = [r["answer_ms"] for r in answered if r["rounds"] is not None and r["answer_ms"]]
         reqs = Counter(r[0] for r in db.conn.execute(
             "SELECT outcome FROM ask_request WHERE at >= ? AND at < ?", (start, end)))
+        webs = Counter(r[0] for r in db.conn.execute(                   # web-search W10
+            "SELECT status FROM ask_web WHERE at >= ? AND at < ?", (start, end)))
         k2 = _pct(resolved, resolved + dropped)
         flagged = sum(1 for r in rated if r["wrong_at"])
         k4 = _pct(flagged, len(rated))
@@ -122,6 +125,7 @@ def weekly(db: DB, now: float, owners: set[int], weeks: int = WEEKS) -> list[dic
             "kd5": statistics.median(disc_rounds) if disc_rounds else None,
             "kd5_limit": sum(1 for r in disc if r["wrapped"] or r["error"] == "rounds"),   # forced to wrap up
             "kd_s": round(statistics.median(disc_times) / 1000, 1) if disc_times else None,
+            "web": sum(webs.values()), "web_failed": webs["error"] + webs["limit"], "web_refused": webs["refused"],
         })
     return out
 
@@ -149,6 +153,17 @@ def ask_context(db: DB, *, now: float, owners: set[int], page: int = 0, person: 
         f" dropped_names, model_ms, wrong_at, answer_text, rounds, lookups, wrapped FROM ask WHERE {' AND '.join(where)}"
         f" ORDER BY id DESC LIMIT ? OFFSET ?",
         (*args, PAGE + 1, page * PAGE))]
+    web: dict[int, list[dict[str, Any]]] = {}
+    ids = [q["id"] for q in qs[:PAGE]]
+    if ids:
+        for w in db.conn.execute(f"SELECT ask_id, query, urls, status FROM ask_web WHERE ask_id IN ({','.join('?' * len(ids))})"
+                                 " ORDER BY ask_id, pos", ids):
+            try:
+                urls = json.loads(w["urls"]) if w["urls"] else []
+            except ValueError:
+                urls = []
+            sites = [site(u) or "?" for u in urls if isinstance(u, str)]   # web.site never raises (review)
+            web.setdefault(w["ask_id"], []).append({"query": w["query"], "status": w["status"], "sites": sites})
     questions = [{"id": q["id"], "when": _when(q["at"], now), "asker": _asker(q, names), "pid": q["plex_user_id"],
                   "via": q["via"],
                   "kind": q["kind"] or "", "outcome": q["outcome"] + (" (past the daily cap)" if q["error"] == "capped" else ""),
@@ -156,7 +171,8 @@ def ask_context(db: DB, *, now: float, owners: set[int], page: int = 0, person: 
                   "dropped_names": json.loads(q["dropped_names"]) if q["dropped_names"] else [],
                   "model_s": round(q["model_ms"] / 1000, 1) if q["model_ms"] else None,
                   "wrong": bool(q["wrong_at"]), "text": q["question"], "answer": q["answer_text"],
-                  "rounds": q["rounds"], "lookups": q["lookups"], "wrapped": bool(q["wrapped"])} for q in qs[:PAGE]]
+                  "rounds": q["rounds"], "lookups": q["lookups"], "wrapped": bool(q["wrapped"]),
+                  "web": web.get(q["id"], [])} for q in qs[:PAGE]]
     rwhere, rargs = ["1 = 1"], []
     if req_person is not None:
         rwhere.append("r.plex_user_id = ?")

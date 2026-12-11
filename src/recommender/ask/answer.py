@@ -113,6 +113,7 @@ class Answer:
     lookups: int | None = None
     used_viewing: bool = False
     wrapped: bool = False             # ask-discuss: the wrap-up was forced (KD5)
+    web: list[dict[str, Any]] = field(default_factory=list)   # web-search W7: the web_search records
     hint_pick: tuple[str, int] | None = None   # B5.3: the one same-name match the hints fit
 
     @property
@@ -143,6 +144,7 @@ class Deps:
     question_days: int = 30
     discuss_enabled: bool = False        # ask-discuss B6.5
     discuss_rounds: int = 6              # B3.7
+    web: Any = None                      # web-search: a WebSearch, or None (no web lookup offered)
 
 
 class _Meter:
@@ -150,6 +152,7 @@ class _Meter:
 
     def __init__(self) -> None:
         self.calls, self.ms, self.name = 0, 0, None
+        self.web: list[dict[str, Any]] = []            # web-search records, kept on a timeout or failure too
 
     def add(self, call: Any) -> None:
         if call is None:
@@ -161,6 +164,8 @@ class _Meter:
 
     def stamp(self, ans: Answer) -> Answer:
         ans.model_calls, ans.model_ms, ans.model_name = self.calls, self.ms, self.name
+        if self.web and not ans.web:
+            ans.web = list(self.web)
         return ans
 
 
@@ -666,9 +671,10 @@ def _discuss_answer(question: str, asker: Asker, deps: Deps, deadline: float, li
     if got.paragraph is None:
         ans = _no_answer(got.error or "bad_json")
         ans.rounds, ans.lookups, ans.used_viewing, ans.wrapped = got.rounds, got.lookups, got.used_viewing, got.wrapped
+        ans.web = list(got.web)
         return ans
     ans = Answer("discuss", paragraph=got.paragraph, rounds=got.rounds, lookups=got.lookups,
-                 used_viewing=got.used_viewing, wrapped=got.wrapped)
+                 used_viewing=got.used_viewing, wrapped=got.wrapped, web=list(got.web))
     ans.cards = [(_row(f.title, "card"), f) for f in got.about]
     mention_rows = [_row(t, "mention") for t in got.mentions]
     ans.rows = [r for r, _ in ans.cards] + mention_rows

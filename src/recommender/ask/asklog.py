@@ -76,7 +76,9 @@ def question_entry(r: dict, viewer: str | None) -> str:
     if r["error"]:
         parts.append(f"error {r['error']}")
     if r.get("rounds") is not None:                    # ask-discuss: the loop's size (KD5)
-        parts.append(f"{r['rounds']} rounds, {r['lookups'] or 0} lookups" + (", forced to wrap up" if r.get("wrapped") else "")
+        parts.append(f"{r['rounds']} rounds, {r['lookups'] or 0} lookups"
+                     + (f", {r['web_searches']} web" if r.get("web_searches") else "")
+                     + (", forced to wrap up" if r.get("wrapped") else "")
                      + (", used their viewing" if r.get("used_viewing") else ""))
     line = " · ".join(parts)
     if r["question"]:

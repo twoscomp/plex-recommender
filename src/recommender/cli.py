@@ -505,6 +505,7 @@ def ask_answer(cfg, secrets, db, question: str):
     from .ask.router import route
     from .ask.service import chicago_today
     from .clients.seerr import SeerrAsk
+    from .ask.web import web_from
     from .clients.tmdb import cached_details, interactive_tmdb
     from .explainer.client import LiteLlm
 
@@ -521,7 +522,8 @@ def ask_answer(cfg, secrets, db, question: str):
                 seerr=SeerrAsk(cfg.urls.seerr, secrets.seerr_api_key), model=model, db=db,
                 details=lambda mt, tid: cached_details(db, mt, tid), today=chicago_today,
                 max_titles=cfg.ask.max_titles, requests_enabled=False, discuss_enabled=cfg.ask.discuss_enabled,
-                discuss_rounds=cfg.ask.discuss_rounds)
+                discuss_rounds=cfg.ask.discuss_rounds,
+                web=web_from(cfg, secrets.brave_search_api_key, db))   # its count is read from the ro DB, never written
     ans = build_answer(question, route(question, names()), Asker("cli", "cli", None, "unlinked"), deps,
                        deadline=time.monotonic() + cfg.ask.timeout_s, model_state="ok" if model else "off")
     view = render.answer_view(ans, 0, chicago_today())
@@ -552,6 +554,10 @@ def cmd_ask(args) -> int:
     if ans.error:
         facts.append(f"error {ans.error}")
     print("\n-- " + " · ".join(facts))
+    for w in ans.web:                                  # web-search: what was searched, for checks (never the key)
+        from urllib.parse import urlparse
+        sites = ", ".join((urlparse(u).hostname or "?").removeprefix("www.") for u in w.get("urls") or [])
+        print(f"-- web: {w.get('query') or '(refused)'!r} {w.get('status')} {w.get('ms', 0)} ms" + (f" → {sites}" if sites else ""))
     return 0 if ans.outcome == "answered" else 1
 
 

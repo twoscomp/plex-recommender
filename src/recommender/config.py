@@ -131,6 +131,7 @@ class ConsoleSecrets(BaseModel):
     seerr_api_key: str = Field(repr=False)
     discord_bot_token: str = Field("", repr=False)   # absent: the bot stays off, the console still runs
     litellm_api_key: str = Field("", repr=False)     # absent: the explainer and ask's model questions stay off
+    brave_search_api_key: str = Field("", repr=False)   # absent: no web_search lookup (web-search W9)
 
     @classmethod
     def from_env(cls) -> "ConsoleSecrets":
@@ -239,6 +240,8 @@ class Ask(BaseModel):
     log_channel_id: str = ""                                 # T22: an OWNER-ONLY channel id; "" = no log
     discuss_enabled: bool = False                            # ask-discuss B6.5: open film/TV questions; off = off-topic
     discuss_rounds: int = Field(6, ge=1, le=10)              # B3.7: lookup rounds before the answer is forced
+    web_search_enabled: bool = False                         # web-search W9: needs BRAVE_SEARCH_API_KEY too
+    web_search_per_day: int = Field(300, ge=1, le=5000)      # W2: daily backstop on Brave calls, all askers
 
     @field_validator("log_channel_id", mode="before")
     @classmethod

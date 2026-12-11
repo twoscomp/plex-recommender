@@ -18,7 +18,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import history as hist
@@ -27,7 +27,7 @@ from .model import MIN_CALL_S, clean_paragraph
 from .people import Asker
 from .resolve import Facts, Title
 from .status import title_status
-from .tools import FINAL, TOOL_SPECS, ToolBox, parse_args
+from .tools import FINAL, ToolBox, parse_args
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +54,7 @@ class Discussed:
     used_viewing: bool
     error: str | None = None          # the no-answer kind when paragraph is None
     wrapped: bool = False             # the round limit or the clock forced the wrap-up (KD5)
+    web: list[dict[str, Any]] = field(default_factory=list)   # web-search W7: one record per web_search call
 
 
 def _viewing(deps: Any, asker: Asker) -> Callable[[], list[dict[str, Any]]] | None:
@@ -150,12 +151,15 @@ def named_in(paragraph: str, seen: dict[tuple[str, int], Title]) -> list[tuple[s
 
 def loop(question: str, asker: Asker, deps: Any, deadline: float, meter: Any) -> Discussed:
     model = deps.model
-    box = ToolBox(deps.resolver, _status_of(deps), _viewing(deps, asker))
-    messages = prompt.discuss_messages(question, box.viewing is not None)
+    box = ToolBox(deps.resolver, _status_of(deps), _viewing(deps, asker), web=getattr(deps, "web", None),
+                  names=model.names)
+    if isinstance(getattr(meter, "web", None), list):
+        box.web = meter.web                           # the service's meter keeps them past a timeout or failure
+    messages = prompt.discuss_messages(question, box.viewing is not None, web=box.web_search is not None)
     rounds, final, wrapped = 0, None, False
 
     def done(error: str) -> Discussed:
-        return Discussed(None, [], [], [], rounds, box.lookups, box.used_viewing, error, wrapped)
+        return Discussed(None, [], [], [], rounds, box.lookups, box.used_viewing, error, wrapped, box.web)
 
     while final is None:
         if not wrapped and (rounds >= deps.discuss_rounds or deadline - _clock() < FORCE_S):
@@ -163,7 +167,7 @@ def loop(question: str, asker: Asker, deps: Any, deadline: float, meter: Any) ->
             wrapped = True
         if deadline - _clock() < MIN_CALL_S:
             return done("timeout")
-        turn, call = model.chat_round(messages, TOOL_SPECS, deadline)
+        turn, call = model.chat_round(messages, box.specs(), deadline)
         meter.add(call)
         if call is None or call.made:
             rounds += 1                               # a round the clock stopped before sending isn't one
@@ -216,4 +220,5 @@ def loop(question: str, asker: Asker, deps: Any, deadline: float, meter: Any) ->
         elif len(mentions) < MAX_MENTIONS and key not in taken:
             mentions.append(box.seen[key])
             taken.add(key)
-    return Discussed(paragraph, about, mentions, dropped, rounds, box.lookups, box.used_viewing, wrapped=wrapped)
+    return Discussed(paragraph, about, mentions, dropped, rounds, box.lookups, box.used_viewing, wrapped=wrapped,
+                     web=box.web)

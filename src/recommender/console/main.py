@@ -130,6 +130,7 @@ def build_ask(cfg: Config, secrets: ConsoleSecrets, db: DB, store: FeedbackStore
     from ..ask.people import Membership, People
     from ..ask.resolve import Resolver, TtlCache
     from ..ask.service import AskService, chicago_today
+    from ..ask.web import web_from
     from ..clients.seerr import SeerrAsk
     from ..clients.tmdb import cached_details, interactive_tmdb
     from ..lineage import display_names
@@ -165,7 +166,10 @@ def build_ask(cfg: Config, secrets: ConsoleSecrets, db: DB, store: FeedbackStore
     deps = Deps(resolver=resolver, seerr=seerr, model=model, db=db, details=details, machine_id=None,
                 today=chicago_today, max_titles=cfg.ask.max_titles, requests_enabled=cfg.ask.requests_enabled,
                 per_10min=cfg.ask.per_10min, per_day=cfg.ask.per_day, question_days=cfg.ask.question_days,
-                discuss_enabled=cfg.ask.discuss_enabled, discuss_rounds=cfg.ask.discuss_rounds)
+                discuss_enabled=cfg.ask.discuss_enabled, discuss_rounds=cfg.ask.discuss_rounds,
+                web=web_from(cfg, secrets.brave_search_api_key, db))
+    if deps.web is None and cfg.ask.web_search_enabled:
+        log.info("ask: web search switched on but no BRAVE_SEARCH_API_KEY: not offered")
 
     def machine_id():
         from ..feedback.digest import MACHINE_KEY

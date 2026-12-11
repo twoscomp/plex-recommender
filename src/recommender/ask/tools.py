@@ -10,6 +10,11 @@ request, write, or read another viewer's data (spec §5): the box gets no Seerr 
 capped at RESULT_CHARS once serialised (overviews cut first, then list items). Every title a lookup returns is
 recorded in `seen`: only those can become cards or rows (B4.3). `Unavailable` (TMDB down) is raised to the
 caller, which answers "couldn't reach TMDB" like every other kind (A7.6).
+
+web-search (W1-W6): with a `WebSearch`, `web_search` is offered too (`specs()`), at most MAX_WEB per answer, each
+one a lookup. A query naming a viewer is refused before anything is sent. Web text never joins `public` (the name
+guard's allow list), and web results never add to `seen`: only TMDB titles become rows. Each search's record
+(query, URLs, status) is kept in `web` for the ask's row.
 """
 
 from __future__ import annotations
@@ -21,7 +26,9 @@ from typing import Any, Callable
 
 from ..profile import GENRE_NAMES
 from . import texts
+from .model import _names_in, viewer_names
 from .resolve import Facts, Resolver, Title, Unavailable
+from .web import WEB_CHARS, norm_query
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +37,7 @@ OVERVIEW_SEARCH = 160
 OVERVIEW_DETAILS = 400
 QUERY_CHARS = 120
 MAX_LOOKUPS = 16                      # per answer, across rounds: a backstop beside the round limit
+MAX_WEB = 3                           # web searches per answer (web-search W2), within MAX_LOOKUPS
 
 Key = tuple[str, int]
 
@@ -79,6 +87,15 @@ TOOL_SPECS: list[dict[str, Any]] = [
 ]
 LOOKUPS = {"search", "details", "person", "collection", "my_viewing"}
 FINAL = "final_answer"
+WEB = "web_search"
+WEB_SPEC: dict[str, Any] = {"type": "function", "function": {
+    "name": WEB,
+    "description": "Search the web for what TMDB doesn't have: reception, reviews, awards, box office, production "
+                   "history, how an adaptation differs from its source, news. Returns text from a few sources "
+                   "(site, title, date). Not for a title's basic facts: use the TMDB tools for those.",
+    "parameters": {"type": "object", "properties": {
+        "query": {"type": "string", "description": "a web search query, with the title and year when it's about one"}},
+        "required": ["query"]}}}
 
 _WS = re.compile(r"\s+")
 
@@ -130,7 +147,8 @@ def fit(result: dict[str, Any], limit: int = RESULT_CHARS) -> dict[str, Any]:
 
 class ToolBox:
     def __init__(self, resolver: Resolver, status_of: Callable[[str, int], str | None],
-                 viewing: Callable[[], list[dict[str, Any]]] | None):
+                 viewing: Callable[[], list[dict[str, Any]]] | None, web: Any = None,
+                 names: Callable[[], list[str]] | None = None):
         """`status_of(media_type, tmdb_id)`: the title's Seerr status key (`available`, `not_here`, ...) or None
         when unknown; `viewing()`: the asker's own titles, or None when the asker has no usable link."""
         self.resolver = resolver
@@ -141,12 +159,22 @@ class ToolBox:
         self.lookups = 0
         self.used_viewing = False
         self.public: list[str] = []      # TMDB's titles, people and overviews seen: the name guard's allow list
+        self.web_search = web            # a WebSearch, or None: no web lookup offered
+        self.names = names or (lambda: [])
+        self.web: list[dict[str, Any]] = []   # one record per web_search call (W7, W10)
+
+    def specs(self) -> list[dict[str, Any]]:
+        """The tools offered to the model: web_search only when there's a WebSearch (W9)."""
+        if self.web_search is None:
+            return TOOL_SPECS
+        return TOOL_SPECS[:-1] + [WEB_SPEC, TOOL_SPECS[-1]]
 
     # --- the entry point ----------------------------------------------------------------------------------
     def run(self, name: str, arguments: str) -> dict[str, Any]:
-        if name not in LOOKUPS:
-            return {"error": f"unknown tool {name[:40]!r}; use search, details, person, collection, my_viewing or "
-                             "final_answer"}
+        web = self.web_search is not None
+        if name not in LOOKUPS and not (web and name == WEB):
+            return {"error": f"unknown tool {name[:40]!r}; use search, details, person, collection, my_viewing, "
+                             + ("web_search " if web else "") + "or final_answer"}
         if self.lookups >= MAX_LOOKUPS:
             return {"error": "lookup limit reached: give your final_answer now"}
         args = parse_args(arguments)
@@ -154,7 +182,7 @@ class ToolBox:
             return {"error": "arguments must be a JSON object"}
         self.lookups += 1
         try:
-            return fit(getattr(self, "_" + name)(args))
+            return fit(getattr(self, "_" + name)(args), WEB_CHARS if name == WEB else RESULT_CHARS)
         except Unavailable:
             raise                                       # TMDB down: the whole answer says so (tmdb_down)
         except Exception as e:                          # noqa: BLE001 - one odd lookup never loses the answer
@@ -239,6 +267,23 @@ class ToolBox:
                   for i in items if isinstance(i, dict) and i.get("title")]
         self.used_viewing = self.used_viewing or bool(recent)   # only titles sent make the answer personal
         return {"recent": recent}
+
+    def _web_search(self, a: dict[str, Any]) -> dict[str, Any]:
+        if len(self.web) >= MAX_WEB:
+            return {"error": f"web search limit reached ({MAX_WEB} per answer): answer with what you have"}
+        q = a.get("query")
+        qn = norm_query(q) if isinstance(q, str) else None
+        if qn is None:
+            return {"error": "web_search needs a query"}
+        names = viewer_names(self.names(), self.public)
+        if _names_in(q, names) or _names_in(qn, names):  # W6: never sent; checked as typed and as Brave would get it
+                                                          # (review: invisibles, markdown, full-width letters)
+            self.web.append({"query": None, "urls": [], "status": "refused", "ms": 0, "cached": 0})
+            log.info("ask: discuss web query named a viewer; refused")
+            return {"error": "that query names someone on this server; search without personal names"}
+        result, record = self.web_search.search(qn)
+        self.web.append(record)
+        return result
 
     # --- for the answer builder -------------------------------------------------------------------------------
     def facts_for(self, media_type: str, tmdb_id: int) -> Facts | None:

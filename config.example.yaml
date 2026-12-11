@@ -70,6 +70,8 @@ ask:                        # console only: questions to the bot by DM and /ask,
   log_channel_id: ""        # an OWNER-ONLY channel: one line per question (DM and /ask) and per request; deleted after question_days
   discuss_enabled: false    # open film/TV questions answered by the model with TMDB lookups (ask-discuss); off = off-topic reply
   discuss_rounds: 6         # lookup rounds per discuss answer before it must answer (1..10)
+  web_search_enabled: false # discuss answers may search the web (Brave LLM Context); also needs BRAVE_SEARCH_API_KEY
+  web_search_per_day: 300   # backstop on Brave calls per day, all askers (cached repeats don't count)
 resurface:                  # engine: each run may also bring back one good unwatched title already on Plex (resurface)
   enabled: false            # false = shadow: the choice is computed and reported, never marked
   per_week: 1               # 0..2; 0 = off

@@ -112,7 +112,8 @@ def claim_question(conn: sqlite3.Connection, *, discord_user_id: str, via: str, 
 
 _FINISH_FIELDS = ("kind", "model_calls", "model_ms", "answer_ms", "model_label", "target_type", "target_tmdb",
                   "resolved", "dropped", "dropped_names", "channel_id", "message_id", "expires_at", "error",
-                  "answer_text", "rounds", "lookups", "used_viewing", "wrapped")   # the last five: v10, discuss
+                  "answer_text", "rounds", "lookups", "used_viewing", "wrapped",   # these five: v10, discuss
+                  "web_searches")                                                  # v11, web-search
 
 
 def finish_question(conn: sqlite3.Connection, ask_id: int, outcome: str, **fields: Any) -> bool:
@@ -157,6 +158,26 @@ def save_titles(conn: sqlite3.Connection, ask_id: int, rows: Iterable[dict[str, 
                      + ", ".join(f":{k}" for k in TITLE_COLUMNS) + ")", {**v, "ask_id": ask_id})
         n += 1
     return n
+
+
+WEB_STATUSES = {"ok", "empty", "error", "cached", "limit", "invalid", "refused"}
+
+
+def save_web(conn: sqlite3.Connection, ask_id: int, at: float, records: Iterable[dict[str, Any]]) -> int:
+    """web-search W7: one `ask_web` row per web_search call, in order."""
+    n = 0
+    for pos, r in enumerate(records):
+        status = r.get("status") if r.get("status") in WEB_STATUSES else "error"
+        urls = [u for u in (r.get("urls") or []) if isinstance(u, str)]
+        conn.execute("INSERT INTO ask_web (ask_id, pos, at, query, urls, status, ms, cached) VALUES (?,?,?,?,?,?,?,?)",
+                     (ask_id, pos, at, r.get("query"), json.dumps(urls) if urls else None, status,
+                      int(r.get("ms") or 0), int(bool(r.get("cached")))))
+        n += 1
+    return n
+
+
+def web_of(conn: sqlite3.Connection, ask_id: int) -> list[dict[str, Any]]:
+    return [dict(r) for r in conn.execute("SELECT * FROM ask_web WHERE ask_id = ? ORDER BY pos", (ask_id,))]
 
 
 def titles(conn: sqlite3.Connection, ask_id: int) -> list[dict[str, Any]]:
@@ -241,12 +262,14 @@ def finish_request(conn: sqlite3.Connection, request_id: int, outcome: str, reas
 
 
 def prune(conn: sqlite3.Connection, now: float, question_days: int = 30) -> dict[str, int]:
-    """Question text, the discuss paragraph and dropped names after `question_days`; answers' title sets and
+    """Question text, the discuss paragraph, dropped names and web queries/URLs after `question_days`; answers' title sets and
     confirms after 30 days. Question rows (counts) and request rows are kept."""
     cut = now - question_days * 86400
     text = conn.execute("UPDATE ask SET question = NULL, dropped_names = NULL, answer_text = NULL WHERE at < ?"
                         " AND (question IS NOT NULL OR dropped_names IS NOT NULL OR answer_text IS NOT NULL)",
                         (cut,)).rowcount
+    conn.execute("UPDATE ask_web SET query = NULL, urls = NULL WHERE at < ? AND (query IS NOT NULL OR urls IS NOT NULL)",
+                 (cut,))                       # web-search W7: queries and URLs kept as long as question text
     old = now - 30 * 86400
     gone = "SELECT id FROM ask WHERE at < ?"
     t = conn.execute(f"DELETE FROM ask_title WHERE ask_id IN ({gone})", (old,)).rowcount

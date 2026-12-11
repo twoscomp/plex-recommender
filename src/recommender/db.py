@@ -549,6 +549,23 @@ SCHEMA = [
     ALTER TABLE ask ADD COLUMN used_viewing INT;    -- 1: the asker's own viewing went to the model (not shareable)
     ALTER TABLE ask ADD COLUMN wrapped      INT;    -- 1: the round limit or the clock forced the wrap-up (KD5)
     """,
+    # v11: web-search (console; additive). v10 is frozen from the ask-discuss deploy (46f7de8).
+    """
+    ALTER TABLE ask ADD COLUMN web_searches INT;    -- web_search attempts (incl. cached/refused/limit; W10); NULL: other kinds
+    CREATE TABLE ask_web (
+        id      INTEGER PRIMARY KEY,
+        ask_id  INT  NOT NULL,
+        pos     INT  NOT NULL,                  -- order within the answer
+        at      REAL NOT NULL,
+        query   TEXT,                           -- NULL when refused (named a viewer) and after question_days
+        urls    TEXT,                           -- JSON list; NULL after question_days
+        status  TEXT NOT NULL,                  -- ok | empty | error | cached | limit | invalid | refused
+        ms      INT,
+        cached  INT  NOT NULL DEFAULT 0
+    );
+    CREATE INDEX ask_web_ask ON ask_web(ask_id);
+    CREATE INDEX ask_web_at ON ask_web(at);
+    """,
 ]
 
 
