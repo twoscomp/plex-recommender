@@ -25,6 +25,7 @@ class FakeTmdb:
     def __init__(self, catalog: dict | None = None):
         self.catalog = catalog or CATALOG
         self.calls: list[str] = []
+        self.methods: list[str] = []       # every request's HTTP method (discuss: reads only)
         self.down: str | int | None = None
         self.ignore_adult = False
         self.searches: list[tuple[str, list[int]]] = []   # (query, ids returned)
@@ -34,6 +35,7 @@ class FakeTmdb:
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.calls.append(request.url.path)
+        self.methods.append(request.method)
         if self.down == "connect":
             raise httpx.ConnectError("down", request=request)
         if isinstance(self.down, int):
@@ -61,6 +63,16 @@ class FakeTmdb:
         if m := re.fullmatch(r"/(movie|tv)/(\d+)", p):
             x = self._by_id(m.group(1), int(m.group(2)))
             return httpx.Response(200, json=x) if x else httpx.Response(404, json={"status_code": 34})
+        if p == "/search/person":                         # ask-discuss: people, from an optional "person" list
+            words = norm(q.get("query", "")).split()
+            out = [{k: x[k] for k in ("id", "name", "known_for_department", "adult") if k in x}
+                   for x in self.catalog.get("person", []) if words and all(w in norm(x["name"]).split() for w in words)]
+            return httpx.Response(200, json={"results": out})
+        if m := re.fullmatch(r"/person/(\d+)/combined_credits", p):
+            x = self._by_id("person", int(m.group(1))) if "person" in self.catalog else None
+            if not x:
+                return httpx.Response(404, json={"status_code": 34})
+            return httpx.Response(200, json={"cast": x.get("cast", []), "crew": x.get("crew", [])})
         if m := re.fullmatch(r"/collection/(\d+)", p):
             c = self._by_id("collection", int(m.group(1)))
             if not c:

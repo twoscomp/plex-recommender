@@ -23,10 +23,13 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
 from . import prompt
+from .router import _COMMON
 
 MAX_TITLES = 15
 TITLE_CHARS = 150
 WANTS_CHARS = 80
+HINTS_CHARS = 60
+HINTS_WORDS = 8
 NOTE_WORDS = 15
 NOTE_CHARS = 120
 MIN_CALL_S = 2.0                      # less time than this left: don't start the parse call
@@ -61,6 +64,7 @@ class Parsed:
     franchise: str | None
     media: str                       # movie | tv | any
     wants: str
+    hints: str = ""                  # ask-discuss B5.2: words that tell same-named titles apart
 
 
 @dataclass(frozen=True)
@@ -142,6 +146,93 @@ def clean_note(note: Any, names: Iterable[str]) -> str | None:
     return s
 
 
+PARAGRAPH_WORDS = 140                 # B3.1 asks for about 120; a little slack before the cut
+PARAGRAPH_CHARS = 1000
+_SENTENCE_END = re.compile(r"[.!?…][\"'”’)]*(?=\s|$)")
+_HEADING = re.compile(r"^[ \t]{0,3}(#{1,6}|>+|[-*•][ \t])[ \t]*", re.M)
+_MARKS = re.compile(r"\*+|~~|`+|(?<!\w)_+|_+(?!\w)")    # emphasis, strike, code; "_" only at word edges
+_SPACES = re.compile(r"[ \t\u00a0]+")
+
+
+def _drop_named(s: str, names: list[str]) -> tuple[str, int]:
+    """Each sentence that names a viewer removed; paragraph breaks kept. Returns the text and how many went."""
+    if not names or not _names_in(s, names):
+        return s, 0
+    gone, paras = 0, []
+    for para in re.split(r"(\n\s*\n)", s):
+        if not para.strip() or not _names_in(para, names):
+            paras.append(para)
+            continue
+        cuts = [0] + [m.end() for m in _SENTENCE_END.finditer(para)] + [len(para)]
+        keep = []
+        for a, b in zip(cuts, cuts[1:]):
+            if para[a:b].strip() and _names_in(para[a:b], names):
+                gone += 1
+                if para[a:b].count("||") % 2:      # it held one bar of a spoiler: the rest would pair wrongly
+                    paras.append("".join(keep))   # (Discord pairs bars left to right), so the text ends here and
+                    return "".join(paras), gone   # clean_paragraph's odd-bar rule removes the open spoiler
+            else:
+                keep.append(para[a:b])
+        paras.append("".join(keep))
+    return "".join(paras), gone
+
+
+def viewer_names(names: Iterable[str], allowed: Iterable[str] = ()) -> list[str]:
+    """The names the paragraph guard looks for: not the router's ordinary words ("kids", "family"), and not a name
+    that this answer's own TMDB facts contain (a viewer called Dana and a director called Dana Conroy)."""
+    public = " | ".join(a for a in allowed if a)
+    out = []
+    for n in names:
+        n = (n or "").strip()
+        if len(n) >= 2 and n.lower() not in _COMMON and not (public and _names_in(public, [n])):
+            out.append(n)
+    return out
+
+
+def clean_paragraph(text: Any, names: Iterable[str], allowed: Iterable[str] = ()) -> str | None:
+    """The discuss paragraph as it may be shown (ask-discuss plan §2.4, B3.6): plain text with paragraph breaks
+    and `||spoiler||` bars kept; mentions, "@", links, markdown links, headings, list bullets and emphasis removed;
+    cut to PARAGRAPH_WORDS words / PARAGRAPH_CHARS characters at a sentence end where possible. A sentence naming
+    a known viewer (A10.1) is removed (review: never the whole answer, which a viewer called "Dana" or "Kids"
+    would wedge); `allowed` is this answer's public TMDB text, whose names don't count. None when nothing is left.
+    Markdown that remains is escaped at render."""
+    if not isinstance(text, str):
+        return None
+    names = viewer_names(names, allowed)
+    s = unicodedata.normalize("NFKC", _INVISIBLE.sub("", text)).replace("\r", "")
+    s, gone = _drop_named(s, names)
+    for _ in range(3):
+        s = _MDLINK.sub(r"\1", s)
+    s = _DISCORD.sub("", s)
+    s = _URL.sub("", s)
+    s = s.replace("@", "")
+    s = _HEADING.sub("", s)
+    s = _MARKS.sub("", s)
+    s = _SPACES.sub(" ", s)
+    paras = [p.strip() for p in re.split(r"\n\s*\n", s)]
+    s = "\n\n".join(" ".join(p.split()) for p in paras if p.strip())
+    s, more = _drop_named(s, names)
+    if gone + more:
+        log.info("ask: discuss paragraph lost %d sentence(s) naming a viewer", gone + more)
+        s = "\n\n".join(" ".join(p.split()) for p in re.split(r"\n\s*\n", s) if p.strip())
+    if not s:
+        return None
+    full = s
+    words = s.split(" ")
+    if len(words) > PARAGRAPH_WORDS:
+        s = " ".join(words[:PARAGRAPH_WORDS])
+    if len(s) > PARAGRAPH_CHARS:
+        s = s[:PARAGRAPH_CHARS]
+    if s != full:                            # it was cut
+        ends = [m.end() for m in _SENTENCE_END.finditer(s)]
+        s = s[:ends[-1]] if ends and ends[-1] > len(s) // 2 else s.rstrip(" ,;:-–—") + "…"
+    if s.count("||") % 2:                    # an unmatched spoiler bar (the cut, a dropped sentence, the model):
+        s = s[:s.rfind("||")].rstrip(" ,;:-–—")   # the text goes from it on, so a spoiler never shows in the clear
+        if s and s[-1] not in ".!?…":
+            s += "…"
+    return s.strip() or None
+
+
 def validate_parse(data: dict[str, Any]) -> Parsed | None:
     """None when the answer isn't the schema (no `kind` string): a no-answer, not an off-topic reply."""
     if not isinstance(data.get("kind"), str):
@@ -154,7 +245,9 @@ def validate_parse(data: dict[str, Any]) -> Parsed | None:
         if title:
             target = Target(title, _year(t.get("year")), _type(t.get("type")))
     media = data.get("media") if data.get("media") in ("movie", "tv", "any") else "any"
-    return Parsed(kind, target, _line(data.get("franchise"), TITLE_CHARS), media, _line(data.get("wants"), WANTS_CHARS) or "")
+    hints = " ".join((_line(data.get("hints"), HINTS_CHARS) or "").split()[:HINTS_WORDS])
+    return Parsed(kind, target, _line(data.get("franchise"), TITLE_CHARS), media, _line(data.get("wants"), WANTS_CHARS) or "",
+                  hints)
 
 
 def validate_suggest_counted(data: dict[str, Any], names: Iterable[str]) -> tuple[list[Suggestion] | None, int, int]:
@@ -207,6 +300,28 @@ class AskModel:
             ans = self.llm.ask(messages, timeout_s=left)
             ms = int((_clock() - t) * 1000)
             return ans, Call(ans.kind, ans.label, ans.model, ms, made=True)
+        finally:
+            if self.slots is not None:
+                self.slots.release()
+
+    def chat_round(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], deadline: float,
+                   floor: float = MIN_CALL_S) -> tuple[Any, Call]:
+        """One round of the discuss loop (ask-discuss §2.3) under the same deadline and concurrency slot as `_call`:
+        (the `ChatTurn` or None, the call). A round that isn't ok returns None with its no-answer kind."""
+        left = deadline - _clock()
+        if left < floor:
+            return None, Call("no_time")
+        if self.slots is not None:
+            if not self.slots.acquire(timeout=max(0.0, left - floor)):
+                return None, Call("no_time")
+            left = deadline - _clock()
+        try:
+            if left < floor:
+                return None, Call("no_time")
+            t = _clock()
+            turn = self.llm.chat(messages, tools=tools, timeout_s=left)
+            call = Call(turn.kind, turn.label, turn.model, int((_clock() - t) * 1000), made=True)
+            return (turn if turn.ok else None), call
         finally:
             if self.slots is not None:
                 self.slots.release()

@@ -109,18 +109,21 @@ REQUESTS_UNREADABLE = "Couldn't look up the titles of your requests right now. T
 
 
 def help_text(per_10min: int, per_day: int, question_days: int) -> str:
-    """A2.4: what the bot does, the five kinds of question with an example each, where suggestions come from, who
+    """A2.4: what the bot does, the five kinds of question (plus discuss, ask-discuss B6.6) with an example each,
+    where suggestions come from, who
     can request, the limits, and what the owner can see (A10.5)."""
     return "\n".join([
-        "**Ask me about films and shows on the twosclub server.** Five kinds of question:",
+        "**Ask me about films and shows on the twosclub server.** For example:",
         "• Recommendations: *something like Arrival for tonight*",
         "• Title lists: *what do I need to watch before Avengers: Doomsday?*",
         "• Is it here: *is Severance on Plex?*",
         "• Requests: *request Paddington 2*",
         "• Your requests: *my requests*",
+        "• Anything else about films and TV: *is Coraline too scary for a 7-year-old?*",
         "",
         "Suggestions come from an AI model; every title is checked against TMDB, and anything that doesn't match a "
-        "real title is left out. Statuses come from Seerr.",
+        "real title is left out. Open questions are answered by an AI model that looks titles up on TMDB: the facts "
+        "shown are TMDB's, the rest is the model's view. Statuses come from Seerr.",
         "Anyone in the server can ask. To request, your Discord account must be linked to your Plex account "
         "(save your Discord ID in Seerr's notification settings, or ask the server owner). Requests go to Seerr as "
         "you, with your own quota, and start downloading right away.",
@@ -132,3 +135,16 @@ def help_text(per_10min: int, per_day: int, question_days: int) -> str:
 SHARED_LABEL = "Shared ✓"
 FLAGGED_LABEL = "Flagged, thanks"
 
+
+
+# Seerr statuses in words (A4.3); shared by the renderer and the discuss lookups (ask-discuss B2.1)
+STATUS = {"available": "On Plex", "approved": "Requested: on its way", "pending": "Requested: waiting for approval",
+          "requested": "Requested in Seerr", "declined": "Request declined", "blocked": "Not requestable (blocked in Seerr)",
+          "not_here": "Not on Plex"}
+UNKNOWN_STATUS = "Status unknown"
+
+# ask-discuss (B3.5, B4.3, B6.4)
+DISCUSS_LABEL = "AI model's answer: facts on the cards are from TMDB; the rest is the model's view and isn't checked."
+DISCUSS_DROPPED = {1: "1 title the model named couldn't be checked and was left out."}
+DISCUSS_DROPPED_MANY = "{n} titles the model named couldn't be checked and were left out."
+NOT_SHAREABLE_VIEWING = "This answer used your own viewing, so it can't be shared."

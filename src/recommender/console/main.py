@@ -164,7 +164,8 @@ def build_ask(cfg: Config, secrets: ConsoleSecrets, db: DB, store: FeedbackStore
         log.info("ask: no LiteLLM key or URL: list and recommendation questions get 'no answer'")
     deps = Deps(resolver=resolver, seerr=seerr, model=model, db=db, details=details, machine_id=None,
                 today=chicago_today, max_titles=cfg.ask.max_titles, requests_enabled=cfg.ask.requests_enabled,
-                per_10min=cfg.ask.per_10min, per_day=cfg.ask.per_day, question_days=cfg.ask.question_days)
+                per_10min=cfg.ask.per_10min, per_day=cfg.ask.per_day, question_days=cfg.ask.question_days,
+                discuss_enabled=cfg.ask.discuss_enabled, discuss_rounds=cfg.ask.discuss_rounds)
 
     def machine_id():
         from ..feedback.digest import MACHINE_KEY

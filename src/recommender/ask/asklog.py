@@ -44,6 +44,7 @@ HELD = ("started", "capped")      # capped: past the daily model cap, finished l
 MAX_LEN = 1900                    # per message, under Discord's 2,000
 MAX_MESSAGES = 5                  # per pass: a burst catches up over a few minutes instead of flooding
 QUESTION_MAX = 300
+ANSWER_MAX = 600                  # ask-discuss B6.2: the discuss paragraph under its question
 PRUNE_MAX = 200                   # deletions per daily pass
 VIA = {"dm": "DM", "slash": "/ask"}
 SETTLE_S = 120                    # an answer's write can wait 30 s on a busy DB after its time was taken
@@ -72,9 +73,14 @@ def question_entry(r: dict, viewer: str | None) -> str:
         parts.append(f"{r['answer_ms'] / 1000:.0f} s")
     if r["error"]:
         parts.append(f"error {r['error']}")
+    if r.get("rounds") is not None:                    # ask-discuss: the loop's size (KD5)
+        parts.append(f"{r['rounds']} rounds, {r['lookups'] or 0} lookups" + (", forced to wrap up" if r.get("wrapped") else "")
+                     + (", used their viewing" if r.get("used_viewing") else ""))
     line = " · ".join(parts)
     if r["question"]:
         line += "\n> " + _cut(_safe(r["question"]), QUESTION_MAX)
+    if r.get("answer_text"):
+        line += "\n> ↳ " + _cut(_safe(r["answer_text"]), ANSWER_MAX)
     return line
 
 

@@ -52,6 +52,10 @@ _OPEN_END = {"films", "movies", "shows", "series", "recommendations", "suggestio
 _OPEN_ANY = re.compile(r"\b(like|similar to|sequel to|prequel to|for kids|for tonight|to watch|in order)\b", re.I)
 _A_GENERIC = {"film", "movie", "show", "series", "documentary", "comedy", "drama", "thriller", "one", "cartoon",
               "miniseries", "anime"}   # "a good heist film" is a question; "A Quiet Place" is a title
+# ask-discuss B1.5: a status capture holding these words is a discussion ("do we have Coraline and is it ok for
+# kids"): sent to the model when it's usable, and still tried as an exact lookup when it isn't
+_DISCUSS = re.compile(r"\b(any good|good for|worth (it|watching|seeing|a watch)|ok for|okay for|suitable for|"
+                      r"scary|too (long|violent|dark)|tell me about|what is it about|what's it about)\b", re.I)
 _PRONOUNS = {"it", "that", "this", "them", "those", "these", "they", "both"}
 # viewer names that are also ordinary words never count as a person
 _COMMON = {"kids", "family", "me", "us", "you", "everyone", "tonight", "today", "fun", "her", "him", "them", "it"}
@@ -142,7 +146,7 @@ def route(text: str, names: Iterable[str] = ()) -> Routed | None:
             return Routed("pointer")                  # "is it (available) on plex?": no memory of what "it" is
         found.sort(key=lambda f: _open_question(f[0]))   # real-looking titles first; stable otherwise
         title, year = found[0]
-        return Routed("status", title, year, open=all(_open_question(t) for t, _ in found),
+        return Routed("status", title, year, open=all(_open_question(t) or _DISCUSS.search(t) for t, _ in found),
                       alts=tuple(t for t, _ in found))
     return None
 

@@ -13,7 +13,7 @@ from recommender.db import DB, SCHEMA
 from recommender.feedback.schedule import TZ
 from recommender.feedback.store import FeedbackStore
 
-ALTERED_LATER = {"recommendation"}   # tables a later version changes with ALTER TABLE (v9: kind)
+ALTERED_LATER = {"recommendation", "ask"}   # tables a later version ALTERs (v9: kind; v10: ask-discuss)
 
 NOW = dt.datetime(2026, 12, 9, 12, 0, tzinfo=TZ).timestamp()
 U = "100000000000000001"          # synthetic Discord ids

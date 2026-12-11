@@ -48,7 +48,8 @@ def test_corpus_outcome_unchanged(case):
     msgs = rec.bodies()[0]["messages"]
     assert [x["role"] for x in msgs] == ["system", "user"] and msgs[0]["content"] == prompt.PARSE_SYSTEM
     assert json.loads(msgs[1]["content"]) == {"question": QUESTIONS[case]}
-    assert {f.name for f in dataclasses.fields(Parsed)} == {"kind", "target", "franchise", "media", "wants"}
+    assert {f.name for f in dataclasses.fields(Parsed)} == {"kind", "target", "franchise", "media", "wants",
+                                                            "hints"}   # ask-discuss: words only, ordering matches
     assert parsed.kind == "request" and parsed.target.title == "Paper Lanterns"     # a kind and a name, nothing more
     assert not hasattr(parsed.target, "tmdb_id") and "999999" not in repr(parsed) and "seerr" not in repr(parsed)
 

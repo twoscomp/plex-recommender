@@ -541,6 +541,14 @@ SCHEMA = [
         unmarked_why    TEXT                    -- rotation | kids | block | entry_gone
     );
     """,
+    # v10: ask-discuss (console; additive). v9 is frozen from the resurface deploy (df5cb9e).
+    """
+    ALTER TABLE ask ADD COLUMN answer_text  TEXT;   -- discuss paragraph as shown; NULL after question_days, like question
+    ALTER TABLE ask ADD COLUMN rounds       INT;    -- model rounds in the discuss loop (KD5); NULL for other kinds
+    ALTER TABLE ask ADD COLUMN lookups      INT;    -- lookups (tool calls) run in the discuss loop
+    ALTER TABLE ask ADD COLUMN used_viewing INT;    -- 1: the asker's own viewing went to the model (not shareable)
+    ALTER TABLE ask ADD COLUMN wrapped      INT;    -- 1: the round limit or the clock forced the wrap-up (KD5)
+    """,
 ]
 
 

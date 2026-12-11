@@ -32,7 +32,7 @@ import discord
 
 from . import render, texts
 from . import store as st
-from .answer import SEERR_MIN_S, Answer, Deps, Row, build_answer
+from .answer import SEERR_MIN_S, Answer, Deps, Row, _Meter, build_answer
 from .people import Asker, Membership, People, allowed
 from .router import MAX_CHARS, Routed, clean, route
 from .status import Quota, TitleStatus, title_status
@@ -42,7 +42,7 @@ log = logging.getLogger(__name__)
 WRONG_DAYS = 7
 CLICK_BUSY_MS = 1000                  # a click's write waits at most this long for the DB (the reply came first)
 QUESTION_KINDS = {"help", "off_topic", "other_person", "recommend", "list", "status", "request", "my_requests",
-                  "pointer"}
+                  "pointer", "discuss"}
 Edit = Callable[[discord.ui.LayoutView], Awaitable[Any]]
 
 
@@ -179,8 +179,12 @@ class AskService:
             lambda: st.link_hint_due(self.db.conn, uid, now))         # the worker thread's own connection
         ans = await self._answer(text, routed, asker, deadline, model_state, hint_due)
         answer_ms = int((self.mono() - started) * 1000)
-        kind = routed.kind if routed is not None else (ans.kind if ans.kind in QUESTION_KINDS else None)
-        if not ans.wrong and kind in ("list", "recommend", "status", "request"):
+        if ans.kind == "discuss" or (ans.kind in QUESTION_KINDS and (routed is None or routed.open)):
+            kind = ans.kind                            # the model read it; any discuss answer is recorded as one
+                                                       # (its share guard and KD numbers go by kind)
+        else:
+            kind = routed.kind if routed is not None else None
+        if not ans.wrong and kind in ("list", "recommend", "status", "request", "discuss"):
             kind = ans.kind                            # no Wrong? button (not found, no answer, …): not in K4's base
         finished = await asyncio.to_thread(self.store.write_now, lambda c: self._finish(
             c, claim.ask_id, ans, kind, answer_ms, channel_id, message_id, hint_due))
@@ -198,16 +202,19 @@ class AskService:
 
     async def _answer(self, text: str, routed: Routed | None, asker: Asker, deadline: float, model_state: str,
                       hint_due: bool) -> Answer:
+        meter = _Meter()                               # outside the try: calls made before a failure still count
         try:
             # the builder gives Seerr a few seconds past the deadline (answer.SEERR_MIN_S): allow them here too
             async with asyncio.timeout(max(0.1, deadline - self.mono()) + SEERR_MIN_S + 1):
                 return await asyncio.to_thread(build_answer, text, routed, asker, self.deps, deadline=deadline,
-                                               model_state=model_state, link_hint_due=hint_due)
+                                               model_state=model_state, link_hint_due=hint_due, meter=meter)
         except TimeoutError:
-            return Answer("no_model", outcome="no_answer", text=texts.NO_MODEL, retry=True, wrong=False, error="timeout")
+            return meter.stamp(Answer("no_model", outcome="no_answer", text=texts.NO_MODEL, retry=True, wrong=False,
+                                      error="timeout"))
         except Exception as e:                         # noqa: BLE001 - the asker gets a line, the log the type
             log.warning("ask: answer failed (%s)", type(e).__name__)
-            return Answer("failed", outcome="failed", text=texts.FAILED, retry=True, wrong=False, error=type(e).__name__)
+            return meter.stamp(Answer("failed", outcome="failed", text=texts.FAILED, retry=True, wrong=False,
+                                      error=type(e).__name__))
 
     def _finish(self, c: Any, ask_id: int, ans: Answer, kind: str | None, answer_ms: int, channel_id: str | None,
                 message_id: str | None, hint_due: bool) -> bool:
@@ -218,6 +225,9 @@ class AskService:
                       target_tmdb=ans.target_key[1] if ans.target_key else None, resolved=ans.model_resolved,
                       dropped=len(ans.dropped), dropped_names=ans.dropped or None, channel_id=channel_id,
                       message_id=message_id, expires_at=self.clock() + self.ask.answer_minutes * 60)
+        if ans.rounds is not None:                     # ask-discuss (B6.2): the paragraph and the loop's counts
+            fields.update(answer_text=ans.paragraph, rounds=ans.rounds, lookups=ans.lookups,
+                          used_viewing=int(ans.used_viewing), wrapped=int(ans.wrapped))
         if ans.error:
             fields["error"] = ans.error
         if not st.finish_question(c, ask_id, ans.outcome, **fields):
@@ -280,6 +290,12 @@ class AskService:
         if row["kind"] not in render.SHARE_KINDS:      # e.g. "my requests": never public, even from a forged click
             await interaction.response.send_message(texts.SHARE_NOT_THIS, ephemeral=True)
             return
+        if row["kind"] == "discuss" and (row.get("used_viewing") or not row.get("answer_text")):
+            # B6.4: a paragraph built on the asker's own viewing stays private (checked on the stored row, not the
+            # button: a forged click gets the same answer); a pruned paragraph has nothing to share
+            await interaction.response.send_message(texts.NOT_SHAREABLE_VIEWING if row.get("used_viewing")
+                                                    else texts.SHARE_NOT_THIS, ephemeral=True)
+            return
         perms = getattr(interaction, "app_permissions", None)
         if perms is not None and not (perms.send_messages_in_threads if isinstance(interaction.channel, discord.Thread)
                                       else perms.send_messages):
@@ -305,7 +321,8 @@ class AskService:
             return
         rows = await asyncio.to_thread(lambda: st.titles(self.db.conn, row["id"]))
         name = getattr(interaction.user, "display_name", None) or str(interaction.user)
-        view = render.share_view(name, row["question"], rows, kind=row["kind"], as_of=_hhmm(row["at"]))
+        view = render.share_view(name, row["question"], rows, kind=row["kind"], as_of=_hhmm(row["at"]),
+                                 paragraph=row.get("answer_text"))
         try:
             await interaction.channel.send(view=view)    # the client's allowed_mentions is none: nobody is pinged
         except discord.Forbidden:

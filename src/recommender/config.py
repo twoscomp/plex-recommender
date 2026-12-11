@@ -226,7 +226,8 @@ class Ask(BaseModel):
     per_day: int = Field(20, ge=1, le=1000)                  # questions per person per Chicago day
     owner_plex_ids: list[int] = Field(default_factory=list)  # Plex user ids that get owner_per_day
     owner_per_day: int = Field(50, ge=1, le=1000)
-    model_calls_per_day: int = Field(200, ge=2, le=2000)     # server-wide (A8.2), separate from explain.daily_limit
+    model_calls_per_day: int = Field(1000, ge=2, le=2000)    # server-wide (A8.2), separate from explain.daily_limit;
+                                                             # 1000 since ask-discuss (B6.1): a runaway backstop only
     model: str = Field("home-ai", min_length=1)
     timeout_s: float = Field(175, gt=0, le=180)              # per question, both calls together (A7.3)
     concurrency: int = Field(2, ge=1, le=4)                  # questions in the model stage at once
@@ -236,6 +237,8 @@ class Ask(BaseModel):
     question_days: int = Field(30, ge=1, le=30)              # question text kept (A9.2)
     dm_hint: bool = False                                    # T19: the one-line ask-bot pointer on post-watch DMs
     log_channel_id: str = ""                                 # T22: an OWNER-ONLY channel id; "" = no log
+    discuss_enabled: bool = False                            # ask-discuss B6.5: open film/TV questions; off = off-topic
+    discuss_rounds: int = Field(6, ge=1, le=10)              # B3.7: lookup rounds before the answer is forced
 
     @field_validator("log_channel_id", mode="before")
     @classmethod

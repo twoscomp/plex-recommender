@@ -54,7 +54,7 @@ class Row:
     title: str
     year: int | None
     release_date: str | None
-    source: str                          # target | collection | history | model | lookup
+    source: str                          # target | collection | history | model | lookup | card | mention
     note: str | None = None
     status: TitleStatus | None = None    # None: Seerr wasn't asked or didn't answer ("status unknown")
     finished_by: int | None = None       # only when ≥ 3 (A5.4)
@@ -62,6 +62,7 @@ class Row:
     requestable: bool = False
     over: str | None = None              # why a requestable status isn't offered: too_many_seasons | over_quota
     shown: bool = False
+    detail: str | None = None            # ask-discuss B5.1: tells same-named titles apart
 
     @property
     def key(self) -> tuple[str, int]:
@@ -83,7 +84,7 @@ class Header:
 
 @dataclass
 class Answer:
-    kind: str                            # help | pointer | other_person | off_topic | too_long | status | request
+    kind: str                            # help | pointer | other_person | off_topic | too_long | status | request | discuss
                                          # | my_requests | list | recommend | no_model | capped | tmdb_down | not_found
     outcome: str = "answered"            # answered | no_answer | failed (for finish_question)
     text: str | None = None              # a fixed reply with no rows
@@ -106,6 +107,13 @@ class Answer:
     model_name: str | None = None
     error: str | None = None
     target_key: tuple[str, int] | None = None
+    paragraph: str | None = None         # ask-discuss: the model's answer, cleaned (B3)
+    cards: list[tuple[Row, Any]] = field(default_factory=list)   # (row, resolve.Facts) drawn above the paragraph
+    rounds: int | None = None
+    lookups: int | None = None
+    used_viewing: bool = False
+    wrapped: bool = False             # ask-discuss: the wrap-up was forced (KD5)
+    hint_pick: tuple[str, int] | None = None   # B5.3: the one same-name match the hints fit
 
     @property
     def requestable(self) -> list[Row]:
@@ -133,6 +141,8 @@ class Deps:
     per_10min: int = 5
     per_day: int = 20
     question_days: int = 30
+    discuss_enabled: bool = False        # ask-discuss B6.5
+    discuss_rounds: int = 6              # B3.7
 
 
 class _Meter:
@@ -319,10 +329,107 @@ def _lookup(titles: list[str], year: int | None, deps: Deps) -> tuple[list[Title
     return [], 0
 
 
+DETAIL_BUDGET_S = 8.0
+DETAIL_OVERVIEW = 100
+_HINT_STOP = {"the", "a", "an", "one", "that", "this", "about", "with", "of", "on", "in", "from", "and", "or",
+              "is", "it", "version", "called", "named", "new", "old"}
+_HINT_TYPES = {"movie": {"film", "movie", "documentary", "doc"}, "tv": {"show", "series", "tv", "miniseries", "sitcom"}}
+_HINT_GENRES = {"doc": "documentary", "docu": "documentary", "documentary": "documentary", "anime": "animation",
+                "animated": "animation", "cartoon": "animation", "scifi": "science fiction", "sci-fi": "science fiction",
+                "romcom": "romance", "horror": "horror", "comedy": "comedy", "thriller": "thriller", "drama": "drama"}
+_HINT_COUNTRIES = {"british": "GB", "uk": "GB", "english": "GB", "american": "US", "us": "US", "korean": "KR",
+                   "japanese": "JP", "french": "FR", "german": "DE", "spanish": "ES", "indian": "IN", "chinese": "CN",
+                   "italian": "IT", "canadian": "CA", "australian": "AU", "mexican": "MX", "argentine": "AR"}
+
+
+def _detail(f: Any) -> str:
+    """B5.1's line: main genre · runtime or seasons · full date · "From TMDB:" overview slice (plain text)."""
+    bits = []
+    if f.genres:
+        bits.append(f.genres[0])
+    if f.title.media_type == "tv" and f.seasons:
+        bits.append(f"{f.seasons} season{'s' if f.seasons != 1 else ''}")
+    elif f.runtime:
+        bits.append(f"{f.runtime} min")
+    if f.title.release_date:
+        try:
+            d = dt.date.fromisoformat(f.title.release_date[:10])
+            bits.append(f"{d.day} {d:%b %Y}")
+        except ValueError:
+            pass
+    ov = " ".join((f.overview or "").split())
+    if ov:
+        bits.append("From TMDB: " + (ov if len(ov) <= DETAIL_OVERVIEW else ov[:DETAIL_OVERVIEW].rstrip() + "…"))
+    return " · ".join(bits)
+
+
+def _hint_score(hints: str, f: Any) -> int:
+    """How many of the asker's hint words fit this title on TMDB's own fields (B5.2): genre, keyword, overview, year,
+    type, country, director/creator or cast. Never a reason to add or hide a title: only to order."""
+    words = [w for w in "".join(c if c.isalnum() or c in " -" else " " for c in hints.lower()).split()
+             if w not in _HINT_STOP]
+    if not words:
+        return 0
+    genres = {g.lower() for g in f.genres}
+    text = " ".join([f.overview or "", " ".join(f.keywords)]).lower()
+    people = " ".join(f.people + f.cast).lower()
+    score = 0
+    for w in words:
+        if (w.isdigit() and len(w) == 4 and f.title.year == int(w)) \
+                or w in _HINT_TYPES.get(f.title.media_type, set()) and (w not in ("documentary", "doc") or "documentary" in genres) \
+                or _HINT_GENRES.get(w) in genres or w in genres \
+                or _HINT_COUNTRIES.get(w) in f.countries \
+                or (len(w) >= 4 and (f" {w}" in f" {text}" or w in people.split())):
+            score += 1
+    return score
+
+
+def _same_name(ans: Answer, deps: Deps, deadline: float, hints: str,
+               known: dict[tuple[str, int], Any] | None = None) -> None:
+    """B5.1-B5.2: when several rows share a title, each gets a details line; with hints, the rows that fit come
+    first (stable: TMDB's popularity order otherwise). Facts are fetched in parallel within DETAIL_BUDGET_S (`known`:
+    facts already fetched, e.g. a discuss card's); a row whose facts didn't come back keeps no line and scores 0,
+    and then no row is picked by hint (B5.3: "the others don't" is unknown)."""
+    from .resolve import norm
+    groups: dict[str, list[Row]] = {}
+    for r in ans.rows:
+        groups.setdefault(norm(r.title), []).append(r)
+    dupes = [r for g in groups.values() if len(g) > 1 for r in g]
+    if not dupes:
+        return
+    known = known or {}
+    got: list[tuple[Row, Any]] = [(r, known[r.key]) for r in dupes if r.key in known]
+    futs = {_POOL.submit(deps.resolver.facts, r.media_type, r.tmdb_id): r for r in dupes if r.key not in known}
+    done, pending = wait(futs, timeout=min(DETAIL_BUDGET_S, max(1.0, _left(deadline)))) if futs else (set(), set())
+    for f in pending:
+        f.cancel()
+    scores: dict[tuple[str, int], int] = {}
+    for fut in done:
+        try:
+            got.append((futs[fut], fut.result()))
+        except Unavailable:
+            continue                                   # details are a nicety: never fail the lookup for them
+        except Exception as e:                         # noqa: BLE001
+            log.info("ask: same-name details unreadable (%s)", type(e).__name__)
+    for r, facts in got:
+        if facts is None:
+            continue
+        r.detail = _detail(facts)
+        if hints:
+            scores[r.key] = _hint_score(hints, facts)
+    if scores:
+        order = {r.key: i for i, r in enumerate(ans.rows)}
+        ans.rows.sort(key=lambda r: (-scores.get(r.key, 0), order[r.key]))
+        fitting = [r for r in ans.rows if scores.get(r.key, 0) > 0]
+        every = all(r.key in scores for r in dupes)    # one dupe unread: it might fit too
+        ans.hint_pick = fitting[0].key if len(fitting) == 1 and every else None
+
+
 def _lookup_answer(kind: str, found: list[Title], total: int, asker: Asker, deps: Deps, deadline: float,
-                   link_hint_due: bool) -> Answer:
+                   link_hint_due: bool, hints: str = "") -> Answer:
     ans = Answer(kind)
     ans.rows = [_row(t, "lookup") for t in found]
+    _same_name(ans, deps, deadline, hints)
     _cut(ans, ans.rows, deps.max_titles)
     ans.groups = [("TMDB matches", [r for r in ans.rows if r.shown])]
     if total > len(found):
@@ -330,6 +437,10 @@ def _lookup_answer(kind: str, found: list[Title], total: int, asker: Asker, deps
     _finish_rows(ans, asker, deps, deadline, link_hint_due)
     if kind == "request" and len(found) == 1 and ans.controls and ans.rows[0].requestable:
         ans.preselect = ans.rows[0].key
+    elif kind == "request" and ans.hint_pick is not None and ans.controls:      # B5.3: the hint settles it
+        pick = next((r for r in ans.rows if r.key == ans.hint_pick), None)
+        if pick is not None and pick.shown and pick.requestable:
+            ans.preselect = pick.key
     return ans
 
 
@@ -545,14 +656,46 @@ def _recommend_answer(question: str, parsed: Parsed, asker: Asker, deps: Deps, d
     return _finish_rows(ans, asker, deps, deadline, link_hint_due)
 
 
+# --- discuss (ask-discuss) ------------------------------------------------------------------------------------
+
+
+def _discuss_answer(question: str, asker: Asker, deps: Deps, deadline: float, link_hint_due: bool,
+                    meter: _Meter) -> Answer:
+    from . import discuss                              # the loop imports this module's neighbours, not this one
+    got = discuss.loop(question, asker, deps, deadline, meter)
+    if got.paragraph is None:
+        ans = _no_answer(got.error or "bad_json")
+        ans.rounds, ans.lookups, ans.used_viewing, ans.wrapped = got.rounds, got.lookups, got.used_viewing, got.wrapped
+        return ans
+    ans = Answer("discuss", paragraph=got.paragraph, rounds=got.rounds, lookups=got.lookups,
+                 used_viewing=got.used_viewing, wrapped=got.wrapped)
+    ans.cards = [(_row(f.title, "card"), f) for f in got.about]
+    mention_rows = [_row(t, "mention") for t in got.mentions]
+    ans.rows = [r for r, _ in ans.cards] + mention_rows
+    _same_name(ans, deps, deadline, "", known={r.key: f for r, f in ans.cards})   # B5.1: same-named mentions
+    ans.dropped = got.dropped
+    ans.model_resolved = len(ans.rows)
+    _cut(ans, ans.rows, deps.max_titles)
+    shown_mentions = [r for r in mention_rows if r.shown]
+    if shown_mentions:
+        ans.groups.append(("Mentioned", shown_mentions))
+    if ans.dropped:
+        ans.lines.append(texts.DISCUSS_DROPPED[1] if len(ans.dropped) == 1
+                         else texts.DISCUSS_DROPPED_MANY.format(n=len(ans.dropped)))
+    _finish_rows(ans, asker, deps, deadline, link_hint_due)
+    ans.model_label = True                             # the paragraph is always the model's (B3.5)
+    return ans
+
+
 # --- entry point --------------------------------------------------------------------------------------------
 
 
 def build_answer(question: str, routed: Routed | None, asker: Asker, deps: Deps, *, deadline: float,
-                 model_state: str = "ok", link_hint_due: bool = False) -> Answer:
+                 model_state: str = "ok", link_hint_due: bool = False, meter: "_Meter | None" = None) -> Answer:
     """`model_state`: ok | capped (the daily cap: model questions refused) | off (no key/URL). Never raises for
-    TMDB being down; the model calls already made are counted either way."""
-    meter = _Meter()
+    TMDB being down; the model calls already made are counted either way. `meter`: the caller's, so the calls
+    made before an exception or a timeout are still recorded (review: cost meter outside the try)."""
+    meter = meter if meter is not None else _Meter()
     try:
         ans = _build(question, routed, asker, deps, deadline, model_state, link_hint_due, meter)
     except Unavailable:
@@ -612,7 +755,11 @@ def _from_parsed(question: str, parsed: Parsed, asker: Asker, deps: Deps, deadli
             found, total = _lookup([t.title], None, deps)
         if not found:
             return _fixed("not_found", texts.NOT_FOUND_GENERIC)       # never the model's text in a fixed line
-        return _lookup_answer(k, found, total, asker, deps, deadline, link_hint_due)
+        return _lookup_answer(k, found, total, asker, deps, deadline, link_hint_due, hints=parsed.hints)
+    if k == "discuss":
+        if not deps.discuss_enabled:
+            return _fixed("off_topic", texts.OFF_TOPIC)
+        return _discuss_answer(question, asker, deps, deadline, link_hint_due, meter)
     if k == "list" and (parsed.target is not None or parsed.franchise):
         return _list_answer(question, parsed, asker, deps, deadline, link_hint_due, meter)
     return _recommend_answer(question, parsed, asker, deps, deadline, link_hint_due, meter)

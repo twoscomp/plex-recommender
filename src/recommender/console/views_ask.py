@@ -35,7 +35,8 @@ PAGE = 50
 K2_REVIEW = 85.0
 K2_MIN = 20
 K4_NARROW = 20.0
-WRONG_KINDS = ("list", "recommend", "status", "request")    # the answers that show the Wrong? button
+WRONG_KINDS = ("list", "recommend", "status", "request", "discuss")   # the answers that show the Wrong? button
+KD1_REVIEW = 20                    # ask-discuss KD1: owner reviews above 1 in 5 discuss answers flagged
 OUTCOMES = ("started", "answered", "no_answer", "limited", "capped", "off", "not_allowed", "not_member", "failed")
 REQUEST_OUTCOMES = ("filing", "filed_pending", "filed_approved", "refused", "skipped", "failed", "unknown")
 NOT_COUNTED = ("limited", "off", "not_allowed", "not_member")
@@ -83,14 +84,20 @@ def weekly(db: DB, now: float, owners: set[int], weeks: int = WEEKS) -> list[dic
         end = starts[i - 1] if i else now + 1
         rows = [dict(r) for r in db.conn.execute(
             f"SELECT discord_user_id, plex_user_id, kind, outcome, error, resolved, dropped, wrong_at, answer_ms,"
-            f" model_calls FROM ask WHERE at >= ? AND at < ? AND outcome NOT IN ({marks}) ORDER BY id",
+            f" model_calls, rounds, wrapped FROM ask WHERE at >= ? AND at < ? AND outcome NOT IN ({marks}) ORDER BY id",
             (start, end, *NOT_COUNTED))]
         askers = {r["discord_user_id"]: r["plex_user_id"] for r in rows}
-        resolved = sum(r["resolved"] or 0 for r in rows)          # the model's titles that matched TMDB
-        dropped = sum(r["dropped"] or 0 for r in rows)            # the model's titles that didn't
+        named = [r for r in rows if r["rounds"] is None]           # K2: suggestion answers (discuss has KD2)
+        resolved = sum(r["resolved"] or 0 for r in named)         # the model's titles that matched TMDB
+        dropped = sum(r["dropped"] or 0 for r in named)           # the model's titles that didn't
+        disc = [r for r in rows if r["rounds"] is not None]       # ask-discuss: KD1, KD2, KD5
+        disc_answered = [r for r in disc if r["outcome"] == "answered" and r["kind"] == "discuss"]
+        disc_rounds = [r["rounds"] for r in disc_answered]
         answered = [r for r in rows if r["outcome"] == "answered"]
         rated = [r for r in answered if r["kind"] in WRONG_KINDS]  # answers that showed Wrong?
-        times = [r["answer_ms"] for r in answered if r["model_calls"] and r["answer_ms"]]
+        times = [r["answer_ms"] for r in answered if r["model_calls"] and r["answer_ms"] and r["rounds"] is None]
+        # (K6 keeps its pre-discuss meaning: one or two model calls; discuss answers are timed in their own column)
+        disc_times = [r["answer_ms"] for r in answered if r["rounds"] is not None and r["answer_ms"]]
         reqs = Counter(r[0] for r in db.conn.execute(
             "SELECT outcome FROM ask_request WHERE at >= ? AND at < ?", (start, end)))
         k2 = _pct(resolved, resolved + dropped)
@@ -108,6 +115,13 @@ def weekly(db: DB, now: float, owners: set[int], weeks: int = WEEKS) -> list[dic
             "no_answer": sum(1 for r in rows if r["outcome"] == "no_answer"),
             "capped": sum(1 for r in rows if r["error"] == "capped" or r["outcome"] == "capped"),
             "requests": [(OUTCOME.get(k, k), n) for k, n in sorted(reqs.items())],
+            "discuss": len(disc_answered),
+            "kd1": _pct(sum(1 for r in disc_answered if r["wrong_at"]), len(disc_answered)),
+            "kd1_review": len(disc_answered) >= 5 and sum(1 for r in disc_answered if r["wrong_at"]) / len(disc_answered) > KD1_REVIEW / 100,
+            "kd2": sum(r["dropped"] or 0 for r in disc_answered),
+            "kd5": statistics.median(disc_rounds) if disc_rounds else None,
+            "kd5_limit": sum(1 for r in disc if r["wrapped"] or r["error"] == "rounds"),   # forced to wrap up
+            "kd_s": round(statistics.median(disc_times) / 1000, 1) if disc_times else None,
         })
     return out
 
@@ -132,7 +146,8 @@ def ask_context(db: DB, *, now: float, owners: set[int], page: int = 0, person: 
         args.append(outcome)
     qs = [dict(r) for r in db.conn.execute(
         f"SELECT id, at, discord_name, plex_user_id, via, question, kind, outcome, error, resolved, dropped,"
-        f" dropped_names, model_ms, wrong_at FROM ask WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT ? OFFSET ?",
+        f" dropped_names, model_ms, wrong_at, answer_text, rounds, lookups, wrapped FROM ask WHERE {' AND '.join(where)}"
+        f" ORDER BY id DESC LIMIT ? OFFSET ?",
         (*args, PAGE + 1, page * PAGE))]
     questions = [{"id": q["id"], "when": _when(q["at"], now), "asker": _asker(q, names), "pid": q["plex_user_id"],
                   "via": q["via"],
@@ -140,7 +155,8 @@ def ask_context(db: DB, *, now: float, owners: set[int], page: int = 0, person: 
                   "resolved": q["resolved"], "dropped": q["dropped"],
                   "dropped_names": json.loads(q["dropped_names"]) if q["dropped_names"] else [],
                   "model_s": round(q["model_ms"] / 1000, 1) if q["model_ms"] else None,
-                  "wrong": bool(q["wrong_at"]), "text": q["question"]} for q in qs[:PAGE]]
+                  "wrong": bool(q["wrong_at"]), "text": q["question"], "answer": q["answer_text"],
+                  "rounds": q["rounds"], "lookups": q["lookups"], "wrapped": bool(q["wrapped"])} for q in qs[:PAGE]]
     rwhere, rargs = ["1 = 1"], []
     if req_person is not None:
         rwhere.append("r.plex_user_id = ?")
@@ -189,7 +205,7 @@ def ask_context(db: DB, *, now: float, owners: set[int], page: int = 0, person: 
             "requests": requests, "r_more": len(rs) > PAGE, "req_page": req_page, "req_person": req_person,
             "req_outcome": state["req_outcome"], "request_outcomes": REQUEST_OUTCOMES,
             "people": people, "stalled": stalled, "abandoned": abandoned, "k2_review": K2_REVIEW,
-            "k4_narrow": K4_NARROW, "link": link, "state": state}
+            "k4_narrow": K4_NARROW, "kd1_review": KD1_REVIEW, "link": link, "state": state}
 
 
 def register(app, templates, db: DB, cfg, clock) -> None:

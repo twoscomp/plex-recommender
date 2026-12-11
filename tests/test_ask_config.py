@@ -19,7 +19,7 @@ def _example() -> dict:
 def test_ask_defaults_off():
     a = Ask()
     assert not a.enabled and not a.requests_enabled
-    assert (a.per_10min, a.per_day, a.owner_per_day, a.model_calls_per_day) == (5, 20, 50, 200)
+    assert (a.per_10min, a.per_day, a.owner_per_day, a.model_calls_per_day) == (5, 20, 50, 1000)
     assert (a.model, a.timeout_s, a.max_titles, a.question_days, a.answer_minutes) == ("home-ai", 175, 10, 30, 30)
     assert a.allow_discord_ids == [] and a.owner_plex_ids == []
 
@@ -162,3 +162,28 @@ def test_allow_list_strips_and_numbers_from_a_file(tmp_path):
     p = tmp_path / "config.yaml"
     p.write_text(yaml.safe_dump(ex).replace("allow_discord_ids: []", "allow_discord_ids: [100000000000000001]"))
     assert load_config(p).ask.allow_discord_ids == ["100000000000000001"]
+
+
+# --- ask-discuss T2 ----------------------------------------------------------------------------------------
+def test_discuss_defaults_off():
+    a = Ask()
+    assert (a.discuss_enabled, a.discuss_rounds) == (False, 6)
+
+
+@pytest.mark.parametrize("value", [0, 11])
+def test_discuss_rounds_bounds(value):
+    with pytest.raises(ValidationError):
+        Ask(discuss_rounds=value)
+
+
+def test_cap_default_1000():
+    assert Ask().model_calls_per_day == 1000
+
+
+def test_old_config_without_discuss_keys_loads():
+    ex = _example()
+    for k in ("discuss_enabled", "discuss_rounds"):
+        ex["ask"].pop(k)
+    ex["ask"]["model_calls_per_day"] = 200          # a pre-discuss prod value still validates and is kept
+    a = Config.model_validate(ex).ask
+    assert (a.discuss_enabled, a.discuss_rounds, a.model_calls_per_day) == (False, 6, 200)

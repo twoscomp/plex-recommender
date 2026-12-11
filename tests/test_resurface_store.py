@@ -53,7 +53,7 @@ def test_v8_to_v9_on_fixture_db(tmp_path):
     p = tmp_path / "e.db"
     _v8_db(p)
     d = DB(p)
-    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) == 9
+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA) >= 9
     tables = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert V9_TABLES <= tables
     assert d.conn.execute("SELECT kind FROM recommendation").fetchone()[0] == "new"     # old rows default to new
@@ -66,7 +66,7 @@ def test_v9_additive_no_checks(tmp_path):
     before = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
     DB(p).conn.close()
     after = dict(sqlite3.connect(p).execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
-    assert all(after[k] == v for k, v in before.items() if k != "recommendation")
+    assert all(after[k] == v for k, v in before.items() if k not in ("recommendation", "ask"))   # v10 ALTERs ask
     assert "kind TEXT NOT NULL DEFAULT 'new'" in after["recommendation"]
     assert not any(re.search(r"\bCHECK\s*\(", dbmod._COMMENTS.sub("", after[t]), re.I) for t in V9_TABLES)
 
@@ -90,7 +90,7 @@ def test_engine_v8_code_runs_on_v9(tmp_path, monkeypatch, n):
     DB(p).conn.close()
     monkeypatch.setattr(dbmod, "SCHEMA", SCHEMA[:n])
     old = DB(p)
-    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == len(SCHEMA)   # not downgraded
     rid = old.start_run("run")
     old.conn.execute("INSERT INTO recommendation (run_id, lane, media_type, tmdb_id, title, score, sources, features,"
                      " added_at, status) VALUES (?, 'tv', 'tv', 6, 'New Pick', 0.5, '[]', '{}', 1, 'added')", (rid,))

@@ -1,4 +1,4 @@
-"""SQL helpers for discord-ask (schema v7). Each takes a `conn` and never commits: they run inside
+"""SQL helpers for discord-ask (schema v7; v10 adds the discuss fields). Each takes a `conn` and never commits: they run inside
 `FeedbackStore.write_now` (one BEGIN IMMEDIATE), so a claim counts and records in the same transaction.
 
 - `claim_question`: the per-person limits (A8.1) and the server-wide model-call cap (A8.2). It first sweeps
@@ -10,7 +10,8 @@
   question keeps `error = 'capped'` unless the caller sets another.
 - `save_titles`, `link_hint_due`/`mark_link_hint`, `flag_wrong`, `open_confirm` (only titles that are
   requestable rows of that answer), `take_confirm`/`cancel_confirm` (compare-and-set, so a double click files
-  once), `start_request`/`finish_request` (one row per confirm and title), `prune` (question text after 30 days).
+  once), `start_request`/`finish_request` (one row per confirm and title), `prune` (question text and the discuss
+  paragraph after `question_days`).
 """
 
 from __future__ import annotations
@@ -110,7 +111,8 @@ def claim_question(conn: sqlite3.Connection, *, discord_user_id: str, via: str, 
 
 
 _FINISH_FIELDS = ("kind", "model_calls", "model_ms", "answer_ms", "model_label", "target_type", "target_tmdb",
-                  "resolved", "dropped", "dropped_names", "channel_id", "message_id", "expires_at", "error")
+                  "resolved", "dropped", "dropped_names", "channel_id", "message_id", "expires_at", "error",
+                  "answer_text", "rounds", "lookups", "used_viewing", "wrapped")   # the last five: v10, discuss
 
 
 def finish_question(conn: sqlite3.Connection, ask_id: int, outcome: str, **fields: Any) -> bool:
@@ -239,11 +241,12 @@ def finish_request(conn: sqlite3.Connection, request_id: int, outcome: str, reas
 
 
 def prune(conn: sqlite3.Connection, now: float, question_days: int = 30) -> dict[str, int]:
-    """Question text and dropped names after `question_days`; answers' title sets and confirms after 30 days.
-    Question rows (counts) and request rows are kept."""
+    """Question text, the discuss paragraph and dropped names after `question_days`; answers' title sets and
+    confirms after 30 days. Question rows (counts) and request rows are kept."""
     cut = now - question_days * 86400
-    text = conn.execute("UPDATE ask SET question = NULL, dropped_names = NULL WHERE at < ?"
-                        " AND (question IS NOT NULL OR dropped_names IS NOT NULL)", (cut,)).rowcount
+    text = conn.execute("UPDATE ask SET question = NULL, dropped_names = NULL, answer_text = NULL WHERE at < ?"
+                        " AND (question IS NOT NULL OR dropped_names IS NOT NULL OR answer_text IS NOT NULL)",
+                        (cut,)).rowcount
     old = now - 30 * 86400
     gone = "SELECT id FROM ask WHERE at < ?"
     t = conn.execute(f"DELETE FROM ask_title WHERE ask_id IN ({gone})", (old,)).rowcount

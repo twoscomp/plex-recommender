@@ -11,7 +11,7 @@ from recommender.feedback import shows_store as ss
 from recommender.feedback.shows_store import Episode
 from recommender.feedback.store import FeedbackStore
 
-ALTERED_LATER = {"recommendation"}   # tables a later version changes with ALTER TABLE (v9: kind)
+ALTERED_LATER = {"recommendation", "ask"}   # tables a later version ALTERs (v9: kind; v10: ask-discuss)
 
 V8_TABLES = {"episode_watch", "show_progress", "quiet_signal"}
 U, W, SHOW = 11, 12, 500

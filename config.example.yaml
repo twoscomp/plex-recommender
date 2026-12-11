@@ -58,9 +58,9 @@ ask:                        # console only: questions to the bot by DM and /ask,
   per_day: 20               # questions per person per Chicago day
   owner_plex_ids: []        # Plex user ids that get owner_per_day instead
   owner_per_day: 50
-  model_calls_per_day: 200  # server-wide model calls (shared LITELLM_API_KEY); past it, lists and recommendations pause
+  model_calls_per_day: 1000 # server-wide model calls, a runaway backstop (LiteLLM's key budget covers cloud cost)
   model: home-ai            # the only model name ever sent; needs LITELLM_API_KEY and urls.litellm, else no-model kinds only
-  timeout_s: 175            # per question, both model calls together (at most 180)
+  timeout_s: 175            # per question, all model calls together (at most 180); discuss lookups stop 30 s before it, so keep it well above 32
   concurrency: 2            # questions waiting on the model at once
   answer_minutes: 30        # select/Confirm buttons stop working after this
   max_titles: 10            # titles shown per answer (at most 10)
@@ -68,6 +68,8 @@ ask:                        # console only: questions to the bot by DM and /ask,
   question_days: 30         # question text kept for the owner's /ask page (at most 30)
   dm_hint: false            # a one-line pointer to the bot on each linked viewer's next post-watch DM (once each)
   log_channel_id: ""        # an OWNER-ONLY channel: one line per question (DM and /ask) and per request; deleted after question_days
+  discuss_enabled: false    # open film/TV questions answered by the model with TMDB lookups (ask-discuss); off = off-topic reply
+  discuss_rounds: 6         # lookup rounds per discuss answer before it must answer (1..10)
 resurface:                  # engine: each run may also bring back one good unwatched title already on Plex (resurface)
   enabled: false            # false = shadow: the choice is computed and reported, never marked
   per_week: 1               # 0..2; 0 = off

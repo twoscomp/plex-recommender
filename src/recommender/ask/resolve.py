@@ -11,6 +11,9 @@
   normalised matches across movies and shows, at most 5, the most popular on TMDB first.
 - `target_facts`, `collection`, `collection_by_name`, `catch_up_parts`, `franchise_parts`: the target title's TMDB
   facts and its collection (A3.3, A3.6).
+- `search_titles`, `facts`, `person_search`, `person_credits`: the discuss lookups (ask-discuss B2). Their GETs use
+  their own paths and parameters, never `Tmdb.details_path`, so the engine's cache keys and replay archives are
+  untouched.
 
 Everything is read through `Tmdb.fetch` (no DB cache) and kept in a bounded in-memory TTL cache, so nothing is
 written to `engine.db`. TMDB unreachable or refusing us (a transport error, 401/403, 429, 5xx, or a body that isn't
@@ -102,6 +105,24 @@ class Target:
     collection_id: int | None
     collection_name: str | None
     new: bool                         # out within new_title_days, or not out yet (A3.6 warning)
+
+
+@dataclass(frozen=True)
+class Facts:
+    """One title's TMDB facts for discuss (ask-discuss B2.1, B4.1): drawn on cards by code, given to the model."""
+    title: Title
+    overview: str
+    status: str | None                # TMDB's status: Released, Ended, Post Production, ...
+    runtime: int | None               # minutes (films), or a typical episode (shows)
+    seasons: int | None               # shows only
+    genres: tuple[str, ...]
+    certification: str | None         # US rating when TMDB has one
+    people: tuple[str, ...]           # directors (films) or creators (shows)
+    cast: tuple[str, ...]             # top-billed, at most 3
+    keywords: tuple[str, ...]         # at most 8
+    countries: tuple[str, ...]        # origin or production country codes
+    collection: tuple[int, str] | None
+    new: bool                         # A3.6
 
 
 def _date(item: dict) -> str | None:
@@ -219,6 +240,104 @@ class Resolver:
                     out[(mt, t.tmdb_id)] = (float(pop) if ok else 0.0, t)   # NaN would make the order arbitrary
         ranked = sorted(out.values(), key=lambda pt: (-pt[0], _release_key(pt[1])))
         return [t for _, t in ranked[:MAX_LOOKUP]], len(ranked)
+
+    # --- discuss lookups (ask-discuss B2) --------------------------------------------------------------------
+    def search_titles(self, query: str, year: int | None = None, media_type: str | None = None,
+                      limit: int = 8) -> list[tuple[Title, dict]]:
+        """TMDB's own search across films and shows, the most popular first: (title, the raw result) pairs. Unlike
+        `resolve`, not only exact names: every result is still one real, non-adult TMDB entry."""
+        if not (query or "").strip():
+            return []
+        hits: list[tuple[float, Title, dict]] = []
+        for mt in ([media_type] if media_type in ("movie", "tv") else ["movie", "tv"]):
+            for r in self._search(mt, query, year):
+                pop = r.get("popularity")
+                ok = isinstance(pop, (int, float)) and not isinstance(pop, bool) and math.isfinite(pop)
+                hits.append((float(pop) if ok else 0.0, _title(r, mt), r))
+        hits.sort(key=lambda h: (-h[0], _release_key(h[1])))
+        return [(t, r) for _, t, r in hits[:limit]]
+
+    def facts(self, media_type: str, tmdb_id: int) -> Facts | None:
+        """One title's facts in one GET (credits, keywords and the rating appended); None if TMDB doesn't know it
+        or it's adult. Memory-cached like every read here; nothing is written to `engine.db`."""
+        if media_type not in ("movie", "tv"):
+            return None
+        extra = "credits,keywords,release_dates" if media_type == "movie" else "credits,keywords,content_ratings"
+        d = self._get(f"/{media_type}/{int(tmdb_id)}", append_to_response=extra)
+        if not d or d.get("adult") or not d.get("id"):
+            return None
+        title = _title(d, media_type)
+        credits = d.get("credits") if isinstance(d.get("credits"), dict) else {}
+        if media_type == "movie":
+            people = [c.get("name") for c in credits.get("crew") or [] if isinstance(c, dict) and c.get("job") == "Director"]
+            runtime, seasons = d.get("runtime"), None
+            kw = (d.get("keywords") or {}).get("keywords") or []
+            cert = next((rd.get("certification") for r in (d.get("release_dates") or {}).get("results") or []
+                         if isinstance(r, dict) and r.get("iso_3166_1") == "US"
+                         for rd in r.get("release_dates") or [] if isinstance(rd, dict) and rd.get("certification")), None)
+            countries = [c.get("iso_3166_1") for c in d.get("production_countries") or [] if isinstance(c, dict)]
+        else:
+            people = [c.get("name") for c in d.get("created_by") or [] if isinstance(c, dict)]
+            runs = [x for x in d.get("episode_run_time") or [] if isinstance(x, int) and x > 0]
+            runtime, seasons = (runs[0] if runs else None), d.get("number_of_seasons")
+            kw = (d.get("keywords") or {}).get("results") or []
+            cert = next((r.get("rating") for r in (d.get("content_ratings") or {}).get("results") or []
+                         if isinstance(r, dict) and r.get("iso_3166_1") == "US" and r.get("rating")), None)
+            countries = [c for c in d.get("origin_country") or [] if isinstance(c, str)]
+        cast = [c.get("name") for c in sorted((c for c in credits.get("cast") or [] if isinstance(c, dict)),
+                                              key=lambda c: c.get("order") if isinstance(c.get("order"), int) else 999)]
+        coll = d.get("belongs_to_collection") if isinstance(d.get("belongs_to_collection"), dict) else None
+
+        def names(xs: Iterable[Any], n: int) -> tuple[str, ...]:
+            out: list[str] = []
+            for x in xs:
+                if isinstance(x, str) and x.strip() and x not in out:
+                    out.append(x.strip())
+            return tuple(out[:n])
+        return Facts(
+            title=title, overview=(d.get("overview") or "")[:OVERVIEW_CHARS], status=d.get("status"),
+            runtime=runtime if isinstance(runtime, int) and runtime > 0 else None,
+            seasons=seasons if isinstance(seasons, int) and seasons > 0 else None,
+            genres=names((g.get("name") for g in d.get("genres") or [] if isinstance(g, dict)), 4),
+            certification=cert if isinstance(cert, str) and cert.strip() else None,
+            people=names(people, 3), cast=names(cast, 3),
+            keywords=names((k.get("name") for k in kw if isinstance(k, dict)), 8),
+            countries=names(countries, 3),
+            collection=(int(coll["id"]), str(coll.get("name") or "")) if coll and coll.get("id") else None,
+            new=self._is_new(title.release_date))
+
+    def person_search(self, name: str, limit: int = 3) -> list[dict]:
+        """[{id, name, known_for}] for a person's name, TMDB's order; adult entries dropped."""
+        if not (name or "").strip():
+            return []
+        body = self._get("/search/person", query=name, include_adult="false") or {}
+        out = []
+        for r in body.get("results") or []:
+            if isinstance(r, dict) and r.get("id") and not r.get("adult") and isinstance(r.get("name"), str):
+                out.append({"id": int(r["id"]), "name": r["name"], "known_for": r.get("known_for_department") or ""})
+        return out[:limit]
+
+    def person_credits(self, person_id: int, limit: int = 15) -> list[tuple[Title, str]]:
+        """A person's best-known credits: (title, role) pairs, the most popular first, one per title (acting roles
+        and crew jobs both count), adult entries dropped."""
+        body = self._get(f"/person/{int(person_id)}/combined_credits") or {}
+        best: dict[tuple[str, int], tuple[float, Title, str]] = {}
+        for part, role_key in (("cast", "character"), ("crew", "job")):
+            for r in body.get(part) or []:
+                if not isinstance(r, dict) or not r.get("id") or r.get("adult"):
+                    continue
+                mt = r.get("media_type")
+                if mt not in ("movie", "tv"):
+                    continue
+                pop = r.get("popularity")
+                p = float(pop) if isinstance(pop, (int, float)) and not isinstance(pop, bool) and math.isfinite(pop) else 0.0
+                t = _title(r, mt)
+                role = r.get(role_key) if isinstance(r.get(role_key), str) else ""
+                key = (mt, t.tmdb_id)
+                if key not in best or p > best[key][0]:
+                    best[key] = (p, t, role)
+        ranked = sorted(best.values(), key=lambda b: (-b[0], _release_key(b[1])))
+        return [(t, role) for _, t, role in ranked[:limit]]
 
     # --- targets and collections ------------------------------------------------------------------------
     def target_facts(self, t: Title) -> Target | None:

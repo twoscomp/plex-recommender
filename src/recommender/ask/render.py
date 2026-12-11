@@ -33,16 +33,17 @@ TITLE_MAX = 90
 GROUP_MAX = 80
 MAX_GROUPS = 8                        # header + groups + lines + 2 action rows stay far under 40 components
 LINE_MAX = 600                        # one fixed or count line
+CARD_OVERVIEWS = (300, 150, 0)        # ask-discuss §2.6: card overviews shrink after the mentions are cut
+PARAGRAPH_MAX = 1100                  # the label and the cleaned paragraph (≤ 1,000) together
+DETAIL_MAX = 220                      # B5.1's line under a same-name row
 
 SOURCE = {"target": "", "collection": "TMDB collection", "model": "Model's pick", "history": "From your viewing",
-          "lookup": "TMDB match"}
-STATUS = {"available": "On Plex", "approved": "Requested: on its way", "pending": "Requested: waiting for approval",
-          "requested": "Requested in Seerr", "declined": "Request declined", "blocked": "Not requestable (blocked in Seerr)",
-          "not_here": "Not on Plex"}
-UNKNOWN_STATUS = "Status unknown"
+          "lookup": "TMDB match", "card": "", "mention": ""}
+STATUS = texts.STATUS
+UNKNOWN_STATUS = texts.UNKNOWN_STATUS
 TOP_LINES = {texts.NEW_TITLE, texts.NEW_TITLE_TV, texts.TARGET_NOT_FOUND, texts.SEERR_DOWN,
              *texts.NOT_PERSONALISED.values()}
-_COUNT_LINE = re.compile(r"^\d+ suggestions? (couldn't be matched|couldn't be checked)")
+_COUNT_LINE = re.compile(r"^\d+ (suggestions?|titles? the model named) (couldn't be matched|couldn't be checked)")
 
 
 def safe(text: str) -> str:
@@ -122,7 +123,78 @@ def row_line(r: Row, *, note: bool = True, label: bool = True, quota: Quota | No
     line = " · ".join(parts)
     if note and r.note:
         line += f"\n  “{safe_cut(r.note, NOTE_MAX)}”"
+    if getattr(r, "detail", None):
+        line += f"\n-# {safe_cut(r.detail, DETAIL_MAX)}"
     return line
+
+
+def safe_paragraph(text: str) -> str:
+    """The discuss paragraph for Discord (B3.6): paragraph breaks kept, everything escaped and unlinkable, then the
+    balanced `||spoiler||` bars `clean_paragraph` left are turned back into spoiler tags."""
+    paras = [discord.utils.escape_mentions(discord.utils.escape_markdown(" ".join(p.split())))
+             for p in str(text).split("\n\n") if p.strip()]
+    out = "\n\n".join(paras).replace("://", ":\u200b//")
+    out = re.sub(r"<(?=[@#][!&]?\d)", "<\u200b", out)   # no <@id>/<#id> survives, even past clean_paragraph
+    return re.sub(r"\\\|\\\|(.+?)\\\|\\\|", r"||\1||", out, flags=re.S)
+
+
+def paragraph_block(text: str, n: int = PARAGRAPH_MAX) -> str:
+    """The label line and the escaped paragraph, at most `n` characters after escaping. The raw text is cut (never
+    an escape), and a spoiler the cut would open is dropped from its bars on, so its words never show in the clear
+    (B3.4; review: budget escaped text by its escaped length)."""
+    head = f"-# {texts.DISCUSS_LABEL}\n"
+
+    def cut(raw: str) -> str:
+        if raw.count("||") % 2:
+            raw = raw[:raw.rfind("||")]
+        return raw.rstrip(" ,;:-–—\n")
+
+    whole = head + safe_paragraph(text)
+    if len(whole) <= n:
+        return whole
+    t = str(text)
+    lo, hi = 0, len(t)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(head + safe_paragraph(cut(t[:mid]) + "…")) <= n:
+            lo = mid
+        else:
+            hi = mid - 1
+    return head + safe_paragraph(cut(t[:lo]) + "…")
+
+
+def card_text(r: Row, facts: object, quota: Quota | None, overview: int = CARD_OVERVIEWS[0]) -> str:
+    """One discuss card (B4.1): the row line, TMDB's facts, the new-title warning and TMDB's overview. Every
+    value is TMDB's, escaped (B4.4)."""
+    f = facts
+    head = [f"**{_title(r)}**", _kind(r.media_type), status_text(r)]
+    why = _reason(r, quota)
+    if why:
+        head.append(why)
+    bits = []
+    if f.genres:
+        bits.append(", ".join(f.genres[:3]))
+    if r.media_type == "tv" and f.seasons:
+        bits.append(f"{f.seasons} season{'s' if f.seasons != 1 else ''}")
+    elif f.runtime:
+        bits.append(f"{f.runtime} min")
+    when = _date(f.title.release_date)
+    if when:
+        bits.append(when)
+    if f.certification:
+        bits.append(f.certification)
+    if f.people:
+        bits.append(("Directed by " if r.media_type == "movie" else "Created by ") + ", ".join(f.people[:2]))
+    if f.cast:
+        bits.append("With " + ", ".join(f.cast[:3]))
+    lines = [" · ".join(head)]
+    if bits:
+        lines.append(safe_cut(" · ".join(bits), 300))
+    if f.new:
+        lines.append(texts.NEW_TITLE_TV if r.media_type == "tv" else texts.NEW_TITLE)
+    if overview and f.overview:
+        lines.append("From TMDB: " + safe_cut(f.overview, overview))
+    return "\n".join(lines)
 
 
 def _date(d: str | None) -> str:
@@ -149,7 +221,7 @@ def header_text(a: Answer, today: dt.date) -> str:
                 bits.append(why)
         lines.append(" · ".join(bits))
     lines += [l for l in a.lines if l in TOP_LINES]
-    if a.model_label:
+    if a.model_label and a.kind != "discuss":          # discuss: its own label sits on the paragraph (B3.5)
         lines.append(texts.MODEL_LABEL)
     return "\n".join(lines)
 
@@ -168,11 +240,16 @@ def _clip(text: str, n: int) -> str:
     return text if len(text) <= n else text[: n - 1].rstrip() + "…"
 
 
-def _texts(a: Answer, notes: bool, groups: list[tuple[str, list[Row]]], more: int, today: dt.date) -> list[str]:
+def _texts(a: Answer, notes: bool, groups: list[tuple[str, list[Row]]], more: int, today: dt.date,
+           overview: int = CARD_OVERVIEWS[0]) -> list[str]:
     out = []
     head = header_text(a, today)
     if head:
         out.append(_clip(head, TEXT_MAX))
+    for r, facts in a.cards:                           # discuss: TMDB's cards, then the labelled paragraph
+        out.append(_clip(card_text(r, facts, a.quota, overview), TEXT_MAX))
+    if a.paragraph:
+        out.append(paragraph_block(a.paragraph))
     label = a.kind == "recommend"          # grouped lists are labelled by their group heading (A3.4)
     for name, rows in groups:
         if rows:
@@ -192,13 +269,17 @@ def _fit(a: Answer, today: dt.date) -> tuple[list[str], list[Row]]:
     drawn = [r for _, rows in groups for r in rows]
     removable = [r for r in a.rows if r.shown and r.source != "target" and r in drawn]
     more = a.more + more_groups
+    overviews = list(CARD_OVERVIEWS) if a.cards else [CARD_OVERVIEWS[0]]
     for notes in (True, False):
         while True:
-            parts = _texts(a, notes, groups, more, today)
+            parts = _texts(a, notes, groups, more, today, overviews[0])
             if sum(map(len, parts)) <= TOTAL_MAX and all(len(p) <= TEXT_MAX for p in parts):
                 return parts, [r for _, rows in groups for r in rows]
             if notes:
                 break
+            if not removable and len(overviews) > 1:   # discuss: mentions went first, now the card overviews
+                overviews.pop(0)
+                continue
             if not removable:                          # only fixed text is left: clip it to the total
                 kept, total = [], 0
                 for p in parts:
@@ -220,7 +301,7 @@ def _option(r: Row) -> discord.SelectOption:
     return discord.SelectOption(label=label, value=value, description=f"{_kind(r.media_type)} · {cost_text(r)}"[:100])
 
 
-SHARE_KINDS = ("list", "recommend", "status", "request")
+SHARE_KINDS = ("list", "recommend", "status", "request", "discuss")
 
 
 def answer_view(a: Answer, ask_id: int, today: dt.date, share: bool = False) -> discord.ui.LayoutView:
@@ -240,7 +321,8 @@ def answer_view(a: Answer, ask_id: int, today: dt.date, share: bool = False) -> 
         parts.insert(0, texts.NOTHING)              # a suggestion answer that ended with no titles
     for p in parts:
         view.add_item(discord.ui.TextDisplay(p))
-    order = ([a.header.row] if a.header is not None and a.header.row is not None else []) + drawn
+    order = ([a.header.row] if a.header is not None and a.header.row is not None else []) + \
+        [r for r, _ in a.cards] + drawn
     allowed = {r.key for r in a.requestable}
     options = [_option(r) for r in order if r.key in allowed][:SELECT_MAX]   # drawn and requestable, screen order
     if options:
@@ -253,7 +335,9 @@ def answer_view(a: Answer, ask_id: int, today: dt.date, share: bool = False) -> 
 
 def _buttons(view: discord.ui.LayoutView, a: Answer, ask_id: int, share: bool = False) -> None:
     buttons = []
-    if share and a.kind in SHARE_KINDS and any(r.shown and r.source != "history" for r in a.rows):
+    shareable = (a.paragraph is not None and not a.used_viewing) if a.kind == "discuss" else \
+        any(r.shown and r.source != "history" for r in a.rows)            # B6.4: not if it used the asker's viewing
+    if share and a.kind in SHARE_KINDS and shareable:
         buttons.append(discord.ui.Button(label="Share to channel", style=discord.ButtonStyle.secondary,
                                          custom_id=f"ak:{ask_id}:share"))
     if a.retry:
@@ -274,13 +358,13 @@ def restyle(view: discord.ui.LayoutView, custom_id: str, label: str) -> bool:
     return False
 
 
-SHARE_GROUPS = (("target", None), ("collection", "TMDB collection"), ("lookup", "TMDB matches"),
-                ("model", "Model's suggestion"))
+SHARE_GROUPS = (("target", None), ("card", None), ("collection", "TMDB collection"), ("lookup", "TMDB matches"),
+                ("model", "Model's suggestion"), ("mention", "Mentioned"))
 STORED_STATUS = {**STATUS, "partial": "On Plex: some seasons"}
 
 
 def share_view(sharer: str, question: str | None, rows: list[dict], *, kind: str = "list",
-               as_of: str | None = None) -> discord.ui.LayoutView:
+               as_of: str | None = None, paragraph: str | None = None) -> discord.ui.LayoutView:
     """The public copy of an answer (A2.2b), from its stored title set: who shared it, the question, the target line,
     the titles with their statuses and the AI label. Never the quota, controls, the Seerr account, rows from the
     asker's own viewing or Watch links; no notes on recommendations (the model saw the asker's viewing when it wrote
@@ -296,10 +380,16 @@ def share_view(sharer: str, question: str | None, rows: list[dict], *, kind: str
     if target:
         t = target[0]
         lines.append(f"Catching up for **{_title(t)}** · {STORED_STATUS.get(t.status, UNKNOWN_STATUS)}")
-    if any(r.source == "model" or r.note for r in shown):
+    if kind != "discuss" and any(r.source == "model" or r.note for r in shown):
         lines.append(texts.MODEL_LABEL)
     parts = ["\n".join(lines)]
-    for source, heading in SHARE_GROUPS[1:]:
+    cards = [r for r in shown if r.source == "card"]
+    if cards:                                          # discuss (B6.4): the card titles, then the labelled paragraph
+        parts.append("\n".join(f"**{_title(r)}** · {_kind(r.media_type)} · {STORED_STATUS.get(r.status, UNKNOWN_STATUS)}"
+                               for r in cards))
+    if kind == "discuss" and paragraph:
+        parts.append(paragraph_block(paragraph))
+    for source, heading in SHARE_GROUPS[2:]:
         group = [r for r in shown if r.source == source]
         if source == "model" and kind == "list":
             group.sort(key=lambda r: (r.year is None, r.year or 0, r.tmdb_id))   # drawn in release order (A4.4)

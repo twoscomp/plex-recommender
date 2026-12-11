@@ -2,6 +2,9 @@
 no model list, no fallback chain, no retry against another model. LiteLLM's routing picks the provider and
 falls back to the cloud itself.
 
+`LiteLlm.chat(messages, tools=..., timeout_s=...)` (ask-discuss) is one round of a tool loop: a `ChatTurn` with the
+text and tool calls, or the same no-answer kinds.
+
 `LiteLlm.ask(messages, timeout_s=...)` sends one non-streaming JSON-mode chat completion and returns an
 `Answer`: the parsed JSON object and the answering model's label, or a "no answer" kind (timeout, unreachable,
 auth, rate_limited, budget, server_error, bad_request, bad_json); it never raises. Errors are logged as status
@@ -21,7 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -34,6 +37,7 @@ NO_ANSWER_KINDS = ("timeout", "unreachable", "auth", "rate_limited", "budget", "
 _BUDGET_WORDS = ("budget", "exceeded your", "max_budget", "spend")
 MAX_BODY = 1_000_000
 CONNECT_S = 10.0
+CHAT_MAX_TOKENS = 1200                              # one tool-loop round: a few calls or a 120-word answer
 _clock = time.monotonic                             # patched in tests
 
 
@@ -44,6 +48,27 @@ class Answer:
     model: str | None = None                        # the response's `model` field, as LiteLLM reports it
     label: str = ""                                 # model_label(...) for the page
     raw: str = ""                                   # the model's text (ok only; for the corrective retry)
+    status: int | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.kind == "ok"
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: str                                  # the raw JSON string the model sent
+
+
+@dataclass
+class ChatTurn:
+    kind: str                                       # "ok" or one of NO_ANSWER_KINDS
+    content: str = ""
+    calls: list[ToolCall] = field(default_factory=list)
+    model: str | None = None
+    label: str = ""
     status: int | None = None
 
     @property
@@ -95,9 +120,56 @@ class LiteLlm:
                 "chat_template_kwargs": {"enable_thinking": False}}
 
     def ask(self, messages: list[dict[str, str]], *, timeout_s: float) -> Answer:
+        got = self._exchange(self.body(messages), timeout_s)
+        if isinstance(got, Answer):
+            return got
+        resp, headers, status = got
+        try:
+            content = resp["choices"][0]["message"]["content"]
+            data = parse_object(content)
+        except (ValueError, KeyError, IndexError, TypeError):
+            return self._no("bad_json", status)
+        model = resp.get("model") if isinstance(resp.get("model"), str) else None
+        return Answer("ok", data=data, model=model, label=model_label(model, headers.get("x-litellm-model-api-base")),
+                      raw=content, status=status)
+
+    def chat(self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]], tool_choice: str = "auto",
+             timeout_s: float) -> ChatTurn:
+        """One round of a tool loop (ask-discuss plan §2.1): `tools` in OpenAI's format, no JSON mode, thinking off.
+        Returns the assistant's text and tool calls (arguments kept as the raw JSON string: the caller validates),
+        or a no-answer kind like `ask()`. Never raises."""
+        body = {"model": self.model, "messages": messages, "stream": False, "tools": tools, "tool_choice": tool_choice,
+                "temperature": 0.3, "max_tokens": CHAT_MAX_TOKENS, "chat_template_kwargs": {"enable_thinking": False}}
+        got = self._exchange(body, timeout_s)
+        if isinstance(got, Answer):
+            return ChatTurn(got.kind, status=got.status)
+        resp, headers, status = got
+        try:
+            msg = resp["choices"][0]["message"]
+            if not isinstance(msg, dict):
+                raise TypeError
+            content = msg.get("content")
+            calls = []
+            for c in msg.get("tool_calls") or []:
+                fn = c.get("function") or {}
+                name, args = fn.get("name"), fn.get("arguments")
+                if not isinstance(name, str):
+                    continue                        # a call with no name can't be run or answered: skipped
+                if isinstance(args, dict):          # some providers send an object, not a string
+                    args = json.dumps(args)
+                calls.append(ToolCall(str(c.get("id") or f"call_{len(calls)}"), name,
+                                      args if isinstance(args, str) else "{}"))
+        except (KeyError, IndexError, TypeError, AttributeError):
+            return ChatTurn("bad_json", status=status)
+        model = resp.get("model") if isinstance(resp.get("model"), str) else None
+        return ChatTurn("ok", content=content if isinstance(content, str) else "", calls=calls, model=model,
+                        label=model_label(model, headers.get("x-litellm-model-api-base")), status=status)
+
+    def _exchange(self, body: dict[str, Any], timeout_s: float) -> Answer | tuple[dict[str, Any], httpx.Headers, int]:
+        """POST within the deadline: (the response JSON, headers, status), or a no-answer `Answer`."""
         deadline = _clock() + timeout_s
         try:
-            status, text, headers = self._post(self.body(messages), deadline)
+            status, text, headers = self._post(body, deadline)
         except (_Deadline, httpx.TimeoutException):
             return self._no("timeout")
         except _TooBig:
@@ -115,13 +187,11 @@ class LiteLlm:
             return self._no("budget" if any(w in low for w in _BUDGET_WORDS) else "bad_request", status)
         try:
             resp = json.loads(text)
-            content = resp["choices"][0]["message"]["content"]
-            data = parse_object(content)
-        except (ValueError, KeyError, IndexError, TypeError):
+            if not isinstance(resp, dict):
+                raise ValueError("not an object")
+        except ValueError:
             return self._no("bad_json", status)
-        model = resp.get("model") if isinstance(resp.get("model"), str) else None
-        return Answer("ok", data=data, model=model, label=model_label(model, headers.get("x-litellm-model-api-base")),
-                      raw=content, status=status)
+        return resp, headers, status
 
     def _post(self, body: dict[str, Any], deadline: float) -> tuple[int, str, httpx.Headers]:
         remaining = deadline - _clock()

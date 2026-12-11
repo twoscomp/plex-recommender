@@ -458,6 +458,103 @@ def cmd_console(args) -> int:
     return run(cfg, secrets)
 
 
+class _NoCache:
+    """TMDB's cache for `recommender ask`: nothing read or written, so the command never touches engine.db's caches."""
+
+    def cache_get(self, key, max_age_s):
+        return None
+
+    def cache_put(self, key, value):
+        pass
+
+    def get_id(self, key):
+        return None
+
+    def put_id(self, *a):
+        pass
+
+
+def open_readonly(path):
+    """engine.db for `recommender ask`: opened read-only (SQLite refuses every write), never created, never
+    migrated (review of ask-discuss: `DB()` would migrate prod before its backup). It reads identity, the latest
+    snapshot and the TMDB details cache, which every schema since discord-ask has."""
+    import sqlite3
+    from pathlib import Path
+    from types import SimpleNamespace
+    p = Path(path)
+    if not p.is_file():
+        raise SystemExit(f"no engine.db at {p}")
+    conn = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'identity'").fetchone():
+        conn.close()
+        raise SystemExit(f"{p} has no discord-ask tables: not the engine database, or older than discord-ask")
+    return SimpleNamespace(conn=conn, path=str(p))
+
+
+def ask_answer(cfg, secrets, db, question: str):
+    """One question answered as the bot would answer an unlinked member (no viewing, no request controls): the
+    `Answer` and its text as shown. Reads only: TMDB, Seerr statuses, LiteLLM; nothing is written or sent."""
+    import time
+
+    from .ask import render
+    from .ask.answer import Deps, build_answer
+    from .ask.model import AskModel
+    from .ask.people import Asker
+    from .ask.resolve import Resolver
+    from .ask.router import route
+    from .ask.service import chicago_today
+    from .clients.seerr import SeerrAsk
+    from .clients.tmdb import cached_details, interactive_tmdb
+    from .explainer.client import LiteLlm
+
+    from .lineage import display_names
+
+    def names() -> list[str]:                          # as the console: answers naming a viewer aren't shown
+        got = set(display_names(db).values())
+        got |= {r[0] for r in db.conn.execute("SELECT plex_name FROM identity WHERE plex_name IS NOT NULL")}
+        return sorted(n for n in got if n)
+    model = AskModel(LiteLlm(cfg.urls.litellm, secrets.litellm_api_key, cfg.ask.model, label="ask"), names=names) \
+        if (secrets.litellm_api_key or "").strip() and cfg.urls.litellm else None   # no Discord token needed here
+    deps = Deps(resolver=Resolver(interactive_tmdb(secrets.tmdb_api_key, _NoCache()), new_title_days=cfg.ask.new_title_days,
+                                  today=chicago_today),
+                seerr=SeerrAsk(cfg.urls.seerr, secrets.seerr_api_key), model=model, db=db,
+                details=lambda mt, tid: cached_details(db, mt, tid), today=chicago_today,
+                max_titles=cfg.ask.max_titles, requests_enabled=False, discuss_enabled=cfg.ask.discuss_enabled,
+                discuss_rounds=cfg.ask.discuss_rounds)
+    ans = build_answer(question, route(question, names()), Asker("cli", "cli", None, "unlinked"), deps,
+                       deadline=time.monotonic() + cfg.ask.timeout_s, model_state="ok" if model else "off")
+    view = render.answer_view(ans, 0, chicago_today())
+    shown = [c.content for c in view.walk_children() if hasattr(c, "content") and isinstance(c.content, str)]
+    return ans, "\n\n".join(shown)
+
+
+def cmd_ask(args) -> int:
+    """`recommender ask "<question>"`: the bot's answer in the terminal, for checks and prompt tuning (ask-discuss)."""
+    import time
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    load_dotenv()
+    cfg = load_config(args.config)
+    secrets = ConsoleSecrets.from_env()
+    t = time.monotonic()
+    ans, text = ask_answer(cfg, secrets, open_readonly(cfg.db_path), args.question)
+    print(text)
+    facts = [ans.kind, f"{ans.model_calls} model call{'s' if ans.model_calls != 1 else ''}",
+             f"{time.monotonic() - t:.1f} s"]
+    if ans.model_name:
+        facts.append(f"answered by {ans.model_name}")
+    if ans.rounds is not None:
+        facts.append(f"{ans.rounds} rounds, {ans.lookups} lookups")
+    if ans.dropped:
+        facts.append(f"dropped {', '.join(ans.dropped)}")
+    if ans.error:
+        facts.append(f"error {ans.error}")
+    print("\n-- " + " · ".join(facts))
+    return 0 if ans.outcome == "answered" else 1
+
+
 def cmd_ask_commands(args) -> int:
     """discord-ask: list, register or remove the guild's `/ask` command (run once at deploy, never at start). Logs in
     over REST only (no gateway) and syncs exactly one guild, never globally."""
@@ -722,6 +819,9 @@ def main(argv=None) -> int:
     ex.add_argument("--json", action="store_true", help="the dict the console's why page uses")
     ex.set_defaults(fn=cmd_explain)
     sub.add_parser("console", help="console service: web pages on :8080, Discord bot, feedback loops").set_defaults(fn=cmd_console)
+    ak = sub.add_parser("ask", help='ask the bot one question in the terminal, e.g. ask "is Dune worth it?"')
+    ak.add_argument("question")
+    ak.set_defaults(fn=cmd_ask)
     ac = sub.add_parser("ask-commands", help="discord-ask: --list, --sync or --remove the guild's /ask command")
     g = ac.add_mutually_exclusive_group()
     g.add_argument("--list", action="store_true", help="show the guild's commands (default)")

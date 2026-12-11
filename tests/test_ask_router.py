@@ -24,10 +24,11 @@ def test_empty_and_help():
 def test_help_text_covers_kinds_ai_tmdb_linking_limits_owner_sees():
     h = texts.help_text(5, 20, 30)
     for must in ("Recommendations", "Title lists", "Is it here", "Requests", "Your requests",       # the five kinds
+                 "Anything else about films and TV",                                                # + discuss (B6.6)
                  "AI model", "TMDB", "link", "Seerr", "5 questions per 10 minutes", "20 a day",
                  "owner can see", "30 days"):
         assert must in h, must
-    assert h.count("•") == 5
+    assert h.count("•") == 6
 
 
 @pytest.mark.parametrize("q,title,year", [
