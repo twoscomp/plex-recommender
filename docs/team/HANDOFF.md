@@ -1,6 +1,6 @@
 # Handoff: where feature work paused (2026-11-30)
 
-> **2026-12-22: usage tuning** ([plan](usage-tuning/plan.md)). Live: lane caps movie 5, tv 1, anime_movie 1, anime_tv 0 (config.yaml, engine and console restarted). Waiting on the owner: decisions D1–D4 for item 2 (swap picks that never download) and item 5 (web search for unknown "about" texts). The notes below are older; the web-search feature (console `d36706f`) shipped 2026-12-11.
+> **2026-12-22: usage tuning shipped** ([plan](usage-tuning/plan.md), [review](usage-tuning/review.md)). Engine and console `1b5d40f`, no schema change. Item 1: lane caps movie 5, tv 1, anime_movie 1, anime_tv 0. Item 2: picks with no file after 7 days are unmonitored and moved to `recommended-failed`, with a replacement in that run; a ≤5-minute grab check after the adds swaps released titles that grabbed nothing (`swap.py`). Item 5: unknown About texts get one web search (`explainer/web.py`); the backfill wrote 2 of 4. D3: anime movies use "Remux-1080p - Anime" (live config too). Next: check Monday 12-28's report ("Swapped picks"); the dry run expects the 2 anime films retired and 2 extra anime movies. The notes below are older; the web-search feature (console `d36706f`) shipped 2026-12-11.
 >
 > **2026-12-05 night (latest): resurface is live.**
 > - **Deployed:** engine and console `df5cb9e`, schema v9, `resurface.enabled: true`.
