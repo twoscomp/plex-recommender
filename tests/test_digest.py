@@ -1384,6 +1384,22 @@ def test_show_matched_in_its_tv_section(env):
     assert pick_rows(env)[1] == (recs[1], "playable", "777")
 
 
+def test_claim_leaves_out_picks_swapped_in_their_own_run(env):
+    """Usage tuning 2b: a pick with no release when added was swapped at once; it was never coming."""
+    from recommender.swap import NO_RELEASE_DETAIL
+    rid = add_run(env.d, picks=3)
+    ids = [r[0] for r in env.d.conn.execute("SELECT id FROM recommendation WHERE run_id = ? ORDER BY id", (rid,))]
+    env.d.conn.execute("UPDATE recommendation SET status = 'failed_download' WHERE id IN (?, ?)", (ids[1], ids[2]))
+    env.d.conn.execute("INSERT INTO recommendation_event (rec_id, at, status, detail) VALUES (?, 0, 'failed_download', ?)",
+                       (ids[1], NO_RELEASE_DETAIL))
+    env.d.conn.execute("INSERT INTO recommendation_event (rec_id, at, status, detail) VALUES (?, 0, 'failed_download',"
+                       " 'no file after 7 days')", (ids[2],))
+    env.d.conn.commit()
+    run_pass(env.service())
+    picks = env.d.conn.execute("SELECT rec_id, status FROM digest_pick ORDER BY position").fetchall()
+    assert [tuple(p) for p in picks] == [(ids[0], "coming"), (ids[2], "not_coming")]
+
+
 def test_failed_download_not_coming(env):
     did, recs, _ = posted(env)
     plex, service = status_env(env)

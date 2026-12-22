@@ -25,6 +25,7 @@ from ..db import DB
 from ..feedback.schedule import TZ
 from ..act import PAST_TAG
 from ..lineage import BASELINE_KEY
+from ..swap import swapped_sql
 from .views_picks import LIBRARIES, _sources
 
 TOO_FEW = 10
@@ -74,7 +75,7 @@ def scoreboard_context(db: DB, *, now: float, window_days: int, disk_alert_tb: f
             "  AND c.media_type = rec.media_type AND c.tmdb_id = rec.tmdb_id) AS slot,"
             " EXISTS (SELECT 1 FROM candidate c WHERE c.run_id = rec.run_id AND c.lane = rec.lane"
             "  AND c.media_type = rec.media_type AND c.tmdb_id = rec.tmdb_id) AS has_lineage"
-            " FROM recommendation rec"):
+            f" FROM recommendation rec WHERE NOT {swapped_sql('rec')}"):   # swapped at once: never coming
         status = r["status"]
         resurfaced = r["kind"] == "resurfaced"
         if status == "converted":

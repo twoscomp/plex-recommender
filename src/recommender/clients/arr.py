@@ -22,6 +22,24 @@ class _Arr(BaseClient):
     def root_folders(self) -> set[str]:
         return {r["path"].rstrip("/") for r in self.get("/api/v3/rootfolder")}
 
+    def commands(self) -> list[dict]:
+        """Recent commands (queued, running and lately finished): the grab check reads search results here."""
+        return self.get("/api/v3/command")
+
+
+def _grabbed(history: list[dict], since: str | None) -> bool:
+    # both Arrs write ISO dates in UTC with a Z; compared as instants, not strings
+    import datetime as dt
+
+    def ts(v: object) -> float | None:
+        try:
+            return dt.datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    floor = ts(since) if since else None
+    return any(h.get("eventType") == "grabbed" and (floor is None or (ts(h.get("date")) or 0) >= floor)
+               for h in history)
+
 
 class Radarr(_Arr):
     name = "radarr"
@@ -46,6 +64,18 @@ class Radarr(_Arr):
 
     def edit_tags(self, ids: list[int], tag_ids: list[int], apply: str) -> None:
         self.put("/api/v3/movie/editor", {"movieIds": ids, "tags": tag_ids, "applyTags": apply})
+
+    def set_monitored(self, ids: list[int], monitored: bool) -> None:
+        """Editor endpoint: only ids and the monitored flag are sent, nothing else on the entry changes."""
+        self.put("/api/v3/movie/editor", {"movieIds": ids, "monitored": monitored})
+
+    def queue_for(self, movie_id: int) -> list[dict]:
+        """Queue items of one movie, delay-pending releases included."""
+        return self.get("/api/v3/queue/details", movieId=movie_id)
+
+    def grabbed(self, movie_id: int, since: str | None = None) -> bool:
+        """A `grabbed` history event (at or after `since`, ISO UTC, if given)."""
+        return _grabbed(self.movie_history(movie_id), since)
 
 
 class Sonarr(_Arr):
@@ -79,3 +109,15 @@ class Sonarr(_Arr):
 
     def edit_tags(self, ids: list[int], tag_ids: list[int], apply: str) -> None:
         self.put("/api/v3/series/editor", {"seriesIds": ids, "tags": tag_ids, "applyTags": apply})
+
+    def set_monitored(self, ids: list[int], monitored: bool) -> None:
+        """Editor endpoint: only ids and the series' monitored flag (episode monitoring is left as is)."""
+        self.put("/api/v3/series/editor", {"seriesIds": ids, "monitored": monitored})
+
+    def queue_for(self, series_id: int) -> list[dict]:
+        """Queue items of one series, delay-pending releases included."""
+        return self.get("/api/v3/queue/details", seriesId=series_id)
+
+    def grabbed(self, series_id: int, since: str | None = None) -> bool:
+        """A `grabbed` history event (at or after `since`, ISO UTC, if given)."""
+        return _grabbed(self.get("/api/v3/history/series", seriesId=series_id), since)

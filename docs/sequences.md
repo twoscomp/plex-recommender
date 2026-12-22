@@ -109,7 +109,9 @@ sequenceDiagram
   LC->>Son: older shows lose recommended, gain recommended-past
 ```
 
-Kometa's collections follow the `recommended` tag (`sync_mode: sync`), so rotation is what takes a title out of "The twosclub Collection". Maintainerr's normal rules delete unwatched titles later; the `recommendation` row stays, so the engine never re-adds a deleted pick. Statuses: `added`, `imported`, `converted`, `not_converted`, `failed_download`. Windows: `lifecycle.conversion_window_days` (60), `lifecycle.download_grace_days` (30), `output.collection_size` (10).
+Kometa's collections follow the `recommended` tag (`sync_mode: sync`), so rotation is what takes a title out of "The twosclub Collection". Maintainerr's normal rules delete unwatched titles later; the `recommendation` row stays, so the engine never re-adds a deleted pick. Statuses: `added`, `imported`, `converted`, `not_converted`, `failed_download`. Windows: `lifecycle.conversion_window_days` (60), `lifecycle.download_grace_days` (7, counted from the home release if that's later; a title not out yet never fails), `output.collection_size` (10).
+
+A pick that fails is unmonitored and moved from `recommended` to `recommended-failed` (never deleted), and its lane gets a replacement in that run (at most `lifecycle.replace_failed_per_lane`, 2). Right after the adds, the run also waits up to `lifecycle.grab_check_minutes` (5) for their searches: a released title whose search finished with nothing in the queue (delay-pending counts) and no `grabbed` event is swapped at once for the lane's next-best candidate (at most `lifecycle.grab_retries_per_lane`, 2; lineage outcome `replacement`). If no pick of the run got a grab, nothing is swapped (an indexer or download-client outage looks the same). Swapped-at-once picks are left out of the digest (`swap.py`, usage tuning 2026-12-22).
 
 ## 3. Post-watch DMs and answers
 

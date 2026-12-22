@@ -55,7 +55,8 @@ FEATURE_WORDS = {
     "discovery": "rating relative to how few votes it has",
     "saturation": "how widely known it already is",
 }
-SLOT_WORDS = {"new_release": "new-release slot", "mmr": "regular slot", "pin": "pinned by the owner"}
+SLOT_WORDS = {"new_release": "new-release slot", "mmr": "regular slot", "pin": "pinned by the owner",
+              "replacement": "replacement slot"}   # usage tuning 2: in place of a pick with no release
 
 
 class ReplayUnavailable(Exception):
@@ -274,7 +275,8 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
     else:
         cand = db.conn.execute(
             "SELECT * FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ?"
-            " ORDER BY CASE outcome WHEN 'picked' THEN 0 WHEN 'pinned' THEN 0 WHEN 'ranked' THEN 1 ELSE 2 END, lane",
+            " ORDER BY CASE outcome WHEN 'picked' THEN 0 WHEN 'pinned' THEN 0 WHEN 'replacement' THEN 0"
+            " WHEN 'ranked' THEN 1 ELSE 2 END, lane",
             (run_id, media_type, tmdb_id)).fetchone()
     has_lineage = run["lineage"] in ("native", "backfill")
     gaps = list(json.loads(run["lineage_gaps"] or "[]")) if run["lineage"] else []
@@ -359,7 +361,7 @@ def explain(db: DB, *, rec_id: int | None = None, run_id: int | None = None, med
         out["reason"] = f"no reason: {dropped}"
     elif outcome == "ranked":
         out["reason"] = "no reason: ranked but not picked"
-    if outcome in ("picked", "pinned"):
+    if outcome in ("picked", "pinned", "replacement"):
         out["pick"] = {"order": cand["pick_rank"], "slot": cand["slot"] or "mmr",
                        "slot_words": SLOT_WORDS.get(cand["slot"] or "mmr", cand["slot"] or "mmr"),
                        "diversity_penalty": cand["mmr_penalty"] if cand["mmr_penalty"] is not None else 0.0}

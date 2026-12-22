@@ -517,10 +517,13 @@ class DigestService(_Answers, _Status):
 
     # --- writes (worker threads) ------------------------------------------------------------------
     def _claim(self, run: sqlite3.Row, now: float) -> int | None:
-        """Insert the digest and its picks in one transaction; None if another poster got there first."""
+        """Insert the digest and its picks in one transaction; None if another poster got there first.
+        A pick swapped in its own run (no release found when added) was never coming: left out."""
+        from ..swap import swapped_sql
         recs = self.db.conn.execute(
             "SELECT r.id, r.status, r.reason, r.kind, p.plex_rating_key FROM recommendation r"
-            " LEFT JOIN resurface_pick p ON p.rec_id = r.id WHERE r.run_id = ? ORDER BY r.score DESC, r.id",
+            f" LEFT JOIN resurface_pick p ON p.rec_id = r.id WHERE r.run_id = ? AND NOT {swapped_sql('r')}"
+            " ORDER BY r.score DESC, r.id",
             (run["id"],)).fetchall()
         reasons = {r["id"]: self._reason(r) for r in recs}
         closes = now + self.cfg.discord.digest_close_days * 86400

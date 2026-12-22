@@ -48,6 +48,7 @@ from ..db import DB
 from ..explain import explain
 from ..explainer import render, store
 from ..explainer.facts import UNTITLED, based_on, build_facts
+from ..swap import swapped_sql
 from ..explainer.labels import UNKNOWN as UNKNOWN_LABEL
 from ..explainer.service import OUR_SIDE
 from ..feedback.schedule import TZ
@@ -113,7 +114,11 @@ def _about_part(row: dict[str, Any], on: bool) -> dict[str, Any] | None:
     # v1 About rows had no overviews and no comparison; the fixed "no description" sentence compares nothing
     v2 = (row.get("prompt_version") or 0) >= 2 and row["about_status"] == "ok"
     basis = ("from TMDB's overviews and the model's general knowledge" if v2 else "from the model's general knowledge")
-    return {"text": row["about_text"], "compares": v2 and seeds,
+    web = payload.get("about_web") if isinstance(payload, dict) and row["about_status"] == "ok" else None
+    sites = [s for s in (web or {}).get("sites") or [] if isinstance(s, str)] if isinstance(web, dict) else []
+    if web:                                       # usage tuning 5: written from a web search
+        basis = "from a web search" + (f" ({', '.join(sites)})" if sites else "") + " and TMDB's overviews"
+    return {"text": row["about_text"], "compares": v2 and seeds, "web": bool(web),
             "label": _label(row.get("about_label"), row["created_at"], basis)}
 
 
@@ -199,12 +204,12 @@ def explanations_context(db: DB, svc: Any, now: float) -> dict[str, Any]:  # noq
             "SELECT id, finished_at FROM run r WHERE kind = 'run' AND status = 'ok' AND finished_at IS NOT NULL"
             " AND EXISTS (SELECT 1 FROM recommendation rec WHERE rec.run_id = r.id)"
             " ORDER BY finished_at DESC LIMIT 8"):
-        picks = db.conn.execute("SELECT COUNT(*) FROM recommendation WHERE run_id = ? AND kind = 'new'",
-                                (run["id"],)).fetchone()[0]
+        picks = db.conn.execute("SELECT COUNT(*) FROM recommendation rec WHERE run_id = ? AND kind = 'new'"
+                                f" AND NOT {swapped_sql('rec')}", (run["id"],)).fetchone()[0]
         ready = db.conn.execute(
             "SELECT COUNT(DISTINCT rec.id) FROM recommendation rec JOIN explanation e ON e.run_id = rec.run_id"
             " AND e.media_type = rec.media_type AND e.tmdb_id = rec.tmdb_id"
-            " WHERE rec.run_id = ? AND e.why_status = 'ok' AND e.created_at <= ?",
+            f" WHERE rec.run_id = ? AND e.why_status = 'ok' AND e.created_at <= ? AND NOT {swapped_sql('rec')}",
             (run["id"], run["finished_at"] + X1_HOURS * 3600)).fetchone()[0]
         live = svc.followup(run["id"]) if svc is not None else None   # computed now, for every run (T11 review)
         stored = db.conn.execute("SELECT detail FROM run_followup WHERE run_id = ? AND kind = 'explain'",

@@ -77,8 +77,11 @@ def write_why(llm: LiteLlm, payload: dict[str, Any], names: set[str], *, timeout
                      codes=codes, model=second.model, label=second.label, calls=2)
 
 
-def write_about(llm: LiteLlm, facts: dict[str, Any], names: set[str], *, timeout_s: Timeout) -> AboutResult:
-    a = llm.ask(prompt.about_messages(facts), timeout_s=_t(timeout_s))
+def write_about(llm: LiteLlm, facts: dict[str, Any], names: set[str], *, timeout_s: Timeout,
+                sources: list[dict[str, Any]] | None = None) -> AboutResult:
+    """`sources` (web snippets that name this title and year): the web variant of the prompt (usage tuning 5)."""
+    msgs = prompt.about_web_messages(facts, sources) if sources else prompt.about_messages(facts)
+    a = llm.ask(msgs, timeout_s=_t(timeout_s))
     if not a.ok:
         return AboutResult("no_answer", kind=a.kind)
     others = tuple(c["year"] for c in facts.get("compare_with") or [] if isinstance(c.get("year"), int))

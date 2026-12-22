@@ -38,7 +38,7 @@ _RANK = re.compile(r"(\d+) of (\d+)")
 _LINK_KIND = {v: k for k, v in LINK_WORDS.items()}
 # `{slot}` as a noun phrase that reads after "in" whatever the slot ("in {slot}"), T6 review
 SLOT_PHRASE = {"new-release slot": "the new-release slot", "regular slot": "the regular slot",
-               "pinned by the owner": "the owner's pin slot"}
+               "pinned by the owner": "the owner's pin slot", "replacement slot": "a replacement slot"}
 
 Segment = tuple[str, str]
 UNKNOWN = object()                               # not a token code knows (vs None: a token whose fact is absent)

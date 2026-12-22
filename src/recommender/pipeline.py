@@ -39,16 +39,23 @@ class LaneResult:
     # observation only (resurface T5): the lane's normalization constants from `score_lane`, so a title scored
     # outside the candidate pool (a resurfaced one) uses the same scale and moves no other title's score
     norms: dict = field(default_factory=dict)
+    # usage tuning 2: titles added after `select` in place of picks that couldn't be downloaded (`swap`); kept
+    # apart from `picks` so a replay (which re-runs `select`) still matches what the run picked
+    replacements: list[Scored] = field(default_factory=list)
 
     def outcomes(self) -> list[tuple[Candidate, str, Scored | None]]:
-        """(candidate, picked | pinned | ranked | dropped, its Scored if it survived the filters or was pinned)."""
+        """(candidate, picked | pinned | replacement | ranked | dropped, its Scored if it survived the filters
+        or was pinned)."""
         scored = {s.c.key: s for s in self.ranked}
         picks = {s.c.key: s for s in self.picks}
         pinned = {p["key"] for p in self.pins if p.get("effect") == "pinned"}
+        swapped_in = {s.c.key: s for s in self.replacements}
         out = []
         for c in self.all_candidates:
             if c.key in picks:
                 out.append((c, "pinned" if c.key in pinned else "picked", picks[c.key]))
+            elif c.key in swapped_in:
+                out.append((c, "replacement", swapped_in[c.key]))
             else:
                 s = scored.get(c.key)
                 out.append((c, "ranked" if s else "dropped", s))

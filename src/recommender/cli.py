@@ -52,8 +52,8 @@ def baseline_groups(movies: list[dict], rec_tags: list[str],
                     resurfaced_tags: tuple[str, ...] = ("resurfaced", "resurfaced-past")) -> dict[str, list[dict]]:
     """Each movie in one group. Resurfaced titles (resurface R6.3) get their own group and are taken out of the
     Kometa and requests groups, never counted as the engine's."""
-    from .act import PAST_TAG
-    ours = {*rec_tags, PAST_TAG}
+    from .act import FAILED_TAG, PAST_TAG
+    ours = {*rec_tags, PAST_TAG, FAILED_TAG}
     again = set(resurfaced_tags)
     tags = lambda m: set(m["tags"])
     return {
@@ -231,7 +231,7 @@ def _today(results):
 
 def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: str = "manual") -> dict:
     """One cycle. `trigger` (schedule | manual | topoff) is recorded for live runs; dry runs have none."""
-    from . import act, lifecycle
+    from . import act, lifecycle, swap
     from . import resurface_run as rzr
     from .feedback.store import FeedbackStore
     kind = "dry-run" if dry_run else "run"
@@ -239,6 +239,7 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
     resurfacing = rzr.active(cfg, trigger)
     rz_res = None
     rz_withdrawn: dict = {}
+    swaps: dict | None = None
     try:
         pre = act.preflight(cfg, c.radarr, c.sonarr)
         snap = collect(cfg, c, db) if resurfacing else collect(cfg, c, db, resurface=False)   # top-off: no inputs
@@ -277,6 +278,18 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
         finally:
             c.tmdb.recorder = None
         added = [] if dry_run or pick is None else act.add_picks(cfg, results, c.radarr, c.sonarr, db, run_id, pre)
+        owed_n = sum((life.get("failed_by_lane") or {}).values())
+        if not dry_run and pick is None and owed_n:
+            swaps = {"owed_not_made": owed_n, "lanes": {}}   # nothing is added without the owner's blocks
+        elif not dry_run and pick is not None:   # usage tuning 2: swap picks that won't download (never fails the run)
+            try:
+                swaps = swap.run(cfg, results, added, c.radarr, c.sonarr, db, run_id, pre,
+                                 owed=life.get("failed_by_lane"))
+            except Exception as e:  # noqa: BLE001 - the picks are in; reported, and the backstop catches duds
+                if db.conn.in_transaction:
+                    db.conn.rollback()
+                log.exception("swap: grab check failed")
+                swaps = {"error": type(e).__name__}
         if rz_res is not None:
             rz_res = rzr.finish(cfg, db, FeedbackStore(db), run_id, rz_res, live=not dry_run, radarr=c.radarr,
                                 sonarr=c.sonarr)
@@ -309,8 +322,13 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
         if rz_withdrawn:
             text += f"\nResurfaced titles withdrawn or swept: {json.dumps(rz_withdrawn)}\n"
     text += "\n## This run\n\n" + f"Lifecycle: {json.dumps(life)}\n\n" + (
-        "Added: " + "; ".join(f"{a['title']} ({a['year']}) -> {a['app']} [{a['profile']}]" for a in added)
+        "Added: " + "; ".join(f"{a['title']} ({a['year']}) -> {a['app']} [{a['profile']}]"
+                              + (" (replacement)" if a.get("slot") else "") for a in added)
         if added else "Added: nothing") + "\n"
+    if swaps and swaps.get("error") and "lanes" not in swaps:
+        text += f"\n**Grab check failed ({swaps['error']}): nothing swapped this run.**\n"
+    elif swap.report_lines(swaps):
+        text += "\n## Swapped picks\n\n" + "\n".join(swap.report_lines(swaps)) + "\n"
     out = cfg.data_dir / "reports" / f"{kind}-{when}-run{run_id}.md"
     out.parent.mkdir(exist_ok=True)
     out.write_text(text)
@@ -319,11 +337,14 @@ def run_once(cfg, db, c, secrets, dry_run: bool, no_llm: bool = False, trigger: 
                "rule_effects": {str(k): v[0] for k, v in sorted(effects.items())},
                "resurface": rz_res.summary() if rz_res is not None else None,
                "resurface_withdrawn": rz_withdrawn or None,
+               "swaps": swaps,
                "pins": [{"lane": r.lane, **{k: (list(v) if isinstance(v, tuple) else v) for k, v in p.items()}}
                         for r in results for p in r.pins],
                "lanes": {r.lane: {"picks": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score,
                                               "sources": sorted(p.c.sources), "features": p.features,
                                               "reason": p.reason} for p in r.picks],
+                                  "replacements": [{"tmdb_id": p.c.tmdb_id, "title": p.c.title, "score": p.score}
+                                                   for p in r.replacements],
                                   "drops": r.drops, "candidates": r.candidates, "llm": r.llm} for r in results}}
     db.finish_run(run_id, "ok", summary)
     log.info("run %s (%s) done: %d added; report %s", run_id, kind, len(added), out)
@@ -703,11 +724,19 @@ def cmd_replay(args) -> int:
     return 0 if res.identical else 1
 
 
+def _retry_unknown_about(cfg, db) -> int:
+    """D4: one web lookup per pick whose latest About text is `unknown_film` (console container: its keys)."""
+    from .explainer.service import retry_unknown_cli
+    return retry_unknown_cli(cfg, db)
+
+
 def cmd_explain(args) -> int:
     """Why a title was picked (or not): --rec ID, or --run ID --title-id movie:123."""
     from . import explain
     cfg = load_config(args.config)
     db = DB(cfg.db_path)
+    if getattr(args, "retry_unknown", False):
+        return _retry_unknown_about(cfg, db)
     try:
         if args.rec is not None and (args.run is not None or args.title_id):
             print("explain: pass --rec ID, or --run ID --title-id movie:123, not both", file=sys.stderr)
@@ -823,6 +852,8 @@ def main(argv=None) -> int:
     ex.add_argument("--run", type=int)
     ex.add_argument("--title-id", metavar="TYPE:ID")
     ex.add_argument("--json", action="store_true", help="the dict the console's why page uses")
+    ex.add_argument("--retry-unknown", action="store_true",
+                    help="console container: web lookup for picks whose About text is unknown_film (usage tuning 5)")
     ex.set_defaults(fn=cmd_explain)
     sub.add_parser("console", help="console service: web pages on :8080, Discord bot, feedback loops").set_defaults(fn=cmd_console)
     ak = sub.add_parser("ask", help='ask the bot one question in the terminal, e.g. ask "is Dune worth it?"')

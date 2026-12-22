@@ -116,6 +116,8 @@ def collect(cfg: Config, c: Clients, db: DB, today: dt.date | None = None, *, re
         "tags": sorted(rtags.get(t, str(t)) for t in m["tags"]), "added": m["added"],
         "has_file": m["hasFile"], "file_added": (m.get("movieFile") or {}).get("dateAdded"),
         "size": m.get("sizeOnDisk", 0),
+        # lifecycle: a pick not released yet can't fail; its grace starts at the digital or physical release
+        "available": m.get("isAvailable"), "released": _released(m),
     } for m in c.radarr.movies()]
     sonarr = [{
         "id": s["id"], "tmdb_id": s.get("tmdbId") or None, "tvdb_id": s["tvdbId"], "title": s["title"],
@@ -220,8 +222,15 @@ def _season1_counts(s: dict) -> dict:
     for season in s.get("seasons") or []:
         if season.get("seasonNumber") == 1:
             st = season.get("statistics") or {}
-            return {"s1_files": st.get("episodeFileCount"), "s1_total": st.get("totalEpisodeCount")}
-    return {"s1_files": None, "s1_total": None}
+            return {"s1_files": st.get("episodeFileCount"), "s1_total": st.get("totalEpisodeCount"),
+                    "s1_aired": st.get("episodeCount")}
+    return {"s1_files": None, "s1_total": None, "s1_aired": None}
+
+
+def _released(m: dict) -> str | None:
+    """The earliest home release (digital or physical) Radarr knows, ISO; None if neither."""
+    dates = [d for d in (m.get("digitalRelease"), m.get("physicalRelease")) if d]
+    return min(dates) if dates else None
 
 
 def collect_resurface_inputs(cfg: Config, c: Clients, resolver: Resolver, after: str) -> dict:

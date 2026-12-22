@@ -76,6 +76,8 @@ when a new class of bug gets past the first review.
 
 - [ ] Model-written text built from code tokens (pick-explainer): a token whose text only reads right in one position ("is trending this week" after the pick) is checked for that position, not just documented; normalising the model's text (e.g. typed words taken back as tokens) is re-checked against every positional and sentence-level check (T15).
 
+- [ ] An automatic action on a title (retire, swap, fail) first checks the states that look like "nothing happened" but aren't: in progress (queue, a recent grab), just released, an outage of that one service (judge per service, never run-wide), and the owner's own choices (pins). Lesson (usage tuning 2).
+
 ## Concurrency and time
 - [ ] Check-then-act: every eligibility input read at the start of a pass (link, opt-out, cap, kids, quiet hours) is re-checked inside the claim transaction, or right before the act. Anything slow in between (network, earlier sends) widens the window.
 - [ ] Races between sequential fetches (rows written in between), between threads (a refresh during a poll), and between restarts. Generation counters or re-check windows; idempotent keys make re-checks harmless.

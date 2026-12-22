@@ -16,6 +16,7 @@ from .profile import ASIAN, lang_bucket
 
 log = logging.getLogger(__name__)
 PAST_TAG = "recommended-past"
+FAILED_TAG = "recommended-failed"     # a pick that never downloaded: unmonitored, kept (owner decision D1)
 
 
 class Preflight(RuntimeError):
@@ -41,7 +42,7 @@ def preflight(cfg: Config, radarr: Radarr, sonarr: Sonarr) -> dict:
         raise Preflight("; ".join(problems))
     tags = {}
     for name, app in apps.items():
-        tags[name] = {t: app.tag_id(t) for t in [*cfg.output.tags, PAST_TAG, "asia"]}
+        tags[name] = {t: app.tag_id(t) for t in [*cfg.output.tags, PAST_TAG, FAILED_TAG, "asia"]}
     return {"profiles": profiles, "tags": tags}
 
 
@@ -49,50 +50,73 @@ def add_picks(cfg: Config, results: list[LaneResult], radarr: Radarr, sonarr: So
               run_id: int, pre: dict) -> list[dict]:
     added = []
     for r in results:
-        lane = cfg.output.lanes[r.lane]
-        app = radarr if lane.app == "radarr" else sonarr
-        tagmap = pre["tags"][lane.app]
         for s in r.picks:
-            d = s.details
-            tags = [tagmap[t] for t in cfg.output.tags]
-            if not r.lane.startswith("anime") and lang_bucket(d) in ASIAN:
-                tags.append(tagmap["asia"])
-            profile_id = pre["profiles"][lane.app][quality_profile(cfg, s)]
-            tvdb = (d.get("external_ids") or {}).get("tvdb_id")
-            try:
-                if lane.app == "radarr":
-                    body = radarr.lookup(s.c.tmdb_id)
-                    if body.get("id"):
-                        log.warning("skip %s: already in Radarr", s.c.title)
-                        continue
-                    body.update(qualityProfileId=profile_id, rootFolderPath=lane.root, monitored=True,
-                                minimumAvailability="released", tags=tags,
-                                addOptions={"searchForMovie": True})
-                    res = radarr.add(body)
-                else:
-                    body = sonarr.lookup(tvdb)
-                    if body is None or body.get("id"):
-                        log.warning("skip %s: %s", s.c.title, "not on TVDB" if body is None else "already in Sonarr")
-                        continue
-                    body.update(qualityProfileId=profile_id, rootFolderPath=lane.root, monitored=True,
-                                seriesType=lane.series_type or "standard", seasonFolder=True, tags=tags,
-                                addOptions={"monitor": lane.monitor or "firstSeason",
-                                            "searchForMissingEpisodes": True})
-                    res = sonarr.add(body)
-            except ApiError as e:
-                log.error("could not add %s (%s): %s", s.c.title, r.lane, e)
-                continue
-            db.conn.execute(
-                """INSERT OR IGNORE INTO recommendation
-                   (run_id, lane, media_type, tmdb_id, tvdb_id, title, year, score, sources, reason, features,
-                    added_at, arr_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'added')""",
-                (run_id, r.lane, s.c.media_type, s.c.tmdb_id, tvdb, s.c.title, s.c.year, s.score,
-                 json.dumps(sorted(s.c.sources)), s.reason, json.dumps(s.features), time.time(), res["id"]))
-            db.conn.commit()
-            log.info("added %s (%s) to %s as id %s", s.c.title, s.c.year, lane.app, res["id"])
-            added.append({"lane": r.lane, "title": s.c.title, "year": s.c.year, "app": lane.app, "id": res["id"],
-                          "profile": quality_profile(cfg, s)})
+            a = add_one(cfg, r.lane, s, radarr, sonarr, db, run_id, pre)
+            if a:
+                added.append(a)
     return added
+
+
+def add_one(cfg: Config, lane_name: str, s: Any, radarr: Radarr, sonarr: Sonarr, db: DB, run_id: int,
+            pre: dict, *, slot: str | None = None) -> dict | None:
+    """Add one scored title to its lane's Arr (searching at once) and record it. None if it was skipped
+    (already there, not on TVDB) or the Arr refused. `slot` marks a replacement in the added list."""
+    lane = cfg.output.lanes[lane_name]
+    tagmap = pre["tags"][lane.app]
+    d = s.details
+    tags = [tagmap[t] for t in cfg.output.tags]
+    if not lane_name.startswith("anime") and lang_bucket(d) in ASIAN:
+        tags.append(tagmap["asia"])
+    profile_id = pre["profiles"][lane.app][quality_profile(cfg, s)]
+    tvdb = (d.get("external_ids") or {}).get("tvdb_id")
+    try:
+        if lane.app == "radarr":
+            body = radarr.lookup(s.c.tmdb_id)
+            if body.get("id"):
+                log.warning("skip %s: already in Radarr", s.c.title)
+                return None
+            body.update(qualityProfileId=profile_id, rootFolderPath=lane.root, monitored=True,
+                        minimumAvailability="released", tags=tags,
+                        addOptions={"searchForMovie": True})
+            res = radarr.add(body)
+        else:
+            body = sonarr.lookup(tvdb)
+            if body is None or body.get("id"):
+                log.warning("skip %s: %s", s.c.title, "not on TVDB" if body is None else "already in Sonarr")
+                return None
+            body.update(qualityProfileId=profile_id, rootFolderPath=lane.root, monitored=True,
+                        seriesType=lane.series_type or "standard", seasonFolder=True, tags=tags,
+                        addOptions={"monitor": lane.monitor or "firstSeason",
+                                    "searchForMissingEpisodes": True})
+            res = sonarr.add(body)
+    except ApiError as e:
+        log.error("could not add %s (%s): %s", s.c.title, lane_name, e)
+        return None
+    cur = db.conn.execute(
+        """INSERT OR IGNORE INTO recommendation
+           (run_id, lane, media_type, tmdb_id, tvdb_id, title, year, score, sources, reason, features,
+            added_at, arr_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'added')""",
+        (run_id, lane_name, s.c.media_type, s.c.tmdb_id, tvdb, s.c.title, s.c.year, s.score,
+         json.dumps(sorted(s.c.sources)), s.reason, json.dumps(s.features), time.time(), res["id"]))
+    db.conn.commit()
+    # an ignored insert (the title was recorded before) gets no rec_id: the grab check never judges it
+    rec_id = cur.lastrowid if cur.rowcount == 1 else None
+    log.info("added %s (%s) to %s as id %s%s", s.c.title, s.c.year, lane.app, res["id"],
+             f" ({slot})" if slot else "")
+    out = {"lane": lane_name, "media_type": s.c.media_type, "tmdb_id": s.c.tmdb_id, "title": s.c.title,
+           "year": s.c.year, "app": lane.app, "id": res["id"],
+           "profile": quality_profile(cfg, s), "rec_id": rec_id}
+    if slot:
+        out["slot"] = slot
+    return out
+
+
+def retire_failed(cfg: Config, app: Radarr | Sonarr, arr_id: int) -> None:
+    """A pick that never downloaded: unmonitor its entry (no more searches) and move it from the engine's tags
+    to `recommended-failed`. Nothing is deleted (D1). Raises ApiError; the caller keeps the row `added` then."""
+    app.set_monitored([arr_id], False)
+    app.edit_tags([arr_id], [app.tag_id(t) for t in cfg.output.tags], "remove")
+    app.edit_tags([arr_id], [app.tag_id(FAILED_TAG)], "add")
 
 
 # --- resurface (plan §2.6): tag an existing entry, never add, search or change anything else -----------------

@@ -54,6 +54,7 @@ from ..feedback.store import FeedbackStore, is_busy, kv_get, kv_set
 from . import check, generate, prompt, render, store
 from .client import LiteLlm
 from .facts import build_facts
+from ..swap import swapped_sql
 
 log = logging.getLogger(__name__)
 
@@ -85,8 +86,9 @@ class _Requeue(Exception):
 
 class ExplainService:
     def __init__(self, db: DB, store_: FeedbackStore, cfg: Any, llm: LiteLlm, clock: Callable[[], float] = time.time,
-                 monotonic: Callable[[], float] = time.monotonic):
+                 monotonic: Callable[[], float] = time.monotonic, web: Any = None):
         self.db, self.store, self.cfg, self.llm = db, store_, cfg, llm
+        self.web = web                                # explainer.web.AboutWeb, or None (usage tuning 5)
         self.clock, self.monotonic = clock, monotonic
         self._lock = threading.Lock()
         self._worker = threading.Lock()               # one unit at a time, whoever calls work_pass
@@ -253,6 +255,10 @@ class ExplainService:
                                     payload=facts["payload"])
             about = generate.write_about(self.llm, af, names, timeout_s=remaining)
         calls = why.calls + (1 if about is not None and about.kind != "no_time" else 0)
+        web_detail, about_web = None, None
+        if about is not None and about.status == "unknown":
+            about, web_detail, about_web, more = self._about_from_web(af, names, about, remaining)
+            calls += more
         row = {"run_id": run_id, "media_type": mt, "tmdb_id": tid, "facts_hash": facts["facts_hash"],
                "prompt_version": prompt.PROMPT_VERSION, "origin": origin, "created_at": self.clock(),
                "why_status": why.status, "why_template": why.fields if why.status == "ok" else None,
@@ -262,11 +268,13 @@ class ExplainService:
                "about_status": ABOUT_STATUS[about.status] if about else "off",
                "about_text": about.text if about and about.status in ("ok", "unknown") else None,
                "about_model": about.model if about else None, "about_label": (about.label or None) if about else None,
-               "based_on": facts["payload"]}
+               "based_on": {**facts["payload"], "about_web": about_web} if about_web else facts["payload"]}
         outcome = "ok" if why.status == "ok" else "withheld"
         detail = [] if outcome == "ok" else [",".join(why.codes)]
         if about and about.status in ("withheld", "no_answer"):   # nothing lost silently (X2b)
             detail.append("about:" + (",".join(about.codes) or about.kind or about.status))
+        if web_detail:
+            detail.append(web_detail)
 
         def write(c: sqlite3.Connection) -> int:
             eid = store.save_explanation(c, row)
@@ -283,11 +291,80 @@ class ExplainService:
             return "no_answer", "not_saved"
         return "done", outcome
 
+    def _about_from_web(self, af: dict, names: set[str], about: generate.AboutResult,
+                        remaining: Callable[[], float]) -> tuple[generate.AboutResult, str | None, dict | None, int]:
+        """The model didn't know the title: one web search, then a second About call from the sources that name
+        this title and year (usage tuning 5). Returns (about, attempt detail, `about_web` for based_on, extra model
+        calls). Anything short of an ok answer keeps `unknown` (the fixed sentence)."""
+        from .web import WEB_MARK
+        if self.web is None or remaining() < generate.MIN_RETRY_S:
+            return about, None, None, 0
+        status, sources, urls = self.web.lookup(af)
+        if status in ("limit", "busy"):                # no Brave call made
+            return about, "about:search_cap" if status == "limit" else "about:search_busy", None, 0
+        detail = f"{WEB_MARK}:{status}"
+        if not sources or remaining() < generate.MIN_RETRY_S:
+            return about, detail, None, 0
+        second = generate.write_about(self.llm, af, names, timeout_s=remaining, sources=sources)
+        if second.status != "ok":
+            return about, f"{detail}:{','.join(second.codes) or second.kind or second.status}", None, 1
+        from ..ask.web import site
+        return second, detail, {"sites": sorted({site(u) for u in urls}), "urls": urls}, 1
+
+    def retry_unknown(self) -> dict[str, int]:
+        """D4 backfill: each pick whose latest explanation says `unknown_film` gets the web lookup and, on success,
+        its About part updated in place (the why part and everything else stay). One daily unit each."""
+        out = {"tried": 0, "ok": 0, "unknown": 0, "limit": 0}
+        if self.web is None:
+            raise RuntimeError("no web lookup: needs BRAVE_SEARCH_API_KEY and explain.web_search_per_day > 0")
+        rows = self.db.conn.execute(
+            "SELECT e.* FROM explanation e WHERE e.about_status = 'unknown_film' AND e.id = (SELECT MAX(id) FROM"
+            " explanation x WHERE x.run_id = e.run_id AND x.media_type = e.media_type AND x.tmdb_id = e.tmdb_id)"
+            " ORDER BY e.id").fetchall()
+        for r in rows:
+            run_id, mt, tid = r["run_id"], r["media_type"], r["tmdb_id"]
+            x = explain(self.db, run_id=run_id, media_type=mt, tmdb_id=tid)
+            payload = json.loads(r["based_on"])
+            now = self.clock()
+            attempt = self.store.write_now(lambda c: store.claim_attempt(
+                c, run_id=run_id, media_type=mt, tmdb_id=tid, origin="backfill", now=now,
+                limit=self.cfg.explain.daily_limit), busy_ms=BUSY_MS)
+            if attempt is None:
+                out["limit"] += 1
+                break
+            out["tried"] += 1
+            af = prompt.about_facts(self.db, mt, tid, x["title"], x["year"] if isinstance(x["year"], int) else None,
+                                    payload=payload)
+            names = check.known_names(self.db, run_id) | {n for s in payload.get("seeds") or []
+                                                          for n in s.get("finished_by", []) + s.get("engaged_by", [])}
+            end = self.monotonic() + 3 * self.cfg.explain.batch_timeout_s
+            remaining = lambda: min(self.cfg.explain.batch_timeout_s, end - self.monotonic())  # noqa: E731
+            about, detail, about_web, calls = self._about_from_web(
+                af, names, generate.AboutResult("unknown"), remaining)
+            if about.status == "ok":
+                based = {**payload, "about_web": about_web}
+
+                def write(c: sqlite3.Connection, about=about, based=based, rid=r["id"], detail=detail) -> None:
+                    c.execute("UPDATE explanation SET about_status = 'ok', about_text = ?, about_model = ?,"
+                              " about_label = ?, based_on = ? WHERE id = ? AND about_status = 'unknown_film'",
+                              (about.text, about.model, about.label or None, json.dumps(based), rid))
+                    store.finish_attempt(c, attempt, "ok", calls, detail)
+                self.store.write_now(write, busy_ms=BUSY_MS)
+                out["ok"] += 1
+            else:
+                # like a first `known: false`: the unit finished and the fixed sentence stays
+                self._finish(attempt, "ok", calls, detail or "about:no_time")
+                out["unknown"] += 1
+            if detail == "about:search_cap":
+                out["limit"] += 1
+                break
+        return out
+
     def is_pick(self, run_id: int, media_type: str, tmdb_id: int) -> bool:
         """A pick of its run: a recommendation row (live), or a picked or pinned candidate (any run kind)."""
         return bool(self.db.conn.execute(
             "SELECT 1 FROM recommendation WHERE run_id = ? AND media_type = ? AND tmdb_id = ? UNION ALL"
-            " SELECT 1 FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ? AND outcome IN ('picked', 'pinned')"
+            " SELECT 1 FROM candidate WHERE run_id = ? AND media_type = ? AND tmdb_id = ? AND outcome IN ('picked', 'pinned', 'replacement')"
             " LIMIT 1", (run_id, media_type, tmdb_id) * 2).fetchone())
 
     def _current(self, key: Key, facts_hash: str, ok_only: bool = False) -> bool:
@@ -480,13 +557,14 @@ class ExplainService:
 
     def _run_picks(self, run_id: int) -> list[Key]:
         return [tuple(r) for r in self.db.conn.execute(
-            "SELECT run_id, media_type, tmdb_id FROM recommendation WHERE run_id = ? AND kind = 'new'", (run_id,))]
+            "SELECT run_id, media_type, tmdb_id FROM recommendation rec WHERE run_id = ? AND kind = 'new'"
+            f" AND NOT {swapped_sql('rec')}", (run_id,))]
 
     def _batch_order(self, run_id: int) -> list[Key]:
         """That run's added picks first, then every other live pick, newest run first (the picks list's order)."""
         rows = self.db.conn.execute(
             "SELECT rec.run_id, rec.media_type, rec.tmdb_id FROM recommendation rec JOIN run r ON r.id = rec.run_id"
-            " WHERE r.kind = 'run' AND rec.kind = 'new'"
+            f" WHERE r.kind = 'run' AND rec.kind = 'new' AND NOT {swapped_sql('rec')}"
             " ORDER BY rec.run_id != ?, r.started_at DESC, rec.lane, rec.score DESC, rec.id",
             (run_id,)).fetchall()
         return [tuple(r) for r in rows]
@@ -573,3 +651,22 @@ class ExplainService:
             if not is_busy(e):
                 raise
             log.warning("explainer: database busy, follow-up for run %s not updated (next pass)", run_id)
+
+
+def retry_unknown_cli(cfg: Any, db: DB) -> int:
+    """`recommender explain --retry-unknown` (usage tuning D4), run in the console container for its keys."""
+    import sys
+
+    from ..config import ConsoleSecrets
+    from .web import about_web_from
+    secrets = ConsoleSecrets.from_env()
+    if not (cfg.urls.litellm and secrets.litellm_api_key):
+        print("needs urls.litellm and LITELLM_API_KEY", file=sys.stderr)
+        return 2
+    web = about_web_from(cfg, secrets.brave_search_api_key, db)
+    if web is None:
+        print("needs BRAVE_SEARCH_API_KEY and explain.web_search_per_day > 0", file=sys.stderr)
+        return 2
+    llm = LiteLlm(cfg.urls.litellm, secrets.litellm_api_key, cfg.explain.model)
+    print(json.dumps(ExplainService(db, FeedbackStore(db), cfg, llm, web=web).retry_unknown()))
+    return 0

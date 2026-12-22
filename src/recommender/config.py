@@ -91,7 +91,7 @@ DEFAULT_LANES = {
     "movie": Lane(cap=3, new_release_slots=1, app="radarr", root="/data/media/movies", profile="UHD Bluray + WEB"),
     "tv": Lane(cap=2, new_release_slots=1, app="sonarr", root="/data/media/tv", profile="WEB-DL (1080p/720p)",
                series_type="standard", monitor="firstSeason"),
-    "anime_movie": Lane(cap=1, app="radarr", root="/data/media/movies-anime", profile="UHD Bluray + WEB"),
+    "anime_movie": Lane(cap=1, app="radarr", root="/data/media/movies-anime", profile="Remux-1080p - Anime"),   # D3 2026-12-22
     "anime_tv": Lane(cap=1, app="sonarr", root="/data/media/tv-anime", profile="Remux-1080p - Anime",
                      series_type="anime", monitor="firstSeason"),
 }
@@ -149,7 +149,14 @@ def _from_env(model: type[BaseModel]) -> dict[str, str]:
 
 class Lifecycle(BaseModel):
     conversion_window_days: int = 60
-    download_grace_days: int = 30
+    # no file this many days after it was added (or released, if later): the pick failed. Its Arr entry is
+    # unmonitored and retagged `recommended-failed`, and its lane gets a replacement in that run
+    download_grace_days: int = 7
+    replace_failed_per_lane: int = 2      # most replacements a lane gets per run for picks that failed later
+    # after the adds, wait up to this long for their searches; a pick whose search finished without a grab is
+    # swapped for the lane's next candidate (0 = off)
+    grab_check_minutes: float = 5.0
+    grab_retries_per_lane: int = 2
 
 
 class Schedule(BaseModel):
@@ -210,6 +217,9 @@ class Explain(BaseModel):
     batch_timeout_s: float = Field(180, gt=0, le=190)   # one call, post-run batch and backfill
     batch_window_h: float = Field(2, gt=0, le=24)       # the post-run batch window (plan §2.5)
     daily_limit: int = Field(100, ge=1, le=100)         # units (one pick's generation) per Chicago day (E7.1)
+    # usage tuning 5: Brave searches per Chicago day for About texts the model couldn't write (needs
+    # BRAVE_SEARCH_API_KEY; 0 = off). Its own cap, apart from discuss's `ask.web_search_per_day`
+    web_search_per_day: int = Field(20, ge=0, le=500)
     # A unit is at most 3 calls; 3 x 190 s stays under the attempt sweep (explainer.store.STALE_S, 600 s). The
     # sweep also runs only when the single worker claims its next unit, so a running unit is never swept (T1).
     # Note: once an engine image with this class ships (T12), a bad value here stops the engine loading too.

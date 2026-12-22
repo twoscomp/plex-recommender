@@ -106,7 +106,8 @@ def build(cfg: Config, secrets: ConsoleSecrets, db: DB | None = None):
     app.state.explainer = None
     if explainer_active(cfg, secrets.litellm_api_key):
         llm = LiteLlm(cfg.urls.litellm, secrets.litellm_api_key, cfg.explain.model)
-        explainer = ExplainService(db, store, cfg, llm)
+        from ..explainer.web import about_web_from
+        explainer = ExplainService(db, store, cfg, llm, web=about_web_from(cfg, secrets.brave_search_api_key, db, store))
         # the single worker: a pass drains the queue; its RuntimeError (repeated failures) makes the supervisor
         # back off. Health: explain_batch by age, explain_work by repeated failures (both ours, never the model's).
         supervisor.every("explain_work", 2, explainer.work_pass, initial_delay=20)

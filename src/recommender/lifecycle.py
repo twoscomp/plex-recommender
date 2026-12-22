@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from typing import Any
 
-from .act import PAST_TAG
+from .act import FAILED_TAG, PAST_TAG, retire_failed
 from .baseline import first_import
 from .clients.arr import Radarr, Sonarr
 from .clients.base import ApiError
@@ -60,6 +60,9 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
     sonarr_by_id = {s["id"]: s for s in snap["sonarr"]}
     stats = defaultdict(int)
     found_imports: dict[int, float] = {}         # imports found this pass (a dry run doesn't write them)
+    failed_by_lane: dict[str, int] = defaultdict(int)   # new picks failed this pass: their lanes get replacements
+    pinned = {tuple(k) for k in db.conn.execute(          # owner pins keep the old rule: 30 days, left monitored
+        "SELECT run_id, lane, media_type, tmdb_id FROM candidate WHERE outcome = 'pinned'")}
 
     # finishes per title: movie >= 50%; show: episode plays >= 50% grouped by season 1 episode
     movie_finish = defaultdict(list)
@@ -94,11 +97,51 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
                 status = "imported"
                 stats["newly_imported"] += 1
                 found_imports[rid] = imported
-            elif status == "added" and now - r["added_at"] > lc.download_grace_days * DAY:
+            elif status == "added" and _overdue(r, radarr_by_id, sonarr_by_id, _grace(r, pinned, lc), now):
+                # Arr first (unmonitor, retag), then the row: if Radarr/Sonarr refuses, the row stays `added`
+                # and the next pass tries again. Resurfaced rows were never ours to monitor: no Arr call.
+                entries = radarr_by_id if r["media_type"] == "movie" else sonarr_by_id
+                pin = (r["run_id"], r["lane"], r["media_type"], r["tmdb_id"]) in pinned
+                ours = (r["kind"] if "kind" in r.keys() else "new") == "new" and r["arr_id"] in entries and not pin
+                app = radarr if r["media_type"] == "movie" else sonarr
+                held_too_long = _overdue(r, radarr_by_id, sonarr_by_id, HOLD_LIMIT_DAYS, now)
+                if ours and not held_too_long:         # still downloading, or a grab in the grace window: not yet
+                    try:
+                        since = dt.datetime.fromtimestamp(now - lc.download_grace_days * DAY, dt.timezone.utc)
+                        busy = bool(app.queue_for(r["arr_id"])) or app.grabbed(
+                            r["arr_id"], since.isoformat().replace("+00:00", "Z"))
+                    except ApiError as e:
+                        log.warning("could not read the queue for %s (HTTP %s); judged next run", r["title"], e.status)
+                        stats["failed_check_error"] += 1
+                        continue
+                    if busy:
+                        stats["failed_download_held"] += 1
+                        continue
+                detail = f"no file after {_grace(r, pinned, lc)} days" + ("; pinned: left monitored" if pin else "")
+                if ours and held_too_long and _grace(r, pinned, lc) < HOLD_LIMIT_DAYS:
+                    detail = f"no file after {HOLD_LIMIT_DAYS} days"
+                retired = ours
+                if ours and not dry_run:
+                    try:
+                        retire_failed(cfg, app, r["arr_id"])
+                    except ApiError as e:
+                        if e.status not in PERMANENT_STATUS:   # down or busy: the row stays `added`, next run retries
+                            log.error("could not unmonitor failed pick %s (HTTP %s); retried next run", r["title"],
+                                      e.status)
+                            stats["failed_retire_error"] += 1
+                            continue
+                        retired = False                       # gone or refused: retrying won't help; say so once
+                        log.error("could not unmonitor failed pick %s (HTTP %s); marked failed anyway", r["title"],
+                                  e.status)
+                        detail += f"; not unmonitored (Radarr/Sonarr HTTP {e.status})"
+                if retired:
+                    detail += f"; unmonitored, tagged {FAILED_TAG}"
                 _transition(db, rid, "failed_download", "UPDATE recommendation SET status='failed_download' WHERE id=?",
-                            (rid,), at=now, detail=f"no file after {lc.download_grace_days} days", dry_run=dry_run)
+                            (rid,), at=now, detail=detail, dry_run=dry_run)
                 status = "failed_download"
                 stats["failed_download"] += 1
+                if ours:
+                    failed_by_lane[r["lane"]] += 1
         imp = imported or r["imported_at"]   # carried locally: a dry run doesn't write it
 
         # 2. conversion within the window
@@ -143,7 +186,38 @@ def update(cfg: Config, db: DB, snap: dict, radarr: Radarr, sonarr: Sonarr, dry_
                 stats["not_converted"] += 1
 
     stats.update(rotate(cfg, db, snap, radarr, sonarr, dry_run, found_imports, now=now))
-    return dict(stats)
+    out = dict(stats)
+    if failed_by_lane:
+        out["failed_by_lane"] = dict(sorted(failed_by_lane.items()))
+    return out
+
+
+PIN_GRACE_DAYS = 30
+HOLD_LIMIT_DAYS = 30      # a queue item or a recent grab holds a pick at most this long (a stalled torrent ends)
+
+
+def _grace(r, pinned: set, lc) -> int:
+    """An owner pin keeps the old 30-day rule and is never unmonitored (the owner asked for that title)."""
+    pin = (r["run_id"], r["lane"], r["media_type"], r["tmdb_id"]) in pinned
+    return max(lc.download_grace_days, PIN_GRACE_DAYS) if pin else lc.download_grace_days
+
+
+def _overdue(r, radarr_by_id: dict, sonarr_by_id: dict, grace_days: int, now: float) -> bool:
+    """No file `grace_days` after the pick was added, or after its home release if that came later. A movie
+    Radarr says isn't available yet, or a show with nothing of season 1 aired, can't be overdue (nothing to
+    grab). Missing fields (an older snapshot, an entry gone from the Arr) count from the add."""
+    start = r["added_at"]
+    if r["media_type"] == "movie":
+        m = radarr_by_id.get(r["arr_id"]) or {}
+        if m.get("available") is False:
+            return False
+        released = _ts(m.get("released"))
+        if released and released > start:
+            start = released
+    else:
+        if (sonarr_by_id.get(r["arr_id"]) or {}).get("s1_aired") == 0:
+            return False
+    return now - start > grace_days * DAY
 
 
 def _season1_size(sonarr: Sonarr, series_id: int) -> int | None:

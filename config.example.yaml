@@ -50,6 +50,7 @@ explain:                    # console only: written explanations on the why page
   batch_timeout_s: 180      # one call, after the Monday run and for the backfill (at most 190)
   batch_window_h: 2         # how long after a run its picks are written
   daily_limit: 100          # explanations (units) per Chicago day, 1 to 100
+  web_search_per_day: 20    # Brave searches a day for About texts the model doesn't know (needs BRAVE_SEARCH_API_KEY; 0 = off)
 ask:                        # console only: questions to the bot by DM and /ask, Seerr requests as the asker (discord-ask)
   enabled: false            # the master switch; also needs DISCORD_BOT_TOKEN and discord.guild_id
   requests_enabled: false   # off: answers only, no request buttons; checked again at every click

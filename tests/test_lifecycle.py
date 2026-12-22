@@ -11,14 +11,24 @@ DAY = 86400
 
 
 class FakeArr:
-    def __init__(self):
+    def __init__(self, queue=(), grabs=()):
         self.calls = []
+        self.queue, self.grabs = set(queue), set(grabs)
 
-    def tag_id(self, label):
-        return {"recommended": 1, "recommended-past": 2}[label]
+    def queue_for(self, i):
+        return [{"status": "downloading"}] if i in self.queue else []
+
+    def grabbed(self, i, since=None):
+        return i in self.grabs
+
+    def tag_id(self, label, create=True):
+        return {"recommended": 1, "recommended-past": 2, "recommended-failed": 3}[label]
 
     def edit_tags(self, ids, tags, apply):
         self.calls.append((sorted(ids), tags, apply))
+
+    def set_monitored(self, ids, monitored):
+        self.calls.append((sorted(ids), "monitored", monitored))
 
 
 def test_rotation_keeps_newest_n_imported_per_library():
@@ -546,3 +556,166 @@ def test_failed_transition_releases_the_write_lock(tmp_path, monkeypatch):
     other.execute("UPDATE recommendation SET title = 'u' WHERE id = 1")
     other.commit()
     assert other.execute("SELECT status FROM recommendation").fetchone()[0] == "added"
+
+
+# --- usage tuning 2a: the backstop unmonitors, retags and owes the lane a replacement ----------------------
+
+def _pending(db, rows, now):
+    """rows: (id, media_type, arr_id, days since added, kind)."""
+    db.conn.execute("INSERT OR IGNORE INTO run (id, started_at, kind, status) VALUES (1, 0, 'run', 'ok')")
+    for rid, mt, arr, days, kind in rows:
+        db.conn.execute(
+            "INSERT INTO recommendation (id, run_id, lane, media_type, tmdb_id, title, score, sources, features,"
+            " added_at, arr_id, status, kind) VALUES (?, 1, ?, ?, ?, ?, 0.5, '[]', '{}', ?, ?, 'added', ?)",
+            (rid, "movie" if mt == "movie" else "tv", mt, 500 + rid, f"t{rid}", now - days * DAY, arr, kind))
+    db.conn.commit()
+
+
+def test_backstop_unmonitors_retags_and_counts_the_lane(tmp_path):
+    from recommender.lifecycle import update
+    db = DB(tmp_path / "e.db")
+    now = 1_800_000_000.0
+    _pending(db, [(1, "movie", 31, 8, "new"), (2, "movie", 32, 6, "new"), (3, "tv", 41, 8, "new")], now)
+    snap = {"radarr": [{"id": 31, "has_file": False, "file_added": None, "tags": ["recommended"], "available": True},
+                       {"id": 32, "has_file": False, "file_added": None, "tags": ["recommended"], "available": True}],
+            "sonarr": [{"id": 41, "tags": ["recommended"], "s1_aired": 4}], "plays": []}
+    r, s = FakeArr(), FakeArr()
+    s.episode_files = lambda i: []
+    stats = update(_cfg(), db, snap, r, s, dry_run=False, now=now)
+    assert stats["failed_download"] == 2 and stats["failed_by_lane"] == {"movie": 1, "tv": 1}
+    assert r.calls == [([31], "monitored", False), ([31], [1], "remove"), ([31], [3], "add")]
+    assert s.calls == [([41], "monitored", False), ([41], [1], "remove"), ([41], [3], "add")]
+    st = dict(db.conn.execute("SELECT id, status FROM recommendation"))
+    assert st == {1: "failed_download", 2: "added", 3: "failed_download"}
+    detail = db.conn.execute("SELECT detail FROM recommendation_event WHERE rec_id = 1").fetchone()[0]
+    assert detail == "no file after 7 days; unmonitored, tagged recommended-failed"
+
+
+def test_backstop_waits_for_release_and_first_episode(tmp_path):
+    from recommender.lifecycle import update
+    db = DB(tmp_path / "e.db")
+    now = 1_800_000_000.0
+    _pending(db, [(1, "movie", 31, 30, "new"), (2, "movie", 32, 30, "new"), (3, "tv", 41, 30, "new")], now)
+    import datetime as dt
+    three_days_ago = dt.datetime.fromtimestamp(now - 3 * DAY, dt.timezone.utc).isoformat()
+    snap = {"radarr": [{"id": 31, "has_file": False, "file_added": None, "tags": [], "available": False},
+                       {"id": 32, "has_file": False, "file_added": None, "tags": [], "available": True,
+                        "released": three_days_ago}],
+            "sonarr": [{"id": 41, "tags": [], "s1_aired": 0}], "plays": []}
+    s = FakeArr()
+    s.episode_files = lambda i: []
+    stats = update(_cfg(), db, snap, FakeArr(), s, dry_run=False, now=now)
+    assert stats.get("failed_download", 0) == 0 and "failed_by_lane" not in stats
+
+
+def test_backstop_arr_error_keeps_the_row_for_next_run(tmp_path):
+    from recommender.clients.base import ApiError
+    from recommender.lifecycle import update
+    db = DB(tmp_path / "e.db")
+    now = 1_800_000_000.0
+    _pending(db, [(1, "movie", 31, 8, "new")], now)
+    snap = {"radarr": [{"id": 31, "has_file": False, "file_added": None, "tags": [], "available": True}],
+            "sonarr": [], "plays": []}
+    r = FakeArr()
+
+    def down(ids, monitored):
+        raise ApiError("down", status=503)
+    r.set_monitored = down
+    stats = update(_cfg(), db, snap, r, FakeArr(), dry_run=False, now=now)
+    assert stats["failed_retire_error"] == 1 and stats.get("failed_download", 0) == 0
+    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "added"
+
+
+def test_backstop_never_touches_resurfaced_or_gone_entries(tmp_path):
+    from recommender.lifecycle import update
+    db = DB(tmp_path / "e.db")
+    now = 1_800_000_000.0
+    _pending(db, [(1, "movie", 31, 8, "resurfaced"), (2, "movie", 99, 8, "new")], now)
+    snap = {"radarr": [{"id": 31, "has_file": False, "file_added": None, "tags": [], "available": True}],
+            "sonarr": [], "plays": []}
+    r = FakeArr()
+    stats = update(_cfg(), db, snap, r, FakeArr(), dry_run=False, now=now)
+    assert r.calls == [] and stats["failed_download"] == 2 and "failed_by_lane" not in stats
+
+
+def test_backstop_dry_run_counts_but_never_calls_the_arr(tmp_path):
+    from recommender.lifecycle import update
+    db = DB(tmp_path / "e.db")
+    now = 1_800_000_000.0
+    _pending(db, [(1, "movie", 31, 8, "new")], now)
+    snap = {"radarr": [{"id": 31, "has_file": False, "file_added": None, "tags": [], "available": True}],
+            "sonarr": [], "plays": []}
+    r = FakeArr()
+    stats = update(_cfg(), db, snap, r, FakeArr(), dry_run=True, now=now)
+    assert r.calls == [] and stats["failed_by_lane"] == {"movie": 1}
+    assert db.conn.execute("SELECT status FROM recommendation").fetchone()[0] == "added"
+
+
+def test_backstop_refused_unmonitor_is_terminal_and_still_replaced(tmp_path):
+    from recommender.clients.base import ApiError
+    from recommender.lifecycle import update
+    db = DB(tmp_path / "e.db")
+    now = 1_800_000_000.0
+    _pending(db, [(1, "movie", 31, 8, "new")], now)
+    snap = {"radarr": [{"id": 31, "has_file": False, "file_added": None, "tags": [], "available": True}],
+            "sonarr": [], "plays": []}
+    r = FakeArr()
+
+    def gone(ids, monitored):
+        raise ApiError("gone", status=404)
+    r.set_monitored = gone
+    stats = update(_cfg(), db, snap, r, FakeArr(), dry_run=False, now=now)
+    assert stats["failed_download"] == 1 and stats["failed_by_lane"] == {"movie": 1}
+    detail = db.conn.execute("SELECT detail FROM recommendation_event").fetchone()[0]
+    assert detail == "no file after 7 days; not unmonitored (Radarr/Sonarr HTTP 404)"
+
+
+def test_backstop_holds_a_download_in_progress_and_a_recent_grab(tmp_path):
+    from recommender.lifecycle import update
+    db = DB(tmp_path / "e.db")
+    now = 1_800_000_000.0
+    _pending(db, [(1, "movie", 31, 8, "new"), (2, "movie", 32, 8, "new")], now)
+    snap = {"radarr": [{"id": 31, "has_file": False, "file_added": None, "tags": [], "available": True},
+                       {"id": 32, "has_file": False, "file_added": None, "tags": [], "available": True}],
+            "sonarr": [], "plays": []}
+    r = FakeArr(queue={31}, grabs={32})
+    stats = update(_cfg(), db, snap, r, FakeArr(), dry_run=False, now=now)
+    assert r.calls == [] and stats["failed_download_held"] == 2 and stats.get("failed_download", 0) == 0
+
+
+def test_backstop_pin_keeps_30_days_and_monitoring(tmp_path):
+    from recommender.lifecycle import update
+    db = DB(tmp_path / "e.db")
+    now = 1_800_000_000.0
+    _pending(db, [(1, "movie", 31, 8, "new"), (2, "movie", 32, 31, "new")], now)
+    for tmdb in (501, 502):
+        db.conn.execute("INSERT INTO candidate (run_id, lane, media_type, tmdb_id, title, sources, outcome)"
+                        " VALUES (1, 'movie', 'movie', ?, 't', '[]', 'pinned')", (tmdb,))
+    db.conn.commit()
+    snap = {"radarr": [{"id": 31, "has_file": False, "file_added": None, "tags": [], "available": True},
+                       {"id": 32, "has_file": False, "file_added": None, "tags": [], "available": True}],
+            "sonarr": [], "plays": []}
+    r = FakeArr()
+    stats = update(_cfg(), db, snap, r, FakeArr(), dry_run=False, now=now)
+    assert r.calls == [] and stats["failed_download"] == 1 and "failed_by_lane" not in stats
+    st = dict(db.conn.execute("SELECT id, status FROM recommendation"))
+    assert st == {1: "added", 2: "failed_download"}
+    assert db.conn.execute("SELECT detail FROM recommendation_event").fetchone()[0] == \
+        "no file after 30 days; pinned: left monitored"
+
+
+def test_backstop_hold_ends_after_30_days(tmp_path):
+    """A stalled torrent (queue item forever) or repeated grabs hold a pick at most 30 days."""
+    from recommender.lifecycle import update
+    db = DB(tmp_path / "e.db")
+    now = 1_800_000_000.0
+    _pending(db, [(1, "movie", 31, 31, "new"), (2, "movie", 32, 20, "new")], now)
+    snap = {"radarr": [{"id": 31, "has_file": False, "file_added": None, "tags": [], "available": True},
+                       {"id": 32, "has_file": False, "file_added": None, "tags": [], "available": True}],
+            "sonarr": [], "plays": []}
+    r = FakeArr(queue={31, 32})
+    stats = update(_cfg(), db, snap, r, FakeArr(), dry_run=False, now=now)
+    assert stats["failed_download"] == 1 and stats["failed_download_held"] == 1
+    assert r.calls[0] == ([31], "monitored", False)
+    assert db.conn.execute("SELECT detail FROM recommendation_event WHERE rec_id = 1").fetchone()[0] == \
+        "no file after 30 days; unmonitored, tagged recommended-failed"
