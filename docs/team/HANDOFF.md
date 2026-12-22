@@ -1,5 +1,7 @@
 # Handoff: where feature work paused (2026-11-30)
 
+> **2026-12-22: usage tuning** ([plan](usage-tuning/plan.md)). Live: lane caps movie 5, tv 1, anime_movie 1, anime_tv 0 (config.yaml, engine and console restarted). Waiting on the owner: decisions D1–D4 for item 2 (swap picks that never download) and item 5 (web search for unknown "about" texts). The notes below are older; the web-search feature (console `d36706f`) shipped 2026-12-11.
+>
 > **2026-12-05 night (latest): resurface is live.**
 > - **Deployed:** engine and console `df5cb9e`, schema v9, `resurface.enabled: true`.
 > - **Manual run 5:** added 7 picks, resurfaced *Leviticus*, posted the digest with an "Already on Plex" group.
