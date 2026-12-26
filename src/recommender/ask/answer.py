@@ -752,6 +752,10 @@ def _from_parsed(question: str, parsed: Parsed, asker: Asker, deps: Deps, deadli
         return _fixed("off_topic", texts.OFF_TOPIC)
     if k == "my_requests":
         return _my_requests(asker, deps)
+    if k in ("status", "request") and parsed.target is None and parsed.franchise:
+        # a franchise but no one title ("the popular Charlie Brown specials, I want to request them"): its titles,
+        # each with its status and request controls, as a list question would show them
+        k = "list"
     if k in ("status", "request"):
         if parsed.target is None:
             return _fixed("off_topic", texts.OFF_TOPIC)

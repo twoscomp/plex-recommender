@@ -19,10 +19,12 @@ import logging
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
 from typing import Any, Callable, Iterable
 
 from . import prompt
+from .resolve import _latin
 from .router import _COMMON
 
 MAX_TITLES = 15
@@ -233,6 +235,60 @@ def clean_paragraph(text: Any, names: Iterable[str], allowed: Iterable[str] = ()
     return s.strip() or None
 
 
+_NUMBERS = {w: str(i) for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen "
+    "eighteen nineteen twenty".split())}
+_NUMBERS.update({r: str(i) for i, r in enumerate("ii iii iv v vi vii viii ix x xi xii".split(), start=2)})
+_NUMBERS.update({"first": "1", "second": "2", "third": "3", "fourth": "4", "fifth": "5"})
+_SKIP = {"a", "an", "the", "of", "and", "in", "on", "at", "to", "for", "it", "its", "is", "dont", "cant", "youre", "im"}
+_LATEST = {"new", "newest", "latest", "next", "upcoming"}
+_MARKERS = {"part", "pt", "vol", "volume", "chapter", "episode", "season", "book", "new"}
+_SEGMENTS = re.compile(r"\s*(?::|\(|\)|\s[-\u2013\u2014]\s)\s*")
+
+
+def _words(text: str) -> list[str]:
+    folded = "".join(c for c in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(c))
+    return [_NUMBERS.get(w, w) for w in re.sub(r"[^a-z0-9]+", " ", folded.lower().replace("'", "")).split()]
+
+
+def _same_word(a: str, b: str) -> bool:
+    if a == b or (min(len(a), len(b)) >= 4 and a.rstrip("s") == b.rstrip("s")):
+        return True
+    return len(a) >= 5 and len(b) >= 5 and SequenceMatcher(None, a, b).ratio() >= 0.8    # a typo ("doomsady")
+
+
+def target_named(question: str, title: str, franchise: str) -> bool:
+    """Whether a question about a franchise names this one title of it. The model sometimes picks one title for a
+    question about many, against its prompt ("the popular Charlie Brown specials" → "Happy Anniversary, Charlie
+    Brown"). Named when the whole title, or one part of it that isn't only the franchise's name ("Avengers:
+    Doomsday" → "Doomsday"), is in the question, or when every word that sets the title apart is: the franchise's
+    words, sequel markers and numbers ("Dune: Part Three" for "the new Dune"), a bracketed qualifier ("The Office
+    (US)") and one- or two-letter words are optional there. Words match allowing a typo, a plural, number words and
+    run-together names ("spiderman"). A title or question in another script can't be checked and counts as named."""
+    if not (_latin(title) and _latin(question)):
+        return True
+    asked = _words(question)
+    joined = "".join(asked)
+    fran = {w for w in _words(franchise) if w not in _SKIP and w != "collection"}
+
+    def present(words: list[str]) -> bool:
+        together = "".join(words)
+        return all(any(_same_word(w, q) for q in asked) for w in words) or (len(together) >= 6 and together in joined)
+    parts = [title] + [p for p in _SEGMENTS.split(title) if p and p != title]
+    for i, part in enumerate(parts):
+        need = [w for w in _words(part) if w not in _SKIP]
+        if need and not (i and set(need) <= fran) and present(need):
+            return True
+    apart = [w for w in _words(re.sub(r"\([^)]*\)", " ", title))
+             if w not in _SKIP and w not in fran and w not in _MARKERS and not w.isdigit() and len(w) > 2]
+    if apart:
+        return present(apart)
+    # only the franchise and a number are left ("Toy Story 4"): the number too, unless they ask for the newest one
+    numbers = [w for w in _words(title) if w.isdigit()]
+    latest = bool(_LATEST & set(asked))
+    return (present(sorted(fran)) if fran else True) and (not numbers or latest or present(numbers))
+
+
 def validate_parse(data: dict[str, Any]) -> Parsed | None:
     """None when the answer isn't the schema (no `kind` string): a no-answer, not an off-topic reply."""
     if not isinstance(data.get("kind"), str):
@@ -334,6 +390,10 @@ class AskModel:
         if parsed is None:
             log.warning("ask: the model's parse answer isn't the schema")
             return None, Call("bad_json", call.label, call.model, call.ms, made=True)
+        if parsed.target is not None and parsed.franchise and not target_named(question, parsed.target.title,
+                                                                                parsed.franchise):
+            log.info("ask: parse target dropped, the question names its franchise, not it")   # answered as a list
+            parsed = replace(parsed, target=None)
         return parsed, call
 
     def suggest(self, payload: dict[str, Any], deadline: float) -> tuple[list[Suggestion] | None, Call]:

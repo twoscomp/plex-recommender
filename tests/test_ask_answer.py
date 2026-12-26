@@ -709,3 +709,40 @@ def test_lookup_severance_popular_show_first_and_counts_the_rest(tmp_path):
         ("tv", 8800), ("movie", 9806), ("movie", 9805), ("movie", 9804), ("movie", 9803)]
     assert texts.LOOKUP_MORE.format(n=3) in ans.lines
     assert ans.preselect is None
+
+
+# --- the model's target must be named by the question (owner's Charlie Brown questions, 2026-12-25) -----------
+
+
+def test_invented_request_target_dropped_shows_the_franchise_list(tmp_path):
+    # "what are the popular X specials? I want to request them": the model picked one title the question never named
+    parse = {"kind": "request", "target": {"title": "Skyfall Guardians: Endtide", "year": 2019, "type": "movie"},
+             "franchise": "Skyfall Guardians", "media": "any", "wants": "popular"}
+    d, rec, _ = deps(tmp_path, answers=[parse, SUGGEST])
+    ans = run("what are the popular Skyfall Guardians films? I want to request them", d)
+    assert ans.kind == "list" and ans.header is None and len(rec.requests) == 2      # parse, then suggest
+    assert ("movie", 9050) in shown(ans) and ans.controls                           # titles to pick from
+
+
+def test_request_without_target_or_franchise_unchanged(tmp_path):
+    parse = {"kind": "request", "target": None, "franchise": None, "media": "movie", "wants": "cosy"}
+    d, rec, _ = deps(tmp_path, answers=[parse])
+    ans = run("I want to request something cosy", d)
+    assert ans.kind == "off_topic" and len(rec.requests) == 1                       # as before: no guess
+
+
+def test_unnamed_target_without_franchise_kept(tmp_path):
+    parse = {"kind": "status", "target": {"title": "Paper Lanterns", "year": None}, "franchise": None, "media": "any",
+             "wants": ""}
+    d, _, _ = deps(tmp_path, answers=[parse])
+    ans = run("is that lantern film from 2019 here?", d)
+    assert ans.kind == "status" and ans.rows[0].tmdb_id == 9001                    # nothing to fall back on: kept
+
+
+def test_named_target_kept_short_name_and_typo(tmp_path):
+    parse = {**LIST_PARSE, "target": {"title": "Skyfall Guardians: Reckoning", "year": 2026, "type": "movie"}}
+    for q in ("what do I watch before Reckoning?", "before skyfall guardians reckonign?"):     # franchise set
+        (tmp_path / q[:6]).mkdir()
+        d, _, _ = deps(tmp_path / q[:6], answers=[parse, SUGGEST])
+        ans = run(q, d)
+        assert ans.kind == "list" and ans.header is not None and ans.header.title.tmdb_id == 9013
