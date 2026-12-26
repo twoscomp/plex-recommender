@@ -4,7 +4,9 @@
   normalised name. Then an exact year wins if it's unique, else a year one off if that's unique (each checked with
   TMDB's year-filtered search, so the check is complete for that year); with no year, only a unique exact-title
   match on the first page of TMDB's search (20 results, the most popular first: a rarer namesake further down
-  isn't seen, but whatever is chosen is still a real entry with that exact title). Anything else (none, or more than one) is dropped. There's no fuzzy matching and no
+  isn't seen, but whatever is chosen is still a real entry with that exact title). A given type is tried first;
+  only when it has no exact-title match is the other type tried, with the same rules (TV specials are TMDB
+  movies). Anything else (none, or more than one) is dropped. There's no fuzzy matching and no
   "closest" result: an invented title is never corrected into a real, similar one (A3.1). Adult entries are
   dropped (A3.7).
 - `exact_matches(query)`: a typed title looked up with no model (status and "request X" questions): the exact
@@ -194,30 +196,45 @@ class Resolver:
 
     # --- resolution ------------------------------------------------------------------------------------
     def resolve(self, title: str, year: int | None = None, media_type: str | None = None) -> Title | None:
+        """With a type, that type is searched first; only when it has no exact-title match at all is the other type
+        searched, with the same rules. TMDB files TV specials and TV films as movies ("A Charlie Brown Christmas")
+        and the model calls them TV, so a strict type dropped real titles. A match under the given type, even an
+        ambiguous one, still decides."""
         name = norm(title)
         if not name:
             return None
-        types = [media_type] if media_type in ("movie", "tv") else ["movie", "tv"]
+        if media_type not in ("movie", "tv"):
+            return self._resolve_in(title, name, year, ("movie", "tv"))[0]
+        found, matched = self._resolve_in(title, name, year, (media_type,))
+        if found is not None or matched:
+            return found
+        return self._resolve_in(title, name, year, ("tv" if media_type == "movie" else "movie",))[0]
+
+    def _resolve_in(self, title: str, name: str, year: int | None, types: tuple[str, ...]) -> tuple[Title | None, bool]:
+        """(the unique match under `types`, whether any search there returned an exact-title match)."""
+        matched = False
 
         def exact(year_param: int | None) -> list[Title]:
+            nonlocal matched
             out: dict[tuple[str, int], Title] = {}
             for mt in types:
                 for r in self._search(mt, title, year_param):
                     if name in _names(r):
                         t = _title(r, mt)
                         out[(mt, t.tmdb_id)] = t
+            matched = matched or bool(out)
             return list(out.values())
 
         if year is None:
             found = exact(None)
-            return found[0] if len(found) == 1 else None
+            return (found[0] if len(found) == 1 else None), matched
         same = [t for t in exact(year) if t.year == year]
         if len(same) == 1:
-            return same[0]
+            return same[0], True
         if same:
-            return None                                   # two exact matches in the same year: ambiguous
+            return None, True                             # two exact matches in the same year: ambiguous
         near = [t for y in (year - 1, year + 1) for t in exact(y) if t.year == y]
-        return near[0] if len(near) == 1 else None
+        return (near[0] if len(near) == 1 else None), matched
 
     def resolve_many(self, items: Iterable[tuple[str, int | None, str | None]]) -> list[Title | None]:
         """`resolve` for several names at once, up to PARALLEL in worker threads; results in input order."""

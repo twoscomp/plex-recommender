@@ -29,7 +29,6 @@ def test_exact_title_year_type(r):
     t = r.resolve("Paper Lanterns", 2019, "movie")
     assert (t.media_type, t.tmdb_id, t.title, t.year, t.release_date) == ("movie", 9001, "Paper Lanterns", 2019, "2019-04-12")
     assert r.resolve("paper   LANTERNS!", 2019, "movie").tmdb_id == 9001      # normalised
-    assert r.resolve("Paper Lanterns", 2019, "tv") is None                     # wrong type
 
 
 def test_original_title_match(r):
@@ -62,6 +61,32 @@ def test_plus_minus_one_only_if_unique(r):
 def test_no_year_unique_only(r):
     assert r.resolve("Quiet Orbit", None, "movie").tmdb_id == 9050
     assert r.resolve("Echo Valley", None, "movie") is None
+
+
+def test_wrong_type_falls_back_to_the_other(r):
+    # TMDB files TV specials as movies and the model calls them TV (live: A Charlie Brown Christmas, 2026-12-25)
+    assert r.resolve("Paper Lanterns", 2019, "tv") == Title("movie", 9001, "Paper Lanterns", 2019, "2019-04-12")
+    assert r.resolve("Paper Lanterns", None, "tv").tmdb_id == 9001
+    assert r.resolve("Paper Lanterns", 2020, "tv").tmdb_id == 9001             # the year rules still apply
+    assert r.resolve("Paper Lanterns", 2017, "tv") is None
+    assert r.resolve("Lantern Street", 2018, "movie") == Title("tv", 8002, "Lantern Street", 2018, "2018-01-09")
+
+
+def test_given_type_wins_when_it_matches(r, fake):
+    assert r.resolve("Salt and Ember", None, "tv").media_type == "tv"         # a film and a show of that name
+    assert r.resolve("Salt and Ember", None, "movie").media_type == "movie"
+    assert r.resolve("Salt and Ember", 2021, "tv").tmdb_id == 8001
+    fake.catalog = {**fake.catalog, "tv": fake.catalog["tv"] + [
+        {"id": 8100, "name": "Echo Valley", "first_air_date": "2021-05-05", "adult": False}]}
+    r2 = Resolver(fake.client(), today=lambda: TODAY)
+    assert r2.resolve("Echo Valley", 2021, "movie") is None                    # ambiguous as a film: no fallback
+    assert r2.resolve("Echo Valley", 2021, "tv").tmdb_id == 8100
+
+
+def test_invented_title_dropped_under_both_types(r, fake):
+    assert r.resolve("Paper Lantern", 2019, "tv") is None                      # a near miss, either type
+    assert set(fake.calls) == {"/3/search/tv", "/3/search/movie"}              # the fallback ran, and still dropped it
+    assert r.resolve("Skyfall Guardians: Second Dusk", 2015, "tv") is None
 
 
 def test_type_missing_searches_both_ambiguous_dropped(r):
@@ -266,7 +291,7 @@ def test_year_search_is_authoritative_no_plain_fallback():
 
     def handler(req):
         q = req.url.params
-        return httpx.Response(200, json={"results": [] if "year" in q else [hit]})
+        return httpx.Response(200, json={"results": [] if "year" in q or "first_air_date_year" in q else [hit]})
     rr = Resolver(interactive_tmdb("k", None, transport=httpx.MockTransport(handler)), today=lambda: TODAY)
     assert rr.resolve("Late Bloom", 2010, "movie") is None
 
